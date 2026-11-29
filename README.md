@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.3"><img src="https://img.shields.io/badge/desktop-v0.1.3-E86A2C?style=flat-square" alt="Desktop v0.1.3 release"></a>
-  <a href="https://github.com/Raflyf/Ferric/releases/tag/android-v0.1.1"><img src="https://img.shields.io/badge/android-v0.1.1-3DDC84?style=flat-square" alt="Android v0.1.1 release"></a>
+  <a href="https://github.com/Raflyf/Ferric/releases/tag/android-v0.1.2"><img src="https://img.shields.io/badge/android-v0.1.2-3DDC84?style=flat-square" alt="Android v0.1.2 release"></a>
   <a href="https://github.com/Raflyf/Ferric/actions/workflows/ci-desktop.yml"><img src="https://img.shields.io/github/actions/workflow/status/Raflyf/Ferric/ci-desktop.yml?branch=main&style=flat-square&label=desktop%20CI" alt="Desktop CI"></a>
   <a href="https://github.com/Raflyf/Ferric/actions/workflows/ci-android.yml"><img src="https://img.shields.io/github/actions/workflow/status/Raflyf/Ferric/ci-android.yml?branch=main&style=flat-square&label=android%20CI" alt="Android CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-586575?style=flat-square" alt="MIT license"></a>
@@ -126,10 +126,10 @@ Ferric isolates platform rendering from core audio, networking, and persistence 
 | :--- | :--- | :--- | :--- | :--- |
 | **Windows Installer** | `v0.1.3` | [ferricsetup-v0.1.3.msi](<https://github.com/Raflyf/Ferric/releases/download/v0.1.3/ferricsetup-v0.1.3.msi>) | `8.14 MB` | Per-user MSI installer (no admin required) |
 | **Windows Portable** | `v0.1.3` | [Ferric-v0.1.3-windows-x86_64.zip](<https://github.com/Raflyf/Ferric/releases/download/v0.1.3/Ferric-v0.1.3-windows-x86_64.zip>) | `10.11 MB` | Standalone portable archive |
-| **Android (`arm64-v8a`)** | `android-v0.1.1` | [ferric-v0.1.1-android-arm64-v8a.apk](<https://github.com/Raflyf/Ferric/releases/download/android-v0.1.1/ferric-v0.1.1-android-arm64-v8a.apk>) | `26.93 MB` | Recommended for modern 64-bit ARM devices |
-| **Android (Universal)** | `android-v0.1.1` | [ferric-v0.1.1-android-universal.apk](<https://github.com/Raflyf/Ferric/releases/download/android-v0.1.1/ferric-v0.1.1-android-universal.apk>) | `74.44 MB` | Bundles `arm64-v8a`, `armeabi-v7a`, and `x86_64` |
+| **Android (`arm64-v8a`)** | `android-v0.1.2` | [ferric-v0.1.2-android-arm64-v8a.apk](<https://github.com/Raflyf/Ferric/releases/download/android-v0.1.2/ferric-v0.1.2-android-arm64-v8a.apk>) | `27.55 MB` | Recommended for modern 64-bit ARM devices |
+| **Android (Universal)** | `android-v0.1.2` | [ferric-v0.1.2-android-universal.apk](<https://github.com/Raflyf/Ferric/releases/download/android-v0.1.2/ferric-v0.1.2-android-universal.apk>) | `75.06 MB` | Bundles `arm64-v8a`, `armeabi-v7a`, and `x86_64` |
 
-Every release includes a signed/CI-generated `SHA256SUMS.txt` manifest: [Desktop v0.1.3](<https://github.com/Raflyf/Ferric/releases/tag/v0.1.3>) &middot; [Android v0.1.1](<https://github.com/Raflyf/Ferric/releases/tag/android-v0.1.1>) &middot; [All Releases](<https://github.com/Raflyf/Ferric/releases>) &middot; [Issue Tracker](<https://github.com/Raflyf/Ferric/issues>).
+Every release includes a signed/CI-generated `SHA256SUMS.txt` manifest: [Desktop v0.1.3](<https://github.com/Raflyf/Ferric/releases/tag/v0.1.3>) &middot; [Android v0.1.2](<https://github.com/Raflyf/Ferric/releases/tag/android-v0.1.2>) &middot; [All Releases](<https://github.com/Raflyf/Ferric/releases>) &middot; [Issue Tracker](<https://github.com/Raflyf/Ferric/issues>).
 
 ## Minimum Requirements
 

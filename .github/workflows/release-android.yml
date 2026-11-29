@@ -16,6 +16,8 @@ jobs:
   build-android-release:
     name: Build, Verify & Sign Android Dual APKs (Linux)
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     permissions:
       contents: read
     steps:
@@ -286,7 +288,7 @@ jobs:
       - name: Publish Android GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          name: Ferric Android ${{ github.ref_name }}
+          name: Ferric Android v${{ needs.build-android-release.outputs.version }}
           body_path: dist/android/RELEASE_NOTES.md
           generate_release_notes: false
           make_latest: false

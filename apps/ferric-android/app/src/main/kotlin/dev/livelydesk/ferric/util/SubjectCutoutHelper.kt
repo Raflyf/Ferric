@@ -40,6 +40,20 @@ object SubjectCutoutHelper {
         croppedBackdrop: Bitmap,
         darkenFraction: Float = 0f,
     ): Bitmap? = withContext(Dispatchers.Default) {
+        try {
+            extractSubjectCutoutUnsafe(context, croppedBackdrop, darkenFraction)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private suspend fun extractSubjectCutoutUnsafe(
+        context: Context,
+        croppedBackdrop: Bitmap,
+        darkenFraction: Float,
+    ): Bitmap? = withContext(Dispatchers.Default) {
         if (croppedBackdrop.isRecycled) return@withContext null
         val srcW = croppedBackdrop.width.coerceAtLeast(1)
         val srcH = croppedBackdrop.height.coerceAtLeast(1)
@@ -159,13 +173,15 @@ object SubjectCutoutHelper {
     }
 
     private suspend fun trySubjectSegmentation(context: Context, bmp: Bitmap): MaskGrid? {
-        val options = SubjectSegmenterOptions.Builder()
-            .enableForegroundConfidenceMask()
-            .build()
-        val segmenter = SubjectSegmentation.getClient(options)
+        var segmenter: com.google.mlkit.vision.segmentation.subject.SubjectSegmenter? = null
         return try {
+            val options = SubjectSegmenterOptions.Builder()
+                .enableForegroundConfidenceMask()
+                .build()
+            val client = SubjectSegmentation.getClient(options)
+            segmenter = client
             val input = InputImage.fromBitmap(bmp, 0)
-            val result = segmenter.process(input).awaitTask()
+            val result = client.process(input).awaitTask()
             val maskBuf = result.foregroundConfidenceMask ?: return null
             maskBuf.rewind()
             val w = bmp.width
@@ -177,27 +193,34 @@ object SubjectCutoutHelper {
                 alpha[i] = maskBuf.get().coerceIn(0f, 1f)
             }
             MaskGrid(w, h, alpha)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Throwable) {
-            runCatching {
-                ModuleInstall.getClient(context).installModules(
-                    ModuleInstallRequest.newBuilder().addApi(segmenter).build(),
-                )
+            val failed = segmenter
+            if (failed != null) {
+                runCatching {
+                    ModuleInstall.getClient(context).installModules(
+                        ModuleInstallRequest.newBuilder().addApi(failed).build(),
+                    )
+                }
             }
             null
         } finally {
-            runCatching { segmenter.close() }
+            runCatching { segmenter?.close() }
         }
     }
 
     private suspend fun trySelfieSegmentation(bmp: Bitmap): MaskGrid? {
-        val options = SelfieSegmenterOptions.Builder()
-            .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
-            .enableRawSizeMask()
-            .build()
-        val segmenter = Segmentation.getClient(options)
+        var segmenter: com.google.mlkit.vision.segmentation.Segmenter? = null
         return try {
+            val options = SelfieSegmenterOptions.Builder()
+                .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
+                .enableRawSizeMask()
+                .build()
+            val client = Segmentation.getClient(options)
+            segmenter = client
             val input = InputImage.fromBitmap(bmp, 0)
-            val mask = segmenter.process(input).awaitTask()
+            val mask = client.process(input).awaitTask()
             val byteBuf = mask.buffer
             byteBuf.order(ByteOrder.nativeOrder())
             byteBuf.rewind()
@@ -211,10 +234,12 @@ object SubjectCutoutHelper {
                 alpha[i] = floatBuf.get().coerceIn(0f, 1f)
             }
             MaskGrid(mw, mh, alpha)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         } finally {
-            runCatching { segmenter.close() }
+            runCatching { segmenter?.close() }
         }
     }
 

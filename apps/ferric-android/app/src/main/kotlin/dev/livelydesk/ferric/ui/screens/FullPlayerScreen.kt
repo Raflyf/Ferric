@@ -298,7 +298,7 @@ fun FullPlayerScreen(
                             val backdropReq = remember(displayThumb, isLiquidBackdropLayout) {
                                 val dim = if (isLiquidBackdropLayout) 128 else 860
                                 ImageRequest.Builder(backdropCtx)
-                                    .data(displayThumb)
+                                    .data(dev.livelydesk.ferric.util.ArtworkUrls.forTarget(displayThumb, dim))
                                     .size(dim, dim)
                                     .precision(Precision.INEXACT)
                                     .build()

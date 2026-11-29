@@ -2544,7 +2544,7 @@ internal fun SharePannableBackdrop(
     val context = LocalContext.current
     val request = remember(model) {
         ImageRequest.Builder(context)
-            .data(model)
+            .data(if (model is String) dev.livelydesk.ferric.util.ArtworkUrls.forTarget(model, 1200) else model)
             .size(1080, 1920)
             .precision(Precision.INEXACT)
             .build()

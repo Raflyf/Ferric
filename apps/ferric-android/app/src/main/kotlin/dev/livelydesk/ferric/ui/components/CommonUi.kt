@@ -204,7 +204,7 @@ fun ArtworkThumb(
             val disableCrossfade = size <= 180.dp
             val req = remember(url, targetPx, disableCrossfade) {
                 ImageRequest.Builder(context)
-                    .data(url)
+                    .data(dev.livelydesk.ferric.util.ArtworkUrls.forTarget(url, targetPx))
                     .size(targetPx, targetPx)
                     .precision(Precision.INEXACT)
                     .apply { if (disableCrossfade) crossfade(false) }

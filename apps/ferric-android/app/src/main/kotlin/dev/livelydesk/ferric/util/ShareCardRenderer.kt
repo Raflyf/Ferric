@@ -983,7 +983,7 @@ object ShareCardRenderer {
         return runCatching {
             val loader = SingletonImageLoader.get(context.applicationContext)
             val req = ImageRequest.Builder(context.applicationContext)
-                .data(source)
+                .data(if (source is String) ArtworkUrls.forTarget(source, maxSize) else source)
                 .size(maxSize, maxSize)
                 .allowHardware(false)
                 .memoryCachePolicy(CachePolicy.DISABLED)

@@ -29,3 +29,14 @@
     public static int i(...);
     public static int w(...);
 }
+
+# ML Kit Subject/Selfie Segmentation: keep SDK internals and registrars intact so component
+# discovery and segmenter factories are never inlined, renamed, or stripped by R8.
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_** { *; }
+-keep class com.google.android.gms.internal.mlkit_common.** { *; }
+-keep class com.google.android.gms.tasks.** { *; }
+-dontwarn com.google.mlkit.**
+
+# Subject cutout helper runs reflective SDK entry points; keep it stable.
+-keep class dev.livelydesk.ferric.util.SubjectCutoutHelper { *; }

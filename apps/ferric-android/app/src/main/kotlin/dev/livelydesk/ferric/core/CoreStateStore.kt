@@ -435,7 +435,7 @@ class CoreStateStore(private val appContext: Context) {
                 FerricWidgetUpdater.updateAll(appContext, _uiState.value)
             } else if (telemetry.isPlaying) {
                 val now = android.os.SystemClock.elapsedRealtime()
-                if (now - lastWidgetProgressPushMonoMs >= 3_000L && FerricWidgetUpdater.hasAnyWidgets(appContext)) {
+                if (now - lastWidgetProgressPushMonoMs >= 1_000L && FerricWidgetUpdater.hasAnyWidgets(appContext)) {
                     lastWidgetProgressPushMonoMs = now
                     FerricWidgetUpdater.updateProgressOnly(appContext, _uiState.value, nextProg)
                 }
@@ -577,24 +577,22 @@ class CoreStateStore(private val appContext: Context) {
             }
             if (refreshWidgets) {
                 FerricWidgetUpdater.updateAll(appContext, _uiState.value)
-            } else if (!state.isLocalActiveSpeaker) {
+            }
+            updateRemoteProgressTicker(state)
+            if (!refreshWidgets && !state.isLocalActiveSpeaker) {
                 val peer = state.peers.firstOrNull {
                     it.connected && it.deviceId == state.activeSpeakerId
                 }
                 if (peer != null) {
                     val nowMono = android.os.SystemClock.elapsedRealtime()
-                    if (nowMono - lastWidgetProgressPushMonoMs >= 3_000L && FerricWidgetUpdater.hasAnyWidgets(appContext)) {
+                    if (nowMono - lastWidgetProgressPushMonoMs >= 400L && FerricWidgetUpdater.hasAnyWidgets(appContext)) {
                         lastWidgetProgressPushMonoMs = nowMono
-                        val syncProg = PlaybackProgress(
-                            positionMs = peer.positionMs.toLong().coerceAtLeast(0L),
-                            durationMs = peer.durationMs.toLong().coerceAtLeast(0L),
-                            spectrumBins = _playbackProgress.value.spectrumBins,
-                        )
-                        FerricWidgetUpdater.updateProgressOnly(appContext, _uiState.value, syncProg)
+                        // Use the drift-corrected anchor position computed by the remote ticker so the
+                        // widget minute/second counter follows desktop playback without stalling.
+                        FerricWidgetUpdater.updateProgressOnly(appContext, _uiState.value, _playbackProgress.value)
                     }
                 }
             }
-            updateRemoteProgressTicker(state)
             if (trackSwitchedId != null) {
                 loadLyricsForCurrent()
             }
@@ -749,9 +747,11 @@ class CoreStateStore(private val appContext: Context) {
         if (changed) {
             scope.launch { core?.setConnectForeground(foreground) }
             if (!foreground) {
-                remoteTickerKey = ""
-                remoteProgressJob?.cancel()
-                remoteProgressJob = null
+                if (!FerricWidgetUpdater.hasAnyWidgets(appContext)) {
+                    remoteTickerKey = ""
+                    remoteProgressJob?.cancel()
+                    remoteProgressJob = null
+                }
             } else {
                 refreshOutputRoute()
                 updateRemoteProgressTicker(_uiState.value.connectState)
@@ -1066,7 +1066,8 @@ class CoreStateStore(private val appContext: Context) {
         }
 
         val nextKey = "${peer.deviceId}|${peer.activeTrackId.orEmpty()}|${peer.isPlaying}|$durMs"
-        if (!peer.isPlaying || !appForeground.get()) {
+        // Keep ticking in the background when a home-screen widget is mirroring remote (desktop) playback.
+        if (!peer.isPlaying || (!appForeground.get() && !FerricWidgetUpdater.hasAnyWidgets(appContext))) {
             remoteTickerKey = ""
             remoteProgressJob?.cancel()
             remoteProgressJob = null
@@ -1079,7 +1080,7 @@ class CoreStateStore(private val appContext: Context) {
         remoteProgressJob?.cancel()
         remoteProgressJob = scope.launch {
             while (true) {
-                delay(200L)
+                delay(if (appForeground.get()) 200L else 1_000L)
                 val latest = _uiState.value.connectState
                 if (latest.isLocalActiveSpeaker) break
                 val livePeer = latest.peers.firstOrNull {
@@ -1094,7 +1095,7 @@ class CoreStateStore(private val appContext: Context) {
                 val nextProg = PlaybackProgress(positionMs = nextPos, durationMs = liveDur, spectrumBins = _playbackProgress.value.spectrumBins)
                 _playbackProgress.value = nextProg
                 val nowMono = android.os.SystemClock.elapsedRealtime()
-                if (nowMono - lastWidgetProgressPushMonoMs >= 3_000L && FerricWidgetUpdater.hasAnyWidgets(appContext)) {
+                if (nowMono - lastWidgetProgressPushMonoMs >= 1_000L && FerricWidgetUpdater.hasAnyWidgets(appContext)) {
                     lastWidgetProgressPushMonoMs = nowMono
                     FerricWidgetUpdater.updateProgressOnly(appContext, _uiState.value, nextProg)
                 }

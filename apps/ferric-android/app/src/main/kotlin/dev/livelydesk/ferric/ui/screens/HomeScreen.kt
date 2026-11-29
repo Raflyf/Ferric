@@ -899,8 +899,8 @@ private fun VisualGoToCell(
             } else {
                 val req = remember(tile.thumbnailUrl) {
                     ImageRequest.Builder(context)
-                        .data(tile.thumbnailUrl)
-                        .size(260, 260)
+                        .data(dev.livelydesk.ferric.util.ArtworkUrls.forTarget(tile.thumbnailUrl, 360))
+                        .size(360, 360)
                         .precision(Precision.INEXACT)
                         .crossfade(false)
                         .build()

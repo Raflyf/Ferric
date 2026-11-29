@@ -1469,6 +1469,18 @@ object FerricWidgetUpdater {
     @Volatile
     private var lastExtractedWidgetAccentArgb: Int? = null
 
+    // Last elapsed-time Chronometer anchor pushed to the launcher. The Chronometer ticks every
+    // second inside the launcher process on its own, so we only re-anchor on real drift
+    // (seek, track change, play/pause, remote handoff) and never rely on app-side timers for seconds.
+    private var lastChronoBaseMs: Long = Long.MIN_VALUE
+    private var lastChronoPlaying: Boolean = false
+    private var lastChronoTrackId: String? = null
+
+    private fun formatWidgetClock(ms: Long): String {
+        val totalSec = (ms / 1_000L).coerceAtLeast(0L)
+        return String.format(java.util.Locale.US, "%02d:%02d", totalSec / 60L, totalSec % 60L)
+    }
+
     data class WidgetDisplaySnapshot(
         val trackId: String?,
         val title: String,
@@ -1607,10 +1619,22 @@ object FerricWidgetUpdater {
         if (glassIds.isEmpty()) return
 
         val frac = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
-        val elapsedStr = formatDurationMs(posMs)
-        val totalStr = formatDurationMs(durMs)
+        val totalStr = formatWidgetClock(durMs)
         val snap = resolveDisplaySnapshot(context, state, progress, persistToPrefs = false)
         val memArt = if (!snap.thumbnailUrl.isNullOrBlank() && snap.thumbnailUrl == cachedArtUrl) cachedArtBitmap else null
+
+        val nowMono = android.os.SystemClock.elapsedRealtime()
+        val expectedBase = nowMono - posMs
+        val needChrono = snap.isPlaying != lastChronoPlaying ||
+            snap.trackId != lastChronoTrackId ||
+            abs(expectedBase - lastChronoBaseMs) > 1_500L
+        val interactive = (context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive != false
+        if (!needChrono && !interactive) return
+        if (needChrono) {
+            lastChronoBaseMs = expectedBase
+            lastChronoPlaying = snap.isPlaying
+            lastChronoTrackId = snap.trackId
+        }
 
         glassIds.forEach { widgetId ->
             val cfg = FerricWidgetPrefs.load(context, widgetId)
@@ -1625,10 +1649,12 @@ object FerricWidgetUpdater {
             )
             val views = RemoteViews(context.packageName, R.layout.widget_liquid_glass).apply {
                 if (cfg.showTime) {
-                    setTextViewText(R.id.widget_time_elapsed, elapsedStr)
+                    if (needChrono) {
+                        setChronometer(R.id.widget_time_elapsed, expectedBase, null, snap.isPlaying)
+                    }
                     setTextViewText(R.id.widget_time_total, totalStr)
                 }
-                if (cfg.showProgressBar) {
+                if (cfg.showProgressBar && interactive) {
                     val progBmp = FerricWidgetRenderer.renderProgressBitmap(frac, accent, isLight)
                     setImageViewBitmap(R.id.widget_progress_track, progBmp)
                 }
@@ -1881,8 +1907,12 @@ object FerricWidgetUpdater {
                     },
                 )
                 if (cfg.showTime) {
-                    views.setTextViewText(R.id.widget_time_elapsed, elapsedStr)
-                    views.setTextViewText(R.id.widget_time_total, totalStr)
+                    val chronoBase = android.os.SystemClock.elapsedRealtime() - posMs
+                    views.setChronometer(R.id.widget_time_elapsed, chronoBase, null, activePlaying)
+                    lastChronoBaseMs = chronoBase
+                    lastChronoPlaying = activePlaying
+                    lastChronoTrackId = snap.trackId
+                    views.setTextViewText(R.id.widget_time_total, formatWidgetClock(durMs))
                     views.setTextColor(R.id.widget_time_elapsed, fgSecondary)
                     views.setTextColor(R.id.widget_time_total, fgSecondary)
                     views.setTextViewTextSize(R.id.widget_time_elapsed, TypedValue.COMPLEX_UNIT_SP, cfg.textSize.timeSp)

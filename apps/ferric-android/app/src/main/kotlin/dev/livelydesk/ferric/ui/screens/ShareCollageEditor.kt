@@ -243,6 +243,7 @@ fun ShareCollageEditor(
     var subjectCutoutBmp by remember { mutableStateOf<Bitmap?>(null) }
     var cutoutTransform by remember { mutableStateOf(Triple(0f, 0f, 1f)) }
     var extractingCutout by remember { mutableStateOf(false) }
+    var cutoutFailureNotified by remember { mutableStateOf(false) }
 
     val galleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -297,25 +298,35 @@ fun ShareCollageEditor(
             delay(180L)
         }
         extractingCutout = true
-        val rawPhoto = ShareCardRenderer.fetchBitmap(context, bgModel, maxSize = 1080)
-        val cutout = if (rawPhoto != null && !rawPhoto.isRecycled) {
-            val targetW = 720
-            val targetH = if (aspect == ShareCardAspect.STORY_9_16) 1280 else 720
-            val cropped = SubjectCutoutHelper.cropCenterToTarget(
-                src = rawPhoto,
-                targetW = targetW,
-                targetH = targetH,
-                offsetX = effBgOx,
-                offsetY = effBgOy,
-                bgScale = effBgScale,
-            )
-            try {
-                SubjectCutoutHelper.extractSubjectCutout(context, cropped, darkenFraction = 0f)
-            } finally {
-                cropped.recycle()
+        val cutout = try {
+            val rawPhoto = ShareCardRenderer.fetchBitmap(context, bgModel, maxSize = 1080)
+            if (rawPhoto != null && !rawPhoto.isRecycled) {
+                val targetW = 720
+                val targetH = if (aspect == ShareCardAspect.STORY_9_16) 1280 else 720
+                val cropped = SubjectCutoutHelper.cropCenterToTarget(
+                    src = rawPhoto,
+                    targetW = targetW,
+                    targetH = targetH,
+                    offsetX = effBgOx,
+                    offsetY = effBgOy,
+                    bgScale = effBgScale,
+                )
+                try {
+                    SubjectCutoutHelper.extractSubjectCutout(context, cropped, darkenFraction = 0f)
+                } finally {
+                    cropped.recycle()
+                }
+            } else {
+                null
             }
-        } else {
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
             null
+        }
+        if (cutout == null && !cutoutFailureNotified) {
+            cutoutFailureNotified = true
+            onMessage("Behind Subject couldn't detect a subject in this photo")
         }
         subjectCutoutBmp = cutout
         cutoutTransform = Triple(effBgOx, effBgOy, effBgScale)

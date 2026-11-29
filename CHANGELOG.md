@@ -20,6 +20,19 @@ All notable changes to Ferric are documented in this file.
 
 ---
 
+## Android v0.1.2 (2026-11-29)
+
+### Fixed
+
+- **Poster `Behind Subject` Force-Close (Critical):** Hardened `SubjectCutoutHelper` so ML Kit Subject Segmentation client creation, model download fallback, and mask decoding are fully guarded (a null SDK component after R8 shrinking no longer crashes the app), automatically falls back to the bundled Selfie Segmentation model, and shows a gentle `Behind Subject couldn't detect a subject in this photo` message instead of closing the app; added ML Kit/R8 keep rules and guarded the Poster editor extraction pipeline against `Throwable`.
+- **Realtime Widget Clock & Desktop Handoff Progress:** The elapsed-time counter on the Liquid Glass widget is now a launcher-native `Chronometer` that ticks every second on its own (no more 3-second jumps), re-anchoring only on seek, play/pause, or track change; widget progress now advances every second while the screen is on, follows live Ferric Connect playback from Windows even while Ferric is in the background (drift-corrected anchor instead of stale raw snapshots), and skips bitmap redraws while the screen is off to save battery.
+
+### Improved
+
+- **HD Song Covers Without Frame Drops:** Added resolution-aware Google artwork bucketing (`w226` to `w1200`) so small list thumbnails stay light while Full Player, Home tiles, Share Studio, Poster backdrops, and exported cards request crisp `w544` to `w1200` covers.
+
+---
+
 ## Android v0.1.1 (2026-11-29)
 
 ### Added

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.request.crossfade
 import coil3.size.Precision
 import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.ui.components.ArtworkThumb
@@ -887,13 +889,20 @@ private fun VisualGoToCell(
                 .background(palette.elevated),
             contentAlignment = Alignment.Center,
         ) {
-            ArtworkThumb(url = null, size = 56.dp, cornerRadius = cellRadius, modifier = Modifier.fillMaxSize())
-            if (!tile.thumbnailUrl.isNullOrBlank()) {
+            if (tile.thumbnailUrl.isNullOrBlank()) {
+                Icon(
+                    imageVector = Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    tint = palette.textSecondary,
+                    modifier = Modifier.size(28.dp),
+                )
+            } else {
                 val req = remember(tile.thumbnailUrl) {
                     ImageRequest.Builder(context)
                         .data(tile.thumbnailUrl)
-                        .size(320, 320)
+                        .size(260, 260)
                         .precision(Precision.INEXACT)
+                        .crossfade(false)
                         .build()
                 }
                 AsyncImage(

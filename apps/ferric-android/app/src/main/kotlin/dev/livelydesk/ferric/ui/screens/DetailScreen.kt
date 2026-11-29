@@ -2,6 +2,7 @@ package dev.livelydesk.ferric.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,17 +23,21 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +46,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.livelydesk.ferric.ui.components.ArtworkThumb
 import dev.livelydesk.ferric.ui.components.TrackRow
+import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
 import dev.livelydesk.ferric.ui.theme.GlassTier
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.ferricDialogContainerColor
@@ -63,6 +70,7 @@ import uniffi.ferric_mobile_ffi.FfiCollectionDetail
 import uniffi.ferric_mobile_ffi.FfiDetailSort
 import uniffi.ferric_mobile_ffi.FfiTrack
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DetailScreen(
     detail: FfiCollectionDetail,
@@ -74,6 +82,7 @@ fun DetailScreen(
     onBack: () -> Unit,
     onPlayQueue: (List<FfiTrack>, Int, String) -> Unit,
     onShuffleQueue: (List<FfiTrack>, String) -> Unit,
+    onCreatePoster: () -> Unit = {},
     onCycleSort: () -> Unit,
     onDeduplicate: () -> Unit,
     onSyncToAccount: () -> Unit,
@@ -97,6 +106,7 @@ fun DetailScreen(
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameText by remember(detail.id) { mutableStateOf(detail.title) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showMoreActionsSheet by remember { mutableStateOf(false) }
 
     val sortLabel = when (detailSort) {
         FfiDetailSort.ORIGINAL -> "Default"
@@ -233,9 +243,32 @@ fun DetailScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("Shuffle", color = palette.textPrimary)
                         }
+                        if (detail.tracks.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = { showMoreActionsSheet = true },
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(1.dp, palette.border),
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                            ) {
+                                Icon(Icons.Rounded.MoreHoriz, contentDescription = "More actions", tint = palette.textPrimary, modifier = Modifier.size(20.dp))
+                            }
+                        }
                     }
 
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (detail.tracks.isNotEmpty()) {
+                            item(key = "act_poster") {
+                                OutlinedButton(
+                                    onClick = onCreatePoster,
+                                    shape = RoundedCornerShape(999.dp),
+                                    border = BorderStroke(1.dp, palette.accent),
+                                ) {
+                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Create Poster", color = palette.accent)
+                                }
+                            }
+                        }
                         item(key = "act_sort") {
                             OutlinedButton(
                                 onClick = onCycleSort,
@@ -410,5 +443,109 @@ fun DetailScreen(
                 }
             },
         )
+    }
+
+    if (showMoreActionsSheet) {
+        val moreSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        FerricModalBottomSheet(
+            onDismissRequest = { showMoreActionsSheet = false },
+            sheetState = moreSheetState,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                DetailActionSheetRow(
+                    icon = Icons.Rounded.PhotoLibrary,
+                    title = "Create Poster",
+                    subtitle = "Photo collage with up to 5 songs",
+                    accentHighlight = true,
+                    onClick = {
+                        showMoreActionsSheet = false
+                        onCreatePoster()
+                    },
+                )
+                if (detail.isEditablePlaylist) {
+                    DetailActionSheetRow(
+                        icon = Icons.Rounded.Edit,
+                        title = "Rename Playlist",
+                        subtitle = "Edit playlist title",
+                        onClick = {
+                            showMoreActionsSheet = false
+                            showRenameDialog = true
+                        },
+                    )
+                }
+                DetailActionSheetRow(
+                    icon = Icons.Rounded.ContentCopy,
+                    title = "Copy Tracklist",
+                    subtitle = "Copy formatted song list to clipboard",
+                    onClick = {
+                        showMoreActionsSheet = false
+                        onCopyTracklist()
+                    },
+                )
+                DetailActionSheetRow(
+                    icon = Icons.Rounded.DownloadForOffline,
+                    title = "Export CSV",
+                    subtitle = "Save collection tracks as spreadsheet",
+                    onClick = {
+                        showMoreActionsSheet = false
+                        onExportCsv()
+                    },
+                )
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailActionSheetRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    accentHighlight: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val palette = LocalFerricPalette.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .ferricGlassSurface(
+                palette = palette,
+                cornerRadius = 14.dp,
+                accentGlow = if (accentHighlight) palette.accent else Color.Unspecified,
+                fallbackColor = palette.elevated,
+            )
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (accentHighlight) palette.accent else palette.textPrimary,
+                modifier = Modifier.size(22.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary,
+                )
+            }
+        }
     }
 }

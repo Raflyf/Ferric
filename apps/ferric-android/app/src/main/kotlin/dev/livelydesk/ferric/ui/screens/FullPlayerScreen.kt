@@ -275,6 +275,7 @@ fun FullPlayerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .background(deepTone)
                     .ferricBackdropSource(playerBackdrop),
             ) {
                 val backdropStage = when {
@@ -343,7 +344,7 @@ fun FullPlayerScreen(
                                 colors = state.coverShade,
                                 baseCanvas = deepTone,
                                 isPlaying = false,
-                                intensity = 0.80f,
+                                intensity = 0.90f,
                             )
                         }
                         PlayerBackdropStage.STANDARD -> Unit
@@ -1122,23 +1123,8 @@ private fun SyncedLyricsStage(
     onOpenShareCard: () -> Unit,
 ) {
     val palette = LocalFerricPalette.current
-    val progress by progressFlow.collectAsStateWithLifecycle()
     val lyrics = state.lyricsState
     val listState = rememberLazyListState()
-
-    val effectivePosMs = (progress.positionMs + lyrics.offsetMs).coerceAtLeast(0L)
-    val activeIdx = remember(lyrics.lines, lyrics.isSynced, effectivePosMs) {
-        if (!lyrics.isSynced) return@remember -1
-        var found = -1
-        for (i in lyrics.lines.indices) {
-            if (lyrics.lines[i].timestampMs.toLong() <= effectivePosMs) {
-                found = i
-            } else {
-                break
-            }
-        }
-        found
-    }
 
     val lyricsTextColor = if (palette.isLight && palette.playerLayout == "standard") palette.textPrimary else Color.White
 
@@ -1244,22 +1230,31 @@ private fun SyncedLyricsViewport(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalFerricPalette.current
-    val progress by progressFlow.collectAsStateWithLifecycle()
     val lyrics = state.lyricsState
     val listState = rememberLazyListState()
 
-    val effectivePosMs = (progress.positionMs + lyrics.offsetMs).coerceAtLeast(0L)
-    val activeIdx = remember(lyrics.lines, lyrics.isSynced, effectivePosMs) {
-        if (!lyrics.isSynced) return@remember -1
-        var found = -1
-        for (i in lyrics.lines.indices) {
-            if (lyrics.lines[i].timestampMs.toLong() <= effectivePosMs) {
-                found = i
-            } else {
-                break
+    var activeIdx by remember(lyrics.lines, lyrics.isSynced, lyrics.offsetMs) {
+        mutableIntStateOf(-1)
+    }
+    LaunchedEffect(progressFlow, lyrics.lines, lyrics.isSynced, lyrics.offsetMs) {
+        if (!lyrics.isSynced || lyrics.lines.isEmpty()) {
+            activeIdx = -1
+            return@LaunchedEffect
+        }
+        progressFlow.collect { progress ->
+            val effectivePosMs = (progress.positionMs + lyrics.offsetMs).coerceAtLeast(0L)
+            var found = -1
+            for (i in lyrics.lines.indices) {
+                if (lyrics.lines[i].timestampMs.toLong() <= effectivePosMs) {
+                    found = i
+                } else {
+                    break
+                }
+            }
+            if (found != activeIdx) {
+                activeIdx = found
             }
         }
-        found
     }
 
     when {
@@ -1401,7 +1396,6 @@ private fun DockedVideoStage(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val palette = LocalFerricPalette.current
-    val progress by progressFlow.collectAsStateWithLifecycle()
     val effectivePlaying = if (!state.connectState.isLocalActiveSpeaker) {
         state.connectState.peers.firstOrNull {
             it.connected && it.deviceId == state.connectState.activeSpeakerId
@@ -1416,7 +1410,6 @@ private fun DockedVideoStage(
     var lastHandledSeekNonce by remember { mutableLongStateOf(state.seekSyncNonce) }
     var appliedRateMultiplier by remember { mutableFloatStateOf(1.0f) }
     var pendingInitialSeek by remember(selectedOption?.url) { mutableStateOf(true) }
-    val latestPosMs by rememberUpdatedState(progress.positionMs)
     val latestPlaying by rememberUpdatedState(effectivePlaying)
 
     val exoPlayer = remember(context) {
@@ -1451,7 +1444,7 @@ private fun DockedVideoStage(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY && pendingInitialSeek) {
                     pendingInitialSeek = false
-                    val targetPos = latestPosMs.coerceAtLeast(0L)
+                    val targetPos = progressFlow.value.positionMs.coerceAtLeast(0L)
                     if (abs(exoPlayer.currentPosition - targetPos) > 450L) {
                         lastSyncSeekUptimeMs = SystemClock.uptimeMillis()
                         exoPlayer.seekTo(targetPos)
@@ -1492,7 +1485,7 @@ private fun DockedVideoStage(
         if (!url.isNullOrBlank()) {
             pendingInitialSeek = true
             appliedRateMultiplier = 1.0f
-            val startPosMs = latestPosMs.coerceAtLeast(0L)
+            val startPosMs = progressFlow.value.positionMs.coerceAtLeast(0L)
             exoPlayer.setMediaItem(MediaItem.fromUri(url), startPosMs)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = effectivePlaying
@@ -1502,28 +1495,36 @@ private fun DockedVideoStage(
         }
     }
 
-    // Lock ExoPlayer video clock smoothly to active audio clock: micro rate nudges for normal
-    // 100..1800ms drift eliminate 720p/1080p keyframe re-seek stutters completely.
-    LaunchedEffect(progress.positionMs, effectivePlaying, state.seekSyncNonce, selectedOption?.url) {
+    LaunchedEffect(effectivePlaying, selectedOption?.url) {
+        if (selectedOption != null) {
+            exoPlayer.playWhenReady = effectivePlaying
+        }
+    }
+
+    // Lock ExoPlayer video clock smoothly to active audio clock without recomposing the video stage.
+    LaunchedEffect(progressFlow, state.seekSyncNonce, selectedOption?.url) {
         if (selectedOption == null) return@LaunchedEffect
-        exoPlayer.playWhenReady = effectivePlaying
-        if (exoPlayer.playbackState == Player.STATE_READY && !pendingInitialSeek) {
-            val now = SystemClock.uptimeMillis()
-            val explicitSeek = state.seekSyncNonce != lastHandledSeekNonce
-            val signedDrift = progress.positionMs - exoPlayer.currentPosition
-            val absDrift = abs(signedDrift)
-            if (explicitSeek || (absDrift > 1_800L && (now - lastSyncSeekUptimeMs) > 4_500L)) {
-                lastHandledSeekNonce = state.seekSyncNonce
-                lastSyncSeekUptimeMs = now
-                appliedRateMultiplier = 1.0f
-                exoPlayer.seekTo(progress.positionMs.coerceAtLeast(0L))
-            } else if (effectivePlaying) {
-                appliedRateMultiplier = when {
-                    signedDrift > 260L -> 1.06f
-                    signedDrift > 110L -> 1.025f
-                    signedDrift < -260L -> 0.94f
-                    signedDrift < -110L -> 0.975f
-                    else -> 1.0f
+        progressFlow.collect { progress ->
+            val playingNow = latestPlaying
+            exoPlayer.playWhenReady = playingNow
+            if (exoPlayer.playbackState == Player.STATE_READY && !pendingInitialSeek) {
+                val now = SystemClock.uptimeMillis()
+                val explicitSeek = state.seekSyncNonce != lastHandledSeekNonce
+                val signedDrift = progress.positionMs - exoPlayer.currentPosition
+                val absDrift = abs(signedDrift)
+                if (explicitSeek || (absDrift > 1_800L && (now - lastSyncSeekUptimeMs) > 4_500L)) {
+                    lastHandledSeekNonce = state.seekSyncNonce
+                    lastSyncSeekUptimeMs = now
+                    appliedRateMultiplier = 1.0f
+                    exoPlayer.seekTo(progress.positionMs.coerceAtLeast(0L))
+                } else if (playingNow) {
+                    appliedRateMultiplier = when {
+                        signedDrift > 260L -> 1.06f
+                        signedDrift > 110L -> 1.025f
+                        signedDrift < -260L -> 0.94f
+                        signedDrift < -110L -> 0.975f
+                        else -> 1.0f
+                    }
                 }
             }
         }

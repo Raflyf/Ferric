@@ -1,0 +1,2076 @@
+package dev.livelydesk.ferric.ui.screens
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.BlurOn
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FastRewind
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.FlipToBack
+import androidx.compose.material.icons.rounded.FlipToFront
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.KeyboardHide
+import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import dev.livelydesk.ferric.R
+import dev.livelydesk.ferric.ui.components.ArtworkThumb
+import dev.livelydesk.ferric.ui.theme.CoverShadeColors
+import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
+import dev.livelydesk.ferric.ui.theme.FerricEaseOut
+import dev.livelydesk.ferric.ui.theme.FerricVisualPalette
+import dev.livelydesk.ferric.ui.theme.GlassTier
+import dev.livelydesk.ferric.ui.theme.LocalBackdropState
+import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
+import dev.livelydesk.ferric.ui.theme.ferricBackdropSource
+import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
+import dev.livelydesk.ferric.ui.theme.ferricLiquidGlass
+import dev.livelydesk.ferric.ui.theme.rememberFerricBackdropState
+import dev.livelydesk.ferric.util.CollageCardVariant
+import dev.livelydesk.ferric.util.PosterParticleEffect
+import dev.livelydesk.ferric.util.ShareCardAspect
+import dev.livelydesk.ferric.util.ShareCardRenderer
+import dev.livelydesk.ferric.util.ShareCardStyle
+import dev.livelydesk.ferric.util.ShareCollageItem
+import dev.livelydesk.ferric.util.SubjectCutoutHelper
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import uniffi.ferric_mobile_ffi.FfiLyricsState
+import uniffi.ferric_mobile_ffi.FfiTrack
+
+private enum class PosterToolTab(val label: String) {
+    PHOTO("Photo"),
+    CARDS("Cards"),
+    STYLE("Style"),
+    EFFECTS("Effects"),
+    SONGS("Songs"),
+}
+
+private enum class PosterLayoutPreset(val label: String) {
+    CORNERS("Four Corners"),
+    DIAGONAL("Diagonal"),
+    SHOWCASE("Showcase"),
+    STACKED("Stacked"),
+}
+
+@Composable
+fun ShareCollageEditor(
+    seedTracks: List<FfiTrack>,
+    catalogTracks: List<FfiTrack>,
+    defaultCoverUrl: String?,
+    coverShade: CoverShadeColors,
+    onFetchTrackLyrics: suspend (FfiTrack) -> Result<FfiLyricsState>,
+    onSearchOnlineSongs: (String) -> Unit,
+    onMessage: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val palette = LocalFerricPalette.current
+    val scope = rememberCoroutineScope()
+
+    val seedKey = remember(seedTracks) { seedTracks.take(5).joinToString("|") { it.id } }
+    val cardItems = remember(seedKey) {
+        mutableStateListOf<ShareCollageItem>().apply {
+            val initial = seedTracks.distinctBy { it.id }.take(4)
+            addAll(buildInitialCollageLayout(initial, PosterLayoutPreset.CORNERS))
+        }
+    }
+    var selectedCardId by remember(seedKey) {
+        mutableStateOf(cardItems.firstOrNull()?.id)
+    }
+    var activeToolTab by remember(seedKey) {
+        mutableStateOf(if (cardItems.isEmpty()) PosterToolTab.SONGS else PosterToolTab.PHOTO)
+    }
+    var aspect by remember { mutableStateOf(ShareCardAspect.STORY_9_16) }
+    var cardStyle by remember { mutableStateOf(ShareCardStyle.LIQUID_GLASS) }
+    var customBgUri by remember { mutableStateOf<Uri?>(null) }
+    var bgOffsetX by remember { mutableFloatStateOf(0f) }
+    var bgOffsetY by remember { mutableFloatStateOf(0f) }
+    var bgScale by remember { mutableFloatStateOf(1f) }
+    var bgIntrinsicSize by remember { mutableStateOf(Size.Unspecified) }
+    var bgDarken by remember { mutableFloatStateOf(0.22f) }
+    var bgBlurFraction by remember { mutableFloatStateOf(0f) }
+    var subjectCutoutEnabled by remember { mutableStateOf(false) }
+    var particleEffect by remember { mutableStateOf(PosterParticleEffect.STARDUST) }
+    var showWatermark by remember { mutableStateOf(true) }
+    var exporting by remember { mutableStateOf(false) }
+    var songFilter by remember { mutableStateOf("") }
+    var dockExpanded by remember { mutableStateOf(false) }
+    var inputFocused by remember { mutableStateOf(false) }
+
+    val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+
+    // Per-track lyrics cache for LYRIC_CARD customization inside Poster mode
+    val trackLyricsCache = remember { mutableStateMapOf<String, List<String>>() }
+    val lyricsLoadingIds = remember { mutableStateMapOf<String, Boolean>() }
+
+    // Foreground subject cutout bitmap cached on (photo, aspect, subjectCutoutEnabled, crop transform)
+    var subjectCutoutBmp by remember { mutableStateOf<Bitmap?>(null) }
+    var cutoutTransform by remember { mutableStateOf(Triple(0f, 0f, 1f)) }
+    var extractingCutout by remember { mutableStateOf(false) }
+
+    val galleryPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            customBgUri = uri
+            bgOffsetX = 0f
+            bgOffsetY = 0f
+            bgScale = 1f
+            bgIntrinsicSize = Size.Unspecified
+            if (cardStyle == ShareCardStyle.AMOLED) {
+                cardStyle = ShareCardStyle.LIQUID_GLASS
+            }
+        }
+    }
+
+    val selectableCatalog = remember(seedTracks, catalogTracks, songFilter) {
+        val merged = LinkedHashMap<String, FfiTrack>()
+        for (t in seedTracks) merged.putIfAbsent(t.id, t)
+        for (t in catalogTracks) merged.putIfAbsent(t.id, t)
+        val q = songFilter.trim().lowercase()
+        if (q.isEmpty()) {
+            merged.values.toList()
+        } else {
+            merged.values.filter {
+                it.title.lowercase().contains(q) || it.artist.lowercase().contains(q)
+            }
+        }
+    }
+
+    val selectedIds = remember(cardItems.size, cardItems.map { it.track.id }) {
+        cardItems.map { it.track.id }.toSet()
+    }
+    val selectedCard = cardItems.find { it.id == selectedCardId } ?: cardItems.lastOrNull()
+    var fixedCoverBgUrl by remember(seedKey) {
+        mutableStateOf(defaultCoverUrl ?: cardItems.firstOrNull()?.track?.thumbnailUrl)
+    }
+    val bgModel: Any? = customBgUri ?: fixedCoverBgUrl
+
+    val effBgOx = if (customBgUri != null) bgOffsetX else 0f
+    val effBgOy = if (customBgUri != null) bgOffsetY else 0f
+    val effBgScale = if (customBgUri != null) bgScale else 1f
+
+    // Run on-device subject segmentation whenever the Poster photo, aspect, or crop framing changes.
+    LaunchedEffect(bgModel, aspect, subjectCutoutEnabled, effBgOx, effBgOy, effBgScale) {
+        if (!subjectCutoutEnabled || bgModel == null) {
+            subjectCutoutBmp = null
+            extractingCutout = false
+            return@LaunchedEffect
+        }
+        if (customBgUri != null && (abs(effBgOx) > 0.001f || abs(effBgOy) > 0.001f || effBgScale > 1.005f)) {
+            delay(180L)
+        }
+        extractingCutout = true
+        val rawPhoto = ShareCardRenderer.fetchBitmap(context, bgModel, maxSize = 1080)
+        val cutout = if (rawPhoto != null && !rawPhoto.isRecycled) {
+            val targetW = 720
+            val targetH = if (aspect == ShareCardAspect.STORY_9_16) 1280 else 720
+            val cropped = SubjectCutoutHelper.cropCenterToTarget(
+                src = rawPhoto,
+                targetW = targetW,
+                targetH = targetH,
+                offsetX = effBgOx,
+                offsetY = effBgOy,
+                bgScale = effBgScale,
+            )
+            try {
+                SubjectCutoutHelper.extractSubjectCutout(context, cropped, darkenFraction = 0f)
+            } finally {
+                cropped.recycle()
+            }
+        } else {
+            null
+        }
+        subjectCutoutBmp = cutout
+        cutoutTransform = Triple(effBgOx, effBgOy, effBgScale)
+        extractingCutout = false
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            subjectCutoutBmp = null
+        }
+    }
+
+    // Fetch real lyrics when a card switches to Lyrics variant or is selected in Cards tab.
+    LaunchedEffect(selectedCard?.track?.id, selectedCard?.variant) {
+        val card = selectedCard ?: return@LaunchedEffect
+        if (card.variant != CollageCardVariant.LYRIC_CARD) return@LaunchedEffect
+        val track = card.track
+        if (trackLyricsCache.containsKey(track.id) || lyricsLoadingIds[track.id] == true) return@LaunchedEffect
+        lyricsLoadingIds[track.id] = true
+        val res = onFetchTrackLyrics(track)
+        lyricsLoadingIds[track.id] = false
+        val lines = res.getOrNull()?.lines?.map { it.text.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        trackLyricsCache[track.id] = lines
+    }
+
+    val cardBackdrop = rememberFerricBackdropState()
+    val liquidPreviewPalette = remember(coverShade, palette.fontFamilyName, palette.editorialMode) {
+        FerricVisualPalette(
+            isLight = false,
+            isLiquidGlass = true,
+            glassOpacity = 0.68f,
+            glassTint = coverShade.glassTint,
+            accent = coverShade.accent,
+            cornerRadiusDp = 20.dp,
+            editorialMode = palette.editorialMode,
+            fontFamilyName = palette.fontFamilyName,
+        )
+    }
+    val outerCorner = (palette.cornerRadiusDp.value * 0.9f).coerceIn(14f, 24f).dp
+
+    val isExpandedEditor = isImeVisible || inputFocused || dockExpanded
+
+    Column(
+        modifier = modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (!isExpandedEditor) {
+            // Spacious Full-Height Interactive Multi-Card Poster Stage
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center,
+            ) {
+                val canvasAspect = if (aspect == ShareCardAspect.STORY_9_16) 9f / 16f else 1f
+                val stageW = minOf(maxWidth, maxHeight * canvasAspect)
+                val stageH = stageW / canvasAspect
+
+                Box(
+                    modifier = Modifier
+                        .size(stageW, stageH)
+                        .animateContentSize(animationSpec = tween(FERRIC_MOTION_MS, easing = FerricEaseOut))
+                        .clip(RoundedCornerShape(outerCorner)),
+                ) {
+                    val canvasWidthPx = with(density) { stageW.toPx() }.coerceAtLeast(1f)
+                    val canvasHeightPx = with(density) { stageH.toPx() }.coerceAtLeast(1f)
+
+                    LaunchedEffect(bgScale, bgIntrinsicSize, aspect, customBgUri) {
+                        if (customBgUri != null) {
+                            val (cx, cy) = clampBackdropOffsets(
+                                offsetX = bgOffsetX,
+                                offsetY = bgOffsetY,
+                                scale = bgScale,
+                                stageW = canvasWidthPx,
+                                stageH = canvasHeightPx,
+                                intrinsicSize = bgIntrinsicSize,
+                            )
+                            bgOffsetX = cx
+                            bgOffsetY = cy
+                        }
+                    }
+
+                    // Layer 1: Backdrop Photo (Darken & Blur) captured into cardBackdrop
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .ferricBackdropSource(cardBackdrop)
+                            .backdropPanZoomGesture(
+                                enabled = customBgUri != null && cardStyle != ShareCardStyle.AMOLED,
+                                stageWidthPx = canvasWidthPx,
+                                stageHeightPx = canvasHeightPx,
+                                intrinsicSize = bgIntrinsicSize,
+                                scale = bgScale,
+                                offsetX = bgOffsetX,
+                                offsetY = bgOffsetY,
+                            ) { nx, ny, ns ->
+                                bgOffsetX = nx
+                                bgOffsetY = ny
+                                bgScale = ns
+                            },
+                    ) {
+                        val blurModifier = if (bgBlurFraction > 0.02f) {
+                            Modifier.blur((bgBlurFraction * 18f).dp)
+                        } else {
+                            Modifier
+                        }
+                        if (cardStyle == ShareCardStyle.AMOLED && customBgUri == null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black),
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.radialGradient(
+                                            colors = listOf(
+                                                coverShade.accent.copy(alpha = 0.62f),
+                                                coverShade.orb1.copy(alpha = 0.78f),
+                                                Color(0xFF0A0D16),
+                                            ),
+                                        ),
+                                    ),
+                            )
+                            if (bgModel != null) {
+                                SharePannableBackdrop(
+                                    model = bgModel,
+                                    offsetX = effBgOx,
+                                    offsetY = effBgOy,
+                                    scale = effBgScale,
+                                    modifier = blurModifier,
+                                    onIntrinsicSizeKnown = {
+                                        if (customBgUri != null) {
+                                            bgIntrinsicSize = it
+                                        }
+                                    },
+                                )
+                            }
+                            if (bgDarken > 0.01f) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color.Black.copy(alpha = bgDarken.coerceIn(0f, 0.85f))),
+                                )
+                            }
+                        }
+                    }
+
+                    // Layer 2 + Foreground Subject Cutout + Layer 3 Cards
+                    val stageScope = this
+                    val cutout = subjectCutoutBmp
+                    val hasActiveCutout = subjectCutoutEnabled && cutout != null
+                    val behindCards = if (hasActiveCutout) cardItems.filter { it.behindSubject } else emptyList()
+                    val frontCards = if (hasActiveCutout) cardItems.filter { !it.behindSubject } else cardItems.toList()
+
+                    @Composable
+                    fun RenderInteractiveCard(item: ShareCollageItem, visualIdx: Int) {
+                        val fracW: Float
+                        val fracH: Float
+                        val baseCornerRatio: Float
+                        when (item.variant) {
+                            CollageCardVariant.WIDGET_PLAYER -> {
+                                fracW = 455f / 1080f
+                                fracH = 680f / aspect.heightPx.toFloat()
+                                baseCornerRatio = 52f / 455f
+                            }
+                            CollageCardVariant.LYRIC_CARD -> {
+                                fracW = 560f / 1080f
+                                fracH = 590f / aspect.heightPx.toFloat()
+                                baseCornerRatio = 52f / 560f
+                            }
+                            CollageCardVariant.MINI_PILL -> {
+                                fracW = 600f / 1080f
+                                fracH = 162f / aspect.heightPx.toFloat()
+                                baseCornerRatio = 81f / 600f
+                            }
+                        }
+                        val cardW = stageW * fracW
+                        val cardH = stageH * fracH
+                        val cornerDp = cardW * baseCornerRatio
+                        val isSelected = selectedCard?.id == item.id
+                        val currentItemState by rememberUpdatedState(item)
+                        val tiltY = (-currentItemState.offsetXNorm * 30f).coerceIn(-12f, 12f)
+                        val tiltX = (currentItemState.offsetYNorm * 16f).coerceIn(-8f, 8f)
+
+                        Box(
+                            modifier = with(stageScope) {
+                                Modifier.align(Alignment.Center)
+                            }
+                                .size(cardW, cardH)
+                                .offset {
+                                    IntOffset(
+                                        x = (currentItemState.offsetXNorm * canvasWidthPx).roundToInt(),
+                                        y = (currentItemState.offsetYNorm * canvasHeightPx).roundToInt(),
+                                    )
+                                }
+                                .graphicsLayer {
+                                    cameraDistance = 11f * density.density
+                                    scaleX = currentItemState.scale
+                                    scaleY = currentItemState.scale
+                                    rotationZ = currentItemState.rotationDeg
+                                    rotationY = tiltY
+                                    rotationX = tiltX
+                                }
+                                .pointerInput(item.id) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        selectedCardId = item.id
+                                        val bringIdx = cardItems.indexOfFirst { it.id == item.id }
+                                        if (bringIdx in 0 until cardItems.lastIndex) {
+                                            val moved = cardItems.removeAt(bringIdx)
+                                            cardItems.add(moved)
+                                        }
+                                        var pastTouchSlop = false
+                                        val touchSlop = viewConfiguration.touchSlop
+                                        var zoomAccum = 1f
+                                        var rotAccum = 0f
+                                        var panAccum = Offset.Zero
+
+                                        do {
+                                            val event = awaitPointerEvent()
+                                            val canceled = event.changes.any { it.isConsumed }
+                                            if (!canceled) {
+                                                val zoomChange = event.calculateZoom()
+                                                val rotationChange = event.calculateRotation()
+                                                val panChange = event.calculatePan()
+
+                                                if (!pastTouchSlop) {
+                                                    zoomAccum *= zoomChange
+                                                    rotAccum += rotationChange
+                                                    panAccum += panChange
+                                                    val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                                    val zoomMotion = abs(1f - zoomAccum) * centroidSize
+                                                    val rotMotion = abs(rotAccum * PI.toFloat() * centroidSize / 180f)
+                                                    val panMotion = panAccum.getDistance()
+                                                    if (zoomMotion > touchSlop || rotMotion > touchSlop || panMotion > touchSlop) {
+                                                        pastTouchSlop = true
+                                                    }
+                                                }
+                                                if (pastTouchSlop) {
+                                                    val pos = cardItems.indexOfFirst { it.id == item.id }
+                                                    if (pos >= 0) {
+                                                        val cur = cardItems[pos]
+                                                        cardItems[pos] = cur.copy(
+                                                            offsetXNorm = (cur.offsetXNorm + panChange.x / canvasWidthPx).coerceIn(-0.46f, 0.46f),
+                                                            offsetYNorm = (cur.offsetYNorm + panChange.y / canvasHeightPx).coerceIn(-0.46f, 0.46f),
+                                                            scale = (cur.scale * zoomChange).coerceIn(0.42f, 1.45f),
+                                                            rotationDeg = (cur.rotationDeg + rotationChange).coerceIn(-60f, 60f),
+                                                        )
+                                                    }
+                                                    event.changes.forEach { ch ->
+                                                        if (ch.positionChanged()) ch.consume()
+                                                    }
+                                                }
+                                            }
+                                        } while (event.changes.any { it.pressed })
+                                    }
+                                },
+                        ) {
+                            // Subtle 3D glass thickness extrusion slab behind the tilted card face
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .offset(x = (-tiltY * 0.22f).dp, y = (1.6f + tiltX * 0.14f).dp)
+                                    .clip(RoundedCornerShape(cornerDp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(
+                                                Color.White.copy(alpha = 0.28f),
+                                                Color.White.copy(alpha = 0.08f),
+                                                Color.Black.copy(alpha = 0.40f),
+                                            ),
+                                        ),
+                                    )
+                                    .border(1.dp, Color.White.copy(alpha = 0.34f), RoundedCornerShape(cornerDp)),
+                            )
+                            val surfaceMod = when (cardStyle) {
+                                ShareCardStyle.LIQUID_GLASS -> Modifier
+                                    .fillMaxSize()
+                                    .shadow(
+                                        elevation = 16.dp,
+                                        shape = RoundedCornerShape(cornerDp),
+                                        ambientColor = Color.Black.copy(alpha = 0.55f),
+                                        spotColor = Color.Black.copy(alpha = 0.65f),
+                                    )
+                                    .ferricLiquidGlass(
+                                        cornerRadius = cornerDp,
+                                        blurRadius = 7.dp,
+                                        refractionHeight = 14.dp,
+                                        refractionAmount = 14.dp,
+                                        chromaticDispersion = 0.78f,
+                                        saturation = 1.50f,
+                                        veilScale = 0.36f,
+                                        alwaysGlass = true,
+                                        tier = GlassTier.HERO_LENS,
+                                        sharpDiagonals = false,
+                                    )
+                                ShareCardStyle.AMOLED -> Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(cornerDp))
+                                    .background(Color(0xF60D0E12))
+                                    .border(0.8.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(cornerDp))
+                                ShareCardStyle.ADAPTIVE_GRADIENT -> Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(cornerDp))
+                                    .background(Color(0xB8121622))
+                                    .border(0.8.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(cornerDp))
+                            }
+                            Box(
+                                modifier = surfaceMod.then(
+                                    if (isSelected && activeToolTab == PosterToolTab.CARDS) {
+                                        Modifier.border(1.5.dp, palette.accent.copy(alpha = 0.92f), RoundedCornerShape(cornerDp))
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
+                            ) {
+                                PosterCardContentPreview(item = item)
+                            }
+                        }
+                    }
+
+                    CompositionLocalProvider(
+                        LocalBackdropState provides cardBackdrop,
+                        LocalFerricPalette provides (if (cardStyle == ShareCardStyle.LIQUID_GLASS) liquidPreviewPalette else palette),
+                    ) {
+                        behindCards.forEachIndexed { idx, item ->
+                            RenderInteractiveCard(item, idx)
+                        }
+                        if (subjectCutoutEnabled && cutout != null) {
+                            val dimScale = (1f - bgDarken.coerceIn(0f, 0.85f) * 0.40f).coerceIn(0.45f, 1f)
+                            val dimFilter = remember(dimScale) {
+                                ColorFilter.colorMatrix(
+                                    ColorMatrix(
+                                        floatArrayOf(
+                                            dimScale, 0f, 0f, 0f, 0f,
+                                            0f, dimScale, 0f, 0f, 0f,
+                                            0f, 0f, dimScale, 0f, 0f,
+                                            0f, 0f, 0f, 1f, 0f,
+                                        ),
+                                    ),
+                                )
+                            }
+                            val (cutOx, cutOy, cutScale) = cutoutTransform
+                            val relScale = effBgScale / cutScale.coerceAtLeast(1f)
+                            Image(
+                                bitmap = cutout.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.FillBounds,
+                                colorFilter = dimFilter,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        translationX = (effBgOx - relScale * cutOx) * canvasWidthPx
+                                        translationY = (effBgOy - relScale * cutOy) * canvasHeightPx
+                                        scaleX = relScale
+                                        scaleY = relScale
+                                    },
+                            )
+                        }
+                        frontCards.forEachIndexed { idx, item ->
+                            RenderInteractiveCard(item, behindCards.size + idx)
+                        }
+                    }
+
+                    if (extractingCutout && subjectCutoutEnabled) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 8.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.Black.copy(alpha = 0.60f))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "Detecting subject depth...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                            )
+                        }
+                    }
+
+                    if (cardItems.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.Black.copy(alpha = 0.55f))
+                                .clickable { activeToolTab = PosterToolTab.SONGS }
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                        ) {
+                            Text(
+                                text = "Tap Songs below to pick 1–5 tracks",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                            )
+                        }
+                    }
+
+                    if (particleEffect != PosterParticleEffect.NONE) {
+                        val accentArgb = coverShade.accent.toArgb()
+                        val cornersSnapshot = cardItems.map { item ->
+                            val fracW: Float
+                            val fracH: Float
+                            when (item.variant) {
+                                CollageCardVariant.WIDGET_PLAYER -> {
+                                    fracW = 455f / 1080f
+                                    fracH = 680f / aspect.heightPx.toFloat()
+                                }
+                                CollageCardVariant.LYRIC_CARD -> {
+                                    fracW = 560f / 1080f
+                                    fracH = 590f / aspect.heightPx.toFloat()
+                                }
+                                CollageCardVariant.MINI_PILL -> {
+                                    fracW = 600f / 1080f
+                                    fracH = 162f / aspect.heightPx.toFloat()
+                                }
+                            }
+                            val cx = canvasWidthPx * (0.5f + item.offsetXNorm)
+                            val cy = canvasHeightPx * (0.5f + item.offsetYNorm)
+                            val lx = canvasWidthPx * fracW * 0.48f * item.scale
+                            val ly = -canvasHeightPx * fracH * 0.48f * item.scale
+                            val rad = (item.rotationDeg * PI / 180.0)
+                            val cosA = cos(rad).toFloat()
+                            val sinA = sin(rad).toFloat()
+                            (cx + lx * cosA - ly * sinA) to (cy + lx * sinA + ly * cosA)
+                        }
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            drawIntoCanvas { drawCanvas ->
+                                ShareCardRenderer.drawPosterParticleEffects(
+                                    canvas = drawCanvas.nativeCanvas,
+                                    w = size.width,
+                                    h = size.height,
+                                    cardRimCorners = cornersSnapshot,
+                                    effect = particleEffect,
+                                    accentArgb = accentArgb,
+                                )
+                            }
+                        }
+                    }
+
+                    if (showWatermark) {
+                        OutsideWatermarkOverlay(
+                            aspect = aspect,
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                        )
+                    }
+                }
+            }
+        }
+
+        val allowUnboundedLazyColumn = isExpandedEditor && (
+            activeToolTab == PosterToolTab.SONGS ||
+                (activeToolTab == PosterToolTab.CARDS && selectedCard?.variant == CollageCardVariant.LYRIC_CARD)
+            )
+
+        // Studio Dock Panel — locked to uniform 348.dp matching Photo & Video modes when preview stage is open
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (isExpandedEditor) Modifier.weight(1f) else Modifier.height(348.dp))
+                .animateContentSize(animationSpec = tween(220, easing = FerricEaseOut))
+                .ferricGlassSurface(
+                    palette = palette,
+                    cornerRadius = 20.dp,
+                    tier = GlassTier.FROSTED_PANEL,
+                    fallbackColor = palette.elevated.copy(alpha = 0.92f),
+                )
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                LazyRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(PosterToolTab.entries, key = { it.name }) { tab ->
+                        val badge = if (tab == PosterToolTab.SONGS) " (${cardItems.size}/5)" else ""
+                        PosterChip(
+                            label = "${tab.label}$badge",
+                            selected = activeToolTab == tab,
+                            onClick = {
+                                if (activeToolTab != tab) {
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                    inputFocused = false
+                                    dockExpanded = false
+                                }
+                                activeToolTab = tab
+                            },
+                        )
+                    }
+                }
+                if (isExpandedEditor || activeToolTab == PosterToolTab.SONGS ||
+                    (activeToolTab == PosterToolTab.CARDS && selectedCard?.variant == CollageCardVariant.LYRIC_CARD)
+                ) {
+                    PosterActionPill(
+                        label = when {
+                            isImeVisible || inputFocused -> "Done"
+                            dockExpanded -> "Show Poster"
+                            else -> "Expand"
+                        },
+                        selected = isExpandedEditor,
+                        icon = when {
+                            isImeVisible || inputFocused -> Icons.Rounded.KeyboardHide
+                            dockExpanded -> Icons.Rounded.ExpandMore
+                            else -> Icons.Rounded.ExpandLess
+                        },
+                        onClick = {
+                            if (isImeVisible || inputFocused) {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                inputFocused = false
+                                dockExpanded = false
+                            } else {
+                                dockExpanded = !dockExpanded
+                            }
+                        },
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .let { base -> if (allowUnboundedLazyColumn) base else base.verticalScroll(rememberScrollState()) },
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                AnimatedContent(
+                    targetState = activeToolTab,
+                    modifier = if (allowUnboundedLazyColumn) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                    transitionSpec = {
+                        val forward = targetState.ordinal >= initialState.ordinal
+                        (fadeIn(tween(200, easing = FerricEaseOut)) +
+                            slideInHorizontally(tween(220, easing = FerricEaseOut)) { w -> if (forward) w / 8 else -w / 8 })
+                            .togetherWith(
+                                fadeOut(tween(140, easing = FerricEaseOut)) +
+                                    slideOutHorizontally(tween(180, easing = FerricEaseOut)) { w -> if (forward) -w / 10 else w / 10 },
+                            )
+                    },
+                    label = "posterToolTabSwap",
+                ) { currentTab ->
+                    Column(
+                        modifier = if (allowUnboundedLazyColumn) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        when (currentTab) {
+                            PosterToolTab.PHOTO -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    PosterActionPill(
+                                        label = if (customBgUri != null) "Change Photo" else "Choose Photo",
+                                        selected = customBgUri != null,
+                                        icon = Icons.Rounded.PhotoLibrary,
+                                        onClick = {
+                                            galleryPicker.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    val cardCover = selectedCard?.track?.thumbnailUrl
+                                    if (cardCover != null || customBgUri != null) {
+                                        val targetCover = cardCover ?: defaultCoverUrl
+                                        PosterActionPill(
+                                            label = if (customBgUri != null) "Use Cover" else "Use Card Cover",
+                                            selected = false,
+                                            icon = Icons.Rounded.Image,
+                                            onClick = {
+                                                customBgUri = null
+                                                if (!targetCover.isNullOrBlank()) {
+                                                    fixedCoverBgUrl = targetCover
+                                                }
+                                                bgOffsetX = 0f
+                                                bgOffsetY = 0f
+                                                bgScale = 1f
+                                                bgIntrinsicSize = Size.Unspecified
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                                if (!defaultCoverUrl.isNullOrBlank() && (customBgUri != null || fixedCoverBgUrl != defaultCoverUrl)) {
+                                    PosterChip(
+                                        label = "Reset to Playlist/Default Cover",
+                                        selected = false,
+                                        onClick = {
+                                            customBgUri = null
+                                            fixedCoverBgUrl = defaultCoverUrl
+                                            bgOffsetX = 0f
+                                            bgOffsetY = 0f
+                                            bgScale = 1f
+                                            bgIntrinsicSize = Size.Unspecified
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                if (customBgUri != null) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "Drag background or pinch to position photo",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.textSecondary,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (abs(bgOffsetX) > 0.002f || abs(bgOffsetY) > 0.002f || bgScale > 1.01f) {
+                                            PosterChip(
+                                                label = "Center",
+                                                selected = false,
+                                                onClick = {
+                                                    bgOffsetX = 0f
+                                                    bgOffsetY = 0f
+                                                    bgScale = 1f
+                                                },
+                                            )
+                                        }
+                                    }
+                                    BackdropSliderRow(
+                                        label = "Photo Zoom",
+                                        percentText = "${(bgScale * 100f).roundToInt()}%",
+                                        value = bgScale,
+                                        valueRange = 1f..2.6f,
+                                        onValueChange = { bgScale = it },
+                                    )
+                                }
+                                BackdropSliderRow(
+                                    label = "Darken",
+                                    percentText = "${(bgDarken / 0.85f * 100f).roundToInt()}%",
+                                    value = bgDarken,
+                                    valueRange = 0f..0.85f,
+                                    onValueChange = { bgDarken = it },
+                                )
+                                BackdropSliderRow(
+                                    label = "Blur",
+                                    percentText = "${(bgBlurFraction * 100f).roundToInt()}%",
+                                    value = bgBlurFraction,
+                                    valueRange = 0f..1f,
+                                    onValueChange = { bgBlurFraction = it },
+                                )
+                            }
+
+                            PosterToolTab.CARDS -> {
+                                if (!allowUnboundedLazyColumn) {
+                                    LazyRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        items(PosterLayoutPreset.entries, key = { it.name }) { preset ->
+                                            PosterChip(
+                                                label = preset.label,
+                                                selected = false,
+                                                onClick = {
+                                                    val tracks = cardItems.map { it.track }
+                                                    val variantMap = cardItems.associate { it.track.id to it.variant }
+                                                    val lyricMap = cardItems.associate { it.track.id to it.lyricExcerpt }
+                                                    val depthMap = cardItems.associate { it.track.id to it.behindSubject }
+                                                    val rearranged = buildInitialCollageLayout(tracks, preset).map { item ->
+                                                        item.copy(
+                                                            variant = variantMap[item.track.id] ?: item.variant,
+                                                            lyricExcerpt = lyricMap[item.track.id] ?: item.lyricExcerpt,
+                                                            behindSubject = depthMap[item.track.id] ?: item.behindSubject,
+                                                        )
+                                                    }
+                                                    cardItems.clear()
+                                                    cardItems.addAll(rearranged)
+                                                    selectedCardId = cardItems.firstOrNull()?.id
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (selectedCard == null) {
+                                    Text(
+                                        text = "Add a song first, then drag/pinch/twist any card directly on the canvas.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textSecondary,
+                                    )
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "Selected: ${selectedCard.track.title}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        val cardCover = selectedCard.track.thumbnailUrl
+                                        if (!cardCover.isNullOrBlank()) {
+                                            val isCurrentCoverBg = customBgUri == null && fixedCoverBgUrl == cardCover
+                                            PosterActionPill(
+                                                label = if (isCurrentCoverBg) "BG Cover" else "Use as BG",
+                                                selected = isCurrentCoverBg,
+                                                icon = Icons.Rounded.Image,
+                                                onClick = {
+                                                    customBgUri = null
+                                                    fixedCoverBgUrl = cardCover
+                                                    bgOffsetX = 0f
+                                                    bgOffsetY = 0f
+                                                    bgScale = 1f
+                                                    bgIntrinsicSize = Size.Unspecified
+                                                },
+                                            )
+                                        }
+                                        if (subjectCutoutBmp != null && subjectCutoutEnabled) {
+                                            PosterActionPill(
+                                                label = if (selectedCard.behindSubject) "Behind Subject" else "In Front",
+                                                selected = selectedCard.behindSubject,
+                                                icon = if (selectedCard.behindSubject) Icons.Rounded.FlipToBack else Icons.Rounded.FlipToFront,
+                                                onClick = {
+                                                    val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
+                                                    if (idx >= 0) {
+                                                        cardItems[idx] = cardItems[idx].copy(behindSubject = !selectedCard.behindSubject)
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
+                                    if (!isImeVisible && !inputFocused) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            CollageCardVariant.entries.forEach { variant ->
+                                                PosterChip(
+                                                    label = variant.label,
+                                                    selected = selectedCard.variant == variant,
+                                                    onClick = {
+                                                        val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
+                                                        if (idx >= 0) {
+                                                            cardItems[idx] = cardItems[idx].copy(variant = variant)
+                                                        }
+                                                    },
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Per-card Lyric Picker when Lyrics variant is chosen
+                                    if (selectedCard.variant == CollageCardVariant.LYRIC_CARD) {
+                                        val track = selectedCard.track
+                                        val loadedLines = trackLyricsCache[track.id]
+                                        val isLoadingTrackLyrics = lyricsLoadingIds[track.id] == true
+                                        val chosenLines = remember(selectedCard.id, selectedCard.lyricExcerpt) {
+                                            selectedCard.lyricExcerpt.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                                        }
+
+                                        OutlinedTextField(
+                                            value = selectedCard.lyricExcerpt,
+                                            onValueChange = { updated ->
+                                                val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
+                                                if (idx >= 0) {
+                                                    cardItems[idx] = cardItems[idx].copy(lyricExcerpt = updated)
+                                                }
+                                            },
+                                            label = { Text("Card lyric / quote (or tap lines below)") },
+                                            minLines = 1,
+                                            maxLines = 3,
+                                            trailingIcon = {
+                                                if (selectedCard.lyricExcerpt.isNotEmpty()) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Close,
+                                                        contentDescription = "Clear lyric text",
+                                                        modifier = Modifier
+                                                            .size(18.dp)
+                                                            .clickable {
+                                                                val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
+                                                                if (idx >= 0) cardItems[idx] = cardItems[idx].copy(lyricExcerpt = "")
+                                                            },
+                                                    )
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .onFocusChanged { inputFocused = it.isFocused },
+                                        )
+
+                                        when {
+                                            isLoadingTrackLyrics -> {
+                                                Text(
+                                                    text = "Loading lyrics for ${track.title}...",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.accent,
+                                                )
+                                            }
+                                            loadedLines.isNullOrEmpty() -> {
+                                                Text(
+                                                    text = "No lyrics found automatically — type a custom quote above.",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.textSecondary,
+                                                )
+                                            }
+                                            else -> {
+                                                Text(
+                                                    text = "Tap up to 4 lines for this card (${chosenLines.size}/4):",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.textSecondary,
+                                                )
+                                                LazyColumn(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .then(if (allowUnboundedLazyColumn) Modifier.weight(1f) else Modifier.height(152.dp)),
+                                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                                ) {
+                                                    itemsIndexed(loadedLines, key = { i, _ -> "pl_${track.id}_$i" }) { _, line ->
+                                                        val active = line in chosenLines
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .ferricGlassSurface(
+                                                                    palette = palette,
+                                                                    cornerRadius = 9.dp,
+                                                                    accentGlow = if (active) palette.accent else Color.Unspecified,
+                                                                    fallbackColor = if (active) palette.accent.copy(alpha = 0.22f) else palette.elevated,
+                                                                )
+                                                                .clickable {
+                                                                    val nextList = chosenLines.toMutableList()
+                                                                    if (active) {
+                                                                        nextList.remove(line)
+                                                                    } else if (nextList.size < 4) {
+                                                                        nextList.add(line)
+                                                                    } else {
+                                                                        onMessage("Maximum 4 lyric lines per poster card")
+                                                                    }
+                                                                    val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
+                                                                    if (idx >= 0) {
+                                                                        cardItems[idx] = cardItems[idx].copy(
+                                                                            lyricExcerpt = nextList.joinToString("\n"),
+                                                                        )
+                                                                    }
+                                                                },
+                                                        ) {
+                                                            Row(
+                                                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                            ) {
+                                                                Text(
+                                                                    text = line,
+                                                                    style = MaterialTheme.typography.bodySmall,
+                                                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                                                    color = palette.textPrimary,
+                                                                    modifier = Modifier.weight(1f),
+                                                                )
+                                                                if (active) {
+                                                                    Icon(Icons.Rounded.Check, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (!isImeVisible && !inputFocused) {
+                                        BackdropSliderRow(
+                                            label = "Size",
+                                            percentText = "${(selectedCard.scale * 100f).roundToInt()}%",
+                                            value = selectedCard.scale,
+                                            valueRange = 0.42f..1.45f,
+                                            onValueChange = { newScale ->
+                                                val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
+                                                if (idx >= 0) cardItems[idx] = cardItems[idx].copy(scale = newScale)
+                                            },
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Box(modifier = Modifier.weight(1f)) {
+                                                BackdropSliderRow(
+                                                    label = "Tilt",
+                                                    percentText = "${selectedCard.rotationDeg.roundToInt()}°",
+                                                    value = selectedCard.rotationDeg,
+                                                    valueRange = -55f..55f,
+                                                    onValueChange = { newRot ->
+                                                        val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
+                                                        if (idx >= 0) cardItems[idx] = cardItems[idx].copy(rotationDeg = newRot)
+                                                    },
+                                                )
+                                            }
+                                            PosterActionPill(
+                                                label = "Front",
+                                                selected = false,
+                                                icon = Icons.Rounded.FlipToFront,
+                                                onClick = {
+                                                    val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
+                                                    if (idx in 0 until cardItems.lastIndex) {
+                                                        val c = cardItems.removeAt(idx)
+                                                        cardItems.add(c)
+                                                    }
+                                                },
+                                            )
+                                            PosterActionPill(
+                                                label = "Drop",
+                                                selected = false,
+                                                icon = Icons.Rounded.Close,
+                                                onClick = {
+                                                    cardItems.removeAll { it.id == selectedCard.id }
+                                                    selectedCardId = cardItems.lastOrNull()?.id
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            PosterToolTab.STYLE -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    ShareCardAspect.entries.forEach { opt ->
+                                        PosterChip(
+                                            label = opt.label,
+                                            selected = aspect == opt,
+                                            onClick = { aspect = opt },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    ShareCardStyle.entries.forEach { opt ->
+                                        PosterChip(
+                                            label = opt.label,
+                                            selected = cardStyle == opt,
+                                            onClick = { cardStyle = opt },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                            }
+
+                            PosterToolTab.EFFECTS -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    PosterActionPill(
+                                        label = if (subjectCutoutEnabled) "Behind Subject On" else "Behind Subject Off",
+                                        selected = subjectCutoutEnabled,
+                                        icon = Icons.Rounded.Layers,
+                                        onClick = { subjectCutoutEnabled = !subjectCutoutEnabled },
+                                        modifier = Modifier.weight(1.3f),
+                                    )
+                                    PosterActionPill(
+                                        label = if (showWatermark) "Watermark On" else "Watermark Off",
+                                        selected = showWatermark,
+                                        icon = Icons.Rounded.MusicNote,
+                                        onClick = { showWatermark = !showWatermark },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                Text(
+                                    text = "Custom Frame Overlay Effects",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textSecondary,
+                                )
+                                LazyRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    items(PosterParticleEffect.entries, key = { it.name }) { fx ->
+                                        val fxIcon = when (fx) {
+                                            PosterParticleEffect.NONE -> Icons.Rounded.Block
+                                            PosterParticleEffect.STARDUST -> Icons.Rounded.AutoAwesome
+                                            PosterParticleEffect.HEARTS -> Icons.Rounded.Favorite
+                                            PosterParticleEffect.EMBERS -> Icons.Rounded.LocalFireDepartment
+                                            PosterParticleEffect.AURORA_BOKEH -> Icons.Rounded.BlurOn
+                                        }
+                                        PosterActionPill(
+                                            label = fx.label,
+                                            selected = particleEffect == fx,
+                                            icon = fxIcon,
+                                            onClick = { particleEffect = fx },
+                                        )
+                                    }
+                                }
+                            }
+
+                            PosterToolTab.SONGS -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "${cardItems.size} of 5 selected",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        TextButton(
+                                            onClick = {
+                                                val first5 = (seedTracks + catalogTracks).distinctBy { it.id }.take(5)
+                                                cardItems.clear()
+                                                cardItems.addAll(buildInitialCollageLayout(first5, PosterLayoutPreset.CORNERS))
+                                                selectedCardId = cardItems.firstOrNull()?.id
+                                            },
+                                        ) {
+                                            Text("First 5", color = palette.accent)
+                                        }
+                                        if (cardItems.isNotEmpty()) {
+                                            TextButton(
+                                                onClick = {
+                                                    cardItems.clear()
+                                                    selectedCardId = null
+                                                },
+                                            ) {
+                                                Text("Clear", color = palette.textSecondary)
+                                            }
+                                        }
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = songFilter,
+                                    onValueChange = { q ->
+                                        songFilter = q
+                                        if (q.trim().length >= 2) {
+                                            onSearchOnlineSongs(q.trim())
+                                        }
+                                    },
+                                    placeholder = { Text("Search songs to add...", maxLines = 1) },
+                                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                    trailingIcon = {
+                                        if (songFilter.isNotEmpty()) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Clear search",
+                                                modifier = Modifier
+                                                    .size(18.dp)
+                                                    .clickable { songFilter = "" },
+                                            )
+                                        }
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onFocusChanged { inputFocused = it.isFocused },
+                                )
+                                LazyColumn(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(if (allowUnboundedLazyColumn) Modifier.weight(1f) else Modifier.height(176.dp)),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    items(selectableCatalog, key = { "pc_${it.id}" }) { song ->
+                                        val picked = song.id in selectedIds
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .ferricGlassSurface(
+                                                    palette = palette,
+                                                    cornerRadius = 10.dp,
+                                                    accentGlow = if (picked) palette.accent else Color.Unspecified,
+                                                    fallbackColor = if (picked) palette.accent.copy(alpha = 0.18f) else palette.elevated,
+                                                )
+                                                .clickable {
+                                                    if (picked) {
+                                                        cardItems.removeAll { it.track.id == song.id }
+                                                        if (selectedCardId == song.id) {
+                                                            selectedCardId = cardItems.lastOrNull()?.id
+                                                        }
+                                                    } else if (cardItems.size < 5) {
+                                                        val nextSlot = defaultSlotTransform(cardItems.size, cardItems.size + 1)
+                                                        val added = ShareCollageItem(
+                                                            id = song.id,
+                                                            track = song,
+                                                            variant = CollageCardVariant.WIDGET_PLAYER,
+                                                            offsetXNorm = nextSlot.first,
+                                                            offsetYNorm = nextSlot.second,
+                                                            scale = nextSlot.third.first,
+                                                            rotationDeg = nextSlot.third.second,
+                                                            behindSubject = true,
+                                                        )
+                                                        cardItems.add(added)
+                                                        selectedCardId = added.id
+                                                    } else {
+                                                        onMessage("Maximum 5 music cards per poster")
+                                                    }
+                                                },
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                ArtworkThumb(url = song.thumbnailUrl, size = 34.dp, cornerRadius = 8.dp)
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = song.title,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = if (picked) FontWeight.SemiBold else FontWeight.Normal,
+                                                        color = palette.textPrimary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        text = song.artist,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = palette.textSecondary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                                Icon(
+                                                    imageVector = if (picked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                                    contentDescription = if (picked) "Selected" else "Select",
+                                                    tint = if (picked) palette.accent else palette.textSecondary,
+                                                    modifier = Modifier.size(22.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } // end AnimatedContent
+            }
+
+            // Export Poster Buttons (Save PNG + Share Poster)
+            val performSaveCollage = {
+                if (!exporting) {
+                    if (cardItems.isEmpty()) {
+                        onMessage("Pick at least 1 song for your poster")
+                    } else {
+                        exporting = true
+                        scope.launch {
+                            val res = ShareCardRenderer.saveCollageToGalleryPng(
+                                context = context,
+                                items = cardItems.toList(),
+                                aspect = aspect,
+                                coverShade = coverShade,
+                                style = cardStyle,
+                                fontFamilyName = palette.fontFamilyName,
+                                editorialMode = palette.editorialMode,
+                                showWatermark = showWatermark,
+                                particleEffect = particleEffect,
+                                customBackgroundUri = customBgUri,
+                                backdropTrackCoverUrl = fixedCoverBgUrl,
+                                bgDarken = bgDarken,
+                                bgBlurFraction = bgBlurFraction,
+                                subjectCutoutEnabled = subjectCutoutEnabled,
+                                bgOffsetX = effBgOx,
+                                bgOffsetY = effBgOy,
+                                bgScale = effBgScale,
+                            )
+                            exporting = false
+                            res.onSuccess { path -> onMessage("Saved poster to $path") }
+                                .onFailure { err -> onMessage("Poster save failed: ${err.message}") }
+                        }
+                    }
+                }
+            }
+            val writeStorageLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission(),
+            ) { granted ->
+                if (granted) performSaveCollage() else onMessage("Storage permission needed on Android 9")
+            }
+            val onAccent = if (palette.accent.luminance() > 0.45f) Color.Black else Color.White
+            if (!isImeVisible && !inputFocused) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            if (exporting) return@OutlinedButton
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                                ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                writeStorageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                            } else {
+                                performSaveCollage()
+                            }
+                        },
+                        enabled = !exporting && cardItems.isNotEmpty(),
+                        border = BorderStroke(1.dp, palette.accent),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Save PNG", color = palette.accent)
+                    }
+
+                    Button(
+                        onClick = {
+                            if (exporting) return@Button
+                            if (cardItems.isEmpty()) {
+                                onMessage("Pick at least 1 song for your poster")
+                                return@Button
+                            }
+                            exporting = true
+                            scope.launch {
+                                val res = ShareCardRenderer.renderAndShareCollagePng(
+                                    context = context,
+                                    items = cardItems.toList(),
+                                    aspect = aspect,
+                                    coverShade = coverShade,
+                                    style = cardStyle,
+                                    fontFamilyName = palette.fontFamilyName,
+                                    editorialMode = palette.editorialMode,
+                                    showWatermark = showWatermark,
+                                    particleEffect = particleEffect,
+                                    customBackgroundUri = customBgUri,
+                                    backdropTrackCoverUrl = fixedCoverBgUrl,
+                                    bgDarken = bgDarken,
+                                    bgBlurFraction = bgBlurFraction,
+                                    subjectCutoutEnabled = subjectCutoutEnabled,
+                                    bgOffsetX = effBgOx,
+                                    bgOffsetY = effBgOy,
+                                    bgScale = effBgScale,
+                                )
+                                exporting = false
+                                res.onFailure { err -> onMessage("Share poster failed: ${err.message}") }
+                            }
+                        },
+                        enabled = !exporting && cardItems.isNotEmpty(),
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.accent,
+                            contentColor = onAccent,
+                        ),
+                        modifier = Modifier.weight(1.3f),
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (exporting) "Rendering..." else "Share Poster")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PosterCardContentPreview(item: ShareCollageItem) {
+    val track = item.track
+    val textShadow = Shadow(color = Color.Black.copy(alpha = 0.62f), offset = Offset(0f, 1.2f), blurRadius = 3.5f)
+    when (item.variant) {
+        CollageCardVariant.WIDGET_PLAYER -> {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val padX = (maxWidth * 0.085f).coerceIn(6.dp, 11.dp)
+                val artSize = minOf(maxWidth - padX * 2f, maxHeight * 0.45f).coerceAtLeast(32.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = padX, vertical = 6.dp),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.5.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_ferric_mark_outline),
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.92f),
+                                modifier = Modifier.size(11.dp),
+                            )
+                            Text(
+                                text = "Ferric",
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White.copy(alpha = 0.94f),
+                            )
+                        }
+                        Text(
+                            text = "•••",
+                            fontSize = 8.sp,
+                            color = Color.White.copy(alpha = 0.72f),
+                        )
+                    }
+                    ArtworkThumb(
+                        url = track.thumbnailUrl,
+                        size = artSize,
+                        cornerRadius = 8.dp,
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = track.title,
+                                style = MaterialTheme.typography.labelSmall.copy(shadow = textShadow),
+                                fontSize = 10.sp,
+                                lineHeight = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = track.artist,
+                                style = MaterialTheme.typography.labelSmall.copy(shadow = textShadow),
+                                fontSize = 8.sp,
+                                lineHeight = 9.5.sp,
+                                color = Color(0xFFDCE1EC),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.FavoriteBorder,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(11.dp),
+                        )
+                    }
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val dotX = (maxWidth * 0.42f).coerceIn(2.5.dp, (maxWidth - 2.5.dp).coerceAtLeast(2.5.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .align(Alignment.CenterStart)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.28f)),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(0.42f)
+                                    .height(3.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .offset(x = dotX - 2.5.dp)
+                                .size(5.dp)
+                                .align(Alignment.CenterStart)
+                                .clip(CircleShape)
+                                .background(Color.White),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.FastRewind, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                        Icon(Icons.Rounded.Pause, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.FastForward, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.5.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.VolumeDown, contentDescription = null, tint = Color.White.copy(alpha = 0.78f), modifier = Modifier.size(9.dp))
+                        BoxWithConstraints(modifier = Modifier.weight(1f)) {
+                            val vDotX = (maxWidth * 0.72f).coerceIn(2.dp, (maxWidth - 2.dp).coerceAtLeast(2.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.2.dp)
+                                    .align(Alignment.CenterStart)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.24f)),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(0.72f)
+                                        .height(2.2.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.90f)),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = vDotX - 2.dp)
+                                    .size(4.dp)
+                                    .align(Alignment.CenterStart)
+                                    .clip(CircleShape)
+                                    .background(Color.White),
+                            )
+                        }
+                        Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = null, tint = Color.White.copy(alpha = 0.78f), modifier = Modifier.size(9.dp))
+                    }
+                }
+            }
+        }
+        CollageCardVariant.LYRIC_CARD -> {
+            val quoteText = item.lyricExcerpt.trim().ifBlank { "\"${track.title}\"" }
+            val lyricFontSize = when {
+                quoteText.length > 100 -> 9.5.sp
+                quoteText.length > 55 -> 11.sp
+                else -> 12.5.sp
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    ArtworkThumb(url = track.thumbnailUrl, size = 28.dp, cornerRadius = 6.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = track.title,
+                            style = MaterialTheme.typography.labelSmall.copy(shadow = textShadow),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = track.artist,
+                            style = MaterialTheme.typography.labelSmall.copy(shadow = textShadow),
+                            fontSize = 8.5.sp,
+                            color = Color(0xFFDCE1EC),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Text(
+                    text = quoteText,
+                    style = MaterialTheme.typography.bodySmall.copy(shadow = textShadow),
+                    fontSize = lyricFontSize,
+                    lineHeight = (lyricFontSize.value + 3f).sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    modifier = Modifier.fillMaxHeight(),
+                )
+            }
+        }
+        CollageCardVariant.MINI_PILL -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ArtworkThumb(url = track.thumbnailUrl, size = 28.dp, cornerRadius = 14.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = track.title,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = track.artist,
+                        fontSize = 8.sp,
+                        color = Color(0xFFDCE1EC),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(Icons.Rounded.Pause, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SparkleGleamCanvas(
+    radiusDp: androidx.compose.ui.unit.Dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(radiusDp * 2f)) {
+        val cx = size.width * 0.5f
+        val cy = size.height * 0.5f
+        val r = size.minDimension * 0.48f
+        val inner = r * 0.20f
+        val path = Path().apply {
+            for (i in 0 until 8) {
+                val angle = i * (PI / 4.0) - PI / 2.0
+                val dist = if (i % 2 == 0) r else inner
+                val px = cx + (dist * cos(angle)).toFloat()
+                val py = cy + (dist * sin(angle)).toFloat()
+                if (i == 0) moveTo(px, py) else lineTo(px, py)
+            }
+            close()
+        }
+        drawPath(path, Color.White.copy(alpha = 0.94f))
+        drawCircle(Color.White, radius = r * 0.22f, center = Offset(cx, cy))
+    }
+}
+
+@Composable
+internal fun OutsideWatermarkOverlay(
+    aspect: ShareCardAspect,
+    modifier: Modifier = Modifier,
+) {
+    val wmShadow = Shadow(
+        color = Color.Black.copy(alpha = 0.65f),
+        offset = Offset(0f, 1.5f),
+        blurRadius = 4.5f,
+    )
+    val wmColor = Color.White.copy(alpha = 0.92f)
+    Row(
+        modifier = modifier
+            .padding(bottom = if (aspect == ShareCardAspect.STORY_9_16) 13.dp else 9.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                painter = painterResource(R.drawable.ic_ferric_mark_outline),
+                contentDescription = null,
+                tint = Color.Black.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .size(15.dp)
+                    .offset(y = 0.8.dp),
+            )
+            Icon(
+                painter = painterResource(R.drawable.ic_ferric_mark_outline),
+                contentDescription = null,
+                tint = wmColor,
+                modifier = Modifier.size(15.dp),
+            )
+        }
+        Text(
+            text = "FERRIC",
+            style = MaterialTheme.typography.labelSmall.copy(shadow = wmShadow),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 2.4.sp,
+            color = wmColor,
+        )
+    }
+}
+
+@Composable
+internal fun BackdropSliderRow(
+    label: String,
+    percentText: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+) {
+    val palette = LocalFerricPalette.current
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(label, style = MaterialTheme.typography.labelMedium, color = palette.textPrimary)
+            Text(percentText, style = MaterialTheme.typography.labelMedium, color = palette.accent, fontWeight = FontWeight.SemiBold)
+        }
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            colors = SliderDefaults.colors(
+                thumbColor = palette.accent,
+                activeTrackColor = palette.accent,
+                inactiveTrackColor = palette.border,
+            ),
+            modifier = Modifier.height(24.dp),
+        )
+    }
+}
+
+@Composable
+private fun PosterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalFerricPalette.current
+    if (selected) {
+        val onAccent = if (palette.accent.luminance() > 0.45f) Color.Black else Color.White
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = palette.accent,
+            border = BorderStroke(1.dp, palette.accent),
+            modifier = modifier
+                .height(33.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .clickable(onClick = onClick),
+        ) {
+            Box(
+                modifier = Modifier.padding(horizontal = 13.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = onAccent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    } else {
+        Box(
+            modifier = modifier
+                .height(33.dp)
+                .ferricGlassSurface(palette = palette, cornerRadius = 999.dp, fallbackColor = palette.elevated)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 13.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PosterActionPill(
+    label: String,
+    selected: Boolean,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalFerricPalette.current
+    val onAccent = if (palette.accent.luminance() > 0.45f) Color.Black else Color.White
+    val mod = if (selected) {
+        modifier
+            .height(35.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(palette.accent)
+            .border(1.dp, palette.accent, RoundedCornerShape(999.dp))
+    } else {
+        modifier
+            .height(35.dp)
+            .ferricGlassSurface(palette = palette, cornerRadius = 999.dp, fallbackColor = palette.elevated)
+    }
+    Row(
+        modifier = mod
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (selected) onAccent else palette.accent,
+            modifier = Modifier.size(15.dp),
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) onAccent else palette.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+private fun defaultSlotTransform(idx: Int, total: Int): Triple<Float, Float, Pair<Float, Float>> {
+    return when {
+        total <= 1 -> Triple(0f, -0.02f, 0.92f to -4f)
+        total == 2 -> if (idx == 0) {
+            Triple(-0.21f, -0.18f, 0.80f to -8f)
+        } else {
+            Triple(0.21f, 0.14f, 0.80f to 8f)
+        }
+        total == 3 -> when (idx) {
+            0 -> Triple(-0.23f, -0.22f, 0.76f to -7f)
+            1 -> Triple(0.23f, -0.08f, 0.76f to 7f)
+            else -> Triple(-0.08f, 0.22f, 0.78f to -4f)
+        }
+        idx == 0 -> Triple(-0.24f, -0.24f, 0.76f to -8f)
+        idx == 1 -> Triple(0.24f, -0.26f, 0.75f to 8f)
+        idx == 2 -> Triple(-0.24f, 0.16f, 0.76f to 6f)
+        idx == 3 -> Triple(0.24f, 0.14f, 0.76f to -6f)
+        else -> Triple(0f, -0.04f, 0.72f to 3f)
+    }
+}
+
+private fun buildInitialCollageLayout(
+    tracks: List<FfiTrack>,
+    preset: PosterLayoutPreset,
+): List<ShareCollageItem> {
+    val limited = tracks.take(5)
+    val n = limited.size
+    return limited.mapIndexed { idx, track ->
+        val (ox, oy, sr) = when (preset) {
+            PosterLayoutPreset.CORNERS -> defaultSlotTransform(idx, n)
+            PosterLayoutPreset.DIAGONAL -> {
+                val frac = if (n <= 1) 0f else (idx / (n - 1).toFloat()) * 2f - 1f
+                Triple(frac * 0.22f, frac * 0.24f - 0.04f, 0.76f to (if (idx % 2 == 0) -7f else 7f))
+            }
+            PosterLayoutPreset.SHOWCASE -> {
+                if (idx == 0) {
+                    Triple(0f, -0.14f, 0.88f to -2f)
+                } else {
+                    val shift = ((idx - 1) - (n - 2).coerceAtLeast(0) * 0.5f) * 0.22f
+                    Triple(shift, 0.20f, 0.68f to ((idx - 1) * 5f - 6f))
+                }
+            }
+            PosterLayoutPreset.STACKED -> {
+                val step = (idx - (n - 1) * 0.5f) * 0.06f
+                Triple(step, (idx - (n - 1) * 0.5f) * 0.11f - 0.03f, 0.80f to ((idx % 2 * 2 - 1) * 6f))
+            }
+        }
+        ShareCollageItem(
+            id = track.id,
+            track = track,
+            variant = CollageCardVariant.WIDGET_PLAYER,
+            offsetXNorm = ox,
+            offsetYNorm = oy,
+            scale = sr.first,
+            rotationDeg = sr.second,
+            behindSubject = true,
+        )
+    }
+}

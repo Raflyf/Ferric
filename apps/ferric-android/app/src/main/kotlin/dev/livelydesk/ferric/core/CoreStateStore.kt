@@ -846,6 +846,31 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
+    suspend fun fetchTrackLyrics(track: FfiTrack): Result<FfiLyricsState> =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val handle = getOrCreateCore() ?: error("Audio engine is still starting")
+                handle.fetchTrackLyrics(track)
+            }
+        }
+
+    suspend fun exportTrackAudioClipWav(
+        track: FfiTrack,
+        startMs: Long,
+        durationMs: Long,
+        outputWavPath: String,
+    ): Result<Long> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        runCatching {
+            val handle = getOrCreateCore() ?: error("Audio engine is still starting")
+            handle.exportTrackAudioClipWav(
+                track = track,
+                startMs = startMs.coerceAtLeast(0L).toULong(),
+                durationMs = durationMs.coerceIn(5_000L, 65_000L).toULong(),
+                outputWavPath = outputWavPath,
+            ).toLong()
+        }
+    }
+
     fun togglePlayPause() {
         val state = _uiState.value
         val remotePlaying = if (!state.connectState.isLocalActiveSpeaker) {

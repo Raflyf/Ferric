@@ -11,6 +11,16 @@ pub struct PlayQueue {
     pub repeat: RepeatMode,
 }
 
+/// Resolved stream metadata applied to matching queued tracks after caching.
+pub struct CachedStreamUpdate<'a> {
+    pub path: &'a std::path::Path,
+    pub video_id: Option<&'a str>,
+    pub codec: &'a str,
+    pub bitrate_kbps: u32,
+    pub duration_ms: u64,
+    pub replay_gain_db: i32,
+}
+
 impl PlayQueue {
     pub fn new() -> Self {
         Self::default()
@@ -299,29 +309,24 @@ impl PlayQueue {
     }
 
     /// Update a queued track in-place after its online audio stream has been resolved and cached.
-    pub fn update_track_cached_stream(
-        &mut self,
-        track_id: &str,
-        path: std::path::PathBuf,
-        video_id: Option<String>,
-        codec: &str,
-        bitrate_kbps: u32,
-        duration_ms: u64,
-    ) {
+    pub fn update_track_cached_stream(&mut self, track_id: &str, update: CachedStreamUpdate<'_>) {
         for track in &mut self.tracks {
             if track.id == track_id {
-                track.path = Some(path.clone());
-                if let Some(vid) = &video_id {
-                    track.youtube_video_id = Some(vid.clone());
+                track.path = Some(update.path.to_path_buf());
+                if let Some(vid) = update.video_id {
+                    track.youtube_video_id = Some(vid.to_string());
                 }
-                if !codec.is_empty() {
-                    track.codec = codec.to_string();
+                if !update.codec.is_empty() {
+                    track.codec = update.codec.to_string();
                 }
-                if bitrate_kbps > 0 {
-                    track.bitrate_kbps = bitrate_kbps;
+                if update.bitrate_kbps > 0 {
+                    track.bitrate_kbps = update.bitrate_kbps;
                 }
-                if duration_ms > 0 && track.duration_ms == 0 {
-                    track.duration_ms = duration_ms;
+                if update.duration_ms > 0 && track.duration_ms == 0 {
+                    track.duration_ms = update.duration_ms;
+                }
+                if update.replay_gain_db != 0 {
+                    track.replay_gain_db = update.replay_gain_db;
                 }
             }
         }

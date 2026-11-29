@@ -166,9 +166,8 @@ impl FerricController {
             (p.clone(), track.codec.clone())
         } else {
             self.sink.on_download_progress(track.id.clone(), 20);
-            let (cached_path, _vid, resolved_codec, _kbps, _dur) =
-                self.resolve_stream_path_blocking(track)?;
-            (cached_path, resolved_codec)
+            let resolved = self.resolve_stream_path_blocking(track)?;
+            (resolved.path, resolved.codec)
         };
 
         self.sink.on_download_progress(track.id.clone(), 75);

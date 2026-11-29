@@ -122,7 +122,7 @@ import kotlin.math.roundToInt
 /**
  * Rendering fidelity tier for optical Liquid Glass:
  * - [HERO_LENS]: Single-pass 1:1 padded RenderEffect chain (`ColorFilter -> Blur -> AGSL Lens`)
- *   for iOS 26 optical refraction, chromatic dispersion, luminous frosted crystal veil, and
+ *   for convex optical refraction, chromatic dispersion, luminous frosted crystal veil, and
  *   45-degree additive specular rim highlights without intermediate blur buffers or tile flicker.
  * - [FROSTED_PANEL]: Zero-FBO translucent frosted crystal panel (crystal veil + diagonal
  *   sheen + grounded floor + specular rim) for cards, buttons, and chips inside scrollable feeds.
@@ -254,13 +254,18 @@ private class FerricBackdropTargetElement(
 fun Modifier.ferricBackdropSource(
     backdrop: FerricBackdropState,
     enabled: Boolean = true,
+    freezeCapture: Boolean = false,
 ): Modifier =
     this
         .onGloballyPositioned { coords ->
             if (enabled) backdrop.rootOffset = coords.positionInRoot()
         }
         .drawWithContent {
-            if (enabled && !backdrop.isRecordingSource && size.width >= 1f && size.height >= 1f) {
+            if (enabled && freezeCapture && backdrop.hasRecorded) {
+                // During rapid 220ms full-screen crossfades, keep painting live UI directly without
+                // re-recording both fading layers into a full-screen FBO + 2x RenderEffect passes.
+                drawContent()
+            } else if (enabled && !backdrop.isRecordingSource && size.width >= 1f && size.height >= 1f) {
                 backdrop.isRecordingSource = true
                 try {
                     backdrop.graphicsLayer.record {
@@ -285,7 +290,7 @@ fun Modifier.ferricBackdropSource(
             }
         }
 
-// Full-surface iOS 26 convex optical Liquid Glass lens + symmetrical rim dispersion AGSL shader (API 33+).
+// Full-surface convex optical Liquid Glass lens + symmetrical rim dispersion AGSL shader (API 33+).
 private const val REFRACTION_DISPERSION_AGSL = """
 uniform shader content;
 uniform float2 bufferSize;
@@ -298,6 +303,7 @@ uniform float refractionHeight;
 uniform float refractionAmount;
 uniform float depthEffect;
 uniform float chromaticAberration;
+uniform float sharpDiagonals;
 
 float radiusAt(float2 coord, float4 radii) {
     if (coord.x >= 0.0) {
@@ -316,11 +322,14 @@ float sdRoundedRect(float2 coord, float2 halfSize, float radius) {
     return outside + inside;
 }
 
-float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius) {
+float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius, float useSharpDiagonals) {
     float2 cornerCoord = abs(coord) - (halfSize - float2(radius));
     float2 s = sign(coord);
     if (cornerCoord.x >= 0.0 || cornerCoord.y >= 0.0) {
         return s * normalize(max(cornerCoord, 0.0) + float2(1e-4));
+    } else if (useSharpDiagonals > 0.5) {
+        float gradX = step(cornerCoord.y, cornerCoord.x);
+        return s * float2(gradX, 1.0 - gradX);
     } else {
         // Smooth C1 transition across diagonal skeleton prevents sharp "X" creases on square cards & sheets,
         // while capsule pills (radius >= halfH) stay strictly in the upper branch and remain identical.
@@ -330,7 +339,7 @@ float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius) {
     }
 }
 
-// Smooth damped circle meniscus (preserves iOS 26 lens bend with finite rim slope at sd=0).
+// Smooth damped circle meniscus (preserves convex lens bend with finite rim slope at sd=0).
 float smoothCircleMap(float x) {
     float c = clamp(x, 0.0, 1.0) * 0.945;
     float norm = 1.0 - sqrt(1.0 - 0.945 * 0.945);
@@ -350,18 +359,20 @@ half4 main(float2 coord) {
     float u = clamp(distIn / max(minHalf, 1.0), 0.0, 1.0);
     float edgeT = clamp(1.0 - (distIn / max(refractionHeight, 1.0)), 0.0, 1.0);
 
-    // On square/tall cards & bottom sheets (radius << minHalf), blend interior distance smoothly toward a
-    // spherical radial dome so diagonals stay completely smooth; capsule pills (radius ~ minHalf) keep boxRatio=0.
-    float boxRatio = clamp((minHalf - radius) / max(minHalf * 0.35, 1.0), 0.0, 1.0);
+    // Default panels/sheets blend smoothly into a radial dome; Share Cards opt into sharpDiagonals > 0.5
+    // for crisp facet lens distortion; capsule pills (radius ~ minHalf) already have boxRatio = 0.
+    float boxRatio = sharpDiagonals > 0.5
+        ? 0.0
+        : clamp((minHalf - radius) / max(minHalf * 0.35, 1.0), 0.0, 1.0);
     float s = mix(1.0 - u, ellipseR, boxRatio * (1.0 - edgeT));
     float fullSurfaceCurve = sin(s * 1.5707963);
 
     float rimCurve = smoothCircleMap(edgeT);
     float combinedCurve = mix(fullSurfaceCurve, rimCurve, 0.30);
 
-    // Symmetrical boundary normal: pills keep exact pillGrad bit-for-bit; cards/sheets smoothly eliminate diagonals.
+    // Symmetrical boundary normal: pills & Share Card facets keep pillGrad; cards/sheets smoothly eliminate diagonals.
     float gradRadius = min(radius * 1.25, minHalf);
-    float2 gradBase = gradSdRoundedRect(centeredCoord, halfSize, gradRadius);
+    float2 gradBase = gradSdRoundedRect(centeredCoord, halfSize, gradRadius, sharpDiagonals);
     float2 radialDir = dot(aspectCoord, aspectCoord) > 1e-5 ? normalize(aspectCoord) : float2(0.0);
     float2 pillGrad = normalize(gradBase + radialDir * (0.28 * (1.0 - 0.35 * u)));
     float2 boxGrad = normalize(mix(gradBase, radialDir, clamp(0.88 * (1.0 - edgeT * 0.65), 0.0, 1.0)));
@@ -369,9 +380,16 @@ half4 main(float2 coord) {
         ? normalize(mix(pillGrad, boxGrad, boxRatio))
         : gradBase;
 
-    // Inward convex barrel dome + full-surface lens bend: curves text & art across center AND rims
-    // while strictly sampling inside captured screen bounds (zero right/left border clamping streaks).
-    float2 barrelPull = centeredCoord * float2(0.068 * (0.45 + 0.55 * u), 0.24 * (0.35 + 0.65 * u));
+    // Inward convex barrel dome + full-surface lens bend: normalize dome amplitude against large
+    // card heights so rectangular panels mirror capsule pill optics instead of folding edges inward.
+    float2 domeNorm = float2(
+        0.068 * min(halfSize.x, 420.0) / max(halfSize.x, 1.0),
+        0.24 * min(halfSize.y, 110.0) / max(halfSize.y, 1.0)
+    );
+    float2 barrelPull = centeredCoord * float2(
+        domeNorm.x * (0.45 + 0.55 * u),
+        domeNorm.y * (0.35 + 0.65 * u)
+    );
     float2 lensShift = -(barrelPull + grad * (combinedCurve * refractionAmount));
     float2 safeMin = max(float2(0.5), backdropBounds.xy);
     float2 safeMax = min(max(bufferSize - float2(0.5), float2(1.0)), max(backdropBounds.zw, safeMin + float2(1.0)));
@@ -436,9 +454,14 @@ private class GlassCache {
     var lastRefractionAmountPx: Float = -1f
     var lastLightMode: Boolean = false
     var lastDispersion: Float = -1f
+    var lastSharpDiagonals: Boolean = false
     var lastRecordedVersion: Long = -1L
     var lastDx: Float = Float.NaN
     var lastDy: Float = Float.NaN
+    var lastBMinX: Float = Float.NaN
+    var lastBMinY: Float = Float.NaN
+    var lastBMaxX: Float = Float.NaN
+    var lastBMaxY: Float = Float.NaN
     var cachedEffect: androidx.compose.ui.graphics.RenderEffect? = null
     var refractionShader: Any? = null
     var rimShader: Any? = null
@@ -466,6 +489,7 @@ private fun buildChainedGlassRenderEffect(
     refractionHeightPx: Float,
     refractionAmountPx: Float,
     dispersion: Float,
+    sharpDiagonals: Boolean,
 ): androidx.compose.ui.graphics.RenderEffect {
     val satMatrix = ColorMatrix().apply {
         setSaturation(saturation.coerceIn(1.0f, 2.2f))
@@ -500,6 +524,7 @@ private fun buildChainedGlassRenderEffect(
     shader.setFloatUniform("refractionAmount", refractionAmountPx.coerceAtLeast(0f))
     shader.setFloatUniform("depthEffect", 1.0f)
     shader.setFloatUniform("chromaticAberration", dispersion.coerceIn(0f, 1.25f))
+    shader.setFloatUniform("sharpDiagonals", if (sharpDiagonals) 1.0f else 0.0f)
     val lensEffect = RenderEffect.createRuntimeShaderEffect(shader, "content")
     return RenderEffect.createChainEffect(lensEffect, blurEffect).asComposeRenderEffect()
 }
@@ -533,7 +558,7 @@ private fun buildApi33RimBrush(
 }
 
 /**
- * Optical Liquid Glass modifier for iOS 26-style lens refraction.
+ * Optical Liquid Glass modifier for convex crystal lens refraction.
  *
  * When [tier] is [GlassTier.HERO_LENS] with a live [LocalBackdropState], executes ONE padded,
  * full-resolution chained `RenderEffect` (`ColorFilter(saturation) -> Blur -> AGSL Lens`) directly
@@ -555,6 +580,7 @@ fun Modifier.ferricLiquidGlass(
     screenOffsetProvider: (() -> Offset)? = null,
     saturation: Float = 1.55f,
     veilScale: Float = 0.76f,
+    sharpDiagonals: Boolean = false,
 ): Modifier = composed {
     val palette = LocalFerricPalette.current
     val backdrop = LocalBackdropState.current
@@ -577,7 +603,7 @@ fun Modifier.ferricLiquidGlass(
     // glass instead of turning into heavy near-opaque black.
     val opacityUserScale = (0.72f + (opacityNorm - 0.50f) * 0.45f).coerceIn(0.58f, 1.05f)
 
-    // Luminous iOS 26 crystal veil: keep underlying vivid colors bright and legible
+    // Luminous crystal veil: keep underlying vivid colors bright and legible
     // without drowning the glass in black soot.
     val baseVeilAlpha = if (palette.isLight) 0.54f else 0.56f
     val heroVeilAlpha = when {
@@ -718,33 +744,42 @@ fun Modifier.ferricLiquidGlass(
                 val paddedW = (intSize.width + 2 * padPx).coerceAtLeast(1)
                 val paddedH = (intSize.height + 2 * padPx).coerceAtLeast(1)
 
+                val bMinX = (padF - dx + 2f).coerceIn(1f, paddedW - 2f)
+                val bMinY = (padF - dy + 2f).coerceIn(1f, paddedH - 2f)
+                val bMaxX = (padF - dx + activeBackdrop.contentSize.width.toFloat() - 2f).coerceIn(bMinX + 1f, paddedW - 1f)
+                val bMaxY = (padF - dy + activeBackdrop.contentSize.height.toFloat() - 2f).coerceIn(bMinY + 1f, paddedH - 1f)
+
                 val effectDirty = cache.cachedEffect == null ||
                     cache.lastSize != intSize ||
                     cache.lastPadPx != padPx ||
-                    abs(cache.lastDx - dx) > 0.5f ||
-                    abs(cache.lastDy - dy) > 0.5f ||
+                    abs(cache.lastBMinX - bMinX) > 0.5f ||
+                    abs(cache.lastBMinY - bMinY) > 0.5f ||
+                    abs(cache.lastBMaxX - bMaxX) > 0.5f ||
+                    abs(cache.lastBMaxY - bMaxY) > 0.5f ||
                     abs(cache.lastRadiusPx - radiusPx) > 0.25f ||
                     abs(cache.lastBlurPx - blurPx) > 0.35f ||
                     abs(cache.lastSaturation - saturation) > 0.02f ||
                     abs(cache.lastRefractionHeightPx - refHeightPx) > 0.25f ||
                     abs(cache.lastRefractionAmountPx - refAmountPx) > 0.25f ||
                     abs(cache.lastDispersion - chromaticDispersion) > 0.02f ||
+                    cache.lastSharpDiagonals != sharpDiagonals ||
                     cache.lastLightMode != palette.isLight
 
                 if (effectDirty) {
                     cache.lastSize = intSize
                     cache.lastPadPx = padPx
+                    cache.lastBMinX = bMinX
+                    cache.lastBMinY = bMinY
+                    cache.lastBMaxX = bMaxX
+                    cache.lastBMaxY = bMaxY
                     cache.lastRadiusPx = radiusPx
                     cache.lastBlurPx = blurPx
                     cache.lastSaturation = saturation
                     cache.lastRefractionHeightPx = refHeightPx
                     cache.lastRefractionAmountPx = refAmountPx
                     cache.lastDispersion = chromaticDispersion
+                    cache.lastSharpDiagonals = sharpDiagonals
                     cache.lastLightMode = palette.isLight
-                    val bMinX = (padF - dx + 2f).coerceIn(1f, paddedW - 2f)
-                    val bMinY = (padF - dy + 2f).coerceIn(1f, paddedH - 2f)
-                    val bMaxX = (padF - dx + activeBackdrop.contentSize.width.toFloat() - 2f).coerceIn(bMinX + 1f, paddedW - 1f)
-                    val bMaxY = (padF - dy + activeBackdrop.contentSize.height.toFloat() - 2f).coerceIn(bMinY + 1f, paddedH - 1f)
                     cache.cachedEffect = buildChainedGlassRenderEffect(
                         cache = cache,
                         paddedWidthPx = paddedW.toFloat(),
@@ -762,6 +797,7 @@ fun Modifier.ferricLiquidGlass(
                         refractionHeightPx = refHeightPx,
                         refractionAmountPx = refAmountPx,
                         dispersion = chromaticDispersion,
+                        sharpDiagonals = sharpDiagonals,
                     )
                 }
 
@@ -1417,6 +1453,38 @@ fun FerricSlimSlider(
             radius = thumbR,
             center = Offset(thumbX, midY),
         )
+    }
+}
+
+/**
+ * Pre-compiles AGSL RuntimeShaders off the UI critical scroll path so Skia shader compilation
+ * never causes first-scroll frame drops.
+ */
+fun prewarmGlassShaders() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+    runCatching {
+        RuntimeShader(REFRACTION_DISPERSION_AGSL).apply {
+            setFloatUniform("bufferSize", 256f, 128f)
+            setFloatUniform("backdropBounds", 1f, 1f, 255f, 127f)
+            setFloatUniform("halfSize", 100f, 40f)
+            setFloatUniform("minHalf", 40f)
+            setFloatUniform("offset", -24f, -24f)
+            setFloatUniform("cornerRadii", 40f, 40f, 40f, 40f)
+            setFloatUniform("refractionHeight", 24f)
+            setFloatUniform("refractionAmount", 24f)
+            setFloatUniform("depthEffect", 1f)
+            setFloatUniform("chromaticAberration", 0.85f)
+            setFloatUniform("sharpDiagonals", 0f)
+        }
+        RuntimeShader(SPECULAR_RIM_AGSL).apply {
+            setFloatUniform("halfSize", 100f, 40f)
+            setFloatUniform("minHalf", 40f)
+            setFloatUniform("cornerRadius", 40f)
+            setFloatUniform("lightDir", -0.70710677f, -0.70710677f)
+            setFloatUniform("falloff", 1f)
+            setFloatUniform("topColor", 1f, 1f, 1f, 0.62f)
+            setFloatUniform("bottomColor", 0.9f, 0.94f, 1f, 0.34f)
+        }
     }
 }
 

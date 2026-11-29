@@ -201,7 +201,7 @@ fun ArtworkThumb(
             modifier = Modifier.size((size.value * 0.42f).dp),
         )
         if (!url.isNullOrBlank()) {
-            val disableCrossfade = size <= 72.dp
+            val disableCrossfade = size <= 180.dp
             val req = remember(url, targetPx, disableCrossfade) {
                 ImageRequest.Builder(context)
                     .data(url)

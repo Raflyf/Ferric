@@ -66,14 +66,14 @@ use ferric_providers::updater::{
     format_check_status, release_page_url,
 };
 use ferric_providers::ytmusic::{
-    RecommendedStation, VideoStreamOption, YtmCardKind, YtmHomeTasteProfile, YtmRichHome,
-    YtmRichSearch, YtmSession, YtmShelfCard, add_videos_to_ytm_playlist,
+    MusicLocale, RecommendedStation, VideoStreamOption, YtmCardKind, YtmHomeTasteProfile,
+    YtmRichHome, YtmRichSearch, YtmSession, YtmShelfCard, add_videos_to_ytm_playlist,
     build_algorithmic_recommended_stations_rotated, create_ytm_playlist, delete_ytm_playlist,
-    expand_recommended_station_tracks, fetch_account_library, fetch_browse_detail,
-    fetch_home_continuation, fetch_radio_up_next_for_track, fetch_rich_home, fetch_rich_search,
-    normalize_ytm_thumbnail_url, remove_video_from_ytm_playlist, rename_ytm_playlist,
-    resolve_and_cache_audio_stream_with_quality, resolve_best_video_id_for_track,
-    resolve_music_video_streams, set_ytm_track_liked,
+    detect_track_locale, expand_recommended_station_tracks, fetch_account_library,
+    fetch_browse_detail, fetch_home_continuation, fetch_radio_up_next_for_track, fetch_rich_home,
+    fetch_rich_search, normalize_ytm_thumbnail_url, remove_video_from_ytm_playlist,
+    rename_ytm_playlist, resolve_and_cache_audio_stream_with_quality,
+    resolve_best_video_id_for_track, resolve_music_video_streams, set_ytm_track_liked,
 };
 use ferric_sync::{
     ConnectConfig, ConnectEngine, ConnectEvent, ConnectSnapshot, DeviceKind, LocalPlaybackSnapshot,
@@ -11529,12 +11529,28 @@ impl App {
         }
         let Some(vid) = track.youtube_video_id.clone() else {
             if self.queue.peek_upcoming(5).is_empty() {
-                let fallback: Vec<Track> = self
-                    .home_quick_picks_pool()
-                    .into_iter()
-                    .filter(|t| t.id != track.id)
+                let seed_locale = detect_track_locale(&track.title, &track.artist, &track.album);
+                let pool = self.home_quick_picks_pool();
+                let mut fallback: Vec<Track> = pool
+                    .iter()
+                    .filter(|t| {
+                        t.id != track.id && {
+                            let loc = detect_track_locale(&t.title, &t.artist, &t.album);
+                            loc == seed_locale
+                                || (seed_locale == MusicLocale::Indonesian
+                                    && loc == MusicLocale::GlobalEn)
+                        }
+                    })
                     .take(15)
+                    .cloned()
                     .collect();
+                if fallback.is_empty() {
+                    fallback = pool
+                        .into_iter()
+                        .filter(|t| t.id != track.id)
+                        .take(15)
+                        .collect();
+                }
                 if !fallback.is_empty() {
                     self.queue.append_tracks(fallback);
                     self.sync_next_deck_to_engine();
@@ -15854,8 +15870,70 @@ impl App {
                     tracks,
                 } => {
                     self.radio_loading = false;
-                    if self.queue.current().map(|t| t.id.as_str()) == Some(seed_track_id.as_str()) {
-                        let added = self.queue.append_tracks(tracks);
+                    if let Some(cur) = self.queue.current().cloned()
+                        && cur.id == seed_track_id
+                    {
+                        let seed_locale = detect_track_locale(&cur.title, &cur.artist, &cur.album);
+                        let seed_artist = primary_artist_key(&cur.artist);
+                        let mut existing_ids: std::collections::HashSet<String> =
+                            self.queue.tracks().iter().map(|t| t.id.clone()).collect();
+                        let mut personal_pool: VecDeque<Track> = self
+                            .home_quick_picks_pool()
+                            .into_iter()
+                            .filter(|t| {
+                                !existing_ids.contains(&t.id)
+                                    && primary_artist_key(&t.artist) != seed_artist
+                                    && {
+                                        let loc =
+                                            detect_track_locale(&t.title, &t.artist, &t.album);
+                                        loc == seed_locale
+                                            || (seed_locale == MusicLocale::Indonesian
+                                                && loc == MusicLocale::GlobalEn)
+                                    }
+                            })
+                            .take(6)
+                            .collect();
+                        let mut radio_iter = tracks
+                            .into_iter()
+                            .filter(|t| existing_ids.insert(t.id.clone()))
+                            .collect::<VecDeque<_>>();
+                        let mut blended: Vec<Track> =
+                            Vec::with_capacity(radio_iter.len() + personal_pool.len());
+                        let mut last_artist = seed_artist;
+                        let mut slot = 0usize;
+                        let mut deferrals = 0usize;
+                        let max_deferrals = radio_iter.len().saturating_add(personal_pool.len());
+                        while !radio_iter.is_empty() || !personal_pool.is_empty() {
+                            let use_personal = slot % 4 == 2
+                                && !personal_pool.is_empty()
+                                && !radio_iter.is_empty();
+                            let picked = if use_personal {
+                                personal_pool.pop_front().or_else(|| radio_iter.pop_front())
+                            } else {
+                                radio_iter.pop_front().or_else(|| personal_pool.pop_front())
+                            };
+                            let Some(t) = picked else {
+                                break;
+                            };
+                            let ak = primary_artist_key(&t.artist);
+                            if !ak.is_empty()
+                                && ak == last_artist
+                                && !radio_iter.is_empty()
+                                && deferrals < max_deferrals
+                            {
+                                deferrals += 1;
+                                radio_iter.push_back(t);
+                                slot += 1;
+                                continue;
+                            }
+                            deferrals = 0;
+                            if !ak.is_empty() {
+                                last_artist = ak;
+                            }
+                            blended.push(t);
+                            slot += 1;
+                        }
+                        let added = self.queue.append_tracks(blended);
                         if added > 0 {
                             self.queue_context = format!("{seed_title} radio");
                             if self.waiting_for_radio_after_eof {
@@ -16296,17 +16374,23 @@ impl App {
                             if stream.duration_ms > 0 && t.duration_ms == 0 {
                                 t.duration_ms = stream.duration_ms;
                             }
+                            if stream.replay_gain_db != 0 && t.replay_gain_db == 0 {
+                                t.replay_gain_db = stream.replay_gain_db;
+                            }
                             updated_track = Some(t.clone());
                             break;
                         }
                     }
                     self.queue.update_track_cached_stream(
                         &track_id,
-                        stream.path.clone(),
-                        Some(video_id),
-                        &stream.codec,
-                        stream.bitrate_kbps,
-                        stream.duration_ms,
+                        ferric_core::queue::CachedStreamUpdate {
+                            path: &stream.path,
+                            video_id: Some(video_id.as_str()),
+                            codec: &stream.codec,
+                            bitrate_kbps: stream.bitrate_kbps,
+                            duration_ms: stream.duration_ms,
+                            replay_gain_db: stream.replay_gain_db,
+                        },
                     );
                     if let Some(ref tr) = updated_track
                         && let Some(db) = &mut self.db
@@ -16327,6 +16411,9 @@ impl App {
                             }
                             if stream.duration_ms > 0 && t.duration_ms == 0 {
                                 t.duration_ms = stream.duration_ms;
+                            }
+                            if stream.replay_gain_db != 0 && t.replay_gain_db == 0 {
+                                t.replay_gain_db = stream.replay_gain_db;
                             }
                             t
                         });
@@ -18130,13 +18217,20 @@ impl App {
             match action.as_widget_action().cast() {
                 TrackListAction::PlayIndex(idx) => {
                     if let Some(clicked) = active_list.get(idx).cloned() {
+                        let has_active_search_query = self.active_page == MainPage::Search
+                            && !self
+                                .ui
+                                .text_input(id!(search_page_input))
+                                .text()
+                                .trim()
+                                .is_empty();
+                        let use_search_radio = self.active_page == MainPage::Search
+                            && self.session_state.autoplay_radio
+                            && (clicked.youtube_video_id.is_some() || has_active_search_query);
                         if self.is_controlling_remote()
                             && let Some(engine) = &self.connect_engine
                         {
-                            let ctx = if self.active_page == MainPage::Search
-                                && clicked.youtube_video_id.is_some()
-                                && self.session_state.autoplay_radio
-                            {
+                            let ctx = if use_search_radio {
                                 format!("{} radio", clicked.title)
                             } else {
                                 match self.active_page {
@@ -18146,10 +18240,7 @@ impl App {
                                     _ => "Library".to_string(),
                                 }
                             };
-                            let (tracks_to_send, send_idx) = if self.active_page == MainPage::Search
-                                && clicked.youtube_video_id.is_some()
-                                && self.session_state.autoplay_radio
-                            {
+                            let (tracks_to_send, send_idx) = if use_search_radio {
                                 (vec![QueueEntry::from_track(&clicked)], 0)
                             } else {
                                 let entries: Vec<QueueEntry> = active_list
@@ -18165,10 +18256,7 @@ impl App {
                                 start_index: send_idx,
                                 context: ctx,
                             });
-                        } else if self.active_page == MainPage::Search
-                            && clicked.youtube_video_id.is_some()
-                            && self.session_state.autoplay_radio
-                        {
+                        } else if use_search_radio {
                             self.queue_context = format!("{} radio", clicked.title);
                             self.queue.set_tracks(vec![clicked.clone()], Some(0));
                             self.last_radio_seed_id = None;

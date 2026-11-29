@@ -1,5 +1,13 @@
 package dev.livelydesk.ferric.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -9,6 +17,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -70,8 +80,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,6 +91,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.livelydesk.ferric.ui.components.EqCurveMath
 import dev.livelydesk.ferric.ui.theme.FerricChoicePill
+import dev.livelydesk.ferric.ui.theme.FerricEaseOut
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
 import dev.livelydesk.ferric.ui.theme.FerricSlimSlider
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
@@ -176,6 +189,8 @@ fun EqualizerSheet(
     val curveFillPath = remember { Path() }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val fixedBodyHeight = (screenHeightDp * 0.62f).coerceIn(440f, 596f).dp
     FerricModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -183,11 +198,10 @@ fun EqualizerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState(), enabled = !isAdjustingSlider)
                 .padding(horizontal = 18.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Precision Header Row
+            // Precision Header Row (pinned above fixed tab container)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -221,472 +235,533 @@ fun EqualizerSheet(
                 }
             }
 
-            // Segmented 3-Tab Switcher
-            Row(
+            // Segmented 3-Tab Switcher with smooth animated sliding indicator
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(42.dp)
-                    .ferricGlassSurface(palette = palette, cornerRadius = 999.dp, fallbackColor = palette.elevated)
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    .ferricGlassSurface(palette = palette, cornerRadius = 999.dp, fallbackColor = palette.elevated),
             ) {
-                EqStudioTab.entries.forEach { tab ->
-                    val selected = selectedTab == tab
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (selected) palette.accent else Color.Transparent)
-                            .clickable { selectedTab = tab },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = tab.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (selected) Color.Black else palette.textSecondary,
-                        )
+                val tabs = EqStudioTab.entries
+                val selectedIdx = tabs.indexOf(selectedTab).coerceAtLeast(0)
+                val segWidth = (maxWidth - 8.dp) / tabs.size.toFloat()
+                val pillOffset by animateDpAsState(
+                    targetValue = 4.dp + segWidth * selectedIdx,
+                    animationSpec = tween(durationMillis = 220, easing = FerricEaseOut),
+                    label = "eqTabPillOffset",
+                )
+                Box(
+                    modifier = Modifier
+                        .offset(x = pillOffset, y = 4.dp)
+                        .width(segWidth)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(palette.accent),
+                )
+                val activeTabText = if (palette.accent.luminance() > 0.45f) Color.Black else Color.White
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 4.dp),
+                ) {
+                    tabs.forEach { tab ->
+                        val selected = selectedTab == tab
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { selectedTab = tab },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = tab.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) activeTabText else palette.textSecondary,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
 
-            when (selectedTab) {
-                EqStudioTab.GRAPHIC -> {
-                    val activeEq = eqConfig
-                    if (activeEq != null) {
-                        // Frequency Response Plot with zero-allocation real-time draw evaluation
-                        Box(
+            // Fixed-height animated container so Equalizer / AutoEq / DSP & Mix stay identical panel size
+            AnimatedContent(
+                targetState = selectedTab,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(fixedBodyHeight),
+                transitionSpec = {
+                    val forward = targetState.ordinal >= initialState.ordinal
+                    (fadeIn(tween(200, easing = FerricEaseOut)) +
+                        slideInHorizontally(tween(220, easing = FerricEaseOut)) { w -> if (forward) w / 8 else -w / 8 })
+                        .togetherWith(
+                            fadeOut(tween(150, easing = FerricEaseOut)) +
+                                slideOutHorizontally(tween(180, easing = FerricEaseOut)) { w -> if (forward) -w / 10 else w / 10 },
+                        )
+                },
+                label = "eqStudioTabSwap",
+            ) { tab ->
+                when (tab) {
+                    EqStudioTab.GRAPHIC -> {
+                        Column(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .ferricGlassSurface(
-                                    palette = palette,
-                                    cornerRadius = cardRadius,
-                                    fallbackColor = palette.canvas,
-                                ),
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState(), enabled = !isAdjustingSlider)
+                                .padding(bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text("+12 dB", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                                    Text("0 dB", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                                    Text("-12 dB", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                                }
-                                Canvas(
+                            val activeEq = eqConfig
+                            if (activeEq != null) {
+                                // Frequency Response Plot with zero-allocation real-time draw evaluation
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(112.dp),
-                                ) {
-                                    val w = size.width
-                                    val h = size.height
-                                    val midY = h * 0.5f
-                                    for (frac in listOf(0.25f, 0.5f, 0.75f)) {
-                                        drawLine(
-                                            color = palette.border.copy(alpha = if (frac == 0.5f) 0.9f else 0.45f),
-                                            start = Offset(0f, h * frac),
-                                            end = Offset(w, h * frac),
-                                            strokeWidth = if (frac == 0.5f) 2f else 1f,
-                                        )
-                                    }
-                                    val gains = if (bandGains.size == activeEq.bands.size) bandGains else null
-                                    EqCurveMath.evaluateCurveDbInto(
-                                        outDb = curveDbBuffer,
-                                        bands = activeEq.bands,
-                                        bandGainsOverride = gains,
-                                        preampDb = draftPreampDb,
-                                        enabled = draftEnabled,
-                                    )
-                                    val pts = EqCurveMath.DEFAULT_POINTS
-                                    curveLinePath.reset()
-                                    curveFillPath.reset()
-                                    for (idx in 0 until pts) {
-                                        val x = w * idx.toFloat() / (pts - 1)
-                                        val y = midY - (curveDbBuffer[idx] / 16f) * (h * 0.46f)
-                                        if (idx == 0) {
-                                            curveLinePath.moveTo(x, y)
-                                            curveFillPath.moveTo(x, midY)
-                                            curveFillPath.lineTo(x, y)
-                                        } else {
-                                            curveLinePath.lineTo(x, y)
-                                            curveFillPath.lineTo(x, y)
-                                        }
-                                    }
-                                    curveFillPath.lineTo(w, midY)
-                                    curveFillPath.close()
-
-                                    drawPath(
-                                        path = curveFillPath,
-                                        brush = Brush.verticalGradient(
-                                            listOf(
-                                                palette.accent.copy(alpha = if (draftEnabled) 0.30f else 0.12f),
-                                                palette.accent.copy(alpha = 0.02f),
-                                            ),
+                                        .ferricGlassSurface(
+                                            palette = palette,
+                                            cornerRadius = cardRadius,
+                                            fallbackColor = palette.canvas,
                                         ),
-                                    )
-                                    drawPath(
-                                        path = curveLinePath,
-                                        color = if (draftEnabled) palette.accent else palette.textSecondary,
-                                        style = Stroke(width = 4.5f, cap = StrokeCap.Round),
-                                    )
-                                }
-                            }
-                        }
-
-                        // Symmetrical Preset Selector + Reset Flat action
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LazyRow(
-                                modifier = Modifier.weight(1f),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                items(eqPresets, key = { it }) { preset ->
-                                    val selected = draftPresetName.equals(preset, ignoreCase = true)
-                                    FerricChoicePill(
-                                        label = preset,
-                                        selected = selected,
-                                        onClick = { onApplyPreset(preset) },
-                                    )
-                                }
-                            }
-                            TextButton(
-                                onClick = {
-                                    isAdjustingSlider = false
-                                    for (i in bandGains.indices) bandGains[i] = 0f
-                                    draftPreampDb = 0f
-                                    draftPresetName = "Flat"
-                                    val flatBands = activeEq.bands.map { it.copy(gainDb = 0f) }
-                                    onUpdateEq(activeEq.copy(bands = flatBands, preampDb = 0f, presetName = "Flat"))
-                                },
-                            ) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = "Reset Flat", tint = palette.textSecondary, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Flat", color = palette.textSecondary)
-                            }
-                        }
-
-                        // Balanced Symmetrical 10-Band Vertical Fader Console
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .ferricGlassSurface(
-                                    palette = palette,
-                                    cornerRadius = cardRadius,
-                                    fallbackColor = palette.elevated,
-                                ),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 6.dp, vertical = 12.dp),
-                                horizontalArrangement = Arrangement.SpaceEvenly,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                activeEq.bands.forEachIndexed { idx, band ->
-                                    val gainDb = bandGains.getOrElse(idx) { band.gainDb }
-                                    val freqShort = if (band.freqHz >= 1000f) {
-                                        "${(band.freqHz / 1000f).roundToInt()}k"
-                                    } else {
-                                        "${band.freqHz.roundToInt()}"
-                                    }
+                                ) {
                                     Column(
-                                        modifier = Modifier.weight(1f),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                                         verticalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        Text(
-                                            text = if (kotlin.math.abs(gainDb) < 0.05f) {
-                                                "0"
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text("+12 dB", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                                            Text("0 dB", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                                            Text("-12 dB", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                                        }
+                                        Canvas(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(112.dp),
+                                        ) {
+                                            val w = size.width
+                                            val h = size.height
+                                            val midY = h * 0.5f
+                                            for (frac in listOf(0.25f, 0.5f, 0.75f)) {
+                                                drawLine(
+                                                    color = palette.border.copy(alpha = if (frac == 0.5f) 0.9f else 0.45f),
+                                                    start = Offset(0f, h * frac),
+                                                    end = Offset(w, h * frac),
+                                                    strokeWidth = if (frac == 0.5f) 2f else 1f,
+                                                )
+                                            }
+                                            val gains = if (bandGains.size == activeEq.bands.size) bandGains else null
+                                            EqCurveMath.evaluateCurveDbInto(
+                                                outDb = curveDbBuffer,
+                                                bands = activeEq.bands,
+                                                bandGainsOverride = gains,
+                                                preampDb = draftPreampDb,
+                                                enabled = draftEnabled,
+                                            )
+                                            val pts = EqCurveMath.DEFAULT_POINTS
+                                            curveLinePath.reset()
+                                            curveFillPath.reset()
+                                            for (idx in 0 until pts) {
+                                                val x = w * idx.toFloat() / (pts - 1)
+                                                val y = midY - (curveDbBuffer[idx] / 16f) * (h * 0.46f)
+                                                if (idx == 0) {
+                                                    curveLinePath.moveTo(x, y)
+                                                    curveFillPath.moveTo(x, midY)
+                                                    curveFillPath.lineTo(x, y)
+                                                } else {
+                                                    curveLinePath.lineTo(x, y)
+                                                    curveFillPath.lineTo(x, y)
+                                                }
+                                            }
+                                            curveFillPath.lineTo(w, midY)
+                                            curveFillPath.close()
+
+                                            drawPath(
+                                                path = curveFillPath,
+                                                brush = Brush.verticalGradient(
+                                                    listOf(
+                                                        palette.accent.copy(alpha = if (draftEnabled) 0.30f else 0.12f),
+                                                        palette.accent.copy(alpha = 0.02f),
+                                                    ),
+                                                ),
+                                            )
+                                            drawPath(
+                                                path = curveLinePath,
+                                                color = if (draftEnabled) palette.accent else palette.textSecondary,
+                                                style = Stroke(width = 4.5f, cap = StrokeCap.Round),
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Symmetrical Preset Selector + Reset Flat action
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    LazyRow(
+                                        modifier = Modifier.weight(1f),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        items(eqPresets, key = { it }) { preset ->
+                                            val selected = draftPresetName.equals(preset, ignoreCase = true)
+                                            FerricChoicePill(
+                                                label = preset,
+                                                selected = selected,
+                                                onClick = { onApplyPreset(preset) },
+                                            )
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            isAdjustingSlider = false
+                                            for (i in bandGains.indices) bandGains[i] = 0f
+                                            draftPreampDb = 0f
+                                            draftPresetName = "Flat"
+                                            val flatBands = activeEq.bands.map { it.copy(gainDb = 0f) }
+                                            onUpdateEq(activeEq.copy(bands = flatBands, preampDb = 0f, presetName = "Flat"))
+                                        },
+                                    ) {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = "Reset Flat", tint = palette.textSecondary, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Flat", color = palette.textSecondary)
+                                    }
+                                }
+
+                                // Balanced Symmetrical 10-Band Vertical Fader Console
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .ferricGlassSurface(
+                                            palette = palette,
+                                            cornerRadius = cardRadius,
+                                            fallbackColor = palette.elevated,
+                                        ),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 6.dp, vertical = 12.dp),
+                                        horizontalArrangement = Arrangement.SpaceEvenly,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        activeEq.bands.forEachIndexed { idx, band ->
+                                            val gainDb = bandGains.getOrElse(idx) { band.gainDb }
+                                            val freqShort = if (band.freqHz >= 1000f) {
+                                                "${(band.freqHz / 1000f).roundToInt()}k"
                                             } else {
-                                                String.format(Locale.US, "%+.1f", gainDb).removeSuffix(".0")
-                                            },
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                            color = if (kotlin.math.abs(gainDb) >= 0.3f) palette.accent else palette.textSecondary,
-                                            textAlign = TextAlign.Center,
-                                            maxLines = 1,
-                                        )
-                                        VerticalEqFader(
-                                            gainDb = gainDb,
-                                            activeColor = if (draftEnabled) palette.accent else palette.textSecondary,
-                                            trackColor = palette.border,
-                                            onStart = {
+                                                "${band.freqHz.roundToInt()}"
+                                            }
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (kotlin.math.abs(gainDb) < 0.05f) {
+                                                        "0"
+                                                    } else {
+                                                        String.format(Locale.US, "%+.1f", gainDb).removeSuffix(".0")
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = if (kotlin.math.abs(gainDb) >= 0.3f) palette.accent else palette.textSecondary,
+                                                    textAlign = TextAlign.Center,
+                                                    maxLines = 1,
+                                                )
+                                                VerticalEqFader(
+                                                    gainDb = gainDb,
+                                                    activeColor = if (draftEnabled) palette.accent else palette.textSecondary,
+                                                    trackColor = palette.border,
+                                                    onStart = {
+                                                        isAdjustingSlider = true
+                                                        if (bandGains.size != activeEq.bands.size) {
+                                                            bandGains.clear()
+                                                            activeEq.bands.forEach { bandGains.add(it.gainDb) }
+                                                        }
+                                                    },
+                                                    onChange = { nextDb ->
+                                                        if (idx in bandGains.indices) {
+                                                            bandGains[idx] = nextDb
+                                                        }
+                                                        draftPresetName = "Custom"
+                                                        dispatchThrottledLiveEq()
+                                                    },
+                                                    onCommit = {
+                                                        isAdjustingSlider = false
+                                                        snapshotEqConfig()?.let(onUpdateEq)
+                                                    },
+                                                )
+                                                Text(
+                                                    text = freqShort,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = palette.textSecondary,
+                                                    textAlign = TextAlign.Center,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Preamp Gain Card
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .ferricGlassSurface(
+                                            palette = palette,
+                                            cornerRadius = cardRadius,
+                                            fallbackColor = palette.elevated,
+                                        ),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text("Preamp Gain", color = palette.textPrimary, style = MaterialTheme.typography.titleSmall)
+                                            Text(
+                                                text = String.format(Locale.US, "%+.1f dB", draftPreampDb),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.accent,
+                                            )
+                                        }
+                                        FerricSlimSlider(
+                                            value = draftPreampDb.coerceIn(-12f, 12f),
+                                            onValueChange = { v ->
                                                 isAdjustingSlider = true
-                                                if (bandGains.size != activeEq.bands.size) {
-                                                    bandGains.clear()
-                                                    activeEq.bands.forEach { bandGains.add(it.gainDb) }
-                                                }
-                                            },
-                                            onChange = { nextDb ->
-                                                if (idx in bandGains.indices) {
-                                                    bandGains[idx] = nextDb
-                                                }
+                                                draftPreampDb = (v * 10f).roundToInt() / 10f
                                                 draftPresetName = "Custom"
                                                 dispatchThrottledLiveEq()
                                             },
-                                            onCommit = {
+                                            onValueChangeFinished = {
                                                 isAdjustingSlider = false
                                                 snapshotEqConfig()?.let(onUpdateEq)
                                             },
+                                            valueRange = -12f..12f,
                                         )
-                                        Text(
-                                            text = freqShort,
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                            color = palette.textSecondary,
-                                            textAlign = TextAlign.Center,
-                                            maxLines = 1,
-                                        )
+                                    }
+                                }
+
+                                // Equal-width Import / Export APO Buttons
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onImportApo,
+                                        border = BorderStroke(1.dp, palette.border),
+                                        shape = RoundedCornerShape(999.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Icon(Icons.Rounded.Upload, contentDescription = null, tint = palette.textPrimary, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Import APO", color = palette.textPrimary)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onExportApo,
+                                        border = BorderStroke(1.dp, palette.border),
+                                        shape = RoundedCornerShape(999.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Icon(Icons.Rounded.Download, contentDescription = null, tint = palette.textPrimary, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Export APO", color = palette.textPrimary)
                                     }
                                 }
                             }
                         }
-
-                        // Preamp Gain Card
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .ferricGlassSurface(
-                                    palette = palette,
-                                    cornerRadius = cardRadius,
-                                    fallbackColor = palette.elevated,
-                                ),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text("Preamp Gain", color = palette.textPrimary, style = MaterialTheme.typography.titleSmall)
-                                    Text(
-                                        text = String.format(Locale.US, "%+.1f dB", draftPreampDb),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.accent,
-                                    )
-                                }
-                                FerricSlimSlider(
-                                    value = draftPreampDb.coerceIn(-12f, 12f),
-                                    onValueChange = { v ->
-                                        isAdjustingSlider = true
-                                        draftPreampDb = (v * 10f).roundToInt() / 10f
-                                        draftPresetName = "Custom"
-                                        dispatchThrottledLiveEq()
-                                    },
-                                    onValueChangeFinished = {
-                                        isAdjustingSlider = false
-                                        snapshotEqConfig()?.let(onUpdateEq)
-                                    },
-                                    valueRange = -12f..12f,
-                                )
-                            }
-                        }
-
-                        // Equal-width Import / Export APO Buttons
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = onImportApo,
-                                border = BorderStroke(1.dp, palette.border),
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(Icons.Rounded.Upload, contentDescription = null, tint = palette.textPrimary, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Import APO", color = palette.textPrimary)
-                            }
-                            OutlinedButton(
-                                onClick = onExportApo,
-                                border = BorderStroke(1.dp, palette.border),
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(Icons.Rounded.Download, contentDescription = null, tint = palette.textPrimary, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Export APO", color = palette.textPrimary)
-                            }
-                        }
                     }
-                }
 
-                EqStudioTab.AUTOEQ -> {
-                    OutlinedTextField(
-                        value = autoEqQuery,
-                        onValueChange = {
-                            autoEqQuery = it
-                            onSearchAutoEq(it)
-                        },
-                        placeholder = { Text("Search Sony, Sennheiser, AirPods, Moondrop...") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(cardRadius),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = palette.accent,
-                            unfocusedBorderColor = palette.border,
-                            focusedTextColor = palette.textPrimary,
-                            unfocusedTextColor = palette.textPrimary,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    LazyColumn(
+                    EqStudioTab.AUTOEQ -> {
+                    Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 360.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                            .fillMaxSize()
+                            .padding(bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(autoEqProfiles, key = { it.name }) { prof ->
-                            val selected = draftPresetName.equals(prof.name, ignoreCase = true)
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .ferricGlassSurface(
-                                        palette = palette,
-                                        cornerRadius = cardRadius,
-                                        accentGlow = if (selected) palette.accent else Color.Unspecified,
-                                        fallbackColor = if (selected) palette.accent.copy(alpha = 0.14f) else palette.elevated,
-                                    )
-                                    .clickable { onApplyAutoEq(prof.name) },
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                        OutlinedTextField(
+                            value = autoEqQuery,
+                            onValueChange = {
+                                autoEqQuery = it
+                                onSearchAutoEq(it)
+                            },
+                            placeholder = { Text("Search Sony, Sennheiser, AirPods, Moondrop...") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(cardRadius),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = palette.accent,
+                                unfocusedBorderColor = palette.border,
+                                focusedTextColor = palette.textPrimary,
+                                unfocusedTextColor = palette.textPrimary,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(autoEqProfiles, key = { it.name }) { prof ->
+                                val selected = draftPresetName.equals(prof.name, ignoreCase = true)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .ferricGlassSurface(
+                                            palette = palette,
+                                            cornerRadius = cardRadius,
+                                            accentGlow = if (selected) palette.accent else Color.Unspecified,
+                                            fallbackColor = if (selected) palette.accent.copy(alpha = 0.14f) else palette.elevated,
+                                        )
+                                        .clickable { onApplyAutoEq(prof.name) },
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(prof.name, color = palette.textPrimary, style = MaterialTheme.typography.titleSmall)
-                                        Text(prof.category, color = palette.textSecondary, style = MaterialTheme.typography.bodySmall)
-                                    }
-                                    if (selected) {
-                                        Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = palette.accent, modifier = Modifier.size(19.dp))
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(prof.name, color = palette.textPrimary, style = MaterialTheme.typography.titleSmall)
+                                            Text(prof.category, color = palette.textSecondary, style = MaterialTheme.typography.bodySmall)
+                                        }
+                                        if (selected) {
+                                            Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = palette.accent, modifier = Modifier.size(19.dp))
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
+                    }
 
-                EqStudioTab.DSP -> {
-                    if (dspSettings != null) {
-                        Box(
+                    EqStudioTab.DSP -> {
+                        Column(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .ferricGlassSurface(
-                                    palette = palette,
-                                    cornerRadius = cardRadius,
-                                    fallbackColor = palette.elevated,
-                                ),
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                            if (dspSettings != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .ferricGlassSurface(
+                                            palette = palette,
+                                            cornerRadius = cardRadius,
+                                            fallbackColor = palette.elevated,
+                                        ),
                                 ) {
-                                    Text("Velvet Auto Crossfade", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
-                                    Text("${draftCrossfadeSec.roundToInt()} s", color = palette.accent, style = MaterialTheme.typography.labelSmall)
-                                }
-                                FerricSlimSlider(
-                                    value = draftCrossfadeSec,
-                                    onValueChange = { sec -> draftCrossfadeSec = sec },
-                                    onValueChangeFinished = {
-                                        onUpdateDsp(dspSettings.copy(crossfadeMs = (draftCrossfadeSec.roundToInt() * 1000).toUInt()))
-                                    },
-                                    valueRange = 0f..12f,
-                                    steps = 11,
-                                )
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    val curves = listOf(
-                                        FfiFadeCurve.BASS_SWAP_AUTOMIX to "Bass-Swap 140Hz",
-                                        FfiFadeCurve.S_CURVE_VELVET to "S-Curve Velvet",
-                                        FfiFadeCurve.EQUAL_POWER to "Equal-Power",
-                                    )
-                                    items(curves, key = { it.first.name }) { (curve, label) ->
-                                        FerricChoicePill(
-                                            label = label,
-                                            selected = dspSettings.fadeCurve == curve,
-                                            onClick = { onUpdateDsp(dspSettings.copy(fadeCurve = curve)) },
+                                    Column(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text("Velvet Auto Crossfade", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                                            Text("${draftCrossfadeSec.roundToInt()} s", color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        FerricSlimSlider(
+                                            value = draftCrossfadeSec,
+                                            onValueChange = { sec -> draftCrossfadeSec = sec },
+                                            onValueChangeFinished = {
+                                                onUpdateDsp(dspSettings.copy(crossfadeMs = (draftCrossfadeSec.roundToInt() * 1000).toUInt()))
+                                            },
+                                            valueRange = 0f..12f,
+                                            steps = 11,
                                         )
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            val curves = listOf(
+                                                FfiFadeCurve.BASS_SWAP_AUTOMIX to "Bass-Swap 140Hz",
+                                                FfiFadeCurve.S_CURVE_VELVET to "S-Curve Velvet",
+                                                FfiFadeCurve.EQUAL_POWER to "Equal-Power",
+                                            )
+                                            items(curves, key = { it.first.name }) { (curve, label) ->
+                                                FerricChoicePill(
+                                                    label = label,
+                                                    selected = dspSettings.fadeCurve == curve,
+                                                    onClick = { onUpdateDsp(dspSettings.copy(fadeCurve = curve)) },
+                                                )
+                                            }
+                                        }
+                                        HorizontalDivider(color = palette.border.copy(alpha = 0.5f))
+                                        DspToggleRow("Gapless Album Lock", dspSettings.gaplessAlbumLock) {
+                                            onUpdateDsp(dspSettings.copy(gaplessAlbumLock = it))
+                                        }
+                                        DspToggleRow("Trim Track Silence", dspSettings.trimSilence) {
+                                            onUpdateDsp(dspSettings.copy(trimSilence = it))
+                                        }
+                                        DspToggleRow("ReplayGain Normalization", dspSettings.replayGain) {
+                                            onUpdateDsp(dspSettings.copy(replayGain = it))
+                                        }
+                                        DspToggleRow("Mono Downmix", dspSettings.monoAudio) {
+                                            onUpdateDsp(dspSettings.copy(monoAudio = it))
+                                        }
                                     }
                                 }
-                                HorizontalDivider(color = palette.border.copy(alpha = 0.5f))
-                                DspToggleRow("Gapless Album Lock", dspSettings.gaplessAlbumLock) {
-                                    onUpdateDsp(dspSettings.copy(gaplessAlbumLock = it))
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .ferricGlassSurface(
+                                            palette = palette,
+                                            cornerRadius = cardRadius,
+                                            fallbackColor = palette.elevated,
+                                        ),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Text("Playback Speed", color = palette.textPrimary, style = MaterialTheme.typography.titleSmall)
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            items(listOf(0.75f, 1.0f, 1.15f, 1.25f, 1.5f), key = { it }) { spd ->
+                                                FerricChoicePill(
+                                                    label = "${spd}x",
+                                                    selected = kotlin.math.abs(dspSettings.playbackSpeed - spd) < 0.03f,
+                                                    onClick = { onUpdateDsp(dspSettings.copy(playbackSpeed = spd)) },
+                                                )
+                                            }
+                                        }
+                                        Text("Streaming Audio Quality", color = palette.textPrimary, style = MaterialTheme.typography.titleSmall)
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            val qualities = listOf(
+                                                FfiAudioQuality.LOW to "Low (64k)",
+                                                FfiAudioQuality.NORMAL to "Normal (128k)",
+                                                FfiAudioQuality.HIGH to "High (160k)",
+                                                FfiAudioQuality.BEST to "Best",
+                                            )
+                                            items(qualities, key = { it.first.name }) { (q, lbl) ->
+                                                FerricChoicePill(
+                                                    label = lbl,
+                                                    selected = dspSettings.audioQuality == q,
+                                                    onClick = { onUpdateDsp(dspSettings.copy(audioQuality = q)) },
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
-                                DspToggleRow("Trim Track Silence", dspSettings.trimSilence) {
-                                    onUpdateDsp(dspSettings.copy(trimSilence = it))
-                                }
-                                DspToggleRow("ReplayGain Normalization", dspSettings.replayGain) {
-                                    onUpdateDsp(dspSettings.copy(replayGain = it))
-                                }
-                                DspToggleRow("Mono Downmix", dspSettings.monoAudio) {
-                                    onUpdateDsp(dspSettings.copy(monoAudio = it))
+
+                                OutlinedButton(
+                                    onClick = onOpenOutputSwitcher,
+                                    border = BorderStroke(1.dp, palette.accent),
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Rounded.Speaker, contentDescription = null, tint = palette.accent)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Audio Output: $activeOutputRoute", color = palette.textPrimary)
                                 }
                             }
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .ferricGlassSurface(
-                                    palette = palette,
-                                    cornerRadius = cardRadius,
-                                    fallbackColor = palette.elevated,
-                                ),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Text("Playback Speed", color = palette.textPrimary, style = MaterialTheme.typography.titleSmall)
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    items(listOf(0.75f, 1.0f, 1.15f, 1.25f, 1.5f), key = { it }) { spd ->
-                                        FerricChoicePill(
-                                            label = "${spd}x",
-                                            selected = kotlin.math.abs(dspSettings.playbackSpeed - spd) < 0.03f,
-                                            onClick = { onUpdateDsp(dspSettings.copy(playbackSpeed = spd)) },
-                                        )
-                                    }
-                                }
-                                Text("Streaming Audio Quality", color = palette.textPrimary, style = MaterialTheme.typography.titleSmall)
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    val qualities = listOf(
-                                        FfiAudioQuality.LOW to "Low (64k)",
-                                        FfiAudioQuality.NORMAL to "Normal (128k)",
-                                        FfiAudioQuality.HIGH to "High (160k)",
-                                        FfiAudioQuality.BEST to "Best",
-                                    )
-                                    items(qualities, key = { it.first.name }) { (q, lbl) ->
-                                        FerricChoicePill(
-                                            label = lbl,
-                                            selected = dspSettings.audioQuality == q,
-                                            onClick = { onUpdateDsp(dspSettings.copy(audioQuality = q)) },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        OutlinedButton(
-                            onClick = onOpenOutputSwitcher,
-                            border = BorderStroke(1.dp, palette.accent),
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Rounded.Speaker, contentDescription = null, tint = palette.accent)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Audio Output: $activeOutputRoute", color = palette.textPrimary)
                         }
                     }
                 }
             }
-
-            Spacer(Modifier.height(18.dp))
         }
     }
 }

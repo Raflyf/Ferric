@@ -925,6 +925,23 @@ impl FerricMobileCore {
         self.controller.seek_ms(pos_ms);
     }
 
+    pub fn export_track_audio_clip_wav(
+        &self,
+        track: FfiTrack,
+        start_ms: u64,
+        duration_ms: u64,
+        output_wav_path: String,
+    ) -> Result<u64, FfiError> {
+        let converted: Track = track.into();
+        let ms = self.controller.export_track_audio_clip_wav(
+            &converted,
+            start_ms,
+            duration_ms,
+            std::path::Path::new(&output_wav_path),
+        )?;
+        Ok(ms)
+    }
+
     pub fn set_volume(&self, vol: f32) {
         self.controller.set_volume(vol);
     }
@@ -1356,6 +1373,10 @@ impl FerricMobileCore {
 
     pub fn load_lyrics(&self, track: FfiTrack) {
         self.controller.load_lyrics(track.into());
+    }
+
+    pub fn fetch_track_lyrics(&self, track: FfiTrack) -> FfiLyricsState {
+        self.controller.fetch_track_lyrics(&track.into()).into()
     }
 
     pub fn nudge_lyrics_offset_ms(&self, delta_ms: i64) -> i64 {

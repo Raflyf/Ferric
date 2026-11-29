@@ -72,6 +72,9 @@ object PlaybackFocusCoordinator {
     @Volatile
     private var hasFocus = false
 
+    @Volatile
+    private var isDucked = false
+
     private lateinit var appContext: Context
     private lateinit var audioManager: AudioManager
     private lateinit var focusRequest: AudioFocusRequest
@@ -82,19 +85,24 @@ object PlaybackFocusCoordinator {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 hasFocus = false
                 resumeOnFocusGain = false
+                isDucked = false
                 storeRef.setDucking(false)
                 storeRef.pauseInternal()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 hasFocus = false
                 resumeOnFocusGain = storeRef.uiState.value.isPlaying
+                isDucked = false
+                storeRef.setDucking(false)
                 storeRef.pauseInternal()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                isDucked = true
                 storeRef.setDucking(true)
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasFocus = true
+                isDucked = false
                 storeRef.setDucking(false)
                 if (resumeOnFocusGain) {
                     resumeOnFocusGain = false
@@ -138,11 +146,21 @@ object PlaybackFocusCoordinator {
                 )
             }
         }
-        if (hasFocus) return true
+        if (hasFocus) {
+            if (isDucked) {
+                isDucked = false
+                storeRef.setDucking(false)
+            }
+            return true
+        }
         return when (audioManager.requestAudioFocus(focusRequest)) {
             AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
                 hasFocus = true
                 resumeOnFocusGain = false
+                if (isDucked) {
+                    isDucked = false
+                }
+                storeRef.setDucking(false)
                 true
             }
             AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
@@ -166,6 +184,8 @@ object PlaybackFocusCoordinator {
         if (!initialized) return
         hasFocus = false
         resumeOnFocusGain = false
+        isDucked = false
+        storeRef.setDucking(false)
         runCatching { audioManager.abandonAudioFocusRequest(focusRequest) }
     }
 }

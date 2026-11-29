@@ -10,26 +10,19 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.ui.graphics.layer.CompositingStrategy as LayerCompositingStrategy
-import androidx.compose.ui.graphics.layer.drawLayer
-import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.unit.IntSize
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.livelydesk.ferric.ui.theme.CoverShadeColors
 import kotlin.math.PI
 import kotlin.math.cos
-import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -91,9 +84,6 @@ fun AuroraBackdrop(
         )
     }
 
-    val cachedLayer = rememberGraphicsLayer()
-    val cacheState = remember { AuroraStaticCache() }
-
     Canvas(
         modifier = modifier
             .fillMaxSize()
@@ -108,67 +98,19 @@ fun AuroraBackdrop(
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
 
-        val phase = phaseState.floatValue
-        if (!animate && w >= 16f && h >= 16f) {
-            val cacheScale = 0.25f
-            val cw = (w * cacheScale).roundToInt().coerceAtLeast(16)
-            val ch = (h * cacheScale).roundToInt().coerceAtLeast(16)
-            val targetSize = IntSize(cw, ch)
-            if (!cacheState.valid ||
-                cacheState.size != targetSize ||
-                cacheState.colors != colors ||
-                cacheState.baseCanvas != baseCanvas ||
-                cacheState.intensity != intensity ||
-                cacheState.canvasRadius != canvasRadius
-            ) {
-                cachedLayer.compositingStrategy = LayerCompositingStrategy.Offscreen
-                cachedLayer.record(size = targetSize) {
-                    scale(scaleX = cacheScale, scaleY = cacheScale, pivot = Offset.Zero) {
-                        drawAuroraGradients(
-                            width = w,
-                            height = h,
-                            baseCanvas = baseCanvas,
-                            canvasRadius = canvasRadius,
-                            phase = phase,
-                            orb1Brush = orb1Brush,
-                            orb2Brush = orb2Brush,
-                            orb3Brush = orb3Brush,
-                        )
-                    }
-                }
-                cacheState.valid = true
-                cacheState.size = targetSize
-                cacheState.colors = colors
-                cacheState.baseCanvas = baseCanvas
-                cacheState.intensity = intensity
-                cacheState.canvasRadius = canvasRadius
-            }
-            scale(scaleX = w / cw.toFloat(), scaleY = h / ch.toFloat(), pivot = Offset.Zero) {
-                drawLayer(cachedLayer)
-            }
-            return@Canvas
-        }
-
+        // Draw gradients directly at full 1:1 canvas bounds so parent RenderEffect backdrop captures
+        // never clip against a downscaled offscreen layer on right/center Liquid Glass pills.
         drawAuroraGradients(
             width = w,
             height = h,
             baseCanvas = baseCanvas,
             canvasRadius = canvasRadius,
-            phase = phase,
+            phase = phaseState.floatValue,
             orb1Brush = orb1Brush,
             orb2Brush = orb2Brush,
             orb3Brush = orb3Brush,
         )
     }
-}
-
-private class AuroraStaticCache {
-    var valid: Boolean = false
-    var size: IntSize = IntSize.Zero
-    var colors: CoverShadeColors? = null
-    var baseCanvas: Color = Color.Unspecified
-    var intensity: Float = -1f
-    var canvasRadius: Float = -1f
 }
 
 private fun DrawScope.drawAuroraGradients(

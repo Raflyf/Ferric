@@ -27,23 +27,32 @@ class FerricApp : Application(), SingletonImageLoader.Factory {
         NativeBridge.ensureInitialized(this)
         store = CoreStateStore(applicationContext)
         trimDisposableWebViewCachesAsync(applicationContext)
+        Thread(
+            {
+                runCatching {
+                    SingletonImageLoader.get(applicationContext).diskCache
+                    dev.livelydesk.ferric.ui.theme.prewarmGlassShaders()
+                }
+            },
+            "ferric-shader-warm",
+        ).start()
     }
 
     override fun newImageLoader(context: Context): ImageLoader =
         ImageLoader.Builder(context)
             .memoryCache {
                 MemoryCache.Builder()
-                    .maxSizeBytes(20L * 1024L * 1024L)
+                    .maxSizeBytes(36L * 1024L * 1024L)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(context.cacheDir.resolve("coil_artwork").toOkioPath())
-                    .maxSizeBytes(32L * 1024L * 1024L)
+                    .maxSizeBytes(48L * 1024L * 1024L)
                     .build()
             }
             .allowHardware(true)
-            .crossfade(160)
+            .crossfade(false)
             .build()
 
     override fun onTrimMemory(level: Int) {

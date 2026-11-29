@@ -49,12 +49,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.CompositingStrategy
@@ -96,6 +98,7 @@ import dev.livelydesk.ferric.ui.screens.QueueSheet
 import dev.livelydesk.ferric.ui.screens.SearchScreen
 import dev.livelydesk.ferric.ui.screens.SettingsSheet
 import dev.livelydesk.ferric.ui.screens.ShareCardSheet
+import dev.livelydesk.ferric.ui.screens.ShareStudioMode
 import dev.livelydesk.ferric.ui.screens.StatsSheet
 import dev.livelydesk.ferric.ui.screens.ThemeStudioSheet
 import dev.livelydesk.ferric.ui.screens.YouScreen
@@ -115,6 +118,7 @@ import kotlin.math.abs
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import uniffi.ferric_mobile_ffi.FfiCollectionDetail
@@ -226,6 +230,8 @@ private fun FerricMainShell(
 
     var activeTab by rememberSaveable { mutableStateOf(FerricTab.HOME) }
     var outgoingTab by remember { mutableStateOf<FerricTab?>(null) }
+    val mountedTabs = remember { mutableStateMapOf(FerricTab.HOME to true, activeTab to true) }
+    val warmedTabs = remember { mutableStateMapOf(FerricTab.HOME to true, activeTab to true) }
     var slideDirection by remember { mutableIntStateOf(1) }
     var tabAnimGen by remember { mutableIntStateOf(0) }
     var tabAnimJob by remember { mutableStateOf<Job?>(null) }
@@ -235,6 +241,8 @@ private fun FerricMainShell(
     fun selectTab(nextTab: FerricTab) {
         store.closeDetail()
         dockCollapsed = false
+        mountedTabs[nextTab] = true
+        warmedTabs[nextTab] = true
         if (nextTab == activeTab) return
         val prev = activeTab
         val seq = tabAnimGen + 1
@@ -265,6 +273,10 @@ private fun FerricMainShell(
     var showStatsSheet by rememberSaveable { mutableStateOf(false) }
     var showShareCardSheet by rememberSaveable { mutableStateOf(false) }
     var shareCardInitialPosMs by rememberSaveable { mutableLongStateOf(0L) }
+    var shareCardInitialMode by remember { mutableStateOf(ShareStudioMode.PHOTO) }
+    var shareCardSeedTracks by remember { mutableStateOf<List<FfiTrack>>(emptyList()) }
+    var shareCardSeedTitle by remember { mutableStateOf<String?>(null) }
+    var shareCardSeedCoverUrl by remember { mutableStateOf<String?>(null) }
     var showCreatePlaylistDialog by rememberSaveable { mutableStateOf(false) }
     var newPlaylistName by rememberSaveable { mutableStateOf("") }
     var pendingTrackForPlaylist by remember { mutableStateOf<FfiTrack?>(null) }
@@ -454,11 +466,11 @@ private fun FerricMainShell(
         }
     }
 
-    BackHandler(enabled = showFullPlayer || state.activeDetail != null) {
-        if (showFullPlayer) {
-            showFullPlayer = false
-        } else {
-            store.closeDetail()
+    BackHandler(enabled = showShareCardSheet || showFullPlayer || state.activeDetail != null) {
+        when {
+            showShareCardSheet -> showShareCardSheet = false
+            showFullPlayer -> showFullPlayer = false
+            else -> store.closeDetail()
         }
     }
 
@@ -482,7 +494,10 @@ private fun FerricMainShell(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .ferricBackdropSource(backdropState, enabled = !showFullPlayer),
+                        .ferricBackdropSource(
+                            backdrop = backdropState,
+                            enabled = !showFullPlayer,
+                        ),
                 ) {
                     if (palette.isLiquidGlass) {
                         // Keep MainShell CoverShade ambient gradient static between track switches so
@@ -494,6 +509,110 @@ private fun FerricMainShell(
                             intensity = 0.86f,
                         )
                     }
+
+                    // Pre-warm unvisited tab compositions + LazyColumn display lists while LaunchSplash covers frame 1
+                    // so initial Home scrolling and first tab switches to Search / Library / You never stutter.
+                    LaunchedEffect(Unit) {
+                        for (tab in listOf(FerricTab.SEARCH, FerricTab.LIBRARY, FerricTab.YOU)) {
+                            delay(70L)
+                            if (mountedTabs[tab] != true) {
+                                mountedTabs[tab] = true
+                                withFrameNanos {}
+                                withFrameNanos {}
+                                warmedTabs[tab] = true
+                            }
+                        }
+                    }
+
+                    val copyTrackLinkCb: (FfiTrack) -> Unit = remember(store, context) {
+                        { t ->
+                            store.buildTrackShareLink(t) { link ->
+                                if (link != null) copyToClipboard("Track Link", link)
+                            }
+                        }
+                    }
+                    val homeRefreshCb: () -> Unit = remember(store) {
+                        { store.loadHome(forceRefresh = true, moodIdx = null) }
+                    }
+                    val homeLoadMoreCb: () -> Unit = remember(store) { { store.loadHomeMore() } }
+                    val homeSelectMoodCb: (Int?) -> Unit = remember(store) {
+                        { idx -> store.loadHome(forceRefresh = false, moodIdx = idx) }
+                    }
+                    val openConnectCb: () -> Unit = remember { { showConnectSheet = true } }
+                    val openStatsCb: () -> Unit = remember { { showStatsSheet = true } }
+                    val openPlaylistCb: (String) -> Unit = remember(store) { { id -> store.openPlaylistDetail(id) } }
+                    val openLikedCb: () -> Unit = remember(store) { { store.openLikedDetail() } }
+                    val playQueueCb: (List<FfiTrack>, Int, String) -> Unit = remember(store) {
+                        { list, idx, ctx -> store.playQueue(list, idx, ctx) }
+                    }
+                    val shuffleQueueCb: (List<FfiTrack>, String) -> Unit = remember(store) {
+                        { list, ctx -> store.shuffleQueue(list, ctx) }
+                    }
+                    val openStationCb: (String) -> Unit = remember(store) { { id -> store.openStation(id) } }
+                    val openShelfCardCb: (uniffi.ferric_mobile_ffi.FfiShelfCard) -> Unit = remember(store) {
+                        { card ->
+                            val bid = card.browseId
+                            if (!bid.isNullOrBlank()) {
+                                store.openBrowseDetail(bid, card.kind)
+                            }
+                        }
+                    }
+                    val toggleLikeCb: (String) -> Unit = remember(store) { { id -> store.toggleLike(id) } }
+                    val playNextCb: (FfiTrack) -> Unit = remember(store) { { t -> store.playNext(t) } }
+                    val addToQueueCb: (FfiTrack) -> Unit = remember(store) { { t -> store.appendToQueue(t) } }
+                    val addToPlaylistCb: (FfiTrack) -> Unit = remember { { t -> pendingTrackForPlaylist = t } }
+                    val openArtistCb: (String) -> Unit = remember(store) { { art -> store.openArtistDetail(art) } }
+                    val instantLocalSearchCb: (String) -> Unit = remember(store) { { q -> store.instantSearchLocal(q) } }
+                    val onlineSearchCb: (String) -> Unit = remember(store) { { q -> store.searchOnline(q) } }
+                    val browseGenreCb: (String) -> Unit = remember(store) { { g -> store.browseGenre(g) } }
+                    val clearRecentSearchesCb: () -> Unit = remember(store) { { store.clearRecentSearches() } }
+                    val importUrlCb: (String) -> Unit = remember(store) { { url -> store.importPublicUrl(url) } }
+                    val downloadOfflineCb: (FfiTrack) -> Unit = remember(store) { { t -> store.downloadTrackOffline(t) } }
+                    val deleteOfflineCb: (String) -> Unit = remember(store) { { id -> store.deleteOfflineTrack(id) } }
+                    val openAlbumCb: (String, String) -> Unit = remember(store) { { alb, art -> store.openAlbumDetail(alb, art) } }
+                    val openLocalCollectionCb: (String, String, List<FfiTrack>) -> Unit = remember(store) {
+                        { title, sub, tracks -> store.openLocalCollectionDetail(title, sub, tracks) }
+                    }
+                    val setPlaylistFilterCb: (uniffi.ferric_mobile_ffi.FfiPlaylistSourceFilter) -> Unit = remember(store) {
+                        { f -> store.setPlaylistFilter(f) }
+                    }
+                    val cyclePlaylistSortCb: () -> Unit = remember(store) { { store.cyclePlaylistSort() } }
+                    val createPlaylistReqCb: () -> Unit = remember {
+                        {
+                            newPlaylistName = ""
+                            showCreatePlaylistDialog = true
+                        }
+                    }
+                    val importPlaylistCb: () -> Unit = remember { { importPlaylistLauncher.launch(arrayOf("*/*")) } }
+                    val scanPhoneMusicCb: () -> Unit = remember(context, store) {
+                        {
+                            val hasPerm = ContextCompat.checkSelfPermission(
+                                context,
+                                audioPermission,
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (hasPerm) store.scanDeviceMediaStore() else audioPermissionLauncher.launch(audioPermission)
+                        }
+                    }
+                    val pickSafFolderCb: () -> Unit = remember { { safFolderLauncher.launch(null) } }
+                    val openHistoryCb: () -> Unit = remember(store) {
+                        {
+                            val rec = store.uiState.value.recentTracks
+                            store.openLocalCollectionDetail(
+                                "Listening History",
+                                "${rec.size} recent tracks",
+                                rec,
+                            )
+                        }
+                    }
+                    val openThemeStudioCb: () -> Unit = remember { { showThemeSheet = true } }
+                    val openEqualizerCb: () -> Unit = remember { { showEqSheet = true } }
+                    val signInYtmCb: () -> Unit = remember(onLaunchWebLogin) { { onLaunchWebLogin(WebLoginTarget.YOUTUBE_MUSIC) } }
+                    val syncYtmCb: () -> Unit = remember(store) { { store.syncYtm() } }
+                    val signInSpotifyCb: () -> Unit = remember(onLaunchWebLogin) { { onLaunchWebLogin(WebLoginTarget.SPOTIFY) } }
+                    val syncSpotifyCb: () -> Unit = remember(store) { { store.syncSpotify() } }
+                    val openAccountsCb: () -> Unit = remember { { showAccountsSheet = true } }
+                    val openSettingsCb: () -> Unit = remember { { showSettingsSheet = true } }
+                    val openAboutCb: () -> Unit = remember { { showAboutSheet = true } }
 
                     CompositionLocalProvider(LocalBackdropState provides null) {
                 Box(
@@ -508,7 +627,7 @@ private fun FerricMainShell(
                 val isDetailShowing = state.activeDetail != null
                 val detailHidden = isDetailShowing
 
-                // Keep all 4 primary tabs mounted (preserving scroll & images) while animating a silky
+                // Keep visited tabs mounted (preserving scroll & images) while animating a silky
                 // zero-blink, zero-bounce simultaneous cross-fade + subtle directional glide (ModulateAlpha).
                 Box(
                     modifier = Modifier
@@ -525,9 +644,11 @@ private fun FerricMainShell(
                         },
                 ) {
                     FerricTab.entries.forEach { tab ->
+                        if (mountedTabs[tab] != true) return@forEach
                         val isIncoming = tab == activeTab
                         val isOutgoing = tab == outgoingTab
                         val tabVisible = !detailHidden && (isIncoming || isOutgoing)
+                        val needsWarmMeasure = !detailHidden && warmedTabs[tab] != true
                         val retainedState = remember(tab) { mutableStateOf(state) }
                         if (tabVisible) {
                             retainedState.value = state
@@ -537,7 +658,7 @@ private fun FerricMainShell(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .layout { measurable, constraints ->
-                                    if (!isIncoming && !isOutgoing) {
+                                    if (!isIncoming && !isOutgoing && !needsWarmMeasure) {
                                         layout(0, 0) {}
                                     } else {
                                         val placeable = measurable.measure(constraints)
@@ -547,26 +668,34 @@ private fun FerricMainShell(
                                     }
                                 }
                                 .graphicsLayer {
-                                    if (!isTabSliding) {
-                                        compositingStrategy = CompositingStrategy.Auto
-                                        translationX = 0f
-                                        alpha = 1f
-                                    } else {
-                                        compositingStrategy = CompositingStrategy.ModulateAlpha
-                                        val p = tabAnim.value
-                                        val shiftPx = 22.dp.toPx()
-                                        when {
-                                            isIncoming -> {
-                                                alpha = p.coerceIn(0f, 1f)
-                                                translationX = slideDirection * shiftPx * (1f - p)
-                                            }
-                                            isOutgoing -> {
-                                                alpha = (1f - p).coerceIn(0f, 1f)
-                                                translationX = -slideDirection * shiftPx * p
-                                            }
-                                            else -> {
-                                                alpha = 0f
-                                                translationX = 0f
+                                    when {
+                                        !isIncoming && !isOutgoing -> {
+                                            compositingStrategy = CompositingStrategy.Auto
+                                            translationX = 0f
+                                            alpha = 0f
+                                        }
+                                        !isTabSliding -> {
+                                            compositingStrategy = CompositingStrategy.Auto
+                                            translationX = 0f
+                                            alpha = 1f
+                                        }
+                                        else -> {
+                                            compositingStrategy = CompositingStrategy.ModulateAlpha
+                                            val p = tabAnim.value
+                                            val shiftPx = 22.dp.toPx()
+                                            when {
+                                                isIncoming -> {
+                                                    alpha = p.coerceIn(0f, 1f)
+                                                    translationX = slideDirection * shiftPx * (1f - p)
+                                                }
+                                                isOutgoing -> {
+                                                    alpha = (1f - p).coerceIn(0f, 1f)
+                                                    translationX = -slideDirection * shiftPx * p
+                                                }
+                                                else -> {
+                                                    alpha = 0f
+                                                    translationX = 0f
+                                                }
                                             }
                                         }
                                     }
@@ -576,130 +705,84 @@ private fun FerricMainShell(
                                 FerricTab.HOME -> HomeScreen(
                                     state = tabState,
                                     listState = homeListState,
-                                    onRefresh = { store.loadHome(forceRefresh = true, moodIdx = null) },
-                                    onLoadMoreHome = { store.loadHomeMore() },
-                                    onSelectMood = { idx -> store.loadHome(forceRefresh = false, moodIdx = idx) },
-                                    onOpenConnect = { showConnectSheet = true },
-                                    onOpenStats = { showStatsSheet = true },
-                                    onOpenPlaylist = { id -> store.openPlaylistDetail(id) },
-                                    onOpenLikedDetail = { store.openLikedDetail() },
-                                    onPlayQueue = { list, idx, ctx -> store.playQueue(list, idx, ctx) },
-                                    onShuffleQueue = { list, ctx -> store.shuffleQueue(list, ctx) },
-                                    onOpenStation = { id -> store.openStation(id) },
-                                    onOpenShelfCard = { card ->
-                                        val bid = card.browseId
-                                        if (!bid.isNullOrBlank()) {
-                                            store.openBrowseDetail(bid, card.kind)
-                                        }
-                                    },
-                                    onToggleLike = { id -> store.toggleLike(id) },
-                                    onPlayNext = { t -> store.playNext(t) },
-                                    onAddToQueue = { t -> store.appendToQueue(t) },
-                                    onAddToPlaylist = { t -> pendingTrackForPlaylist = t },
-                                    onCopyTrackLink = { t ->
-                                        store.buildTrackShareLink(t) { link ->
-                                            if (link != null) copyToClipboard("Track Link", link)
-                                        }
-                                    },
-                                    onOpenArtist = { artist -> store.openArtistDetail(artist) },
+                                    onRefresh = homeRefreshCb,
+                                    onLoadMoreHome = homeLoadMoreCb,
+                                    onSelectMood = homeSelectMoodCb,
+                                    onOpenConnect = openConnectCb,
+                                    onOpenStats = openStatsCb,
+                                    onOpenPlaylist = openPlaylistCb,
+                                    onOpenLikedDetail = openLikedCb,
+                                    onPlayQueue = playQueueCb,
+                                    onShuffleQueue = shuffleQueueCb,
+                                    onOpenStation = openStationCb,
+                                    onOpenShelfCard = openShelfCardCb,
+                                    onToggleLike = toggleLikeCb,
+                                    onPlayNext = playNextCb,
+                                    onAddToQueue = addToQueueCb,
+                                    onAddToPlaylist = addToPlaylistCb,
+                                    onCopyTrackLink = copyTrackLinkCb,
+                                    onOpenArtist = openArtistCb,
                                 )
 
                                 FerricTab.SEARCH -> SearchScreen(
                                     state = tabState,
                                     listState = searchListState,
-                                    onInstantLocalSearch = { q -> store.instantSearchLocal(q) },
-                                    onOnlineSearch = { q -> store.searchOnline(q) },
-                                    onBrowseGenre = { genre -> store.browseGenre(genre) },
-                                    onClearRecentSearches = { store.clearRecentSearches() },
-                                    onImportUrl = { url -> store.importPublicUrl(url) },
-                                    onPlayQueue = { list, idx, ctx -> store.playQueue(list, idx, ctx) },
-                                    onOpenCard = { card ->
-                                        val bid = card.browseId
-                                        if (!bid.isNullOrBlank()) {
-                                            store.openBrowseDetail(bid, card.kind)
-                                        }
-                                    },
-                                    onToggleLike = { id -> store.toggleLike(id) },
-                                    onPlayNext = { t -> store.playNext(t) },
-                                    onAddToQueue = { t -> store.appendToQueue(t) },
-                                    onAddToPlaylist = { t -> pendingTrackForPlaylist = t },
-                                    onCopyTrackLink = { t ->
-                                        store.buildTrackShareLink(t) { link ->
-                                            if (link != null) copyToClipboard("Track Link", link)
-                                        }
-                                    },
-                                    onOpenArtist = { artist -> store.openArtistDetail(artist) },
-                                    onDownloadOffline = { t -> store.downloadTrackOffline(t) },
-                                    onDeleteOffline = { id -> store.deleteOfflineTrack(id) },
+                                    onInstantLocalSearch = instantLocalSearchCb,
+                                    onOnlineSearch = onlineSearchCb,
+                                    onBrowseGenre = browseGenreCb,
+                                    onClearRecentSearches = clearRecentSearchesCb,
+                                    onImportUrl = importUrlCb,
+                                    onPlayQueue = playQueueCb,
+                                    onOpenCard = openShelfCardCb,
+                                    onToggleLike = toggleLikeCb,
+                                    onPlayNext = playNextCb,
+                                    onAddToQueue = addToQueueCb,
+                                    onAddToPlaylist = addToPlaylistCb,
+                                    onCopyTrackLink = copyTrackLinkCb,
+                                    onOpenArtist = openArtistCb,
+                                    onDownloadOffline = downloadOfflineCb,
+                                    onDeleteOffline = deleteOfflineCb,
                                 )
 
                                 FerricTab.LIBRARY -> LibraryScreen(
                                     state = tabState,
                                     listState = libraryListState,
-                                    onPlayQueue = { list, idx, ctx -> store.playQueue(list, idx, ctx) },
-                                    onOpenPlaylist = { id -> store.openPlaylistDetail(id) },
-                                    onOpenAlbum = { alb, art -> store.openAlbumDetail(alb, art) },
-                                    onOpenArtist = { art -> store.openArtistDetail(art) },
-                                    onOpenLikedDetail = { store.openLikedDetail() },
-                                    onOpenLocalCollection = { title, sub, tracks ->
-                                        store.openLocalCollectionDetail(title, sub, tracks)
-                                    },
-                                    onSetPlaylistFilter = { f -> store.setPlaylistFilter(f) },
-                                    onCyclePlaylistSort = { store.cyclePlaylistSort() },
-                                    onCreatePlaylistRequest = {
-                                        newPlaylistName = ""
-                                        showCreatePlaylistDialog = true
-                                    },
-                                    onImportPlaylistFile = {
-                                        importPlaylistLauncher.launch(arrayOf("*/*"))
-                                    },
-                                    onScanPhoneMusic = {
-                                        val hasPerm = ContextCompat.checkSelfPermission(
-                                            context,
-                                            audioPermission,
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (hasPerm) {
-                                            store.scanDeviceMediaStore()
-                                        } else {
-                                            audioPermissionLauncher.launch(audioPermission)
-                                        }
-                                    },
-                                    onPickSafFolder = { safFolderLauncher.launch(null) },
-                                    onToggleLike = { id -> store.toggleLike(id) },
-                                    onPlayNext = { t -> store.playNext(t) },
-                                    onAddToQueue = { t -> store.appendToQueue(t) },
-                                    onAddToPlaylist = { t -> pendingTrackForPlaylist = t },
-                                    onCopyTrackLink = { t ->
-                                        store.buildTrackShareLink(t) { link ->
-                                            if (link != null) copyToClipboard("Track Link", link)
-                                        }
-                                    },
-                                    onDownloadOffline = { t -> store.downloadTrackOffline(t) },
-                                    onDeleteOffline = { id -> store.deleteOfflineTrack(id) },
+                                    onPlayQueue = playQueueCb,
+                                    onOpenPlaylist = openPlaylistCb,
+                                    onOpenAlbum = openAlbumCb,
+                                    onOpenArtist = openArtistCb,
+                                    onOpenLikedDetail = openLikedCb,
+                                    onOpenLocalCollection = openLocalCollectionCb,
+                                    onSetPlaylistFilter = setPlaylistFilterCb,
+                                    onCyclePlaylistSort = cyclePlaylistSortCb,
+                                    onCreatePlaylistRequest = createPlaylistReqCb,
+                                    onImportPlaylistFile = importPlaylistCb,
+                                    onScanPhoneMusic = scanPhoneMusicCb,
+                                    onPickSafFolder = pickSafFolderCb,
+                                    onToggleLike = toggleLikeCb,
+                                    onPlayNext = playNextCb,
+                                    onAddToQueue = addToQueueCb,
+                                    onAddToPlaylist = addToPlaylistCb,
+                                    onCopyTrackLink = copyTrackLinkCb,
+                                    onDownloadOffline = downloadOfflineCb,
+                                    onDeleteOffline = deleteOfflineCb,
                                 )
 
                                 FerricTab.YOU -> YouScreen(
                                     state = tabState,
                                     listState = youListState,
-                                    onOpenHistory = {
-                                        val rec = store.uiState.value.recentTracks
-                                        store.openLocalCollectionDetail(
-                                            "Listening History",
-                                            "${rec.size} recent tracks",
-                                            rec,
-                                        )
-                                    },
-                                    onOpenStats = { showStatsSheet = true },
-                                    onOpenConnect = { showConnectSheet = true },
-                                    onOpenThemeStudio = { showThemeSheet = true },
-                                    onOpenEqualizer = { showEqSheet = true },
-                                    onSignInYtm = { onLaunchWebLogin(WebLoginTarget.YOUTUBE_MUSIC) },
-                                    onSyncYtm = { store.syncYtm() },
-                                    onSignInSpotify = { onLaunchWebLogin(WebLoginTarget.SPOTIFY) },
-                                    onSyncSpotify = { store.syncSpotify() },
-                                    onOpenAccounts = { showAccountsSheet = true },
-                                    onOpenSettings = { showSettingsSheet = true },
-                                    onOpenAbout = { showAboutSheet = true },
+                                    onOpenHistory = openHistoryCb,
+                                    onOpenStats = openStatsCb,
+                                    onOpenConnect = openConnectCb,
+                                    onOpenThemeStudio = openThemeStudioCb,
+                                    onOpenEqualizer = openEqualizerCb,
+                                    onSignInYtm = signInYtmCb,
+                                    onSyncYtm = syncYtmCb,
+                                    onSignInSpotify = signInSpotifyCb,
+                                    onSyncSpotify = syncSpotifyCb,
+                                    onOpenAccounts = openAccountsCb,
+                                    onOpenSettings = openSettingsCb,
+                                    onOpenAbout = openAboutCb,
                                 )
                             }
                         }
@@ -725,6 +808,14 @@ private fun FerricMainShell(
                             onBack = { store.closeDetail() },
                             onPlayQueue = { list, idx, ctx -> store.playQueue(list, idx, ctx) },
                             onShuffleQueue = { list, ctx -> store.shuffleQueue(list, ctx) },
+                            onCreatePoster = {
+                                shareCardInitialPosMs = store.playbackProgress.value.positionMs
+                                shareCardInitialMode = ShareStudioMode.POSTER
+                                shareCardSeedTracks = detail.tracks
+                                shareCardSeedTitle = detail.title
+                                shareCardSeedCoverUrl = detail.thumbnailUrl
+                                showShareCardSheet = true
+                            },
                             onCycleSort = { store.cycleDetailSort() },
                             onDeduplicate = { store.deduplicatePlaylist(detail.id) },
                             onSyncToAccount = { store.pushLocalPlaylistToCloud(detail.id) },
@@ -825,6 +916,10 @@ private fun FerricMainShell(
                 onOpenConnect = { showConnectSheet = true },
                 onOpenShareCard = {
                     shareCardInitialPosMs = store.playbackProgress.value.positionMs
+                    shareCardInitialMode = ShareStudioMode.PHOTO
+                    shareCardSeedTracks = emptyList()
+                    shareCardSeedTitle = null
+                    shareCardSeedCoverUrl = null
                     showShareCardSheet = true
                 },
                 onOpenOutputSwitcher = onOpenOutputSwitcher,
@@ -833,6 +928,37 @@ private fun FerricMainShell(
                     onResolveVideo = { store.resolveVideoForCurrent() },
                 )
             }
+        }
+
+        // Layer 3b: Full-Screen Share Studio (Photo · Video · Poster)
+        AnimatedVisibility(
+            visible = showShareCardSheet && (state.activeDisplayTrack() != null || shareCardSeedTracks.isNotEmpty()),
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) { it / 5 } +
+                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 220, easing = FerricEaseOut)) { it / 6 } +
+                fadeOut(tween(durationMillis = 220, easing = FerricEaseOut)),
+        ) {
+            ShareCardSheet(
+                state = state,
+                initialPositionMs = shareCardInitialPosMs,
+                initialMode = shareCardInitialMode,
+                seedTracks = shareCardSeedTracks,
+                seedTitle = shareCardSeedTitle,
+                seedCoverUrl = shareCardSeedCoverUrl,
+                onExportAudioClipWav = { t, startMs, durMs, outPath ->
+                    store.exportTrackAudioClipWav(t, startMs, durMs, outPath)
+                },
+                onFetchTrackLyrics = { t -> store.fetchTrackLyrics(t) },
+                onPauseMainPlayback = {
+                    if (state.isPlaying) store.pause()
+                },
+                onSearchSongs = { query ->
+                    store.instantSearchLocal(query)
+                    store.searchOnline(query)
+                },
+                onDismiss = { showShareCardSheet = false },
+                onMessage = { msg -> store.postToast(msg) },
+            )
         }
 
         // Layer 4: In-Window Optical Liquid Glass Sheet Portal matching Home Pill optics
@@ -847,7 +973,7 @@ private fun FerricMainShell(
                 (!state.connectState.isLocalActiveSpeaker && state.connectState.peers.any { it.connected })
             )
         val snackBottomPad = when {
-            showFullPlayer || hasActiveSheets -> 24.dp
+            showShareCardSheet || showFullPlayer || hasActiveSheets -> 24.dp
             dockCollapsed && hasActiveTrackForDock -> 84.dp
             dockCollapsed -> 82.dp
             hasActiveTrackForDock -> 158.dp
@@ -1044,15 +1170,6 @@ private fun FerricMainShell(
             stats = state.listeningStats,
             onRefresh = { store.refreshStorageAndStats() },
             onDismiss = { showStatsSheet = false },
-        )
-    }
-
-    if (showShareCardSheet && state.activeDisplayTrack() != null) {
-        ShareCardSheet(
-            state = state,
-            initialPositionMs = shareCardInitialPosMs,
-            onDismiss = { showShareCardSheet = false },
-            onMessage = { msg -> store.postToast(msg) },
         )
     }
 

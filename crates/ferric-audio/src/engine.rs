@@ -1666,6 +1666,114 @@ fn build_codec_registry() -> CodecRegistry {
     codecs
 }
 
+/// Decode `[start_ms .. start_ms + duration_ms]` from any supported local/cached audio path into
+/// a 16-bit stereo PCM WAV file at `target_rate` Hz with smooth fade-in and fade-out ramps.
+pub fn export_audio_clip_wav(
+    path: &Path,
+    start_ms: u64,
+    duration_ms: u64,
+    target_rate: u32,
+    fallback_duration_ms: u64,
+    replay_gain_db: i32,
+    out_wav: &Path,
+) -> AudioResult<u64> {
+    use std::io::{BufWriter, Write};
+
+    let out_rate = target_rate.clamp(16_000, 96_000);
+    let clamped_dur_ms = duration_ms.clamp(5_000, 65_000);
+    let codecs = build_codec_registry();
+    let mut decoder = ActiveDeck::open(
+        path,
+        out_rate,
+        1.0,
+        replay_gain_db,
+        fallback_duration_ms,
+        &codecs,
+    )?;
+
+    let mut landed_ms = 0u64;
+    if start_ms > 20 {
+        landed_ms = decoder.seek_ms(start_ms, 1.0).unwrap_or(0);
+    }
+
+    let mut raw_buf = Vec::with_capacity(4096);
+    if start_ms > landed_ms {
+        let skip_frames = ((start_ms - landed_ms).saturating_mul(u64::from(out_rate))) / 1_000;
+        let max_skip = (u64::from(out_rate)).saturating_mul(12);
+        for _ in 0..skip_frames.min(max_skip) {
+            if decoder
+                .next_stereo_frame(&mut raw_buf, out_rate, 1.0, false)
+                .is_none()
+            {
+                break;
+            }
+        }
+    }
+
+    let target_frames = ((clamped_dur_ms.saturating_mul(u64::from(out_rate))) / 1_000) as usize;
+    let mut pcm_stereo: Vec<f32> =
+        Vec::with_capacity(target_frames.min(out_rate as usize * 65) * 2);
+    for _ in 0..target_frames {
+        let Some((l, r)) = decoder.next_stereo_frame(&mut raw_buf, out_rate, 1.0, true) else {
+            break;
+        };
+        pcm_stereo.push(l.clamp(-1.0, 1.0));
+        pcm_stereo.push(r.clamp(-1.0, 1.0));
+    }
+
+    let total_frames = pcm_stereo.len() / 2;
+    if total_frames == 0 {
+        return Err(AudioError::Decode(
+            "decoded clip produced zero audio frames".to_string(),
+        ));
+    }
+
+    let fade_in_frames = ((out_rate as usize * 180) / 1_000).min(total_frames / 4);
+    let fade_out_frames = ((out_rate as usize * 420) / 1_000).min(total_frames / 3);
+    for idx in 0..fade_in_frames {
+        let t = (idx as f32) / (fade_in_frames.max(1) as f32);
+        let env = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+        pcm_stereo[idx * 2] *= env;
+        pcm_stereo[idx * 2 + 1] *= env;
+    }
+    let fade_out_start = total_frames.saturating_sub(fade_out_frames);
+    for (offset, frame_idx) in (fade_out_start..total_frames).enumerate() {
+        let t = (offset as f32) / (fade_out_frames.max(1) as f32);
+        let env = 0.5 + 0.5 * (t * std::f32::consts::PI).cos();
+        pcm_stereo[frame_idx * 2] *= env;
+        pcm_stereo[frame_idx * 2 + 1] *= env;
+    }
+
+    if let Some(parent) = out_wav.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let data_bytes = (pcm_stereo.len() * 2) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = out_rate.saturating_mul(4);
+    let mut writer = BufWriter::new(std::fs::File::create(out_wav)?);
+    writer.write_all(b"RIFF")?;
+    writer.write_all(&riff_size.to_le_bytes())?;
+    writer.write_all(b"WAVE")?;
+    writer.write_all(b"fmt ")?;
+    writer.write_all(&16u32.to_le_bytes())?;
+    writer.write_all(&1u16.to_le_bytes())?; // PCM
+    writer.write_all(&2u16.to_le_bytes())?; // Stereo
+    writer.write_all(&out_rate.to_le_bytes())?;
+    writer.write_all(&byte_rate.to_le_bytes())?;
+    writer.write_all(&4u16.to_le_bytes())?; // Block align
+    writer.write_all(&16u16.to_le_bytes())?; // Bits per sample
+    writer.write_all(b"data")?;
+    writer.write_all(&data_bytes.to_le_bytes())?;
+    for sample in pcm_stereo {
+        let q = (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        writer.write_all(&q.to_le_bytes())?;
+    }
+    writer.flush()?;
+
+    let exported_ms = ((total_frames as u64).saturating_mul(1_000)) / u64::from(out_rate);
+    Ok(exported_ms)
+}
+
 fn promote_deck_b_to_a(
     deck_a: &mut Option<ActiveDeck>,
     deck_b: &mut Option<ActiveDeck>,
@@ -2945,5 +3053,21 @@ mod tests {
         ebml.push(0x80 | (info_body.len() as u8));
         ebml.extend_from_slice(&info_body);
         assert_eq!(parse_ebml_info_duration_ms(&ebml), Some(184_500));
+    }
+
+    #[test]
+    fn export_audio_clip_wav_slices_exact_duration_and_valid_riff() {
+        let dir = std::env::temp_dir().join(format!("ferric_clip_wav_{}", std::process::id()));
+        let tracks = ensure_demo_tracks(&dir).expect("demo wav");
+        let src_wav = tracks[0].path.clone().expect("wav path");
+        let out_wav = dir.join("clip_out.wav");
+        let dur_ms = export_audio_clip_wav(&src_wav, 1_000, 5_000, 48_000, 10_000, 0, &out_wav)
+            .expect("export clip");
+        assert!((4_900..=5_050).contains(&dur_ms), "unexpected dur {dur_ms}");
+        let bytes = std::fs::read(&out_wav).expect("read out wav");
+        assert!(bytes.len() > 44);
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

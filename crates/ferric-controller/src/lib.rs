@@ -123,6 +123,15 @@ struct MonitorSync {
     shutdown_flag: AtomicBool,
 }
 
+pub(crate) struct ResolvedStreamSpec {
+    pub path: PathBuf,
+    pub video_id: Option<String>,
+    pub codec: String,
+    pub bitrate_kbps: u32,
+    pub duration_ms: u64,
+    pub replay_gain_db: i32,
+}
+
 /// Thread-safe headless Ferric controller owning SQLite persistence, PlayQueue, lazy `AudioEngine`,
 /// Deck B pre-queuing, online stream cache resolution, Zero-Pairing Connect, and qualified `play_history` logging.
 pub struct FerricController {
@@ -186,6 +195,23 @@ fn same_album_consecutive(current: &Track, next: &Track) -> bool {
     let a = current.album.trim();
     let b = next.album.trim();
     !a.is_empty() && a.eq_ignore_ascii_case(b) && current.artist.eq_ignore_ascii_case(&next.artist)
+}
+
+fn should_auto_extend_queue(
+    queue_len: usize,
+    queue_context: &str,
+    repeat: RepeatMode,
+    upcoming_len: usize,
+    max_upcoming: usize,
+    cur: Option<&Track>,
+) -> bool {
+    if upcoming_len >= max_upcoming || repeat == RepeatMode::All {
+        return false;
+    }
+    let is_radio_or_single =
+        queue_len <= 1 || queue_context.ends_with("Radio") || queue_context.ends_with("radio");
+    is_radio_or_single
+        || cur.is_some_and(|t| t.source != TrackSource::Local || t.youtube_video_id.is_some())
 }
 
 impl FerricController {
@@ -498,11 +524,14 @@ impl FerricController {
                 .into_iter()
                 .cloned()
                 .collect();
-            let auto_ext = next_list.len() < 8
-                && st.queue.repeat != RepeatMode::All
-                && cur.as_ref().is_some_and(|t| {
-                    t.source != TrackSource::Local || t.youtube_video_id.is_some()
-                });
+            let auto_ext = should_auto_extend_queue(
+                st.queue.len(),
+                &st.queue_context,
+                st.queue.repeat,
+                next_list.len(),
+                8,
+                cur.as_ref(),
+            );
             if let Some(t) = &cur {
                 st.play_tracker = Some(ActivePlayTracker {
                     track_id: t.id.clone(),
@@ -595,10 +624,10 @@ impl FerricController {
             .cloned()
     }
 
-    fn resolve_stream_path_blocking(
+    pub(crate) fn resolve_stream_path_blocking(
         &self,
         track: &Track,
-    ) -> Result<(PathBuf, Option<String>, String, u32, u64), String> {
+    ) -> Result<ResolvedStreamSpec, String> {
         let (session, quality, cache_dir, subsonic_creds) = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let sub_creds =
@@ -625,13 +654,14 @@ impl FerricController {
             let cached =
                 download_and_cache_subsonic_stream(&creds, &track.id, &track.codec, &cache_dir)
                     .map_err(|e| e.to_string())?;
-            return Ok((
-                cached.path,
-                None,
-                cached.codec,
-                track.bitrate_kbps,
-                track.duration_ms,
-            ));
+            return Ok(ResolvedStreamSpec {
+                path: cached.path,
+                video_id: None,
+                codec: cached.codec,
+                bitrate_kbps: track.bitrate_kbps,
+                duration_ms: track.duration_ms,
+                replay_gain_db: track.replay_gain_db,
+            });
         }
 
         let mut video_id = track
@@ -647,13 +677,61 @@ impl FerricController {
         let cached =
             resolve_and_cache_audio_stream_with_quality(&vid, &session, &cache_dir, quality)
                 .map_err(|e| e.to_string())?;
-        Ok((
-            cached.path,
-            Some(vid),
-            cached.codec,
-            cached.bitrate_kbps,
-            cached.duration_ms,
-        ))
+        let effective_rg = if cached.replay_gain_db != 0 {
+            cached.replay_gain_db
+        } else {
+            track.replay_gain_db
+        };
+        Ok(ResolvedStreamSpec {
+            path: cached.path,
+            video_id: Some(vid),
+            codec: cached.codec,
+            bitrate_kbps: cached.bitrate_kbps,
+            duration_ms: cached.duration_ms,
+            replay_gain_db: effective_rg,
+        })
+    }
+
+    /// Resolve and slice an exact stereo 48 kHz WAV clip `[start_ms .. start_ms + duration_ms]`
+    /// for Share Video export across local files, offline cache, Subsonic, Spotify, and YTM.
+    pub fn export_track_audio_clip_wav(
+        &self,
+        track: &Track,
+        start_ms: u64,
+        duration_ms: u64,
+        out_path: &std::path::Path,
+    ) -> ControllerResult<u64> {
+        let (path, fallback_dur, replay_gain_db) =
+            if let Some(p) = self.resolve_immediate_path(track) {
+                (p, track.duration_ms, track.replay_gain_db)
+            } else {
+                let resolved = self
+                    .resolve_stream_path_blocking(track)
+                    .map_err(ControllerError::State)?;
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                Self::persist_resolved_metadata(
+                    &mut st.db,
+                    track,
+                    resolved.video_id.as_deref(),
+                    resolved.duration_ms,
+                    resolved.replay_gain_db,
+                );
+                (
+                    resolved.path,
+                    track.duration_ms.max(resolved.duration_ms),
+                    resolved.replay_gain_db,
+                )
+            };
+        let exported_ms = ferric_audio::engine::export_audio_clip_wav(
+            &path,
+            start_ms,
+            duration_ms,
+            48_000,
+            fallback_dur,
+            replay_gain_db,
+            out_path,
+        )?;
+        Ok(exported_ms)
     }
 
     fn persist_resolved_metadata(
@@ -661,10 +739,12 @@ impl FerricController {
         track: &Track,
         vid: Option<&str>,
         duration_ms: u64,
+        replay_gain_db: i32,
     ) {
         let needs_vid = track.youtube_video_id.is_none() && vid.is_some();
         let needs_dur = track.duration_ms == 0 && duration_ms > 0;
-        if !needs_vid && !needs_dur {
+        let needs_rg = replay_gain_db != 0 && track.replay_gain_db == 0;
+        if !needs_vid && !needs_dur && !needs_rg {
             return;
         }
         if let Ok(mut db_track) = db
@@ -677,13 +757,22 @@ impl FerricController {
             if db_track.duration_ms == 0 && duration_ms > 0 {
                 db_track.duration_ms = duration_ms;
             }
+            if replay_gain_db != 0 && db_track.replay_gain_db == 0 {
+                db_track.replay_gain_db = replay_gain_db;
+            }
             let _ = db.upsert_tracks(std::slice::from_ref(&db_track));
         }
     }
 
     fn resolve_online_track_worker(self: &Arc<Self>, track: Track, gen_id: u64) {
         match self.resolve_stream_path_blocking(&track) {
-            Ok((path, vid, codec, bitrate_kbps, duration_ms)) => {
+            Ok(resolved) => {
+                let path = resolved.path;
+                let vid = resolved.video_id;
+                let codec = resolved.codec;
+                let bitrate_kbps = resolved.bitrate_kbps;
+                let duration_ms = resolved.duration_ms;
+                let effective_rg = resolved.replay_gain_db;
                 let (is_still_current, pending_seek, was_paused, updated_cur) = {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     Self::persist_resolved_metadata(
@@ -691,14 +780,18 @@ impl FerricController {
                         &track,
                         vid.as_deref(),
                         duration_ms,
+                        effective_rg,
                     );
                     st.queue.update_track_cached_stream(
                         &track.id,
-                        path.clone(),
-                        vid,
-                        &codec,
-                        bitrate_kbps,
-                        duration_ms,
+                        ferric_core::queue::CachedStreamUpdate {
+                            path: &path,
+                            video_id: vid.as_deref(),
+                            codec: &codec,
+                            bitrate_kbps,
+                            duration_ms,
+                            replay_gain_db: effective_rg,
+                        },
                     );
                     let current = st.resolve_gen == gen_id;
                     let seek = if current {
@@ -726,14 +819,14 @@ impl FerricController {
                     if was_paused {
                         self.send_audio(EngineCommand::LoadPausedTrack {
                             path,
-                            replay_gain_db: track.replay_gain_db,
+                            replay_gain_db: effective_rg,
                             fallback_duration_ms: fallback_dur,
                             seek_ms: pending_seek.unwrap_or(0),
                         });
                     } else {
                         self.send_audio(EngineCommand::LoadAndPlayTrack {
                             path,
-                            replay_gain_db: track.replay_gain_db,
+                            replay_gain_db: effective_rg,
                             fallback_duration_ms: fallback_dur,
                         });
                         if let Some(ms) = pending_seek
@@ -803,24 +896,26 @@ impl FerricController {
         let _ = thread::Builder::new()
             .name("ferric-deckb-pre".to_string())
             .spawn(move || {
-                if let Ok((path, vid, codec, bitrate_kbps, duration_ms)) =
-                    this.resolve_stream_path_blocking(&candidate)
-                {
+                if let Ok(resolved) = this.resolve_stream_path_blocking(&candidate) {
                     let still_relevant = {
                         let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
                         Self::persist_resolved_metadata(
                             &mut st.db,
                             &candidate,
-                            vid.as_deref(),
-                            duration_ms,
+                            resolved.video_id.as_deref(),
+                            resolved.duration_ms,
+                            resolved.replay_gain_db,
                         );
                         st.queue.update_track_cached_stream(
                             &candidate.id,
-                            path,
-                            vid,
-                            &codec,
-                            bitrate_kbps,
-                            duration_ms,
+                            ferric_core::queue::CachedStreamUpdate {
+                                path: &resolved.path,
+                                video_id: resolved.video_id.as_deref(),
+                                codec: &resolved.codec,
+                                bitrate_kbps: resolved.bitrate_kbps,
+                                duration_ms: resolved.duration_ms,
+                                replay_gain_db: resolved.replay_gain_db,
+                            },
                         );
                         st.prefetch_gen == gen_id
                     };
@@ -990,11 +1085,14 @@ impl FerricController {
                 .into_iter()
                 .cloned()
                 .collect();
-            let auto_ext = upcoming.len() <= 5
-                && st.queue.repeat != RepeatMode::All
-                && next_t.as_ref().is_some_and(|t| {
-                    t.source != TrackSource::Local || t.youtube_video_id.is_some()
-                });
+            let auto_ext = should_auto_extend_queue(
+                st.queue.len(),
+                &st.queue_context,
+                st.queue.repeat,
+                upcoming.len(),
+                6,
+                next_t.as_ref(),
+            );
             if let Some(t) = &next_t {
                 st.play_tracker = Some(ActivePlayTracker {
                     track_id: t.id.clone(),
@@ -1041,9 +1139,10 @@ impl FerricController {
         self.wake_monitor();
     }
 
-    /// Extend the active Up Next queue using Desktop Anchor + Horizon triangulation combined with
-    /// Spotify-style cohesive sequencing (80% cohesive multi-seed radio + 20% affinity library mix,
-    /// strict 3-slot artist cooldown ring, normalized title deduplication, and album de-clumping).
+    /// Extend the active Up Next queue using Desktop Anchor + Horizon/Habit triangulation combined
+    /// with cohesive sequencing (blended co-listening radio + personal listening-history affinity,
+    /// strict 3-slot artist cooldown ring, recent-play cooldown, normalized title deduplication,
+    /// and album de-clumping).
     pub fn extend_queue_up_next(self: &Arc<Self>) -> bool {
         let (
             anchor_seed,
@@ -1054,7 +1153,9 @@ impl FerricController {
             existing_cores,
             tail_artists,
             tail_album,
-            top_artist_norms,
+            track_scores,
+            artist_scores,
+            recent_cooldown_ids,
             library_pool,
             req_gen,
         ) = {
@@ -1078,7 +1179,7 @@ impl FerricController {
             let Some(anchor) = cur.clone().or_else(|| tail.clone()) else {
                 return false;
             };
-            let horizon = tail.filter(|t| {
+            let existing_tail = tail.filter(|t| {
                 t.id != anchor.id
                     && primary_artist_key(&t.artist) != primary_artist_key(&anchor.artist)
             });
@@ -1107,21 +1208,65 @@ impl FerricController {
                 .map(|t| t.album.trim().to_ascii_lowercase())
                 .unwrap_or_default();
 
-            let mut top_art_scores: Vec<(&String, u32)> = st
+            let lib = sample_library_pool_bounded(&st.db, &st.session.recent_track_ids, 240);
+            let mut track_scores: HashMap<String, i32> =
+                HashMap::with_capacity(st.session.track_play_counts.len().saturating_add(16));
+            let play_score = |cnt: u64| -> i32 { ((1.0 + cnt as f32).ln() * 18.0).round() as i32 };
+            for (tid, &cnt) in &st.session.track_play_counts {
+                *track_scores.entry(tid.clone()).or_insert(0) += play_score(u64::from(cnt));
+            }
+
+            let mut artist_scores: HashMap<String, i32> =
+                HashMap::with_capacity(st.session.artist_play_counts.len().saturating_add(32));
+            for (artist, &cnt) in &st.session.artist_play_counts {
+                let key = primary_artist_key(artist);
+                if !key.is_empty() {
+                    *artist_scores.entry(key).or_insert(0) += play_score(u64::from(cnt));
+                }
+            }
+            if let Ok(stats) = st.db.get_listening_stats(unix_now_secs(), 0) {
+                for (tid, cnt) in stats.top_track_ids {
+                    *track_scores.entry(tid).or_insert(0) +=
+                        ((1.0 + cnt as f32).ln() * 14.0).round() as i32;
+                }
+                for (artist, cnt) in stats.top_artists {
+                    let key = primary_artist_key(&artist);
+                    if !key.is_empty() {
+                        *artist_scores.entry(key).or_insert(0) +=
+                            ((1.0 + cnt as f32).ln() * 16.0).round() as i32;
+                    }
+                }
+            }
+            for t in &lib {
+                let key = primary_artist_key(&t.artist);
+                if !key.is_empty() {
+                    let entry = artist_scores.entry(key).or_insert(0);
+                    *entry = (*entry + if t.liked { 4 } else { 1 }).min(72);
+                }
+            }
+
+            let recent_cooldown: HashSet<String> = st
                 .session
-                .artist_play_counts
+                .recent_track_ids
                 .iter()
-                .map(|(k, &v)| (k, v))
-                .collect();
-            top_art_scores.sort_by_key(|a| std::cmp::Reverse(a.1));
-            let top_artists: HashSet<String> = top_art_scores
-                .into_iter()
-                .take(32)
-                .map(|(a, _)| primary_artist_key(a))
-                .filter(|a| !a.is_empty())
+                .take(6)
+                .cloned()
                 .collect();
 
-            let lib = sample_library_pool_bounded(&st.db, &st.session.recent_track_ids, 120);
+            // On fresh single-track playback (e.g., tapping 1 song from Search), bridge with a
+            // taste-matched track the user regularly listens to in the same locale.
+            let horizon = existing_tail.or_else(|| {
+                select_habit_bridge_seed(
+                    &lib,
+                    &anchor,
+                    locale,
+                    &existing,
+                    &recent_cooldown,
+                    &track_scores,
+                    &artist_scores,
+                )
+            });
+
             st.extend_queue_gen = st.extend_queue_gen.wrapping_add(1);
             st.is_extending_queue = true;
             (
@@ -1133,7 +1278,9 @@ impl FerricController {
                 cores,
                 recent_tail_artists,
                 last_alb,
-                top_artists,
+                track_scores,
+                artist_scores,
+                recent_cooldown,
                 lib,
                 st.extend_queue_gen,
             )
@@ -1144,7 +1291,10 @@ impl FerricController {
             .name("ferric-queue-extend".to_string())
             .spawn(move || {
                 let mut radio_pools: Vec<Vec<Track>> = Vec::with_capacity(2);
-                for seed_opt in [Some(anchor_seed.clone()), horizon_seed] {
+                for (pool_idx, seed_opt) in [Some(anchor_seed.clone()), horizon_seed]
+                    .into_iter()
+                    .enumerate()
+                {
                     let Some(candidate) = seed_opt else {
                         continue;
                     };
@@ -1166,6 +1316,7 @@ impl FerricController {
                             .ok()
                             .flatten()
                         });
+                    let fetch_limit = if pool_idx == 0 { 28 } else { 18 };
                     if let Some(video_id) = vid
                         && let Ok(batch) = fetch_radio_up_next_for_track(
                             &session,
@@ -1173,7 +1324,7 @@ impl FerricController {
                             &candidate.title,
                             &candidate.artist,
                             &candidate.album,
-                            28,
+                            fetch_limit,
                             true,
                         )
                         && !batch.is_empty()
@@ -1182,18 +1333,19 @@ impl FerricController {
                     }
                 }
 
-                let sequenced = sequence_spotify_up_next(
-                    &radio_pools,
-                    library_pool,
+                let profile = UpNextProfile {
                     seed_locale,
-                    &anchor_seed.title,
-                    &existing_ids,
-                    &existing_cores,
-                    &tail_artists,
-                    &tail_album,
-                    &top_artist_norms,
-                    28,
-                );
+                    seed_title: &anchor_seed.title,
+                    existing_ids: &existing_ids,
+                    existing_cores: &existing_cores,
+                    tail_artists: &tail_artists,
+                    tail_album: &tail_album,
+                    track_scores: &track_scores,
+                    artist_scores: &artist_scores,
+                    recent_cooldown_ids: &recent_cooldown_ids,
+                    limit: 28,
+                };
+                let sequenced = sequence_spotify_up_next(&radio_pools, library_pool, &profile);
 
                 let appended_upcoming = {
                     let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1665,10 +1817,17 @@ impl FerricController {
         }
 
         if let Some((next_track, up_next, auto_transitioned, gen_id)) = track_changed {
-            let should_extend = up_next.len() <= 5
-                && next_track.as_ref().is_some_and(|t| {
-                    t.source != TrackSource::Local || t.youtube_video_id.is_some()
-                });
+            let should_extend = {
+                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                should_auto_extend_queue(
+                    st.queue.len(),
+                    &st.queue_context,
+                    st.queue.repeat,
+                    up_next.len(),
+                    6,
+                    next_track.as_ref(),
+                )
+            };
             self.sink.on_now_playing(next_track.clone());
             self.sink.on_queue_changed(up_next);
             if auto_transitioned {
@@ -1764,22 +1923,89 @@ impl Drop for FerricController {
     }
 }
 
-/// Score and sequence Up Next candidates using radio discovery (80%) paired with personal
-/// affinity mix (20%) and strict 3-slot artist cooldown separation.
-#[allow(clippy::too_many_arguments)]
+struct UpNextProfile<'a> {
+    seed_locale: MusicLocale,
+    seed_title: &'a str,
+    existing_ids: &'a HashSet<String>,
+    existing_cores: &'a [String],
+    tail_artists: &'a [String],
+    tail_album: &'a str,
+    track_scores: &'a HashMap<String, i32>,
+    artist_scores: &'a HashMap<String, i32>,
+    recent_cooldown_ids: &'a HashSet<String>,
+    limit: usize,
+}
+
+fn locale_cohesive_for_up_next(seed_locale: MusicLocale, cand_locale: MusicLocale) -> bool {
+    cand_locale == seed_locale
+        || (seed_locale == MusicLocale::Indonesian && cand_locale == MusicLocale::GlobalEn)
+}
+
+fn select_habit_bridge_seed(
+    library_pool: &[Track],
+    anchor: &Track,
+    seed_locale: MusicLocale,
+    existing_ids: &HashSet<String>,
+    recent_cooldown_ids: &HashSet<String>,
+    track_scores: &HashMap<String, i32>,
+    artist_scores: &HashMap<String, i32>,
+) -> Option<Track> {
+    let anchor_artist = primary_artist_key(&anchor.artist);
+    let anchor_core = normalize_core_title(&anchor.title);
+    let mut ranked: Vec<(i32, &Track)> = Vec::new();
+    for t in library_pool {
+        if t.id == anchor.id
+            || existing_ids.contains(&t.id)
+            || recent_cooldown_ids.contains(&t.id)
+            || is_low_quality_radio_candidate(&t.title, &t.artist, &anchor.title, t.duration_ms)
+        {
+            continue;
+        }
+        let artist_key = primary_artist_key(&t.artist);
+        if artist_key.is_empty() || artist_key == anchor_artist {
+            continue;
+        }
+        let cand_core = normalize_core_title(&t.title);
+        if !anchor_core.is_empty()
+            && !cand_core.is_empty()
+            && is_same_song_variant(&anchor_core, &cand_core)
+        {
+            continue;
+        }
+        let cand_locale = detect_track_locale(&t.title, &t.artist, &t.album);
+        if !locale_cohesive_for_up_next(seed_locale, cand_locale) {
+            continue;
+        }
+        let track_aff = track_scores.get(&t.id).copied().unwrap_or(0).min(38);
+        let artist_aff = artist_scores.get(&artist_key).copied().unwrap_or(0).min(34);
+        let score = (if t.liked { 26 } else { 8 })
+            + (if cand_locale == seed_locale { 16 } else { 0 })
+            + track_aff
+            + artist_aff
+            + (if t.youtube_video_id.is_some() { 10 } else { 0 });
+        ranked.push((score, t));
+    }
+    if ranked.is_empty() {
+        return None;
+    }
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let top_n = ranked.len().min(3);
+    let idx = if top_n <= 1 {
+        0
+    } else {
+        fastrand::usize(..top_n)
+    };
+    Some(ranked[idx].1.clone())
+}
+
+/// Score and sequence Up Next candidates using multi-seed radio discovery paired with personal
+/// listening-history affinity (~25% mix) and strict 3-slot artist cooldown separation.
 fn sequence_spotify_up_next(
     radio_pools: &[Vec<Track>],
     library_pool: Vec<Track>,
-    seed_locale: MusicLocale,
-    seed_title: &str,
-    existing_ids: &HashSet<String>,
-    existing_cores: &[String],
-    tail_artists: &[String],
-    tail_album: &str,
-    top_artist_norms: &HashSet<String>,
-    limit: usize,
+    profile: &UpNextProfile<'_>,
 ) -> Vec<Track> {
-    let seed_core = normalize_core_title(seed_title);
+    let seed_core = normalize_core_title(profile.seed_title);
     let mut seen_ids: HashSet<String> = HashSet::with_capacity(64);
     let mut seen_cores: Vec<String> = Vec::with_capacity(64);
 
@@ -1801,7 +2027,8 @@ fn sequence_spotify_up_next(
         if is_same_song_variant(&seed_core, core) {
             return true;
         }
-        existing_cores
+        profile
+            .existing_cores
             .iter()
             .chain(extras.iter())
             .any(|ec| is_same_song_variant(ec, core))
@@ -1810,74 +2037,104 @@ fn sequence_spotify_up_next(
     for (pool_idx, pool) in radio_pools.iter().enumerate() {
         let mut seen_in_pool: HashSet<&str> = HashSet::with_capacity(pool.len());
         for (rank, t) in pool.iter().enumerate() {
-            if existing_ids.contains(&t.id)
+            if profile.existing_ids.contains(&t.id)
                 || !seen_in_pool.insert(t.id.as_str())
-                || is_low_quality_radio_candidate(&t.title, &t.artist, seed_title, t.duration_ms)
+                || is_low_quality_radio_candidate(
+                    &t.title,
+                    &t.artist,
+                    profile.seed_title,
+                    t.duration_ms,
+                )
             {
                 continue;
             }
-            let cand_core = normalize_core_title(&t.title);
             let cand_locale = detect_track_locale(&t.title, &t.artist, &t.album);
             let artist_key = primary_artist_key(&t.artist);
-            let locale_score = if cand_locale == seed_locale {
-                24
-            } else if seed_locale == MusicLocale::GlobalEn && cand_locale == MusicLocale::Indonesian
+            let locale_score = if cand_locale == profile.seed_locale {
+                26
+            } else if profile.seed_locale == MusicLocale::Indonesian
+                && cand_locale == MusicLocale::GlobalEn
             {
-                -42
-            } else if cand_locale == MusicLocale::GlobalEn {
-                8
+                6
+            } else if profile.seed_locale == MusicLocale::GlobalEn
+                && cand_locale == MusicLocale::Indonesian
+            {
+                -44
             } else {
-                -6
+                -28
             };
             let rank_score = 32_i32.saturating_sub(rank as i32).max(4);
-            let affinity_score = if top_artist_norms.contains(&artist_key) {
-                14
+            let artist_aff =
+                (profile.artist_scores.get(&artist_key).copied().unwrap_or(0) / 2).min(28);
+            let track_aff = profile
+                .track_scores
+                .get(&t.id)
+                .copied()
+                .unwrap_or(0)
+                .min(18);
+            let recent_pen = if profile.recent_cooldown_ids.contains(&t.id) {
+                -28
             } else {
                 0
-            } + if t.liked { 10 } else { 0 };
+            };
+            let affinity_score = artist_aff + track_aff + recent_pen + if t.liked { 12 } else { 0 };
             let anchor_bonus = if pool_idx == 0 { 10 } else { 4 };
 
             let entry = by_id.entry(t.id.clone()).or_insert_with(|| RankedCand {
                 track: t.clone(),
                 artist_key,
                 album_low: t.album.trim().to_ascii_lowercase(),
-                score: fastrand::i32(-6..=8),
+                score: fastrand::i32(-4..=6),
                 hits: 0,
                 from_affinity: false,
             });
             entry.hits += 1;
-            let consensus = if entry.hits >= 2 { 22 } else { 0 };
+            let consensus = if entry.hits >= 2 { 24 } else { 0 };
             entry.score += rank_score + locale_score + affinity_score + anchor_bonus + consensus;
-            let _ = cand_core;
         }
     }
 
-    // Inject personal affinity bridges (~20% mix) from unseen library tracks
-    let mut lib_candidates: Vec<(i32, Track)> = Vec::with_capacity(32);
+    // Inject personal affinity bridges (~25% mix) from locale-cohesive history/liked tracks
+    let mut lib_candidates: Vec<(i32, Track)> = Vec::with_capacity(48);
     for t in library_pool {
-        if existing_ids.contains(&t.id)
+        if profile.existing_ids.contains(&t.id)
             || by_id.contains_key(&t.id)
-            || is_low_quality_radio_candidate(&t.title, &t.artist, seed_title, t.duration_ms)
+            || is_low_quality_radio_candidate(
+                &t.title,
+                &t.artist,
+                profile.seed_title,
+                t.duration_ms,
+            )
         {
             continue;
         }
         let loc = detect_track_locale(&t.title, &t.artist, &t.album);
-        if seed_locale == MusicLocale::GlobalEn && loc == MusicLocale::Indonesian && !t.liked {
+        if !locale_cohesive_for_up_next(profile.seed_locale, loc) {
             continue;
         }
         let ak = primary_artist_key(&t.artist);
-        let s = if t.liked { 26 } else { 8 }
-            + if loc == seed_locale { 22 } else { 0 }
-            + if top_artist_norms.contains(&ak) {
-                16
-            } else {
-                0
-            }
-            + fastrand::i32(0..=14);
+        let artist_aff = profile.artist_scores.get(&ak).copied().unwrap_or(0).min(28);
+        let track_aff = profile
+            .track_scores
+            .get(&t.id)
+            .copied()
+            .unwrap_or(0)
+            .min(28);
+        let recent_pen = if profile.recent_cooldown_ids.contains(&t.id) {
+            -36
+        } else {
+            0
+        };
+        let s = (if t.liked { 24 } else { 6 })
+            + (if loc == profile.seed_locale { 20 } else { 4 })
+            + artist_aff
+            + track_aff
+            + recent_pen
+            + fastrand::i32(0..=10);
         lib_candidates.push((s, t));
     }
     lib_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (score, t) in lib_candidates.into_iter().take(12) {
+    for (score, t) in lib_candidates.into_iter().take(16) {
         let ak = primary_artist_key(&t.artist);
         let alb = t.album.trim().to_ascii_lowercase();
         by_id.insert(
@@ -1894,7 +2151,7 @@ fn sequence_spotify_up_next(
     }
 
     let mut radio_bucket: Vec<RankedCand> = Vec::with_capacity(by_id.len());
-    let mut affinity_bucket: Vec<RankedCand> = Vec::with_capacity(12);
+    let mut affinity_bucket: Vec<RankedCand> = Vec::with_capacity(16);
     for c in by_id.into_values() {
         if c.from_affinity {
             affinity_bucket.push(c);
@@ -1906,11 +2163,11 @@ fn sequence_spotify_up_next(
     affinity_bucket.sort_by_key(|c| std::cmp::Reverse(c.score));
 
     let mut artist_window: VecDeque<String> = VecDeque::with_capacity(4);
-    for a in tail_artists.iter().rev().take(3) {
+    for a in profile.tail_artists.iter().rev().take(3) {
         artist_window.push_back(a.clone());
     }
-    let mut prev_album = tail_album.to_string();
-    let mut out = Vec::with_capacity(limit);
+    let mut prev_album = profile.tail_album.to_string();
+    let mut out = Vec::with_capacity(profile.limit);
 
     let pop_next_coherent = |bucket: &mut Vec<RankedCand>,
                              window: &VecDeque<String>,
@@ -1948,11 +2205,11 @@ fn sequence_spotify_up_next(
         idx.map(|i| bucket.remove(i))
     };
 
-    // Blended cadence: 4 radio discovery tracks -> 1 affinity bridge track, enforcing artist cooldown.
+    // Blended cadence: slots 0..1 cohesive radio discovery -> slot 2 habitual taste track -> repeat
     let mut slot = 0usize;
-    while out.len() < limit && (!radio_bucket.is_empty() || !affinity_bucket.is_empty()) {
+    while out.len() < profile.limit && (!radio_bucket.is_empty() || !affinity_bucket.is_empty()) {
         let prefer_affinity =
-            slot % 5 == 4 && !affinity_bucket.is_empty() && !radio_bucket.is_empty();
+            slot % 4 == 2 && !affinity_bucket.is_empty() && !radio_bucket.is_empty();
         let picked = if prefer_affinity {
             pop_next_coherent(
                 &mut affinity_bucket,
@@ -2384,19 +2641,26 @@ mod tests {
         let existing_ids: HashSet<String> = ["cur"].into_iter().map(String::from).collect();
         let existing_cores = vec!["glimpse of us".to_string()];
         let tail_artists = vec!["joji".to_string()];
-        let top_artists: HashSet<String> = ["sombr".to_string()].into_iter().collect();
+        let track_scores = HashMap::new();
+        let mut artist_scores = HashMap::new();
+        artist_scores.insert("sombr".to_string(), 32);
+        let recent_cooldown = HashSet::new();
 
         let seq = sequence_spotify_up_next(
             &[radio_pool],
             lib_pool,
-            MusicLocale::GlobalEn,
-            "Glimpse of Us",
-            &existing_ids,
-            &existing_cores,
-            &tail_artists,
-            "",
-            &top_artists,
-            10,
+            &UpNextProfile {
+                seed_locale: MusicLocale::GlobalEn,
+                seed_title: "Glimpse of Us",
+                existing_ids: &existing_ids,
+                existing_cores: &existing_cores,
+                tail_artists: &tail_artists,
+                tail_album: "",
+                track_scores: &track_scores,
+                artist_scores: &artist_scores,
+                recent_cooldown_ids: &recent_cooldown,
+                limit: 10,
+            },
         );
 
         assert!(!seq.iter().any(|t| t.title.contains("[Playlist]")));
@@ -2411,5 +2675,28 @@ mod tests {
                 w[1].artist
             );
         }
+
+        // Personal habit bridge seed skips recent cooldown tracks, anchor artist, and mismatched locales
+        let anchor = mk("cur", "Infinity", "Jaymes Young", "Feel Something", false);
+        let mut id_song = mk("id_top", "Hati-Hati di Jalan", "Tulus", "Manusia", true);
+        id_song.id = "yt:video:tulus1".to_string();
+        let recent_en = mk("rec_en", "Just Played Hit", "Bruno Mars", "Single", true);
+        let fav_en = mk("fav_en", "Die With A Smile", "Lady Gaga", "Mayhem", true);
+        let mut cooldown = HashSet::new();
+        cooldown.insert("rec_en".to_string());
+        let mut ts = HashMap::new();
+        ts.insert("fav_en".to_string(), 40);
+        let mut as_map = HashMap::new();
+        as_map.insert("lady gaga".to_string(), 45);
+        let bridge = select_habit_bridge_seed(
+            &[id_song, recent_en, fav_en],
+            &anchor,
+            MusicLocale::GlobalEn,
+            &existing_ids,
+            &cooldown,
+            &ts,
+            &as_map,
+        );
+        assert_eq!(bridge.as_ref().map(|t| t.id.as_str()), Some("fav_en"));
     }
 }

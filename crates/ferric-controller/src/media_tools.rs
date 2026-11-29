@@ -85,7 +85,76 @@ fn to_lyrics_snapshot(track_id: String, parsed: SyncedLyrics, offset_ms: i64) ->
     }
 }
 
+fn resolve_track_lyrics_uncached(track: &Track) -> Option<(SyncedLyrics, String)> {
+    // Check Android Scoped Storage `content://` embedded lyrics first.
+    if let Some(raw_uri) = track
+        .path
+        .as_ref()
+        .and_then(|p| p.to_str())
+        .filter(|s| s.starts_with("content://"))
+        && let Some(embedded) = read_embedded_lyrics_via_content_opener(raw_uri)
+    {
+        let parsed = SyncedLyrics::parse_with_context(&embedded, track.duration_ms, "Embedded Tag");
+        if !parsed.lines.is_empty() {
+            return Some((parsed, embedded));
+        }
+    }
+
+    let local_fs_path = track
+        .path
+        .as_deref()
+        .filter(|p| p.to_str().is_none_or(|s| !s.starts_with("content://")));
+    match fetch_best_free_lyrics(
+        &track.artist,
+        &track.title,
+        &track.album,
+        track.duration_ms,
+        local_fs_path,
+    ) {
+        Ok(Some((parsed, raw_lrc))) if !parsed.lines.is_empty() => Some((parsed, raw_lrc)),
+        _ => None,
+    }
+}
+
 impl FerricController {
+    /// Synchronously resolve lyrics for any track (used by Poster Card Lyric Picker without
+    /// altering the active Full Player lyrics state).
+    pub fn fetch_track_lyrics(&self, track: &Track) -> LyricsSnapshot {
+        let (cached_lrc, persisted_offset_ms) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let persisted = st
+                .db
+                .get_track_lyrics_offset(&track.id)
+                .unwrap_or(0)
+                .clamp(-10_000, 10_000);
+            let key = lyrics_cache_key(track);
+            let cached = st.db.get_cached_lyrics(&key).ok().flatten();
+            (cached, persisted)
+        };
+
+        if let Some(raw) = cached_lrc {
+            let parsed = SyncedLyrics::parse_with_context(&raw, track.duration_ms, "Cached");
+            if !parsed.lines.is_empty() {
+                return to_lyrics_snapshot(track.id.clone(), parsed, persisted_offset_ms);
+            }
+        }
+
+        if let Some((parsed, raw_lrc)) = resolve_track_lyrics_uncached(track) {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = st.db.save_cached_lyrics(&lyrics_cache_key(track), &raw_lrc);
+            return to_lyrics_snapshot(track.id.clone(), parsed, persisted_offset_ms);
+        }
+
+        LyricsSnapshot {
+            track_id: track.id.clone(),
+            lines: Vec::new(),
+            source_name: "Unavailable".to_string(),
+            is_synced: false,
+            offset_ms: persisted_offset_ms,
+            is_loading: false,
+        }
+    }
+
     /// Load synced or plain lyrics for `track` (SQLite cache -> Android `content://` embedded tag ->
     /// local `.lrc`/embedded -> LRCLIB -> Lyrics.ovh) off the main thread.
     pub fn load_lyrics(self: &Arc<Self>, track: Track) {
@@ -134,75 +203,34 @@ impl FerricController {
         let _ = thread::Builder::new()
             .name("ferric-lyrics".to_string())
             .spawn(move || {
-                // Check Android Scoped Storage `content://` embedded lyrics first.
-                if let Some(raw_uri) = track
-                    .path
-                    .as_ref()
-                    .and_then(|p| p.to_str())
-                    .filter(|s| s.starts_with("content://"))
-                    && let Some(embedded) = read_embedded_lyrics_via_content_opener(raw_uri)
-                {
-                    let parsed = SyncedLyrics::parse_with_context(
-                        &embedded,
-                        track.duration_ms,
-                        "Embedded Tag",
-                    );
-                    if !parsed.lines.is_empty() {
-                        let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if st.lyrics_gen == gen_id {
-                            let snap =
-                                to_lyrics_snapshot(track.id.clone(), parsed, st.lyrics_offset_ms);
-                            let _ = st
-                                .db
-                                .save_cached_lyrics(&lyrics_cache_key(&track), &embedded);
-                            st.lyrics_cache = snap.clone();
-                            drop(st);
-                            this.sink.on_lyrics_loaded(snap);
-                        }
-                        return;
+                if let Some((parsed, raw_lrc)) = resolve_track_lyrics_uncached(&track) {
+                    let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if st.lyrics_gen == gen_id {
+                        let snap =
+                            to_lyrics_snapshot(track.id.clone(), parsed, st.lyrics_offset_ms);
+                        let _ = st
+                            .db
+                            .save_cached_lyrics(&lyrics_cache_key(&track), &raw_lrc);
+                        st.lyrics_cache = snap.clone();
+                        drop(st);
+                        this.sink.on_lyrics_loaded(snap);
                     }
+                    return;
                 }
 
-                let local_fs_path = track
-                    .path
-                    .as_deref()
-                    .filter(|p| p.to_str().is_none_or(|s| !s.starts_with("content://")));
-                match fetch_best_free_lyrics(
-                    &track.artist,
-                    &track.title,
-                    &track.album,
-                    track.duration_ms,
-                    local_fs_path,
-                ) {
-                    Ok(Some((parsed, raw_lrc))) => {
-                        let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if st.lyrics_gen == gen_id {
-                            let snap =
-                                to_lyrics_snapshot(track.id.clone(), parsed, st.lyrics_offset_ms);
-                            let _ = st
-                                .db
-                                .save_cached_lyrics(&lyrics_cache_key(&track), &raw_lrc);
-                            st.lyrics_cache = snap.clone();
-                            drop(st);
-                            this.sink.on_lyrics_loaded(snap);
-                        }
-                    }
-                    Ok(None) | Err(_) => {
-                        let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if st.lyrics_gen == gen_id {
-                            let empty = LyricsSnapshot {
-                                track_id: track.id,
-                                lines: Vec::new(),
-                                source_name: "Unavailable".to_string(),
-                                is_synced: false,
-                                offset_ms: st.lyrics_offset_ms,
-                                is_loading: false,
-                            };
-                            st.lyrics_cache = empty.clone();
-                            drop(st);
-                            this.sink.on_lyrics_loaded(empty);
-                        }
-                    }
+                let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                if st.lyrics_gen == gen_id {
+                    let empty = LyricsSnapshot {
+                        track_id: track.id,
+                        lines: Vec::new(),
+                        source_name: "Unavailable".to_string(),
+                        is_synced: false,
+                        offset_ms: st.lyrics_offset_ms,
+                        is_loading: false,
+                    };
+                    st.lyrics_cache = empty.clone();
+                    drop(st);
+                    this.sink.on_lyrics_loaded(empty);
                 }
             });
     }

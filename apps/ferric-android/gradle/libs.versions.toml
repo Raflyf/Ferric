@@ -17,6 +17,8 @@ coil = "3.5.0"
 coroutines = "1.10.2"
 haze = "1.7.2"
 jna = "5.19.1"
+mlkitSelfieSeg = "16.0.0-beta6"
+mlkitSubjectSeg = "16.0.0-beta1"
 junit = "4.13.2"
 kotlin = "2.3.20"
 
@@ -45,6 +47,8 @@ androidx-webkit = { module = "androidx.webkit:webkit", version.ref = "androidxWe
 coil-compose = { module = "io.coil-kt.coil3:coil-compose", version.ref = "coil" }
 coil-network-okhttp = { module = "io.coil-kt.coil3:coil-network-okhttp", version.ref = "coil" }
 haze = { module = "dev.chrisbanes.haze:haze", version.ref = "haze" }
+mlkit-segmentation-selfie = { module = "com.google.mlkit:segmentation-selfie", version.ref = "mlkitSelfieSeg" }
+mlkit-subject-segmentation = { module = "com.google.android.gms:play-services-mlkit-subject-segmentation", version.ref = "mlkitSubjectSeg" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-guava = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-guava", version.ref = "coroutines" }
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }

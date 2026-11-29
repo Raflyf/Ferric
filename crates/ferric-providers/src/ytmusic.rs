@@ -249,6 +249,7 @@ pub struct CachedAudioStream {
     pub codec: String,
     pub bitrate_kbps: u32,
     pub duration_ms: u64,
+    pub replay_gain_db: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -4696,6 +4697,7 @@ pub fn resolve_and_cache_audio_stream_with_quality(
                     codec: codec.to_string(),
                     bitrate_kbps: br,
                     duration_ms: 0,
+                    replay_gain_db: 0,
                 });
             }
             let _ = fs::remove_file(&candidate);
@@ -4716,6 +4718,7 @@ pub fn resolve_and_cache_audio_stream_with_quality(
                         codec: codec.to_string(),
                         bitrate_kbps: br,
                         duration_ms: 0,
+                        replay_gain_db: 0,
                     });
                 }
                 let _ = fs::remove_file(&legacy);
@@ -4727,6 +4730,7 @@ pub fn resolve_and_cache_audio_stream_with_quality(
     let selected = select_audio_format_for_quality(&root, quality).ok_or_else(|| {
         ProviderError::Metadata("No playable audio format found in stream response".to_string())
     })?;
+    let replay_gain_db = extract_player_replay_gain_db(&root);
 
     let dest_path = cache_dir.join(format!("{video_id}_{suffix}.{}", selected.ext));
     let nonce = ferric_core::secrets::csprng_hex(6);
@@ -4760,6 +4764,7 @@ pub fn resolve_and_cache_audio_stream_with_quality(
         codec: selected.codec.to_string(),
         bitrate_kbps: selected.bitrate_kbps,
         duration_ms: selected.duration_ms,
+        replay_gain_db,
     })
 }
 
@@ -5244,6 +5249,24 @@ struct SelectedStreamFormat {
     bitrate_kbps: u32,
     content_length: u64,
     duration_ms: u64,
+}
+
+fn extract_player_replay_gain_db(root: &Value) -> i32 {
+    let raw = root
+        .pointer("/playerConfig/audioConfig/loudnessDb")
+        .or_else(|| root.pointer("/playerConfig/audioConfig/perceptualLoudnessDb"))
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        });
+    match raw {
+        Some(loudness_db) if loudness_db.is_finite() => {
+            // YouTube loudnessDb indicates how much hotter (> 0) or quieter (< 0) the stream
+            // is than YouTube's target loudness. Attenuating by -loudnessDb aligns track volume.
+            (-loudness_db).round().clamp(-12.0, 5.0) as i32
+        }
+        _ => 0,
+    }
 }
 
 fn select_audio_format_for_quality(
@@ -7270,6 +7293,23 @@ mod tests {
             "Natalie",
             217_000,
         ));
+    }
+
+    #[test]
+    fn extract_player_replay_gain_db_attenuates_hot_and_boosts_quiet_streams() {
+        let hot = serde_json::json!({ "playerConfig": { "audioConfig": { "loudnessDb": 6.4 } } });
+        assert_eq!(extract_player_replay_gain_db(&hot), -6);
+
+        let quiet = serde_json::json!({ "playerConfig": { "audioConfig": { "perceptualLoudnessDb": -3.6 } } });
+        assert_eq!(extract_player_replay_gain_db(&quiet), 4);
+
+        let extreme =
+            serde_json::json!({ "playerConfig": { "audioConfig": { "loudnessDb": 25.0 } } });
+        assert_eq!(extract_player_replay_gain_db(&extreme), -12);
+
+        let nan_case =
+            serde_json::json!({ "playerConfig": { "audioConfig": { "loudnessDb": "bad" } } });
+        assert_eq!(extract_player_replay_gain_db(&nan_case), 0);
     }
 
     #[test]

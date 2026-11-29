@@ -93,6 +93,10 @@ pub fn read_track_metadata(path: &Path) -> Option<Track> {
             .and_then(|t| t.get_string(ItemKey::Isrc))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let replay_gain_db = tag
+            .and_then(|t| t.get_string(ItemKey::ReplayGainTrackGain))
+            .and_then(parse_replay_gain_db)
+            .unwrap_or(0);
 
         return Some(Track {
             id: canonical_id,
@@ -110,7 +114,7 @@ pub fn read_track_metadata(path: &Path) -> Option<Track> {
             spotify_id: None,
             youtube_video_id: None,
             thumbnail_url: None,
-            replay_gain_db: 0,
+            replay_gain_db,
             liked: false,
         });
     }
@@ -134,6 +138,19 @@ pub fn read_track_metadata(path: &Path) -> Option<Track> {
         replay_gain_db: 0,
         liked: false,
     })
+}
+
+fn parse_replay_gain_db(raw: &str) -> Option<i32> {
+    let token = raw
+        .split_whitespace()
+        .next()?
+        .trim_end_matches("dB")
+        .trim_end_matches("db");
+    let val = token.parse::<f64>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    Some(val.round().clamp(-12.0, 6.0) as i32)
 }
 
 const MAX_EMBEDDED_COVER_BYTES: usize = 8 * 1024 * 1024;

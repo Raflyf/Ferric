@@ -331,7 +331,10 @@ private fun FerricMainShell(
     LegacyStaticBackdropBlurEffect(
         backdrop = backdropState,
         enabled = palette.isLiquidGlass && !showFullPlayer,
-        throttleMs = 16L,
+        // API 28-30 toImageBitmap() is a blocking full-screen Picture render. Capture at
+        // 16 ms while the tab crossfade is active so the pill never keeps the previous
+        // page's frost, then fall back to 80 ms to keep scroll frames light.
+        throttleMs = if (outgoingTab != null) 16L else 80L,
         blurRadius = 8,
         saturation = 1.48f,
         maxDim = 144,

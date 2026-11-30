@@ -262,7 +262,7 @@ fun LegacyStaticBackdropBlurEffect(
         if (backdrop.hasRecorded && backdrop.legacyBlurredBitmap == null) {
             signalChannel.trySend(Unit)
         }
-        var lastCaptureStartMs = 0L
+        var lastCaptureEndMs = 0L
         val scratch = LegacyBlurScratch()
         for (ignored in signalChannel) {
             if (!backdrop.hasRecorded ||
@@ -276,7 +276,7 @@ fun LegacyStaticBackdropBlurEffect(
             }
             if (backdrop.legacyBlurredBitmap != null) {
                 if (throttleMs > 0L) {
-                    val elapsed = SystemClock.uptimeMillis() - lastCaptureStartMs
+                    val elapsed = SystemClock.uptimeMillis() - lastCaptureEndMs
                     val waitMs = throttleMs - elapsed
                     if (waitMs > 0L) {
                         delay(waitMs)
@@ -286,7 +286,6 @@ fun LegacyStaticBackdropBlurEffect(
                 }
             }
             val targetVersion = backdrop.version
-            lastCaptureStartMs = SystemClock.uptimeMillis()
             try {
                 val captured = runCatching { backdrop.graphicsLayer.toImageBitmap() }.getOrNull() ?: continue
                 val blurred = withContext(Dispatchers.Default) {
@@ -309,6 +308,8 @@ fun LegacyStaticBackdropBlurEffect(
                 throw e
             } catch (_: Throwable) {
                 // Keep rich frosted acrylic fallback on quirky GPU drivers that reject layer readback.
+            } finally {
+                lastCaptureEndMs = SystemClock.uptimeMillis()
             }
         }
     }

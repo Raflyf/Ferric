@@ -106,6 +106,7 @@ import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
 import dev.livelydesk.ferric.ui.theme.FerricSheetPortalOverlay
 import dev.livelydesk.ferric.ui.theme.FerricTheme
+import dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect
 import dev.livelydesk.ferric.ui.theme.LocalBackdropState
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.LocalFerricSheetHost
@@ -307,12 +308,42 @@ private fun FerricMainShell(
         }
     }
 
+    LaunchedEffect(activeTab, outgoingTab, state.activeDetail?.id, showFullPlayer, state.currentTrack?.id) {
+        if (!showFullPlayer) {
+            backdropState.requestRefresh()
+            withFrameNanos { }
+            backdropState.requestRefresh()
+            if (outgoingTab == null) {
+                withFrameNanos { }
+                backdropState.requestRefresh()
+            }
+        }
+    }
+
+    LaunchedEffect(outgoingTab, showFullPlayer) {
+        if (outgoingTab != null && !showFullPlayer) {
+            snapshotFlow { tabAnim.value }.collect {
+                backdropState.requestRefresh()
+            }
+        }
+    }
+
+    LegacyStaticBackdropBlurEffect(
+        backdrop = backdropState,
+        enabled = palette.isLiquidGlass && !showFullPlayer,
+        throttleMs = 16L,
+        blurRadius = 8,
+        saturation = 1.48f,
+        maxDim = 144,
+    )
+
     LaunchedEffect(currentListState, activeTab, state.activeDetail?.id) {
         var prevIndex = currentListState.firstVisibleItemIndex
         var prevOffset = currentListState.firstVisibleItemScrollOffset
         snapshotFlow { currentListState.firstVisibleItemIndex to currentListState.firstVisibleItemScrollOffset }
             .distinctUntilChanged()
             .collect { (index, offset) ->
+                backdropState.requestRefresh()
                 if (index == 0 && offset < 48) {
                     dockCollapsed = false
                 } else {

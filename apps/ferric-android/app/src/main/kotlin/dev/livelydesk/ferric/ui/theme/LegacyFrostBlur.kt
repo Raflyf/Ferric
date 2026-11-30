@@ -7,6 +7,7 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.RectF
 import android.os.Build
+import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -22,14 +23,46 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlin.math.exp
-import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Lightweight downscaled CPU Gaussian blur for Android 9-11 (`API 28-30`) where hardware
- * `android.graphics.RenderEffect` is unavailable. Keeps work on small downscaled bitmaps
- * (`~180-220 px` max dimension) so static sheet/card/player backdrops blur in ~2-4 ms.
+ * Reusable pixel scratch buffers for [LegacyFrostBlur.blurDownscaled] so live Android 9-11
+ * backdrop updates perform zero per-frame `IntArray` or `Paint` allocations.
+ */
+class LegacyBlurScratch {
+    var pxA: IntArray = IntArray(0)
+    var pxB: IntArray = IntArray(0)
+    private var cachedSat: Float = Float.NaN
+    private var cachedPaint: Paint? = null
+
+    fun ensureCapacity(count: Int) {
+        if (pxA.size < count) {
+            pxA = IntArray(count)
+            pxB = IntArray(count)
+        }
+    }
+
+    fun paintForSaturation(saturation: Float): Paint {
+        val existing = cachedPaint
+        if (existing != null && kotlin.math.abs(cachedSat - saturation) <= 0.005f) {
+            return existing
+        }
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            if (kotlin.math.abs(saturation - 1f) > 0.01f) {
+                val matrix = ColorMatrix().apply { setSaturation(saturation) }
+                colorFilter = ColorMatrixColorFilter(matrix)
+            }
+        }
+        cachedSat = saturation
+        cachedPaint = paint
+        return paint
+    }
+}
+
+/**
+ * Lightweight downscaled CPU blur for Android 9-11 (`API 28-30`) where hardware
+ * `android.graphics.RenderEffect` is unavailable. Uses a 2-pass O(1) sliding-window integer
+ * box blur on small downscaled bitmaps (`~144-200 px` max dimension) for sub-millisecond updates.
  */
 object LegacyFrostBlur {
     fun blurDownscaled(
@@ -37,6 +70,7 @@ object LegacyFrostBlur {
         maxDim: Int = 200,
         radius: Int = 8,
         saturation: Float = 1.32f,
+        scratch: LegacyBlurScratch? = null,
     ): Bitmap {
         val safeSrc = if (src.config == Bitmap.Config.HARDWARE) {
             src.copy(Bitmap.Config.ARGB_8888, false) ?: return src
@@ -57,82 +91,101 @@ object LegacyFrostBlur {
 
             val small = createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(small)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                if (kotlin.math.abs(saturation - 1f) > 0.01f) {
-                    val matrix = ColorMatrix().apply { setSaturation(saturation) }
-                    colorFilter = ColorMatrixColorFilter(matrix)
+            val paint = scratch?.paintForSaturation(saturation)
+                ?: Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    if (kotlin.math.abs(saturation - 1f) > 0.01f) {
+                        val matrix = ColorMatrix().apply { setSaturation(saturation) }
+                        colorFilter = ColorMatrixColorFilter(matrix)
+                    }
                 }
-            }
             canvas.drawBitmap(safeSrc, null, RectF(0f, 0f, bw.toFloat(), bh.toFloat()), paint)
 
-            val r = radius.coerceIn(1, 20)
             val count = bw * bh
-            val pxA = IntArray(count)
-            val pxB = IntArray(count)
+            val pxA: IntArray
+            val pxB: IntArray
+            if (scratch != null) {
+                scratch.ensureCapacity(count)
+                pxA = scratch.pxA
+                pxB = scratch.pxB
+            } else {
+                pxA = IntArray(count)
+                pxB = IntArray(count)
+            }
             small.getPixels(pxA, 0, bw, 0, 0, bw, bh)
 
-            val sigma = max(1.0f, r * 0.55f)
-            val weights = FloatArray(r * 2 + 1)
-            var wSum = 0f
-            for (i in -r..r) {
-                val weight = exp(-(i * i) / (2f * sigma * sigma))
-                weights[i + r] = weight
-                wSum += weight
-            }
-            for (i in weights.indices) weights[i] /= wSum
-
-            // Horizontal pass
-            for (y in 0 until bh) {
-                val rowOff = y * bw
-                for (x in 0 until bw) {
-                    var aAcc = 0f
-                    var rAcc = 0f
-                    var gAcc = 0f
-                    var bAcc = 0f
-                    for (k in -r..r) {
-                        val sx = (x + k).coerceIn(0, bw - 1)
-                        val px = pxA[rowOff + sx]
-                        val wgt = weights[k + r]
-                        aAcc += ((px ushr 24) and 0xFF) * wgt
-                        rAcc += ((px ushr 16) and 0xFF) * wgt
-                        gAcc += ((px ushr 8) and 0xFF) * wgt
-                        bAcc += (px and 0xFF) * wgt
-                    }
-                    pxB[rowOff + x] = (aAcc.roundToInt().coerceIn(0, 255) shl 24) or
-                        (rAcc.roundToInt().coerceIn(0, 255) shl 16) or
-                        (gAcc.roundToInt().coerceIn(0, 255) shl 8) or
-                        bAcc.roundToInt().coerceIn(0, 255)
-                }
-            }
-
-            // Vertical pass
-            for (x in 0 until bw) {
-                for (y in 0 until bh) {
-                    var aAcc = 0f
-                    var rAcc = 0f
-                    var gAcc = 0f
-                    var bAcc = 0f
-                    for (k in -r..r) {
-                        val sy = (y + k).coerceIn(0, bh - 1)
-                        val px = pxB[sy * bw + x]
-                        val wgt = weights[k + r]
-                        aAcc += ((px ushr 24) and 0xFF) * wgt
-                        rAcc += ((px ushr 16) and 0xFF) * wgt
-                        gAcc += ((px ushr 8) and 0xFF) * wgt
-                        bAcc += (px and 0xFF) * wgt
-                    }
-                    pxA[y * bw + x] = (aAcc.roundToInt().coerceIn(0, 255) shl 24) or
-                        (rAcc.roundToInt().coerceIn(0, 255) shl 16) or
-                        (gAcc.roundToInt().coerceIn(0, 255) shl 8) or
-                        bAcc.roundToInt().coerceIn(0, 255)
-                }
-            }
+            // 2-pass separable sliding-window box blur approximates Gaussian with O(1) taps per pixel.
+            val r = (radius * 0.55f).roundToInt().coerceIn(1, 12)
+            boxBlurHorizontal(pxA, pxB, bw, bh, r)
+            boxBlurVertical(pxB, pxA, bw, bh, r)
+            boxBlurHorizontal(pxA, pxB, bw, bh, r)
+            boxBlurVertical(pxB, pxA, bw, bh, r)
 
             small.setPixels(pxA, 0, bw, 0, 0, bw, bh)
             return small
         } finally {
             if (ownSafeCopy && !safeSrc.isRecycled) {
                 safeSrc.recycle()
+            }
+        }
+    }
+
+    private fun boxBlurHorizontal(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int) {
+        val win = 2 * r + 1
+        for (y in 0 until h) {
+            val rowOff = y * w
+            val firstPx = src[rowOff]
+            var aSum = ((firstPx ushr 24) and 0xFF) * (r + 1)
+            var rSum = ((firstPx ushr 16) and 0xFF) * (r + 1)
+            var gSum = ((firstPx ushr 8) and 0xFF) * (r + 1)
+            var bSum = (firstPx and 0xFF) * (r + 1)
+            for (k in 1..r) {
+                val px = src[rowOff + k.coerceAtMost(w - 1)]
+                aSum += (px ushr 24) and 0xFF
+                rSum += (px ushr 16) and 0xFF
+                gSum += (px ushr 8) and 0xFF
+                bSum += px and 0xFF
+            }
+            for (x in 0 until w) {
+                dst[rowOff + x] = ((aSum / win) shl 24) or
+                    ((rSum / win) shl 16) or
+                    ((gSum / win) shl 8) or
+                    (bSum / win)
+                val addPx = src[rowOff + (x + r + 1).coerceAtMost(w - 1)]
+                val subPx = src[rowOff + (x - r).coerceAtLeast(0)]
+                aSum += ((addPx ushr 24) and 0xFF) - ((subPx ushr 24) and 0xFF)
+                rSum += ((addPx ushr 16) and 0xFF) - ((subPx ushr 16) and 0xFF)
+                gSum += ((addPx ushr 8) and 0xFF) - ((subPx ushr 8) and 0xFF)
+                bSum += (addPx and 0xFF) - (subPx and 0xFF)
+            }
+        }
+    }
+
+    private fun boxBlurVertical(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int) {
+        val win = 2 * r + 1
+        for (x in 0 until w) {
+            val firstPx = src[x]
+            var aSum = ((firstPx ushr 24) and 0xFF) * (r + 1)
+            var rSum = ((firstPx ushr 16) and 0xFF) * (r + 1)
+            var gSum = ((firstPx ushr 8) and 0xFF) * (r + 1)
+            var bSum = (firstPx and 0xFF) * (r + 1)
+            for (k in 1..r) {
+                val px = src[k.coerceAtMost(h - 1) * w + x]
+                aSum += (px ushr 24) and 0xFF
+                rSum += (px ushr 16) and 0xFF
+                gSum += (px ushr 8) and 0xFF
+                bSum += px and 0xFF
+            }
+            for (y in 0 until h) {
+                dst[y * w + x] = ((aSum / win) shl 24) or
+                    ((rSum / win) shl 16) or
+                    ((gSum / win) shl 8) or
+                    (bSum / win)
+                val addPx = src[(y + r + 1).coerceAtMost(h - 1) * w + x]
+                val subPx = src[(y - r).coerceAtLeast(0) * w + x]
+                aSum += ((addPx ushr 24) and 0xFF) - ((subPx ushr 24) and 0xFF)
+                rSum += ((addPx ushr 16) and 0xFF) - ((subPx ushr 16) and 0xFF)
+                gSum += ((addPx ushr 8) and 0xFF) - ((subPx ushr 8) and 0xFF)
+                bSum += (addPx and 0xFF) - (subPx and 0xFF)
             }
         }
     }
@@ -172,8 +225,10 @@ fun LegacyStaticBackdropBlurEffect(
     backdrop: FerricBackdropState?,
     enabled: Boolean = true,
     debounceMs: Long = 80L,
+    throttleMs: Long = 0L,
     blurRadius: Int = 9,
     saturation: Float = 1.34f,
+    maxDim: Int = 200,
 ) {
     if (!enabled || backdrop == null || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
 
@@ -200,13 +255,15 @@ fun LegacyStaticBackdropBlurEffect(
         }
     }
 
-    LaunchedEffect(backdrop) {
+    LaunchedEffect(backdrop, throttleMs, debounceMs, blurRadius, saturation, maxDim) {
         if (!backdrop.hasRecorded) {
             withFrameNanos { }
         }
         if (backdrop.hasRecorded && backdrop.legacyBlurredBitmap == null) {
             signalChannel.trySend(Unit)
         }
+        var lastCaptureStartMs = 0L
+        val scratch = LegacyBlurScratch()
         for (ignored in signalChannel) {
             if (!backdrop.hasRecorded ||
                 backdrop.contentSize.width < 4 ||
@@ -217,20 +274,34 @@ fun LegacyStaticBackdropBlurEffect(
             if (backdrop.legacyBlurredBitmap != null && backdrop.legacyBlurredVersion == backdrop.version) {
                 continue
             }
-            if (backdrop.legacyBlurredBitmap != null && debounceMs > 0L) {
-                delay(debounceMs)
+            if (backdrop.legacyBlurredBitmap != null) {
+                if (throttleMs > 0L) {
+                    val elapsed = SystemClock.uptimeMillis() - lastCaptureStartMs
+                    val waitMs = throttleMs - elapsed
+                    if (waitMs > 0L) {
+                        delay(waitMs)
+                    }
+                } else if (debounceMs > 0L) {
+                    delay(debounceMs)
+                }
             }
             val targetVersion = backdrop.version
+            lastCaptureStartMs = SystemClock.uptimeMillis()
             try {
                 val captured = runCatching { backdrop.graphicsLayer.toImageBitmap() }.getOrNull() ?: continue
                 val blurred = withContext(Dispatchers.Default) {
                     val androidBmp = captured.asAndroidBitmap()
-                    LegacyFrostBlur.blurDownscaled(
+                    val blurredBmp = LegacyFrostBlur.blurDownscaled(
                         src = androidBmp,
-                        maxDim = 200,
+                        maxDim = maxDim,
                         radius = blurRadius,
                         saturation = saturation,
-                    ).asImageBitmap()
+                        scratch = scratch,
+                    )
+                    if (blurredBmp !== androidBmp && !androidBmp.isRecycled) {
+                        androidBmp.recycle()
+                    }
+                    blurredBmp.asImageBitmap()
                 }
                 backdrop.legacyBlurredBitmap = blurred
                 backdrop.legacyBlurredVersion = targetVersion

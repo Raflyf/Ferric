@@ -6,6 +6,8 @@ import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.compose.BackHandler
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.Animatable
@@ -157,9 +159,20 @@ class FerricBackdropState(
     internal var legacyBlurredBitmap by mutableStateOf<ImageBitmap?>(null)
     internal var legacyBlurredVersion: Long = -1L
     internal var legacyBlurConsumers: Int = 0
+    internal var refreshTick by mutableIntStateOf(0)
 
     private val observers = LinkedHashSet<FerricBackdropObserver>()
     private var notifyingObservers: Boolean = false
+    private var postNotifyScheduled: Boolean = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val postNotifyRunnable = Runnable {
+        postNotifyScheduled = false
+        dispatchObservers()
+    }
+
+    fun requestRefresh() {
+        refreshTick++
+    }
 
     internal fun attachObserver(observer: FerricBackdropObserver) {
         observers.add(observer)
@@ -169,17 +182,24 @@ class FerricBackdropState(
         observers.remove(observer)
     }
 
-    internal fun notifyObservers() {
+    private fun dispatchObservers() {
         if (notifyingObservers || observers.isEmpty()) return
         notifyingObservers = true
         try {
-            // Snapshot count-safe iteration without allocating a copy on hot scroll frames.
             val iterator = observers.iterator()
             while (iterator.hasNext()) {
                 iterator.next().onBackdropUpdated()
             }
         } finally {
             notifyingObservers = false
+        }
+    }
+
+    internal fun notifyObservers() {
+        dispatchObservers()
+        if (!postNotifyScheduled && observers.isNotEmpty()) {
+            postNotifyScheduled = true
+            mainHandler.post(postNotifyRunnable)
         }
     }
 }
@@ -267,6 +287,15 @@ fun Modifier.ferricBackdropSource(
             if (enabled) backdrop.rootOffset = coords.positionInRoot()
         }
         .drawWithContent {
+            if (enabled) {
+                // Subscribe Layer 1 recording to explicit tab/scroll/detail invalidations so
+                // child RenderNode alpha crossfades never leave Layer 2 refraction frozen on the prior tab.
+                val unusedTick = backdrop.refreshTick
+                if (unusedTick == Int.MIN_VALUE) {
+                    drawContent()
+                    return@drawWithContent
+                }
+            }
             if (enabled && freezeCapture && backdrop.hasRecorded) {
                 // During rapid 220ms full-screen crossfades, keep painting live UI directly without
                 // re-recording both fading layers into a full-screen FBO + 2x RenderEffect passes.
@@ -727,7 +756,7 @@ fun Modifier.ferricLiquidGlass(
             alpha = if (veilScale >= 0.45f) {
                 (0.48f + opacityNorm * 0.24f).coerceIn(0.50f, 0.74f)
             } else {
-                (0.30f + opacityNorm * 0.22f).coerceIn(0.32f, 0.56f)
+                (0.26f + opacityNorm * 0.20f).coerceIn(0.28f, 0.50f)
             },
         )
     }
@@ -959,7 +988,7 @@ fun Modifier.ferricLiquidGlass(
                             srcSize = IntSize(srcW, srcH),
                             dstOffset = IntOffset.Zero,
                             dstSize = intSize,
-                            filterQuality = FilterQuality.Medium,
+                            filterQuality = FilterQuality.High,
                         )
                         drawRect(color = legacyBlurredSheetVeil)
                         if (accentGlow != Color.Unspecified) {

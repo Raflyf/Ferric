@@ -493,11 +493,12 @@ class FerricPlaybackService : MediaSessionService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // Swiping the task out of Recent Apps always stops playback and tears down the service/app,
+        // while minimizing with Home/Back preserves background playback normally.
+        PlaybackFocusCoordinator.onExplicitPause()
+        store.pauseInternal()
+        PlaybackFocusCoordinator.abandonFocus()
         val st = store.uiState.value
-        val activeLocalPlayback = st.isPlaying && st.connectState.isLocalActiveSpeaker
-        if (activeLocalPlayback) {
-            return
-        }
         dev.livelydesk.ferric.widget.FerricWidgetUpdater.updateAll(
             applicationContext,
             st.copy(isPlaying = false),
@@ -510,8 +511,9 @@ class FerricPlaybackService : MediaSessionService() {
         }
         mediaSession = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
         store.shutdown()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
     }
 
     companion object {

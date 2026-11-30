@@ -217,7 +217,7 @@ impl Default for PlaybackDspSettings {
             fade_curve: FadeCurve::BassSwapAutomix,
             gapless_album_lock: false,
             trim_silence: true,
-            replay_gain: true,
+            replay_gain: false,
             mono_audio: false,
             playback_speed: 1.0,
             sleep_timer_fade_out: true,

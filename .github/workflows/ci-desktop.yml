@@ -3,16 +3,40 @@ name: Ferric Desktop CI & Artifact Build
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - "assets/ui_previews/**"
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/ferric-core/**"
+      - "crates/ferric-audio/**"
+      - "crates/ferric-providers/**"
+      - "crates/ferric-sync/**"
+      - "crates/ferric-controller/**"
+      - "apps/ferric-desktop/**"
+      - "installer/**"
+      - "vendor/**"
+      - "assets/brand/**"
+      - "scripts/build-release.ps1"
+      - "scripts/Installer.ps1"
+      - "scripts/verify_pe_hardening.py"
+      - ".github/workflows/ci-desktop.yml"
   pull_request:
     branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - "assets/ui_previews/**"
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/ferric-core/**"
+      - "crates/ferric-audio/**"
+      - "crates/ferric-providers/**"
+      - "crates/ferric-sync/**"
+      - "crates/ferric-controller/**"
+      - "apps/ferric-desktop/**"
+      - "installer/**"
+      - "vendor/**"
+      - "assets/brand/**"
+      - "scripts/build-release.ps1"
+      - "scripts/Installer.ps1"
+      - "scripts/verify_pe_hardening.py"
+      - ".github/workflows/ci-desktop.yml"
   workflow_dispatch:
 
 permissions:

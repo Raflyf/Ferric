@@ -40,3 +40,9 @@
 
 # Subject cutout helper runs reflective SDK entry points; keep it stable.
 -keep class dev.livelydesk.ferric.util.SubjectCutoutHelper { *; }
+
+# Keep API-level isolation bridges separate so R8 never inlines API 31/33/34 classes
+# (RuntimeShader, RenderEffect, NsdManager.ServiceInfoCallback) into API 28 callers.
+-keep,allowobfuscation class dev.livelydesk.ferric.**.*Api*Bridge {
+    <methods>;
+}

@@ -1,7 +1,7 @@
 //! Android native Oboe (`AAudio` with automatic `OpenSL ES` fallback) output backend.
 //! Compiled exclusively on `target_os = "android"` so Windows Desktop `cpal` remains untouched.
 
-use crate::engine::{AudioTelemetry, RingFrame, pop_epoch_frame};
+use crate::engine::{AudioTelemetry, RingFrame, pop_epoch_frame_smooth};
 use crate::{AudioError, AudioResult};
 use oboe::{
     AudioOutputCallback, AudioOutputStream, AudioOutputStreamSafe, AudioStream, AudioStreamAsync,
@@ -15,6 +15,7 @@ pub(crate) struct OboeRenderCallback {
     consumer: rtrb::Consumer<RingFrame>,
     telemetry: Arc<AudioTelemetry>,
     max_skip: usize,
+    last_frame: [f32; 2],
 }
 
 impl AudioOutputCallback for OboeRenderCallback {
@@ -28,7 +29,12 @@ impl AudioOutputCallback for OboeRenderCallback {
         self.telemetry.cb_heartbeat.fetch_add(1, Ordering::Relaxed);
         let cur_epoch = self.telemetry.active_epoch.load(Ordering::Acquire);
         for frame in frames.iter_mut() {
-            let [l, r] = pop_epoch_frame(&mut self.consumer, cur_epoch, self.max_skip);
+            let [l, r] = pop_epoch_frame_smooth(
+                &mut self.consumer,
+                cur_epoch,
+                self.max_skip,
+                &mut self.last_frame,
+            );
             *frame = (l, r);
         }
         DataCallbackResult::Continue
@@ -75,6 +81,7 @@ fn open_oboe_stream(
         consumer,
         telemetry: Arc::clone(telemetry),
         max_skip: ring_frames.min(32_768),
+        last_frame: [0.0, 0.0],
     };
 
     let stream = AudioStreamBuilder::default()

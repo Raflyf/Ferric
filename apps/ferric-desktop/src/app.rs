@@ -2795,7 +2795,7 @@ live_design! {
                                             <View> {
                                                 width: Fill, height: Fit, flow: Right, align: { y: 0.5 },
                                                 lbl_t_pb_rg = <Label> { width: Fill, draw_text: { color: #DCDCE6, text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }, text: "ReplayGain Loudness Normalization" }
-                                                replay_gain_toggle = <FerricToggle> { is_on: true }
+                                                replay_gain_toggle = <FerricToggle> { is_on: false }
                                             }
                                             <View> {
                                                 width: Fill, height: Fit, flow: Right, align: { y: 0.5 },

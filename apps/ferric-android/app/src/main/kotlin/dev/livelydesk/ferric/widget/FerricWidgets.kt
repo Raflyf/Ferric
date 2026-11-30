@@ -1789,8 +1789,7 @@ object FerricWidgetUpdater {
 
         fun applySquareDpSize(views: RemoteViews, viewId: Int, dp: Float) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                views.setViewLayoutWidth(viewId, dp, TypedValue.COMPLEX_UNIT_DIP)
-                views.setViewLayoutHeight(viewId, dp, TypedValue.COMPLEX_UNIT_DIP)
+                WidgetApi31Bridge.setSquareDpSize(views, viewId, dp)
             }
         }
 
@@ -2023,5 +2022,13 @@ object FerricWidgetUpdater {
             }
             manager.updateAppWidget(widgetId, views)
         }
+    }
+}
+
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.S)
+private object WidgetApi31Bridge {
+    fun setSquareDpSize(views: RemoteViews, viewId: Int, dp: Float) {
+        views.setViewLayoutWidth(viewId, dp, TypedValue.COMPLEX_UNIT_DIP)
+        views.setViewLayoutHeight(viewId, dp, TypedValue.COMPLEX_UNIT_DIP)
     }
 }

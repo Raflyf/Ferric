@@ -5262,8 +5262,9 @@ fn extract_player_replay_gain_db(root: &Value) -> i32 {
     match raw {
         Some(loudness_db) if loudness_db.is_finite() => {
             // YouTube loudnessDb indicates how much hotter (> 0) or quieter (< 0) the stream
-            // is than YouTube's target loudness. Attenuating by -loudnessDb aligns track volume.
-            (-loudness_db).round().clamp(-12.0, 5.0) as i32
+            // is than YouTube's target loudness. Attenuate hot masters without boosting peaks
+            // above 0 dBFS so normalized tracks never clip into soft-limiter distortion.
+            (-loudness_db).round().clamp(-12.0, 0.0) as i32
         }
         _ => 0,
     }
@@ -7296,12 +7297,12 @@ mod tests {
     }
 
     #[test]
-    fn extract_player_replay_gain_db_attenuates_hot_and_boosts_quiet_streams() {
+    fn extract_player_replay_gain_db_attenuates_hot_without_boosting_quiet_streams() {
         let hot = serde_json::json!({ "playerConfig": { "audioConfig": { "loudnessDb": 6.4 } } });
         assert_eq!(extract_player_replay_gain_db(&hot), -6);
 
         let quiet = serde_json::json!({ "playerConfig": { "audioConfig": { "perceptualLoudnessDb": -3.6 } } });
-        assert_eq!(extract_player_replay_gain_db(&quiet), 4);
+        assert_eq!(extract_player_replay_gain_db(&quiet), 0);
 
         let extreme =
             serde_json::json!({ "playerConfig": { "audioConfig": { "loudnessDb": 25.0 } } });

@@ -160,18 +160,31 @@ pub enum EngineCommand {
 }
 
 #[inline]
-pub(crate) fn pop_epoch_frame(
+pub(crate) fn pop_epoch_frame_smooth(
     consumer: &mut rtrb::Consumer<(u32, [f32; 2])>,
     active_epoch: u32,
     max_skip: usize,
+    last_frame: &mut [f32; 2],
 ) -> [f32; 2] {
     for _ in 0..max_skip {
         match consumer.pop() {
-            Ok((ep, frame)) if ep == active_epoch => return frame,
+            Ok((ep, frame)) if ep == active_epoch => {
+                *last_frame = frame;
+                return frame;
+            }
             Ok(_) => continue,
-            Err(_) => return [0.0, 0.0],
+            Err(_) => {
+                // Smooth exponential tail (~2 ms decay at 48 kHz) avoids step-cliff crackle on brief underruns.
+                last_frame[0] *= 0.96;
+                last_frame[1] *= 0.96;
+                if last_frame[0].abs() < 1e-5 && last_frame[1].abs() < 1e-5 {
+                    *last_frame = [0.0, 0.0];
+                }
+                return *last_frame;
+            }
         }
     }
+    *last_frame = [0.0, 0.0];
     [0.0, 0.0]
 }
 
@@ -361,6 +374,10 @@ fn build_output_stream_and_producer(
     };
 
     let max_skip = ring_frames.min(16_384);
+    let mut last_f32 = [0.0_f32; 2];
+    let mut last_i16 = [0.0_f32; 2];
+    let mut last_i32 = [0.0_f32; 2];
+    let mut last_other = [0.0_f32; 2];
     let stream = match sample_format {
         cpal::SampleFormat::F32 => device.build_output_stream(
             stream_cfg,
@@ -368,7 +385,8 @@ fn build_output_stream_and_producer(
                 cb_telemetry.cb_heartbeat.fetch_add(1, Ordering::Relaxed);
                 let cur_epoch = cb_telemetry.active_epoch.load(Ordering::Acquire);
                 for frame in data.chunks_exact_mut(out_channels) {
-                    let [l, r] = pop_epoch_frame(&mut consumer, cur_epoch, max_skip);
+                    let [l, r] =
+                        pop_epoch_frame_smooth(&mut consumer, cur_epoch, max_skip, &mut last_f32);
                     if out_channels == 1 {
                         frame[0] = 0.5 * (l + r);
                     } else {
@@ -389,7 +407,8 @@ fn build_output_stream_and_producer(
                 cb_telemetry.cb_heartbeat.fetch_add(1, Ordering::Relaxed);
                 let cur_epoch = cb_telemetry.active_epoch.load(Ordering::Acquire);
                 for frame in data.chunks_exact_mut(out_channels) {
-                    let [l, r] = pop_epoch_frame(&mut consumer, cur_epoch, max_skip);
+                    let [l, r] =
+                        pop_epoch_frame_smooth(&mut consumer, cur_epoch, max_skip, &mut last_i16);
                     let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
                     if out_channels == 1 {
                         frame[0] = to_i16(0.5 * (l + r));
@@ -411,7 +430,8 @@ fn build_output_stream_and_producer(
                 cb_telemetry.cb_heartbeat.fetch_add(1, Ordering::Relaxed);
                 let cur_epoch = cb_telemetry.active_epoch.load(Ordering::Acquire);
                 for frame in data.chunks_exact_mut(out_channels) {
-                    let [l, r] = pop_epoch_frame(&mut consumer, cur_epoch, max_skip);
+                    let [l, r] =
+                        pop_epoch_frame_smooth(&mut consumer, cur_epoch, max_skip, &mut last_i32);
                     let to_i32 =
                         |s: f32| (f64::from(s.clamp(-1.0, 1.0)) * 2_147_483_647.0).round() as i32;
                     if out_channels == 1 {
@@ -434,7 +454,8 @@ fn build_output_stream_and_producer(
                 cb_telemetry.cb_heartbeat.fetch_add(1, Ordering::Relaxed);
                 let cur_epoch = cb_telemetry.active_epoch.load(Ordering::Acquire);
                 for frame in data.chunks_exact_mut(out_channels) {
-                    let [l, r] = pop_epoch_frame(&mut consumer, cur_epoch, max_skip);
+                    let [l, r] =
+                        pop_epoch_frame_smooth(&mut consumer, cur_epoch, max_skip, &mut last_other);
                     if out_channels == 1 {
                         frame[0] = 0.5 * (l + r);
                     } else {
@@ -1191,7 +1212,7 @@ impl ActiveDeck {
             None
         };
 
-        let rg_clamped = replay_gain_db.clamp(-12, 6);
+        let rg_clamped = replay_gain_db.clamp(-12, 0);
         let replay_gain_linear = db_to_linear(rg_clamped as f32);
 
         Ok(Self {

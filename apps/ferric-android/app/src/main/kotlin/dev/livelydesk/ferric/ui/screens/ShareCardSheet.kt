@@ -135,6 +135,7 @@ import kotlin.math.abs
 import androidx.core.content.ContextCompat
 import coil3.compose.rememberAsyncImagePainter
 import coil3.request.ImageRequest
+import coil3.request.transformations
 import coil3.size.Precision
 import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.core.activeDisplayTrack
@@ -423,6 +424,12 @@ fun ShareCardSheet(
 
     val selectedLines = selectedIndices.sorted().mapNotNull { allLines.getOrNull(it) }
     val studioChromeBackdrop = rememberFerricBackdropState()
+    dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect(
+        backdrop = studioChromeBackdrop,
+        debounceMs = 120L,
+        blurRadius = 9,
+        saturation = 1.34f,
+    )
     var photoDockLyricsTab by remember(track.id) { mutableStateOf(true) }
     var photoLyricsExpanded by remember { mutableStateOf(false) }
     var photoShowPlayback by remember { mutableStateOf(true) }
@@ -714,6 +721,13 @@ fun ShareCardSheet(
                     )
                 } else {
                     val cardBackdrop = rememberFerricBackdropState()
+                    dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect(
+                        backdrop = cardBackdrop,
+                        enabled = style == ShareCardStyle.LIQUID_GLASS,
+                        debounceMs = 90L,
+                        blurRadius = 9,
+                        saturation = 1.36f,
+                    )
                     val pickerListState = rememberLazyListState(
                         initialFirstVisibleItemIndex = (initialActiveIdx - 1).coerceAtLeast(0),
                     )
@@ -2539,14 +2553,31 @@ internal fun SharePannableBackdrop(
     offsetY: Float,
     scale: Float,
     modifier: Modifier = Modifier,
+    blurFraction: Float = 0f,
     onIntrinsicSizeKnown: (Size) -> Unit = {},
 ) {
     val context = LocalContext.current
-    val request = remember(model) {
+    val legacyBlurBucket = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && blurFraction > 0.02f) {
+        (blurFraction.coerceIn(0f, 1f) * 6f).roundToInt().coerceIn(1, 6) * 3
+    } else {
+        0
+    }
+    val request = remember(model, legacyBlurBucket) {
         ImageRequest.Builder(context)
             .data(if (model is String) dev.livelydesk.ferric.util.ArtworkUrls.forTarget(model, 1200) else model)
             .size(1080, 1920)
             .precision(Precision.INEXACT)
+            .apply {
+                if (legacyBlurBucket > 0) {
+                    transformations(
+                        dev.livelydesk.ferric.ui.theme.LegacyBlurTransformation(
+                            radius = legacyBlurBucket,
+                            saturation = 1.06f,
+                            maxDim = 240,
+                        ),
+                    )
+                }
+            }
             .build()
     }
     val painter = rememberAsyncImagePainter(model = request)

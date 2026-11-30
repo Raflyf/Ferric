@@ -625,9 +625,9 @@ private fun FloatingNavPill(
     var isDragging by remember { mutableStateOf(false) }
     var rawDragX by remember { mutableFloatStateOf(0f) }
 
-    val magnifierShader = remember {
+    val magnifierShader: Any? = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching { RuntimeShader(NAV_MAGNIFIER_AGSL) }.getOrNull()
+            NavMagnifierApi33Bridge.createShader()
         } else {
             null
         }
@@ -948,7 +948,7 @@ private fun FloatingNavPill(
 
                     clipPath(path) {
                         val shader = magnifierShader
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null) {
+                        val glassEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null) {
                             val padPx = ceil(20.dp.toPx().toDouble()).toInt().coerceIn(8, 56)
                             val padF = padPx.toFloat()
                             val bufW = (w.roundToInt().coerceAtLeast(1) + 2 * padPx)
@@ -961,11 +961,7 @@ private fun FloatingNavPill(
                             if (bg != null) {
                                 val blurPx = 10.dp.toPx().coerceIn(4f, 48f)
                                 magnifierBgLayer.clip = true
-                                magnifierBgLayer.renderEffect = RenderEffect.createBlurEffect(
-                                    blurPx,
-                                    blurPx,
-                                    Shader.TileMode.CLAMP,
-                                ).asComposeRenderEffect()
+                                magnifierBgLayer.renderEffect = NavMagnifierApi33Bridge.createBlurEffect(blurPx)
                                 magnifierBgLayer.record(size = bufSize) {
                                     drawRect(palette.canvas)
                                     translate(
@@ -977,39 +973,61 @@ private fun FloatingNavPill(
                                 }
                             }
 
-                            shader.setFloatUniform("bufferSize", bufW.toFloat(), bufH.toFloat())
-                            shader.setFloatUniform("halfSize", w * 0.5f, h * 0.5f)
-                            shader.setFloatUniform("offset", -padF, -padF)
-                            shader.setFloatUniform("minHalf", radiusPx)
-                            shader.setFloatUniform("cornerRadius", radiusPx)
-                            shader.setFloatUniform("zoomPower", 0.18f * dragFocus)
-                            shader.setFloatUniform("rimWidth", 18.dp.toPx())
-                            shader.setFloatUniform("chromaAberration", 1.0f * dragFocus)
-                            magnifierGlassLayer.clip = true
-                            magnifierGlassLayer.renderEffect =
-                                RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
-                            magnifierGlassLayer.record(size = bufSize) {
-                                drawRect(palette.canvas)
-                                if (bg != null) {
-                                    drawLayer(magnifierBgLayer)
-                                    drawRect(
-                                        if (palette.isLight) {
-                                            Color.White.copy(alpha = 0.36f)
-                                        } else {
-                                            Color(0xFF101216).copy(alpha = 0.22f)
-                                        },
-                                    )
-                                } else {
-                                    drawRect(palette.surface.copy(alpha = 0.68f))
+                            val shaderEffect = NavMagnifierApi33Bridge.createLensEffect(
+                                shaderObj = shader,
+                                bufW = bufW.toFloat(),
+                                bufH = bufH.toFloat(),
+                                halfW = w * 0.5f,
+                                halfH = h * 0.5f,
+                                offsetPx = -padF,
+                                radiusPx = radiusPx,
+                                zoomPower = 0.18f * dragFocus,
+                                rimWidth = 18.dp.toPx(),
+                                chromaAberration = 1.0f * dragFocus,
+                            )
+                            if (shaderEffect != null) {
+                                magnifierGlassLayer.clip = true
+                                magnifierGlassLayer.renderEffect = shaderEffect
+                                magnifierGlassLayer.record(size = bufSize) {
+                                    drawRect(palette.canvas)
+                                    if (bg != null) {
+                                        drawLayer(magnifierBgLayer)
+                                        drawRect(
+                                            if (palette.isLight) {
+                                                Color.White.copy(alpha = 0.36f)
+                                            } else {
+                                                Color(0xFF101216).copy(alpha = 0.22f)
+                                            },
+                                        )
+                                    } else {
+                                        drawRect(palette.surface.copy(alpha = 0.68f))
+                                    }
+                                    translate(left = padF - lensLeftInBar, top = padF - lensTopInBar) {
+                                        drawLayer(pillContentLayer)
+                                    }
                                 }
-                                translate(left = padF - lensLeftInBar, top = padF - lensTopInBar) {
-                                    drawLayer(pillContentLayer)
+                                translate(left = -padF, top = -padF) {
+                                    drawLayer(magnifierGlassLayer)
                                 }
-                            }
-                            translate(left = -padF, top = -padF) {
-                                drawLayer(magnifierGlassLayer)
+                                true
+                            } else {
+                                false
                             }
                         } else {
+                            false
+                        }
+                        if (!glassEffect) {
+                            drawRect(
+                                color = if (palette.isLight) {
+                                    Color(0xFFF6F1E6).copy(alpha = 0.88f)
+                                } else {
+                                    androidx.compose.ui.graphics.lerp(
+                                        Color(0xFF141824),
+                                        palette.glassTint,
+                                        0.34f,
+                                    ).copy(alpha = 0.88f)
+                                },
+                            )
                             translate(left = -lensLeftInBar, top = -lensTopInBar) {
                                 scale(
                                     scaleX = 1f + 0.12f * dragFocus,
@@ -1591,6 +1609,14 @@ fun FerricUpdateDialogOverlay(
 
     BackHandler(onBack = onLater)
 
+    dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect(
+        backdrop = backdrop,
+        enabled = palette.isLiquidGlass,
+        debounceMs = 60L,
+        blurRadius = 9,
+        saturation = 1.36f,
+    )
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1808,5 +1834,41 @@ fun FerricUpdateDialogOverlay(
                 }
             }
         }
+    }
+}
+
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private object NavMagnifierApi33Bridge {
+    fun createShader(): Any? = runCatching { RuntimeShader(NAV_MAGNIFIER_AGSL) }.getOrNull()
+
+    fun createBlurEffect(blurPx: Float): androidx.compose.ui.graphics.RenderEffect =
+        RenderEffect.createBlurEffect(
+            blurPx,
+            blurPx,
+            Shader.TileMode.CLAMP,
+        ).asComposeRenderEffect()
+
+    fun createLensEffect(
+        shaderObj: Any?,
+        bufW: Float,
+        bufH: Float,
+        halfW: Float,
+        halfH: Float,
+        offsetPx: Float,
+        radiusPx: Float,
+        zoomPower: Float,
+        rimWidth: Float,
+        chromaAberration: Float,
+    ): androidx.compose.ui.graphics.RenderEffect? {
+        val shader = shaderObj as? RuntimeShader ?: return null
+        shader.setFloatUniform("bufferSize", bufW, bufH)
+        shader.setFloatUniform("halfSize", halfW, halfH)
+        shader.setFloatUniform("offset", offsetPx, offsetPx)
+        shader.setFloatUniform("minHalf", radiusPx)
+        shader.setFloatUniform("cornerRadius", radiusPx)
+        shader.setFloatUniform("zoomPower", zoomPower)
+        shader.setFloatUniform("rimWidth", rimWidth)
+        shader.setFloatUniform("chromaAberration", chromaAberration)
+        return RenderEffect.createRuntimeShaderEffect(shader, "content").asComposeRenderEffect()
     }
 }

@@ -160,11 +160,7 @@ class ConnectNsdHelper(
                     activeInfoCallbacks.clear()
                     copy
                 }
-                snapshot.forEach { cb ->
-                    (cb as? NsdManager.ServiceInfoCallback)?.let {
-                        runCatching { mgr.unregisterServiceInfoCallback(it) }
-                    }
-                }
+                NsdApi34Bridge.unregisterCallbacks(mgr, snapshot)
             }
         }
         legacyResolveQueue.clear()
@@ -223,32 +219,13 @@ class ConnectNsdHelper(
 
     private fun resolvePeerService(mgr: NsdManager, serviceInfo: NsdServiceInfo) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val cb = object : NsdManager.ServiceInfoCallback {
-                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
-                    activeInfoCallbacks.remove(this)
-                }
-
-                override fun onServiceUpdated(resolved: NsdServiceInfo) {
-                    emitResolved(resolved)
-                    activeInfoCallbacks.remove(this)
-                    runCatching { mgr.unregisterServiceInfoCallback(this) }
-                }
-
-                override fun onServiceLost() {
-                    activeInfoCallbacks.remove(this)
-                    runCatching { mgr.unregisterServiceInfoCallback(this) }
-                }
-
-                override fun onServiceInfoCallbackUnregistered() {
-                    activeInfoCallbacks.remove(this)
-                }
-            }
-            activeInfoCallbacks.add(cb)
-            runCatching {
-                mgr.registerServiceInfoCallback(serviceInfo, callbackExecutor, cb)
-            }.onFailure {
-                activeInfoCallbacks.remove(cb)
-            }
+            NsdApi34Bridge.registerResolveCallback(
+                mgr = mgr,
+                serviceInfo = serviceInfo,
+                executor = callbackExecutor,
+                activeCallbacks = activeInfoCallbacks,
+                onResolved = ::emitResolved,
+            )
         } else {
             synchronized(this) {
                 if (legacyResolveQueue.size < 16) {
@@ -307,9 +284,7 @@ class ConnectNsdHelper(
         val tagsHex = attrs["tags"]?.decodeToString()?.trim().orEmpty()
         val port = resolved.port
         val hostAddr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val addrs = resolved.hostAddresses
-            (addrs.firstOrNull { it is Inet4Address } ?: addrs.firstOrNull { !it.isLinkLocalAddress } ?: addrs.firstOrNull())
-                ?.hostAddress
+            NsdApi34Bridge.pickHostAddress(resolved)
         } else {
             @Suppress("DEPRECATION")
             resolved.host?.hostAddress
@@ -351,5 +326,59 @@ class ConnectNsdHelper(
                 if (lock.isHeld) lock.release()
             }
         }
+    }
+}
+
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+private object NsdApi34Bridge {
+    fun registerResolveCallback(
+        mgr: NsdManager,
+        serviceInfo: NsdServiceInfo,
+        executor: Executor,
+        activeCallbacks: MutableSet<Any>,
+        onResolved: (NsdServiceInfo) -> Unit,
+    ) {
+        val cb = object : NsdManager.ServiceInfoCallback {
+            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                activeCallbacks.remove(this)
+            }
+
+            override fun onServiceUpdated(resolved: NsdServiceInfo) {
+                onResolved(resolved)
+                activeCallbacks.remove(this)
+                runCatching { mgr.unregisterServiceInfoCallback(this) }
+            }
+
+            override fun onServiceLost() {
+                activeCallbacks.remove(this)
+                runCatching { mgr.unregisterServiceInfoCallback(this) }
+            }
+
+            override fun onServiceInfoCallbackUnregistered() {
+                activeCallbacks.remove(this)
+            }
+        }
+        activeCallbacks.add(cb)
+        runCatching {
+            mgr.registerServiceInfoCallback(serviceInfo, executor, cb)
+        }.onFailure {
+            activeCallbacks.remove(cb)
+        }
+    }
+
+    fun unregisterCallbacks(mgr: NsdManager, callbacks: List<Any>) {
+        callbacks.forEach { cb ->
+            (cb as? NsdManager.ServiceInfoCallback)?.let {
+                runCatching { mgr.unregisterServiceInfoCallback(it) }
+            }
+        }
+    }
+
+    fun pickHostAddress(resolved: NsdServiceInfo): String? {
+        val addrs = resolved.hostAddresses
+        return (addrs.firstOrNull { it is Inet4Address }
+            ?: addrs.firstOrNull { !it.isLinkLocalAddress }
+            ?: addrs.firstOrNull())
+            ?.hostAddress
     }
 }

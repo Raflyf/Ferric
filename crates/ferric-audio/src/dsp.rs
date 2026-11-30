@@ -221,11 +221,11 @@ impl SpectrumAnalyzer8 {
     }
 }
 
-/// C1-continuous transparent soft-knee limiter (exact 1:1 linear below 0.92, smooth asymptotic
-/// tanh knee from 0.92..1.0) so mastered loud tracks stay 100% distortion-free with zero step cliff.
+/// C1-continuous transparent soft-knee limiter (exact 1:1 linear below 0.985, smooth asymptotic
+/// tanh knee from 0.985..1.0) so 0 dBFS mastered tracks stay bit-clean without overdrive crunch.
 #[inline]
 pub fn soft_limit(sample: f32) -> f32 {
-    const THRESHOLD: f32 = 0.92;
+    const THRESHOLD: f32 = 0.985;
     const KNEE: f32 = 1.0 - THRESHOLD;
     if !sample.is_finite() {
         return 0.0;
@@ -480,7 +480,8 @@ mod tests {
             );
             prev = y;
         }
-        // Strictly transparent inside linear headroom (-0.92..0.92)
+        // Strictly transparent inside linear headroom (-0.985..0.985)
+        assert!((soft_limit(0.97) - 0.97).abs() < 1e-6);
         assert!((soft_limit(0.86) - 0.86).abs() < 1e-6);
         assert!((soft_limit(-0.91) + 0.91).abs() < 1e-6);
     }

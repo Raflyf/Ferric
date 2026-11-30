@@ -74,6 +74,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.StrokeCap
@@ -101,6 +103,7 @@ import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
@@ -151,6 +154,9 @@ class FerricBackdropState(
     var isRecordingSource: Boolean = false
     var contentSize: IntSize = IntSize.Zero
     var version: Long = 0L
+    internal var legacyBlurredBitmap by mutableStateOf<ImageBitmap?>(null)
+    internal var legacyBlurredVersion: Long = -1L
+    internal var legacyBlurConsumers: Int = 0
 
     private val observers = LinkedHashSet<FerricBackdropObserver>()
     private var notifyingObservers: Boolean = false
@@ -472,89 +478,164 @@ private class GlassCache {
 }
 
 @RequiresApi(Build.VERSION_CODES.S)
-private fun buildChainedGlassRenderEffect(
-    cache: GlassCache,
-    paddedWidthPx: Float,
-    paddedHeightPx: Float,
-    backdropMinX: Float,
-    backdropMinY: Float,
-    backdropMaxX: Float,
-    backdropMaxY: Float,
-    widthPx: Float,
-    heightPx: Float,
-    padPx: Float,
-    radiusPx: Float,
-    blurPx: Float,
-    saturation: Float,
-    refractionHeightPx: Float,
-    refractionAmountPx: Float,
-    dispersion: Float,
-    sharpDiagonals: Boolean,
-): androidx.compose.ui.graphics.RenderEffect {
-    val satMatrix = ColorMatrix().apply {
-        setSaturation(saturation.coerceIn(1.0f, 2.2f))
+private object GlassApi31Bridge {
+    fun buildEffect(
+        cache: GlassCache,
+        paddedWidthPx: Float,
+        paddedHeightPx: Float,
+        backdropMinX: Float,
+        backdropMinY: Float,
+        backdropMaxX: Float,
+        backdropMaxY: Float,
+        widthPx: Float,
+        heightPx: Float,
+        padPx: Float,
+        radiusPx: Float,
+        blurPx: Float,
+        saturation: Float,
+        refractionHeightPx: Float,
+        refractionAmountPx: Float,
+        dispersion: Float,
+        sharpDiagonals: Boolean,
+    ): androidx.compose.ui.graphics.RenderEffect {
+        val satMatrix = ColorMatrix().apply {
+            setSaturation(saturation.coerceIn(1.0f, 2.2f))
+        }
+        val satEffect = RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(satMatrix))
+        val clampedBlur = blurPx.coerceIn(1f, 64f)
+        val blurEffect = RenderEffect.createBlurEffect(
+            clampedBlur,
+            clampedBlur,
+            satEffect,
+            Shader.TileMode.CLAMP,
+        )
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            refractionAmountPx <= 0.5f ||
+            refractionHeightPx <= 0.5f
+        ) {
+            return blurEffect.asComposeRenderEffect()
+        }
+        return GlassApi33Bridge.chainRefraction(
+            cache = cache,
+            baseBlur = blurEffect,
+            paddedWidthPx = paddedWidthPx,
+            paddedHeightPx = paddedHeightPx,
+            backdropMinX = backdropMinX,
+            backdropMinY = backdropMinY,
+            backdropMaxX = backdropMaxX,
+            backdropMaxY = backdropMaxY,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            padPx = padPx,
+            radiusPx = radiusPx,
+            refractionHeightPx = refractionHeightPx,
+            refractionAmountPx = refractionAmountPx,
+            dispersion = dispersion,
+            sharpDiagonals = sharpDiagonals,
+        )
     }
-    val satEffect = RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(satMatrix))
-    val clampedBlur = blurPx.coerceIn(1f, 64f)
-    val blurEffect = RenderEffect.createBlurEffect(
-        clampedBlur,
-        clampedBlur,
-        satEffect,
-        Shader.TileMode.CLAMP,
-    )
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-        refractionAmountPx <= 0.5f ||
-        refractionHeightPx <= 0.5f
-    ) {
-        return blurEffect.asComposeRenderEffect()
+
+    fun applyWindowBlur(window: android.view.Window, radiusPx: Int) {
+        runCatching {
+            window.setBackgroundBlurRadius(radiusPx)
+        }
     }
-    val shader = (cache.refractionShader as? RuntimeShader)
-        ?: RuntimeShader(REFRACTION_DISPERSION_AGSL).also { cache.refractionShader = it }
-    val halfW = (widthPx * 0.5f).coerceAtLeast(1f)
-    val halfH = (heightPx * 0.5f).coerceAtLeast(1f)
-    val minHalf = min(halfW, halfH)
-    val clampedRadius = radiusPx.coerceAtMost(minHalf)
-    shader.setFloatUniform("bufferSize", paddedWidthPx, paddedHeightPx)
-    shader.setFloatUniform("backdropBounds", backdropMinX, backdropMinY, backdropMaxX, backdropMaxY)
-    shader.setFloatUniform("halfSize", halfW, halfH)
-    shader.setFloatUniform("minHalf", minHalf)
-    shader.setFloatUniform("offset", -padPx, -padPx)
-    shader.setFloatUniform("cornerRadii", clampedRadius, clampedRadius, clampedRadius, clampedRadius)
-    shader.setFloatUniform("refractionHeight", refractionHeightPx.coerceIn(4f, minHalf))
-    shader.setFloatUniform("refractionAmount", refractionAmountPx.coerceAtLeast(0f))
-    shader.setFloatUniform("depthEffect", 1.0f)
-    shader.setFloatUniform("chromaticAberration", dispersion.coerceIn(0f, 1.25f))
-    shader.setFloatUniform("sharpDiagonals", if (sharpDiagonals) 1.0f else 0.0f)
-    val lensEffect = RenderEffect.createRuntimeShaderEffect(shader, "content")
-    return RenderEffect.createChainEffect(lensEffect, blurEffect).asComposeRenderEffect()
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private fun buildApi33RimBrush(
-    cache: GlassCache,
-    widthPx: Float,
-    heightPx: Float,
-    radiusPx: Float,
-    isLight: Boolean,
-): ShaderBrush {
-    val shader = (cache.rimShader as? RuntimeShader)
-        ?: RuntimeShader(SPECULAR_RIM_AGSL).also { cache.rimShader = it }
-    val halfW = (widthPx * 0.5f).coerceAtLeast(1f)
-    val halfH = (heightPx * 0.5f).coerceAtLeast(1f)
-    val minHalf = min(halfW, halfH)
-    shader.setFloatUniform("halfSize", halfW, halfH)
-    shader.setFloatUniform("minHalf", minHalf)
-    shader.setFloatUniform("cornerRadius", radiusPx.coerceAtMost(minHalf))
-    shader.setFloatUniform("lightDir", -0.70710677f, -0.70710677f)
-    shader.setFloatUniform("falloff", 1.0f)
-    if (isLight) {
-        shader.setFloatUniform("topColor", 1.0f, 1.0f, 1.0f, 0.90f)
-        shader.setFloatUniform("bottomColor", 0.06f, 0.07f, 0.09f, 0.16f)
-    } else {
-        shader.setFloatUniform("topColor", 1.0f, 1.0f, 1.0f, 0.62f)
-        shader.setFloatUniform("bottomColor", 0.90f, 0.94f, 1.0f, 0.34f)
+private object GlassApi33Bridge {
+    fun chainRefraction(
+        cache: GlassCache,
+        baseBlur: RenderEffect,
+        paddedWidthPx: Float,
+        paddedHeightPx: Float,
+        backdropMinX: Float,
+        backdropMinY: Float,
+        backdropMaxX: Float,
+        backdropMaxY: Float,
+        widthPx: Float,
+        heightPx: Float,
+        padPx: Float,
+        radiusPx: Float,
+        refractionHeightPx: Float,
+        refractionAmountPx: Float,
+        dispersion: Float,
+        sharpDiagonals: Boolean,
+    ): androidx.compose.ui.graphics.RenderEffect {
+        val shader = (cache.refractionShader as? RuntimeShader)
+            ?: RuntimeShader(REFRACTION_DISPERSION_AGSL).also { cache.refractionShader = it }
+        val halfW = (widthPx * 0.5f).coerceAtLeast(1f)
+        val halfH = (heightPx * 0.5f).coerceAtLeast(1f)
+        val minHalf = min(halfW, halfH)
+        val clampedRadius = radiusPx.coerceAtMost(minHalf)
+        shader.setFloatUniform("bufferSize", paddedWidthPx, paddedHeightPx)
+        shader.setFloatUniform("backdropBounds", backdropMinX, backdropMinY, backdropMaxX, backdropMaxY)
+        shader.setFloatUniform("halfSize", halfW, halfH)
+        shader.setFloatUniform("minHalf", minHalf)
+        shader.setFloatUniform("offset", -padPx, -padPx)
+        shader.setFloatUniform("cornerRadii", clampedRadius, clampedRadius, clampedRadius, clampedRadius)
+        shader.setFloatUniform("refractionHeight", refractionHeightPx.coerceIn(4f, minHalf))
+        shader.setFloatUniform("refractionAmount", refractionAmountPx.coerceAtLeast(0f))
+        shader.setFloatUniform("depthEffect", 1.0f)
+        shader.setFloatUniform("chromaticAberration", dispersion.coerceIn(0f, 1.25f))
+        shader.setFloatUniform("sharpDiagonals", if (sharpDiagonals) 1.0f else 0.0f)
+        val lensEffect = RenderEffect.createRuntimeShaderEffect(shader, "content")
+        return RenderEffect.createChainEffect(lensEffect, baseBlur).asComposeRenderEffect()
     }
-    return ShaderBrush(shader).also { cache.cachedRimBrush = it }
+
+    fun buildRimBrush(
+        cache: GlassCache,
+        widthPx: Float,
+        heightPx: Float,
+        radiusPx: Float,
+        isLight: Boolean,
+    ): ShaderBrush {
+        val shader = (cache.rimShader as? RuntimeShader)
+            ?: RuntimeShader(SPECULAR_RIM_AGSL).also { cache.rimShader = it }
+        val halfW = (widthPx * 0.5f).coerceAtLeast(1f)
+        val halfH = (heightPx * 0.5f).coerceAtLeast(1f)
+        val minHalf = min(halfW, halfH)
+        shader.setFloatUniform("halfSize", halfW, halfH)
+        shader.setFloatUniform("minHalf", minHalf)
+        shader.setFloatUniform("cornerRadius", radiusPx.coerceAtMost(minHalf))
+        shader.setFloatUniform("lightDir", -0.70710677f, -0.70710677f)
+        shader.setFloatUniform("falloff", 1.0f)
+        if (isLight) {
+            shader.setFloatUniform("topColor", 1.0f, 1.0f, 1.0f, 0.90f)
+            shader.setFloatUniform("bottomColor", 0.06f, 0.07f, 0.09f, 0.16f)
+        } else {
+            shader.setFloatUniform("topColor", 1.0f, 1.0f, 1.0f, 0.62f)
+            shader.setFloatUniform("bottomColor", 0.90f, 0.94f, 1.0f, 0.34f)
+        }
+        return ShaderBrush(shader).also { cache.cachedRimBrush = it }
+    }
+
+    fun prewarm() {
+        runCatching {
+            RuntimeShader(REFRACTION_DISPERSION_AGSL).apply {
+                setFloatUniform("bufferSize", 256f, 128f)
+                setFloatUniform("backdropBounds", 1f, 1f, 255f, 127f)
+                setFloatUniform("halfSize", 100f, 40f)
+                setFloatUniform("minHalf", 40f)
+                setFloatUniform("offset", -24f, -24f)
+                setFloatUniform("cornerRadii", 40f, 40f, 40f, 40f)
+                setFloatUniform("refractionHeight", 24f)
+                setFloatUniform("refractionAmount", 24f)
+                setFloatUniform("depthEffect", 1f)
+                setFloatUniform("chromaticAberration", 0.85f)
+                setFloatUniform("sharpDiagonals", 0f)
+            }
+            RuntimeShader(SPECULAR_RIM_AGSL).apply {
+                setFloatUniform("halfSize", 100f, 40f)
+                setFloatUniform("minHalf", 40f)
+                setFloatUniform("cornerRadius", 40f)
+                setFloatUniform("lightDir", -0.70710677f, -0.70710677f)
+                setFloatUniform("falloff", 1f)
+                setFloatUniform("topColor", 1f, 1f, 1f, 0.62f)
+                setFloatUniform("bottomColor", 0.9f, 0.94f, 1f, 0.34f)
+            }
+        }
+    }
 }
 
 /**
@@ -619,15 +700,36 @@ fun Modifier.ferricLiquidGlass(
         horizonDarkBase.copy(alpha = heroVeilAlpha)
     }
 
-    val frostedVeilAlpha = if (palette.isLight) {
-        (0.70f * opacityUserScale).coerceIn(0.52f, 0.88f)
-    } else {
-        (0.22f * opacityUserScale).coerceIn(0.14f, 0.32f)
+    val frostedVeilAlpha = when {
+        palette.isLight -> (0.70f * opacityUserScale).coerceIn(0.52f, 0.88f)
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S -> (0.40f * opacityUserScale + 0.08f).coerceIn(0.36f, 0.56f)
+        else -> (0.22f * opacityUserScale).coerceIn(0.14f, 0.32f)
     }
     val frostedBaseColor = if (palette.isLight) {
         Color.White.copy(alpha = frostedVeilAlpha)
     } else {
-        lerp(Color(0xFF15171C), palette.glassTint, 0.22f).copy(alpha = frostedVeilAlpha)
+        lerp(Color(0xFF15171C), palette.glassTint, 0.24f).copy(alpha = frostedVeilAlpha)
+    }
+    val legacyHeroOpaqueAlpha = if (palette.isLight) {
+        (0.88f + (opacityNorm - 0.15f) * 0.09f).coerceIn(0.88f, 0.96f)
+    } else {
+        (0.84f + (opacityNorm - 0.15f) * 0.14f).coerceIn(0.84f, 0.96f)
+    }
+    val legacyHeroAcrylicBase = if (palette.isLight) {
+        lerp(Color(0xFFF6F1E6), palette.glassTint, 0.08f).copy(alpha = legacyHeroOpaqueAlpha)
+    } else {
+        lerp(Color(0xFF121622), palette.glassTint, 0.36f).copy(alpha = legacyHeroOpaqueAlpha)
+    }
+    val legacyBlurredSheetVeil = if (palette.isLight) {
+        Color(0xFFFBF8F2).copy(alpha = (0.62f + opacityNorm * 0.22f).coerceIn(0.64f, 0.86f))
+    } else {
+        horizonDarkBase.copy(
+            alpha = if (veilScale >= 0.45f) {
+                (0.48f + opacityNorm * 0.24f).coerceIn(0.50f, 0.74f)
+            } else {
+                (0.30f + opacityNorm * 0.22f).coerceIn(0.32f, 0.56f)
+            },
+        )
     }
 
     val sheenBrush = remember(palette.isLight, isHero, accentGlow) {
@@ -715,8 +817,8 @@ fun Modifier.ferricLiquidGlass(
                     cache.lastRadiusPx != radiusPx ||
                     cache.lastLightMode != palette.isLight
                 )
-            if (rimGeometryDirty) {
-                buildApi33RimBrush(
+            if (rimGeometryDirty && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                GlassApi33Bridge.buildRimBrush(
                     cache = cache,
                     widthPx = w,
                     heightPx = h,
@@ -780,7 +882,7 @@ fun Modifier.ferricLiquidGlass(
                     cache.lastDispersion = chromaticDispersion
                     cache.lastSharpDiagonals = sharpDiagonals
                     cache.lastLightMode = palette.isLight
-                    cache.cachedEffect = buildChainedGlassRenderEffect(
+                    cache.cachedEffect = GlassApi31Bridge.buildEffect(
                         cache = cache,
                         paddedWidthPx = paddedW.toFloat(),
                         paddedHeightPx = paddedH.toFloat(),
@@ -833,13 +935,57 @@ fun Modifier.ferricLiquidGlass(
                     drawRect(brush = sheenBrush)
                 }
             } else {
-                // FrostColors crystal panel fallback when no live backdrop or below API 31.
-                clipPath(cache.cachedPath) {
-                    drawRect(color = frostedBaseColor)
-                    if (accentGlow != Color.Unspecified) {
-                        drawRect(color = accentGlow.copy(alpha = 0.12f))
+                val blurredImg = if (isHero) activeBackdrop?.legacyBlurredBitmap else null
+                if (blurredImg != null &&
+                    activeBackdrop != null &&
+                    activeBackdrop.contentSize.width >= 4 &&
+                    activeBackdrop.contentSize.height >= 4
+                ) {
+                    val elementPos = screenOffsetProvider?.invoke() ?: cache.elementOffset
+                    val dx = elementPos.x - activeBackdrop.rootOffset.x
+                    val dy = elementPos.y - activeBackdrop.rootOffset.y
+                    val bgW = activeBackdrop.contentSize.width.toFloat().coerceAtLeast(1f)
+                    val bgH = activeBackdrop.contentSize.height.toFloat().coerceAtLeast(1f)
+                    val imgW = blurredImg.width.coerceAtLeast(1)
+                    val imgH = blurredImg.height.coerceAtLeast(1)
+                    val srcX = (dx * imgW / bgW).roundToInt().coerceIn(0, imgW - 1)
+                    val srcY = (dy * imgH / bgH).roundToInt().coerceIn(0, imgH - 1)
+                    val srcW = (w * imgW / bgW).roundToInt().coerceIn(1, imgW - srcX)
+                    val srcH = (h * imgH / bgH).roundToInt().coerceIn(1, imgH - srcY)
+                    clipPath(cache.cachedPath) {
+                        drawImage(
+                            image = blurredImg,
+                            srcOffset = IntOffset(srcX, srcY),
+                            srcSize = IntSize(srcW, srcH),
+                            dstOffset = IntOffset.Zero,
+                            dstSize = intSize,
+                            filterQuality = FilterQuality.Medium,
+                        )
+                        drawRect(color = legacyBlurredSheetVeil)
+                        if (accentGlow != Color.Unspecified) {
+                            drawRect(color = accentGlow.copy(alpha = 0.09f))
+                        }
+                        drawRect(brush = sheenBrush)
                     }
-                    drawRect(brush = sheenBrush)
+                } else if (isHero) {
+                    // Rich Frosted Acrylic Glass when scrolling on API 28-30 (prevents underlying text bleed-through).
+                    clipPath(cache.cachedPath) {
+                        drawRect(color = legacyHeroAcrylicBase)
+                        drawRect(
+                            color = (if (accentGlow != Color.Unspecified) accentGlow else palette.accent)
+                                .copy(alpha = if (palette.isLight) 0.05f else 0.08f),
+                        )
+                        drawRect(brush = sheenBrush)
+                    }
+                } else {
+                    // Frosted panel card on Aurora / blurred sheet surface.
+                    clipPath(cache.cachedPath) {
+                        drawRect(color = frostedBaseColor)
+                        if (accentGlow != Color.Unspecified) {
+                            drawRect(color = accentGlow.copy(alpha = 0.12f))
+                        }
+                        drawRect(brush = sheenBrush)
+                    }
                 }
             }
 
@@ -1048,6 +1194,15 @@ private fun FerricSheetWindowItem(
     val sheetAnchorAlpha = (0.12f + opacityNorm * 0.14f).coerceIn(0.14f, 0.28f)
     val dismissInteraction = remember { MutableInteractionSource() }
     var sheetRestOffset by remember(entry) { mutableStateOf(Offset.Zero) }
+    val legacySheetScrim = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) 0.42f else 0.26f
+
+    LegacyStaticBackdropBlurEffect(
+        backdrop = sheetBackdrop,
+        enabled = palette.isLiquidGlass,
+        debounceMs = 80L,
+        blurRadius = 9,
+        saturation = 1.38f,
+    )
 
     Box(modifier = Modifier.fillMaxSize()) {
         // 1. Sharp unblurred underlying screen softly dimmed behind the optical glass lens
@@ -1055,7 +1210,7 @@ private fun FerricSheetWindowItem(
             modifier = Modifier
                 .fillMaxSize()
                 .blockUnderlyingTouches()
-                .background(Color.Black.copy(alpha = (if (palette.isLiquidGlass) 0.26f else 0.48f) * scrimAlpha.value))
+                .background(Color.Black.copy(alpha = (if (palette.isLiquidGlass) legacySheetScrim else 0.48f) * scrimAlpha.value))
                 .clickable(
                     interactionSource = dismissInteraction,
                     indication = null,
@@ -1219,7 +1374,16 @@ fun FerricModalBottomSheet(
     }
 
     val opacityNorm = palette.glassOpacity.coerceIn(0.15f, 0.95f)
-    val sheetBgAlpha = (0.26f + opacityNorm * 0.22f).coerceIn(0.24f, 0.52f)
+    val sheetBgAlpha = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+        (0.88f + opacityNorm * 0.08f).coerceIn(0.88f, 0.96f)
+    } else {
+        (0.26f + opacityNorm * 0.22f).coerceIn(0.24f, 0.52f)
+    }
+    val sheetBgBase = if (palette.isLight) {
+        lerp(Color(0xFFF6F1E6), coverShade.glassTint, 0.08f)
+    } else {
+        lerp(Color(0xFF0E121D), coverShade.glassTint, 0.26f)
+    }
     val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
 
     ModalBottomSheet(
@@ -1227,7 +1391,7 @@ fun FerricModalBottomSheet(
         modifier = modifier,
         sheetState = sheetState,
         containerColor = Color.Transparent,
-        scrimColor = Color.Black.copy(alpha = 0.14f),
+        scrimColor = Color.Black.copy(alpha = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) 0.42f else 0.14f),
         dragHandle = null,
     ) {
         val view = LocalView.current
@@ -1235,9 +1399,7 @@ fun FerricModalBottomSheet(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val window = (view.parent as? DialogWindowProvider)?.window
                 if (window != null) {
-                    runCatching {
-                        window.setBackgroundBlurRadius(76)
-                    }
+                    GlassApi31Bridge.applyWindowBlur(window, 76)
                 }
             }
         }
@@ -1249,7 +1411,7 @@ fun FerricModalBottomSheet(
                 width = 1.dp,
                 brush = Brush.verticalGradient(
                     listOf(
-                        Color.White.copy(alpha = 0.50f),
+                        Color.White.copy(alpha = if (palette.isLight) 0.85f else 0.50f),
                         Color.White.copy(alpha = 0.14f),
                         Color.Transparent,
                     ),
@@ -1263,7 +1425,7 @@ fun FerricModalBottomSheet(
                 Box(
                     modifier = Modifier
                         .matchParentSize()
-                        .background(Color(0xFF0C101B).copy(alpha = sheetBgAlpha)),
+                        .background(sheetBgBase.copy(alpha = sheetBgAlpha)),
                 )
                 Box(
                     modifier = Modifier
@@ -1462,30 +1624,7 @@ fun FerricSlimSlider(
  */
 fun prewarmGlassShaders() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-    runCatching {
-        RuntimeShader(REFRACTION_DISPERSION_AGSL).apply {
-            setFloatUniform("bufferSize", 256f, 128f)
-            setFloatUniform("backdropBounds", 1f, 1f, 255f, 127f)
-            setFloatUniform("halfSize", 100f, 40f)
-            setFloatUniform("minHalf", 40f)
-            setFloatUniform("offset", -24f, -24f)
-            setFloatUniform("cornerRadii", 40f, 40f, 40f, 40f)
-            setFloatUniform("refractionHeight", 24f)
-            setFloatUniform("refractionAmount", 24f)
-            setFloatUniform("depthEffect", 1f)
-            setFloatUniform("chromaticAberration", 0.85f)
-            setFloatUniform("sharpDiagonals", 0f)
-        }
-        RuntimeShader(SPECULAR_RIM_AGSL).apply {
-            setFloatUniform("halfSize", 100f, 40f)
-            setFloatUniform("minHalf", 40f)
-            setFloatUniform("cornerRadius", 40f)
-            setFloatUniform("lightDir", -0.70710677f, -0.70710677f)
-            setFloatUniform("falloff", 1f)
-            setFloatUniform("topColor", 1f, 1f, 1f, 0.62f)
-            setFloatUniform("bottomColor", 0.9f, 0.94f, 1f, 0.34f)
-        }
-    }
+    GlassApi33Bridge.prewarm()
 }
 
 /**

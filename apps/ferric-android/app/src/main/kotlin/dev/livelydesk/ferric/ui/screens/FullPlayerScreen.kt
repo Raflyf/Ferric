@@ -1,5 +1,6 @@
 package dev.livelydesk.ferric.ui.screens
 
+import android.os.Build
 import android.os.SystemClock
 import android.view.LayoutInflater
 import androidx.annotation.OptIn
@@ -132,6 +133,7 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.size.Precision
 import dev.livelydesk.ferric.R
+import coil3.request.transformations
 import dev.livelydesk.ferric.core.PlaybackProgress
 import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.core.activeDisplayTrack
@@ -257,6 +259,14 @@ fun FullPlayerScreen(
 
     val captureOverlayBackdrop = overlayBackdrop != null && (hasExternalOverlay || showSleepSheet)
 
+    dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect(
+        backdrop = playerBackdrop,
+        enabled = mediaMode != MediaMode.VIDEO,
+        debounceMs = 150L,
+        blurRadius = 9,
+        saturation = 1.34f,
+    )
+
     CompositionLocalProvider(LocalBackdropState provides playerBackdrop) {
         Box(
             modifier = Modifier
@@ -295,12 +305,24 @@ fun FullPlayerScreen(
                     when (stage) {
                         PlayerBackdropStage.ARTWORK -> {
                             val backdropCtx = LocalContext.current
-                            val backdropReq = remember(displayThumb, isLiquidBackdropLayout) {
-                                val dim = if (isLiquidBackdropLayout) 128 else 860
+                            val legacyBlurNeeded = isLiquidBackdropLayout && Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                            val backdropReq = remember(displayThumb, isLiquidBackdropLayout, legacyBlurNeeded) {
+                                val dim = if (isLiquidBackdropLayout) 160 else 860
                                 ImageRequest.Builder(backdropCtx)
                                     .data(dev.livelydesk.ferric.util.ArtworkUrls.forTarget(displayThumb, dim))
                                     .size(dim, dim)
                                     .precision(Precision.INEXACT)
+                                    .apply {
+                                        if (legacyBlurNeeded) {
+                                            transformations(
+                                                dev.livelydesk.ferric.ui.theme.LegacyBlurTransformation(
+                                                    radius = 12,
+                                                    saturation = 1.18f,
+                                                    maxDim = 160,
+                                                ),
+                                            )
+                                        }
+                                    }
                                     .build()
                             }
                             Box(modifier = Modifier.fillMaxSize()) {
@@ -311,9 +333,13 @@ fun FullPlayerScreen(
                                     modifier = Modifier
                                         .then(
                                             if (isLiquidBackdropLayout) {
-                                                Modifier
-                                                    .fillMaxSize()
-                                                    .blur(20.dp)
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                                    Modifier
+                                                        .fillMaxSize()
+                                                        .blur(20.dp)
+                                                } else {
+                                                    Modifier.fillMaxSize()
+                                                }
                                             } else {
                                                 // Full-bleed edge-to-edge cover art melting seamlessly down the canvas
                                                 Modifier

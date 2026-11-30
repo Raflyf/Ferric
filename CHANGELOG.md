@@ -4,6 +4,17 @@ All notable changes to Ferric are documented in this file.
 
 ---
 
+## Android v0.1.3 (2026-11-30)
+
+### Fixed
+
+- **Android 9–12 Startup Crash & API-Gated Rendering (Critical):** Isolated `RuntimeShader`, `RenderEffect`, `Window.setBackgroundBlurRadius`, `NsdManager.ServiceInfoCallback`, and widget `setViewLayoutWidth`/`setViewLayoutHeight` calls behind explicit `@RequiresApi` Kotlin bridge objects (replacing nullable `RuntimeShader?` locals that triggered `NoClassDefFoundError` during ART verification on Android 9–12 devices) and preserved bridge methods in R8 keep rules.
+- **Android 9–11 Frosted Glass & Share Backdrop Fallback:** Added `LegacyFrostBlur` downscaled software blur and Frosted Acrylic panel fills for `SDK_INT < S` so floating navigation bars, bottom sheets, update dialogs, Full Player backdrops, and Share Studio (`Photo` / `Video` / `Poster`) cards render crisp translucent frost instead of flat see-through panels.
+- **Audio Distortion & Clipping (`ReplayGain` Overdrive / Underrun Smoothing):** Disabled `ReplayGain` auto-boost by default, clamped stream loudness adjustments strictly to negative-only headroom (`-12 dB` to `0 dB`) so quiet tracks are never pushed into saturation, raised the DSP `soft_limit` saturation ceiling from `0.92` to `0.985`, and added smooth exponential decay on audio buffer underruns across `cpal` and Android `Oboe` outputs to prevent audible clicks.
+- **Swipe-from-Recents Process Termination:** Marked `FerricPlaybackService` with `android:stopWithTask="true"` and ensured `onTaskRemoved` pauses playback, releases audio focus and `MediaSession`, removes the foreground notification, shuts down the playback store, and stops the service cleanly while keeping normal Home/app-switch background playback intact.
+
+---
+
 ## v0.1.3 (2026-11-28)
 
 ### Added

@@ -353,6 +353,13 @@ fun ShareCollageEditor(
     }
 
     val cardBackdrop = rememberFerricBackdropState()
+    dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect(
+        backdrop = cardBackdrop,
+        enabled = cardStyle == ShareCardStyle.LIQUID_GLASS,
+        debounceMs = 90L,
+        blurRadius = 9,
+        saturation = 1.36f,
+    )
     val liquidPreviewPalette = remember(coverShade, palette.fontFamilyName, palette.editorialMode) {
         FerricVisualPalette(
             isLight = false,
@@ -428,7 +435,7 @@ fun ShareCollageEditor(
                                 bgScale = ns
                             },
                     ) {
-                        val blurModifier = if (bgBlurFraction > 0.02f) {
+                        val blurModifier = if (bgBlurFraction > 0.02f && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
                             Modifier.blur((bgBlurFraction * 18f).dp)
                         } else {
                             Modifier
@@ -459,6 +466,7 @@ fun ShareCollageEditor(
                                     offsetX = effBgOx,
                                     offsetY = effBgOy,
                                     scale = effBgScale,
+                                    blurFraction = bgBlurFraction,
                                     modifier = blurModifier,
                                     onIntrinsicSizeKnown = {
                                         if (customBgUri != null) {

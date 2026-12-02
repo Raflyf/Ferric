@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="#download"><strong>Download</strong></a>
-  &nbsp;&middot;&nbsp; <a href="#android-v011-showcase">Android Showcase</a>
+  &nbsp;&middot;&nbsp; <a href="#android-showcase">Android Showcase</a>
   &nbsp;&middot;&nbsp; <a href="#architecture">Architecture</a>
   &nbsp;&middot;&nbsp; <a href="#capabilities">Capabilities</a>
   &nbsp;&middot;&nbsp; <a href="#minimum-requirements">Requirements</a>
@@ -37,7 +37,7 @@ Ferric pairs a native DirectX 11 desktop client (`makepad-widgets`) and a Jetpac
   <img src="assets/screenshots/ferric-home-v0.1.1.png" width="1100" alt="Ferric Windows desktop workspace showing synced playlists, Quick Picks, Up Next queue, and adaptive theme chrome">
 </p>
 
-## Android `v0.1.1` Showcase
+## Android Showcase
 
 <table>
   <tr>

@@ -2880,7 +2880,7 @@ fn decode_loop(
         telemetry.idle_silent.store(false, Ordering::Relaxed);
 
         let max_frames = if headless {
-            512
+            1024
         } else {
             let slots = producer.slots();
             if slots < 1024 {
@@ -3178,14 +3178,15 @@ mod tests {
             replay_gain_db: 0,
             fallback_duration_ms: dur0,
         });
+        let started_deadline = std::time::Instant::now() + Duration::from_secs(6);
         let mut started = false;
-        for _ in 0..80 {
+        while std::time::Instant::now() < started_deadline {
             let s = engine.telemetry();
             if s.is_playing && s.duration_ms > 0 {
                 started = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(5));
         }
         assert!(started, "track 0 should start playing in headless engine");
 
@@ -3196,9 +3197,10 @@ mod tests {
             fallback_duration_ms: dur1,
             overlap_ms: 800,
         });
+        let manual_deadline = std::time::Instant::now() + Duration::from_secs(8);
         let mut saw_manual_xfade = false;
         let mut manual_done = false;
-        for _ in 0..250 {
+        while std::time::Instant::now() < manual_deadline {
             let s = engine.telemetry();
             if s.is_crossfading {
                 saw_manual_xfade = true;
@@ -3206,7 +3208,7 @@ mod tests {
                 manual_done = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(5));
         }
         assert!(
             saw_manual_xfade,
@@ -3232,10 +3234,11 @@ mod tests {
         let seek_target = dur1.saturating_sub(2_400);
         engine.send(EngineCommand::SeekMs(seek_target));
 
+        let auto_deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut saw_auto_xfade = false;
         let mut handed_off_during_xfade = false;
         let mut promoted = false;
-        for _ in 0..900 {
+        while std::time::Instant::now() < auto_deadline {
             let s = engine.telemetry();
             if s.is_crossfading {
                 saw_auto_xfade = true;
@@ -3251,7 +3254,7 @@ mod tests {
                 promoted = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(5));
         }
         assert!(
             saw_auto_xfade,

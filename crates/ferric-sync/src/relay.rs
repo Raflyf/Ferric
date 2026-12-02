@@ -59,6 +59,8 @@ const MQTT_PUBLISH: u8 = 0x30;
 const MQTT_SUBSCRIBE: u8 = 0x80;
 const MQTT_SUBSCRIBE_FLAGS: u8 = 0x82;
 const MQTT_SUBACK: u8 = 0x90;
+#[cfg(test)]
+const MQTT_UNSUBSCRIBE: u8 = 0xA0;
 const MQTT_UNSUBSCRIBE_FLAGS: u8 = 0xA2;
 const MQTT_UNSUBACK: u8 = 0xB0;
 const MQTT_PINGREQ: u8 = 0xC0;
@@ -804,6 +806,7 @@ fn relay_worker_loop(
         let mut graceful_shutdown = false;
 
         'session: loop {
+            let mut reconnect_session = false;
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     RelayCmd::Shutdown => {
@@ -864,7 +867,7 @@ fn relay_worker_loop(
                             next_rooms.first().map(|r| &r.topic) != lwt_topic.as_ref();
                         rooms = next_rooms;
                         if rooms.is_empty() || primary_changed {
-                            break 'session;
+                            reconnect_session = true;
                         }
                     }
                     RelayCmd::Publish {
@@ -872,7 +875,7 @@ fn relay_worker_loop(
                         room_key,
                         envelope,
                     } => {
-                        if !subscribed_topics.iter().any(|t| t == &topic) {
+                        if reconnect_session || !subscribed_topics.iter().any(|t| t == &topic) {
                             continue;
                         }
                         let Ok(plain) = postcard::to_stdvec(&*envelope) else {
@@ -894,6 +897,10 @@ fn relay_worker_loop(
                         }
                     }
                 }
+            }
+
+            if reconnect_session {
+                break 'session;
             }
 
             if graceful_shutdown || shutdown.load(Ordering::Acquire) {
@@ -1227,9 +1234,7 @@ pub(crate) mod tests {
                         Ok(resp)
                     };
                     if let Ok(mut ws) = tungstenite::accept_hdr(stream, callback) {
-                        let _ = ws
-                            .get_mut()
-                            .set_read_timeout(Some(Duration::from_millis(20)));
+                        let _ = ws.get_mut().set_nonblocking(true);
                         clients.push(ClientConn {
                             ws,
                             topics: Vec::new(),
@@ -1240,71 +1245,120 @@ pub(crate) mod tests {
 
                 let mut pending_publishes: Vec<(usize, String, Vec<u8>)> = Vec::new();
                 let mut dead = Vec::new();
+                let send_pkt = |ws: &mut WebSocket<TcpStream>, pkt: Vec<u8>| {
+                    let msg = Message::Binary(pkt.into());
+                    if let Err(tungstenite::Error::Io(ref e)) = ws.send(msg.clone())
+                        && e.kind() == ErrorKind::WouldBlock
+                    {
+                        thread::sleep(Duration::from_millis(1));
+                        let _ = ws.send(msg);
+                    }
+                };
                 for (i, client) in clients.iter_mut().enumerate() {
-                    match client.ws.read() {
-                        Ok(Message::Binary(data)) => {
-                            bufs[i].extend_from_slice(&data);
-                            while let MqttPopResult::Packet(ptype, body) =
-                                try_pop_mqtt_packet(&mut bufs[i])
-                            {
-                                match ptype & 0xF0 {
-                                    MQTT_CONNECT => {
-                                        let _ = client.ws.send(Message::Binary(
-                                            vec![MQTT_CONNACK, 2, 0, 0].into(),
-                                        ));
-                                    }
-                                    MQTT_SUBSCRIBE => {
-                                        if body.len() >= 4 {
-                                            let pid = u16::from_be_bytes([body[0], body[1]]);
-                                            let mut pos = 2usize;
-                                            let mut acks = Vec::new();
-                                            while pos + 2 < body.len() {
-                                                let tlen = usize::from(u16::from_be_bytes([
-                                                    body[pos],
-                                                    body[pos + 1],
-                                                ]));
-                                                pos += 2;
-                                                if pos + tlen + 1 > body.len() {
-                                                    break;
+                    for _ in 0..64 {
+                        match client.ws.read() {
+                            Ok(Message::Binary(data)) => {
+                                bufs[i].extend_from_slice(&data);
+                                while let MqttPopResult::Packet(ptype, body) =
+                                    try_pop_mqtt_packet(&mut bufs[i])
+                                {
+                                    match ptype & 0xF0 {
+                                        MQTT_CONNECT => {
+                                            send_pkt(&mut client.ws, vec![MQTT_CONNACK, 2, 0, 0]);
+                                        }
+                                        MQTT_SUBSCRIBE => {
+                                            if body.len() >= 4 {
+                                                let pid = u16::from_be_bytes([body[0], body[1]]);
+                                                let mut pos = 2usize;
+                                                let mut acks = Vec::new();
+                                                while pos + 2 < body.len() {
+                                                    let tlen = usize::from(u16::from_be_bytes([
+                                                        body[pos],
+                                                        body[pos + 1],
+                                                    ]));
+                                                    pos += 2;
+                                                    if pos + tlen + 1 > body.len() {
+                                                        break;
+                                                    }
+                                                    let topic = String::from_utf8_lossy(
+                                                        &body[pos..pos + tlen],
+                                                    )
+                                                    .into_owned();
+                                                    pos += tlen + 1;
+                                                    if !client.topics.contains(&topic) {
+                                                        client.topics.push(topic);
+                                                    }
+                                                    acks.push(0u8);
                                                 }
-                                                let topic =
-                                                    String::from_utf8_lossy(&body[pos..pos + tlen])
-                                                        .into_owned();
-                                                pos += tlen + 1;
-                                                if !client.topics.contains(&topic) {
-                                                    client.topics.push(topic);
-                                                }
-                                                acks.push(0u8);
+                                                let mut suback = Vec::with_capacity(2 + acks.len());
+                                                suback.extend_from_slice(&pid.to_be_bytes());
+                                                suback.extend_from_slice(&acks);
+                                                send_pkt(
+                                                    &mut client.ws,
+                                                    encode_mqtt_packet(MQTT_SUBACK, &suback),
+                                                );
                                             }
-                                            let mut suback = Vec::with_capacity(2 + acks.len());
-                                            suback.extend_from_slice(&pid.to_be_bytes());
-                                            suback.extend_from_slice(&acks);
-                                            let _ = client.ws.send(Message::Binary(
-                                                encode_mqtt_packet(MQTT_SUBACK, &suback).into(),
-                                            ));
                                         }
-                                    }
-                                    MQTT_PINGREQ => {
-                                        let _ = client
-                                            .ws
-                                            .send(Message::Binary(vec![MQTT_PINGRESP, 0].into()));
-                                    }
-                                    MQTT_PUBLISH => {
-                                        if let Some((topic, payload)) =
-                                            parse_mqtt_publish_body(ptype, &body)
-                                        {
-                                            pending_publishes.push((i, topic, payload));
+                                        MQTT_UNSUBSCRIBE => {
+                                            if body.len() >= 4 {
+                                                let pid = u16::from_be_bytes([body[0], body[1]]);
+                                                let mut pos = 2usize;
+                                                while pos + 2 <= body.len() {
+                                                    let tlen = usize::from(u16::from_be_bytes([
+                                                        body[pos],
+                                                        body[pos + 1],
+                                                    ]));
+                                                    pos += 2;
+                                                    if pos + tlen > body.len() {
+                                                        break;
+                                                    }
+                                                    let topic = String::from_utf8_lossy(
+                                                        &body[pos..pos + tlen],
+                                                    );
+                                                    client.topics.retain(|t| t != topic.as_ref());
+                                                    pos += tlen;
+                                                }
+                                                send_pkt(
+                                                    &mut client.ws,
+                                                    encode_mqtt_packet(
+                                                        MQTT_UNSUBACK,
+                                                        &pid.to_be_bytes(),
+                                                    ),
+                                                );
+                                            }
                                         }
+                                        MQTT_PINGREQ => {
+                                            send_pkt(&mut client.ws, vec![MQTT_PINGRESP, 0]);
+                                        }
+                                        MQTT_PUBLISH => {
+                                            if let Some((topic, payload)) =
+                                                parse_mqtt_publish_body(ptype, &body)
+                                            {
+                                                pending_publishes.push((i, topic, payload));
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
                             }
+                            Ok(Message::Close(_)) => {
+                                dead.push(i);
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(tungstenite::Error::Io(ref e))
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                ) =>
+                            {
+                                break;
+                            }
+                            Err(_) => {
+                                dead.push(i);
+                                break;
+                            }
                         }
-                        Ok(Message::Close(_)) => dead.push(i),
-                        Ok(_) => {}
-                        Err(tungstenite::Error::Io(ref e))
-                            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                        Err(_) => dead.push(i),
                     }
                 }
 
@@ -1312,7 +1366,7 @@ pub(crate) mod tests {
                     let pkt = encode_mqtt_publish(&topic, &payload);
                     for (j, client) in clients.iter_mut().enumerate() {
                         if j != from_idx && client.topics.iter().any(|t| t == &topic) {
-                            let _ = client.ws.send(Message::Binary(pkt.clone().into()));
+                            send_pkt(&mut client.ws, pkt.clone());
                         }
                     }
                 }

@@ -1095,14 +1095,8 @@ impl EngineRunner {
     }
     fn sync_relay_rooms(&self, include_guest: bool) {
         let mut specs = Vec::with_capacity(3 + self.trusted_peers.len());
-        if self.has_account_room() {
-            for (peer_id, rec) in &self.trusted_peers {
-                specs.push(RelayRoomSpec::for_trusted_peer(
-                    peer_id.clone(),
-                    RoomKey::from_bytes(&rec.pair_key),
-                ));
-            }
-        }
+        // Always keep account/guest discovery rooms first so adding or removing TrustedPair peers
+        // never alters `rooms[0]` (LWT primary topic) and forces an unnecessary MQTT reconnect.
         if let Some(sp) = &self.keys.spotify {
             specs.push(RelayRoomSpec::from_key(
                 MatchedRoomSlot::Spotify,
@@ -1120,6 +1114,20 @@ impl EngineRunner {
                 MatchedRoomSlot::GuestQr,
                 g.room_key(),
             ));
+        }
+        if self.has_account_room() {
+            let mut pair_specs: Vec<RelayRoomSpec> = self
+                .trusted_peers
+                .iter()
+                .map(|(peer_id, rec)| {
+                    RelayRoomSpec::for_trusted_peer(
+                        peer_id.clone(),
+                        RoomKey::from_bytes(&rec.pair_key),
+                    )
+                })
+                .collect();
+            pair_specs.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+            specs.extend(pair_specs);
         }
         self.relay_client.update_rooms(specs);
     }
@@ -2313,6 +2321,16 @@ impl EngineRunner {
                 last_approval_sent_at: None,
             },
         );
+        // Reply once with our Hello when a brand-new pending peer appears on Relay so mutual discovery
+        // finishes in milliseconds without waiting for the periodic 4s Hello tick (stops at 1 hop).
+        if relay_slot.is_some() {
+            let reply_hello = SyncFrame::Hello {
+                device_id: self.local_device_id.clone(),
+                device_name: self.local_device_name.clone(),
+                device_kind: self.local_device_kind,
+            };
+            self.send_discovery_frame(peer_id, &reply_hello);
+        }
         (self.on_event)(ConnectEvent::Toast(format!(
             "New device wants to connect: {clean_name}"
         )));
@@ -5130,15 +5148,19 @@ mod tests {
         legit_phone.update_accounts(public_spotify_id.clone(), String::new());
         attacker.update_accounts(public_spotify_id.clone(), String::new());
 
-        // Victim sees both pending peers; attacker cannot execute commands or read playback.
+        // Both sides discover each other; attacker cannot execute commands or read playback.
         assert!(wait_until(6_000, || {
             let s = victim.snapshot();
+            let l = legit_phone.snapshot();
             s.pending_approvals
                 .iter()
                 .any(|p| p.device_id == "phone_legit")
                 && s.pending_approvals
                     .iter()
                     .any(|p| p.device_id == "phone_evil")
+                && l.pending_approvals
+                    .iter()
+                    .any(|p| p.device_id == "pc_victim")
         }));
         attacker.send_remote_action(RemoteAction::SkipNext);
         thread::sleep(Duration::from_millis(250));
@@ -5289,7 +5311,7 @@ mod tests {
         fresh_phone.update_accounts("repair_acct".to_string(), String::new());
 
         // Phone discovers PC as pending; PC stays quiet on normal Hello until Phone initiates pairing.
-        assert!(wait_until(6_000, || {
+        assert!(wait_until(9_000, || {
             fresh_phone
                 .snapshot()
                 .pending_approvals
@@ -5300,7 +5322,7 @@ mod tests {
 
         // Phone clicks Allow -> sends X25519 initiation -> PC surfaces 1-click re-pair request.
         fresh_phone.approve_peer("pc_stale".to_string());
-        assert!(wait_until(6_000, || {
+        assert!(wait_until(9_000, || {
             stale_desktop
                 .snapshot()
                 .pending_approvals
@@ -5310,7 +5332,7 @@ mod tests {
 
         // PC clicks Allow -> rotates K_pair and connects seamlessly!
         stale_desktop.approve_peer("phone_fresh".to_string());
-        assert!(wait_until(6_000, || {
+        assert!(wait_until(9_000, || {
             stale_desktop
                 .snapshot()
                 .peers

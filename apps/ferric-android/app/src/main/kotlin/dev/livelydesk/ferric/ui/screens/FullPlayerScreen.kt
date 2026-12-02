@@ -48,6 +48,8 @@ import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -194,6 +196,8 @@ fun FullPlayerScreen(
     onLoadLyrics: () -> Unit,
     onNudgeLyricsOffset: (Long) -> Unit,
     onResolveVideo: () -> Unit,
+    onDownloadTrack: (uniffi.ferric_mobile_ffi.FfiTrack) -> Unit = {},
+    onDeleteOfflineTrack: (String) -> Unit = {},
 ) {
     val palette = LocalFerricPalette.current
     val playerBackdrop = rememberFerricBackdropState()
@@ -237,7 +241,7 @@ fun FullPlayerScreen(
     }
 
     // Deep cover-derived atmospheric base tone for cardless full-bleed gradients
-    val deepTone = remember(state.coverShade, palette.isLight, isStandardLayout, palette.canvas) {
+    val deepTone = remember(state.coverShade, palette.isLight, isStandardLayout, palette.canvas, showLyrics) {
         when {
             isStandardLayout -> palette.canvas
             palette.isLight && showLyrics -> palette.canvas
@@ -257,11 +261,12 @@ fun FullPlayerScreen(
     val onCanvasSecondary = onCanvasPrimary.copy(alpha = 0.70f)
     val artCorner = palette.cornerRadiusDp
 
-    val captureOverlayBackdrop = overlayBackdrop != null && (hasExternalOverlay || showSleepSheet)
+    val captureOverlayBackdrop = palette.isLiquidGlass && overlayBackdrop != null && (hasExternalOverlay || showSleepSheet)
 
     dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect(
         backdrop = playerBackdrop,
         enabled = mediaMode != MediaMode.VIDEO,
+        paused = hasExternalOverlay || showSleepSheet,
         debounceMs = 150L,
         blurRadius = 9,
         saturation = 1.34f,
@@ -286,7 +291,7 @@ fun FullPlayerScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(deepTone)
-                    .ferricBackdropSource(playerBackdrop),
+                    .ferricBackdropSource(playerBackdrop, freezeCapture = captureOverlayBackdrop),
             ) {
                 val backdropStage = when {
                     !showLyrics && mediaMode == MediaMode.AUDIO && !displayThumb.isNullOrBlank() && !isStandardLayout -> PlayerBackdropStage.ARTWORK
@@ -660,6 +665,55 @@ fun FullPlayerScreen(
                             )
                         }
                         if (track != null) {
+                            if (track.source != uniffi.ferric_mobile_ffi.FfiTrackSource.LOCAL) {
+                                val isDownloaded = track.id in state.offlineTrackIds
+                                val dlPercent = state.downloadProgress[track.id]
+                                Spacer(Modifier.width(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .ferricGlassSurface(
+                                            palette = palette,
+                                            cornerRadius = 999.dp,
+                                            accentGlow = if (isDownloaded) palette.accent else Color.Unspecified,
+                                            fallbackColor = Color.White.copy(alpha = 0.12f),
+                                        )
+                                        .clickable(enabled = dlPercent == null) {
+                                            if (isDownloaded) {
+                                                onDeleteOfflineTrack(track.id)
+                                            } else {
+                                                onDownloadTrack(track)
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    when {
+                                        dlPercent != null -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp,
+                                                color = palette.accent,
+                                            )
+                                        }
+                                        isDownloaded -> {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DownloadDone,
+                                                contentDescription = "Remove Offline Download",
+                                                tint = palette.accent,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                        else -> {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Download,
+                                                contentDescription = "Download Offline",
+                                                tint = onCanvasPrimary,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             Spacer(Modifier.width(6.dp))
                             Box(
                                 modifier = Modifier
@@ -810,13 +864,23 @@ fun FullPlayerScreen(
                                 },
                                 modifier = Modifier.weight(1f),
                             )
+                            val pendingApprovalCount = state.connectState.pendingApprovals.size
+                            val hasConnectHighlight =
+                                activeRemote != null ||
+                                    pendingApprovalCount > 0 ||
+                                    state.connectState.peers.any { it.connected }
+                            val outputPillLabel = when {
+                                pendingApprovalCount > 0 -> "Approve ($pendingApprovalCount)"
+                                activeRemote != null -> activeRemote.deviceName
+                                else -> state.activeOutputRoute
+                            }
                             Box(
                                 modifier = Modifier
                                     .ferricGlassSurface(
                                         palette = palette,
                                         cornerRadius = 999.dp,
-                                        accentGlow = if (activeRemote != null) palette.accent else Color.Unspecified,
-                                        fallbackColor = if (activeRemote != null) {
+                                        accentGlow = if (hasConnectHighlight) palette.accent else Color.Unspecified,
+                                        fallbackColor = if (hasConnectHighlight) {
                                             palette.accent.copy(alpha = 0.24f)
                                         } else {
                                             Color.White.copy(alpha = 0.12f)
@@ -830,13 +894,13 @@ fun FullPlayerScreen(
                                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
                                     Icon(
-                                        imageVector = if (activeRemote != null) Icons.Rounded.Devices else Icons.Rounded.Speaker,
-                                        contentDescription = "Output device",
-                                        tint = if (activeRemote != null) palette.accent else onCanvasPrimary,
+                                        imageVector = if (hasConnectHighlight) Icons.Rounded.Devices else Icons.Rounded.Speaker,
+                                        contentDescription = "Output device & Connect",
+                                        tint = if (hasConnectHighlight) palette.accent else onCanvasPrimary,
                                         modifier = Modifier.size(15.dp),
                                     )
                                     Text(
-                                        text = activeRemote?.deviceName ?: state.activeOutputRoute,
+                                        text = outputPillLabel,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = onCanvasPrimary,
                                         maxLines = 1,
@@ -847,7 +911,7 @@ fun FullPlayerScreen(
                         }
                     }
 
-                    // Bottom Action Icon Dock: Lyrics | Queue | Connect | EQ | Share | Sleep Timer
+                    // Bottom Action Icon Dock: Lyrics | Queue | EQ | Share | Sleep Timer
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -867,15 +931,6 @@ fun FullPlayerScreen(
                                 contentDescription = "Queue",
                                 tint = onCanvasSecondary,
                                 modifier = Modifier.size(23.dp),
-                            )
-                        }
-                        IconButton(onClick = onOpenConnect) {
-                            val hasPeer = state.connectState.peers.any { it.connected }
-                            Icon(
-                                imageVector = Icons.Rounded.Devices,
-                                contentDescription = "Ferric Connect",
-                                tint = if (hasPeer) palette.accent else onCanvasSecondary,
-                                modifier = Modifier.size(22.dp),
                             )
                         }
                         IconButton(onClick = onOpenEqualizer) {
@@ -1437,6 +1492,7 @@ private fun DockedVideoStage(
     var appliedRateMultiplier by remember { mutableFloatStateOf(1.0f) }
     var pendingInitialSeek by remember(selectedOption?.url) { mutableStateOf(true) }
     val latestPlaying by rememberUpdatedState(effectivePlaying)
+    val latestSelectedOption by rememberUpdatedState(selectedOption)
 
     val exoPlayer = remember(context) {
         val mediaSourceFactory = ProgressiveMediaSource.Factory(ChunkedVideoDataSource.Factory())
@@ -1465,7 +1521,7 @@ private fun DockedVideoStage(
             }
     }
 
-    DisposableEffect(exoPlayer, lifecycleOwner) {
+    DisposableEffect(exoPlayer) {
         val playerListener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY && pendingInitialSeek) {
@@ -1480,11 +1536,26 @@ private fun DockedVideoStage(
             }
         }
         exoPlayer.addListener(playerListener)
+        onDispose {
+            exoPlayer.removeListener(playerListener)
+            exoPlayer.release()
+        }
+    }
+
+    var isStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+
+    DisposableEffect(exoPlayer, lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_STOP -> exoPlayer.playWhenReady = false
+                Lifecycle.Event.ON_STOP -> {
+                    isStarted = false
+                    exoPlayer.playWhenReady = false
+                }
                 Lifecycle.Event.ON_START -> {
-                    if (selectedOption != null) {
+                    isStarted = true
+                    if (latestSelectedOption != null) {
                         exoPlayer.playWhenReady = latestPlaying
                     }
                 }
@@ -1493,9 +1564,7 @@ private fun DockedVideoStage(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            exoPlayer.removeListener(playerListener)
             lifecycleOwner.lifecycle.removeObserver(observer)
-            exoPlayer.release()
         }
     }
 
@@ -1514,16 +1583,16 @@ private fun DockedVideoStage(
             val startPosMs = progressFlow.value.positionMs.coerceAtLeast(0L)
             exoPlayer.setMediaItem(MediaItem.fromUri(url), startPosMs)
             exoPlayer.prepare()
-            exoPlayer.playWhenReady = effectivePlaying
+            exoPlayer.playWhenReady = effectivePlaying && isStarted
             lastSyncSeekUptimeMs = SystemClock.uptimeMillis()
         } else {
             exoPlayer.stop()
         }
     }
 
-    LaunchedEffect(effectivePlaying, selectedOption?.url) {
+    LaunchedEffect(effectivePlaying, isStarted, selectedOption?.url) {
         if (selectedOption != null) {
-            exoPlayer.playWhenReady = effectivePlaying
+            exoPlayer.playWhenReady = effectivePlaying && isStarted
         }
     }
 
@@ -1531,8 +1600,9 @@ private fun DockedVideoStage(
     LaunchedEffect(progressFlow, state.seekSyncNonce, selectedOption?.url) {
         if (selectedOption == null) return@LaunchedEffect
         progressFlow.collect { progress ->
-            val playingNow = latestPlaying
+            val playingNow = latestPlaying && isStarted
             exoPlayer.playWhenReady = playingNow
+            if (!isStarted) return@collect
             if (exoPlayer.playbackState == Player.STATE_READY && !pendingInitialSeek) {
                 val now = SystemClock.uptimeMillis()
                 val explicitSeek = state.seekSyncNonce != lastHandledSeekNonce
@@ -1616,6 +1686,7 @@ private fun DockedVideoStage(
                             }
                         },
                         update = { it.player = exoPlayer },
+                        onRelease = { it.player = null },
                     )
                 }
                 Row(

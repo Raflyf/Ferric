@@ -34,6 +34,7 @@
 # discovery and segmenter factories are never inlined, renamed, or stripped by R8.
 -keep class com.google.mlkit.** { *; }
 -keep class com.google.android.gms.internal.mlkit_vision_** { *; }
+-keep class com.google.android.gms.internal.mlkit_code_scanner.** { *; }
 -keep class com.google.android.gms.internal.mlkit_common.** { *; }
 -keep class com.google.android.gms.tasks.** { *; }
 -dontwarn com.google.mlkit.**

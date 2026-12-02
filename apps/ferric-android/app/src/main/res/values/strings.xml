@@ -2,7 +2,6 @@
     <string name="app_name">Ferric</string>
     <string name="playback_notification_channel_name">Playback</string>
     <string name="widget_ready">Ready to play</string>
-    <string name="widget_brand_tag">FERRIC</string>
     <string name="widget_prev">Previous track</string>
     <string name="widget_play_pause">Play or pause</string>
     <string name="widget_next">Next track</string>

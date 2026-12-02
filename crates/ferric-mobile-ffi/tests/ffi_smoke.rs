@@ -45,6 +45,7 @@ impl FfiEventSink for TestSink {
     fn on_video_streams_loaded(&self, _video: FfiVideoStreamsState) {}
     fn on_connect_state_changed(&self, _state: FfiConnectState) {}
     fn on_download_progress(&self, _track_id: String, _percent: u8) {}
+    fn on_update_download_progress(&self, _tag: String, _percent: i32) {}
     fn on_spotify_auth_expired(&self) {}
     fn on_toast(&self, _message: String) {}
 }

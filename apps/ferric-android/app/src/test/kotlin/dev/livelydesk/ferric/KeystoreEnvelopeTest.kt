@@ -1,8 +1,15 @@
 package dev.livelydesk.ferric
 
 import dev.livelydesk.ferric.core.KeystoreEnvelopeCodec
+import dev.livelydesk.ferric.core.isRecoverableKeystoreKeyError
+import java.security.GeneralSecurityException
+import java.security.InvalidKeyException
+import java.security.UnrecoverableEntryException
+import java.security.UnrecoverableKeyException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KeystoreEnvelopeTest {
@@ -27,5 +34,14 @@ class KeystoreEnvelopeTest {
     @Test(expected = IllegalArgumentException::class)
     fun rejectsInvalidIvLength() {
         KeystoreEnvelopeCodec.pack(ByteArray(8), ByteArray(24))
+    }
+
+    @Test
+    fun identifiesRecoverableKeystoreKeyErrorsOnly() {
+        assertTrue(isRecoverableKeystoreKeyError(UnrecoverableKeyException("gone")))
+        assertTrue(isRecoverableKeystoreKeyError(UnrecoverableEntryException("corrupt")))
+        assertTrue(isRecoverableKeystoreKeyError(InvalidKeyException("invalidated")))
+        assertFalse(isRecoverableKeystoreKeyError(IllegalArgumentException("bad input")))
+        assertFalse(isRecoverableKeystoreKeyError(GeneralSecurityException("generic")))
     }
 }

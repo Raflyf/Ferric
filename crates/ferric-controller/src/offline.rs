@@ -7,12 +7,31 @@ use ferric_core::models::{OfflineDownloadRecord, Track};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 
 const OFFLINE_DIR_NAME: &str = "offline_downloads";
 
-fn offline_dir_for(data_dir: &Path) -> PathBuf {
+pub(crate) fn offline_dir_for(data_dir: &Path) -> PathBuf {
     data_dir.join(OFFLINE_DIR_NAME)
+}
+
+pub(crate) fn remove_offline_files_in_dir(offline_dir: &Path, paths: &[String]) {
+    let Ok(canon_root) = std::fs::canonicalize(offline_dir) else {
+        return;
+    };
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(canon_file) = std::fs::canonicalize(trimmed)
+            && canon_file.starts_with(&canon_root)
+            && canon_file.is_file()
+        {
+            let _ = std::fs::remove_file(canon_file);
+        }
+    }
 }
 
 fn dir_size_and_count(root: &Path) -> (u64, usize) {
@@ -101,8 +120,10 @@ impl FerricController {
                     ));
                 }
                 Err(err) => {
-                    this.sink
-                        .on_toast(format!("Offline download failed: {err}"));
+                    this.sink.on_toast(ferric_core::errors::humanize_error(
+                        &err,
+                        Some("download song for offline"),
+                    ));
                 }
             });
     }
@@ -133,6 +154,9 @@ impl FerricController {
                 let total = tracks.len();
                 let mut ok_count = 0usize;
                 for track in tracks {
+                    if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                        return;
+                    }
                     let already = {
                         let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
                         st.db
@@ -157,17 +181,48 @@ impl FerricController {
     }
 
     pub(crate) fn download_track_blocking(&self, track: &Track) -> Result<u64, String> {
+        let res = self.download_track_blocking_inner(track);
+        if res.is_err() {
+            self.sink.on_download_progress(track.id.clone(), u8::MAX);
+        }
+        res
+    }
+
+    fn download_track_blocking_inner(&self, track: &Track) -> Result<u64, String> {
+        enum DownloadSource {
+            ContentUri(PathBuf),
+            LocalFile(PathBuf),
+        }
+
         self.sink.on_download_progress(track.id.clone(), 5);
         let offline_dir = offline_dir_for(&self.cfg.data_dir);
         std::fs::create_dir_all(&offline_dir).map_err(|e| e.to_string())?;
 
-        // 1. Check if already on disk as a regular local file or already cached in stream_cache.
-        let (src_path, codec) = if let Some(p) = track.path.as_ref().filter(|p| p.is_file()) {
-            (p.clone(), track.codec.clone())
-        } else {
-            self.sink.on_download_progress(track.id.clone(), 20);
-            let resolved = self.resolve_stream_path_blocking(track)?;
-            (resolved.path, resolved.codec)
+        // 1. Keep device files and content:// URIs strictly local; never substitute online streams
+        // for missing local files or Android Scoped Storage URIs.
+        let (src_kind, codec) = match track.path.as_ref() {
+            Some(p) if p.to_string_lossy().starts_with("content://") => {
+                (DownloadSource::ContentUri(p.clone()), track.codec.clone())
+            }
+            Some(p) if p.is_file() => (DownloadSource::LocalFile(p.clone()), track.codec.clone()),
+            _ if track.source == ferric_core::models::TrackSource::Local => {
+                return Err("Local device track file is missing or inaccessible".to_string());
+            }
+            _ => {
+                self.sink.on_download_progress(track.id.clone(), 20);
+                let resolved = self.resolve_stream_path_blocking(track)?;
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    crate::FerricController::persist_resolved_metadata(
+                        &mut st.db,
+                        track,
+                        resolved.video_id.as_deref(),
+                        resolved.duration_ms,
+                        resolved.replay_gain_db,
+                    );
+                }
+                (DownloadSource::LocalFile(resolved.path), resolved.codec)
+            }
         };
 
         self.sink.on_download_progress(track.id.clone(), 75);
@@ -176,9 +231,27 @@ impl FerricController {
         let nonce = fastrand::u64(..);
         let tmp_path = offline_dir.join(format!("{dest_name}.{nonce:016x}.part"));
 
-        if let Err(err) = std::fs::copy(&src_path, &tmp_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err.to_string());
+        match src_kind {
+            DownloadSource::ContentUri(uri_path) => {
+                let mut src_file = ferric_audio::content::open_audio_file(&uri_path)
+                    .map_err(|e| format!("Cannot read device content URI: {e}"))?;
+                let copy_res = (|| -> std::io::Result<()> {
+                    let mut dst_file = std::fs::File::create(&tmp_path)?;
+                    std::io::copy(&mut src_file, &mut dst_file)?;
+                    dst_file.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(err) = copy_res {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err.to_string());
+                }
+            }
+            DownloadSource::LocalFile(src_path) => {
+                if let Err(err) = std::fs::copy(&src_path, &tmp_path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err.to_string());
+                }
+            }
         }
         let size_bytes = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
         if dest_path.exists() {
@@ -371,6 +444,76 @@ mod tests {
 
         ctrl.delete_offline_track(&first.id).expect("delete one");
         assert!(ctrl.list_offline_tracks().expect("empty").is_empty());
+
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn content_uri_without_opener_fails_without_online_fallback_and_clears_progress() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct ProgressSink {
+            progress: Mutex<Vec<(String, u8)>>,
+        }
+
+        impl crate::events::ControllerEventSink for ProgressSink {
+            fn on_download_progress(&self, track_id: String, percent: u8) {
+                self.progress.lock().unwrap().push((track_id, percent));
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "ferric_content_dl_{}_{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let cfg = ControllerConfig {
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+            device_id: "dl_test".to_string(),
+            device_name: "DL Test".to_string(),
+            device_kind: DeviceKind::Phone,
+            enable_connect: false,
+            headless_audio: true,
+        };
+        let sink = Arc::new(ProgressSink::default());
+        let sink_dyn: Arc<dyn crate::events::ControllerEventSink> =
+            Arc::clone(&sink) as Arc<dyn crate::events::ControllerEventSink>;
+        let ctrl = FerricController::new(cfg, sink_dyn).expect("ctrl");
+
+        let content_track = Track {
+            id: "local:content_99".to_string(),
+            title: "My Device Track".to_string(),
+            artist: "Local Artist".to_string(),
+            album: "Local Album".to_string(),
+            duration_ms: 180_000,
+            path: Some(PathBuf::from("content://media/external/audio/media/99")),
+            source: ferric_core::models::TrackSource::Local,
+            codec: "FLAC".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 24,
+            bitrate_kbps: 1411,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: None,
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+
+        let res = ctrl.download_track_blocking(&content_track);
+        assert!(
+            res.is_err(),
+            "content:// track without opener must fail instead of falling back to online stream"
+        );
+        let events = sink.progress.lock().unwrap().clone();
+        assert_eq!(
+            events.last().cloned(),
+            Some(("local:content_99".to_string(), u8::MAX)),
+            "failed download must emit u8::MAX progress sentinel so UI clears indicator"
+        );
 
         ctrl.shutdown();
         let _ = std::fs::remove_dir_all(&root);

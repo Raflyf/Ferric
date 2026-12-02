@@ -42,20 +42,25 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RemoveCircleOutline
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.AlertDialog
@@ -95,6 +100,7 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TransformOrigin
@@ -107,6 +113,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -131,6 +138,7 @@ import coil3.request.ImageRequest
 import coil3.request.crossfade
 import coil3.size.Precision
 import dev.livelydesk.ferric.BuildConfig
+import dev.livelydesk.ferric.core.ApkInstallStatus
 import dev.livelydesk.ferric.core.PlaybackProgress
 import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.core.UpdateCheckOutcome
@@ -218,6 +226,22 @@ fun ArtworkThumb(
             )
         }
     }
+}
+
+/**
+ * Returns `true` when [track] carries a clean public Spotify track ID or YouTube video ID
+ * suitable for sharing. Local files and private Subsonic tracks return `false`.
+ */
+fun hasShareableTrackLink(track: FfiTrack): Boolean {
+    fun isCleanUrlId(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        return trimmed.isNotEmpty() &&
+            trimmed.length <= 64 &&
+            trimmed.all { (it.isLetterOrDigit() && it.code < 128) || it == '_' || it == '-' }
+    }
+    val sp = track.spotifyId?.trim()?.removePrefix("spotify:track:")
+    val yt = track.youtubeVideoId?.trim()
+    return isCleanUrlId(sp) || isCleanUrlId(yt)
 }
 
 /**
@@ -356,13 +380,31 @@ fun TrackRow(
                     modifier = Modifier.size(19.dp),
                 )
             }
+            val canShareLink = remember(track.id, track.spotifyId, track.youtubeVideoId) {
+                hasShareableTrackLink(track)
+            }
             DropdownMenu(
                 expanded = menuExpanded,
                 onDismissRequest = { menuExpanded = false },
-                containerColor = palette.elevated,
+                containerColor = ferricDialogContainerColor(palette),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(
+                    1.dp,
+                    palette.border.copy(alpha = if (palette.isLiquidGlass) 0.55f else 0.85f),
+                ),
+                shadowElevation = 14.dp,
+                tonalElevation = 0.dp,
             ) {
                 DropdownMenuItem(
                     text = { Text("Play Next", color = palette.textPrimary) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.PlaylistPlay,
+                            contentDescription = null,
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    },
                     onClick = {
                         menuExpanded = false
                         onPlayNext()
@@ -370,6 +412,14 @@ fun TrackRow(
                 )
                 DropdownMenuItem(
                     text = { Text("Add to Queue", color = palette.textPrimary) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                            contentDescription = null,
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    },
                     onClick = {
                         menuExpanded = false
                         onAddToQueue()
@@ -377,6 +427,14 @@ fun TrackRow(
                 )
                 DropdownMenuItem(
                     text = { Text("Add to Playlist", color = palette.textPrimary) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                            contentDescription = null,
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    },
                     onClick = {
                         menuExpanded = false
                         onAddToPlaylist()
@@ -384,21 +442,47 @@ fun TrackRow(
                 )
                 DropdownMenuItem(
                     text = { Text("View Artist", color = palette.textPrimary) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Person,
+                            contentDescription = null,
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    },
                     onClick = {
                         menuExpanded = false
                         onOpenArtist()
                     },
                 )
-                DropdownMenuItem(
-                    text = { Text("Copy Share Link", color = palette.textPrimary) },
-                    onClick = {
-                        menuExpanded = false
-                        onCopyLink()
-                    },
-                )
+                if (canShareLink) {
+                    DropdownMenuItem(
+                        text = { Text("Copy Share Link", color = palette.textPrimary) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Link,
+                                contentDescription = null,
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onCopyLink()
+                        },
+                    )
+                }
                 if (!isOfflineDownloaded && onDownloadOffline != null) {
                     DropdownMenuItem(
                         text = { Text("Download Offline", color = palette.textPrimary) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudDownload,
+                                contentDescription = null,
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        },
                         onClick = {
                             menuExpanded = false
                             onDownloadOffline()
@@ -408,6 +492,14 @@ fun TrackRow(
                 if (isOfflineDownloaded && onDeleteOffline != null) {
                     DropdownMenuItem(
                         text = { Text("Remove Offline Download", color = palette.accent) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        },
                         onClick = {
                             menuExpanded = false
                             onDeleteOffline()
@@ -417,6 +509,14 @@ fun TrackRow(
                 if (onRemoveFromPlaylist != null) {
                     DropdownMenuItem(
                         text = { Text("Remove from Playlist", color = palette.accent) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.RemoveCircleOutline,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        },
                         onClick = {
                             menuExpanded = false
                             onRemoveFromPlaylist()
@@ -556,11 +656,12 @@ float sdRoundedRect(float2 p, float2 b, float r) {
 
 float2 gradSdRoundedRect(float2 p, float2 b, float r) {
     float2 q = abs(p) - (b - float2(r));
+    float2 s = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
     if (q.x >= 0.0 || q.y >= 0.0) {
-        return sign(p) * normalize(max(q, 0.0) + float2(1e-5));
+        return s * normalize(max(q, 0.0) + float2(1e-5));
     } else {
         float gx = step(q.y, q.x);
-        return sign(p) * float2(gx, 1.0 - gx);
+        return s * float2(gx, 1.0 - gx);
     }
 }
 
@@ -596,6 +697,32 @@ half4 main(float2 coord) {
 }
 """
 
+private class NavMagnifierDrawCache {
+    val path = Path()
+    var lastBlurPx = Float.NaN
+    var cachedBlurEffect: androidx.compose.ui.graphics.RenderEffect? = null
+
+    var hasBgLayer = false
+    var lastBgVersion = -1L
+    var lastBgBufW = -1
+    var lastBgBufH = -1
+    var lastBgTx = Float.NaN
+    var lastBgTy = Float.NaN
+    var lastBgBlurPx = Float.NaN
+    var lastCanvasArgb = 0
+
+    var lastLensBufW = -1
+    var lastLensBufH = -1
+    var lastLensHalfW = Float.NaN
+    var lastLensHalfH = Float.NaN
+    var lastLensPadF = Float.NaN
+    var lastLensRadius = Float.NaN
+    var lastLensZoom = Float.NaN
+    var lastLensRim = Float.NaN
+    var lastLensChroma = Float.NaN
+    var cachedLensEffect: androidx.compose.ui.graphics.RenderEffect? = null
+}
+
 @Composable
 private fun FloatingNavPill(
     activeTab: FerricTab,
@@ -619,6 +746,7 @@ private fun FloatingNavPill(
     val pillContentLayer = rememberGraphicsLayer()
     val magnifierBgLayer = rememberGraphicsLayer()
     val magnifierGlassLayer = rememberGraphicsLayer()
+    val drawCache = remember { NavMagnifierDrawCache() }
     var barRootOffset by remember { mutableStateOf(Offset.Zero) }
     var barHeightPx by remember { mutableIntStateOf(0) }
     var expandedWidthPx by remember { mutableIntStateOf(0) }
@@ -631,6 +759,25 @@ private fun FloatingNavPill(
         } else {
             null
         }
+    }
+    val specularBrush = remember(palette.isLight) {
+        Brush.verticalGradient(
+            0.0f to Color.White.copy(alpha = if (palette.isLight) 0.46f else 0.34f),
+            0.28f to Color.White.copy(alpha = 0.06f),
+            0.72f to Color.Transparent,
+            1.0f to Color(0xFFD6E6FF).copy(alpha = 0.18f),
+        )
+    }
+    val prismRimBrush = remember {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.92f),
+                Color(0xFFBCE6FF).copy(alpha = 0.42f),
+                Color.White.copy(alpha = 0.28f),
+                Color(0xFFFFD8EC).copy(alpha = 0.48f),
+                Color.White.copy(alpha = 0.80f),
+            ),
+        )
     }
 
     LaunchedEffect(compactMode) {
@@ -679,6 +826,8 @@ private fun FloatingNavPill(
     val expandedAlpha = (1f - morphFraction * 2.15f).coerceIn(0f, 1f)
     val compactAlpha = ((morphFraction - 0.35f) / 0.50f).coerceIn(0f, 1f)
     val magnifierActive = expandedAlpha > 0.2f && dragFocus > 0.02f && slotWidthPx > 0f && barHeightPx > 0
+    val idleLensActive = palette.isLiquidGlass && expandedAlpha > 0.2f && slotWidthPx > 0f && barHeightPx > 0 && !isDetailOpen
+    val lensActive = magnifierActive || idleLensActive
 
     Box(
         modifier = modifier
@@ -721,8 +870,25 @@ private fun FloatingNavPill(
                         rawDragX = startX
 
                         while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id }
+                            val event = if (!dragged) {
+                                withTimeoutOrNull(110L) { awaitPointerEvent() }
+                            } else {
+                                awaitPointerEvent()
+                            }
+                            if (event == null) {
+                                dragged = true
+                                isDragging = true
+                                rawDragX = startX
+                                val w = expandedWidthPx.toFloat().coerceAtLeast(size.width.toFloat()).coerceAtLeast(1f)
+                                val idx = ((startX / w) * tabs.size)
+                                    .toInt()
+                                    .coerceIn(0, tabs.lastIndex)
+                                lastEmittedIdx = idx
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                currentOnSelectTab(tabs[idx])
+                                continue
+                            }
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
                             if (change == null || !change.pressed || event.changes.none { it.pressed }) {
                                 isDragging = false
                                 if (change != null && !change.pressed && event.changes.size <= 1) {
@@ -803,13 +969,49 @@ private fun FloatingNavPill(
                 null
             }
 
-            // Record crystal tab items ONLY when magnifier drag is active so idle cost is zero.
+            // Render flat rest bubble ONLY for non-Liquid-Glass themes; Liquid Glass keeps the
+            // real 3D optical dome lens visible both at rest and during hold/drag.
+            if (!idleLensActive && slotWidthPx > 0f && (!isDetailOpen || isDragging) && dragFocus < 0.96f) {
+                val restBubbleW = with(density) { (slotWidthPx * 0.92f).toDp() }
+                val halfBubblePx = slotWidthPx * 0.46f
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .width(restBubbleW)
+                        .height(54.dp)
+                        .graphicsLayer {
+                            translationX = animatedCenterPx - halfBubblePx
+                            alpha = (expandedAlpha * (1f - dragFocus * 1.15f)).coerceIn(0f, 1f)
+                        }
+                        .clip(RoundedCornerShape(27.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                0.0f to Color.White.copy(alpha = if (palette.isLight) 0.74f else 0.22f),
+                                0.45f to restPillBg.copy(alpha = if (palette.isLight) 0.44f else 0.08f),
+                                1.0f to (if (palette.isLight) Color.White.copy(alpha = 0.36f) else Color.White.copy(alpha = 0.13f)),
+                            ),
+                        )
+                        .border(
+                            width = 0.85.dp,
+                            brush = Brush.linearGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = if (palette.isLight) 0.88f else 0.48f),
+                                    Color.White.copy(alpha = 0.12f),
+                                    Color.White.copy(alpha = if (palette.isLight) 0.42f else 0.28f),
+                                ),
+                            ),
+                            shape = RoundedCornerShape(27.dp),
+                        ),
+                )
+            }
+
+            // Record crystal tab items when optical dome lens is active (idle Liquid Glass or held/dragged).
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { alpha = expandedAlpha }
                     .drawWithContent {
-                        if (magnifierActive) {
+                        if (lensActive) {
                             pillContentLayer.record {
                                 this@drawWithContent.drawContent()
                             }
@@ -819,40 +1021,6 @@ private fun FloatingNavPill(
                         }
                     },
             ) {
-                if (slotWidthPx > 0f && (!isDetailOpen || isDragging) && dragFocus < 0.95f) {
-                    val restBubbleW = with(density) { (slotWidthPx * 0.92f).toDp() }
-                    val halfBubblePx = slotWidthPx * 0.46f
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .width(restBubbleW)
-                            .height(54.dp)
-                            .graphicsLayer {
-                                translationX = animatedCenterPx - halfBubblePx
-                                alpha = (1f - dragFocus).coerceIn(0f, 1f)
-                            }
-                            .clip(RoundedCornerShape(27.dp))
-                            .background(
-                                Brush.verticalGradient(
-                                    0.0f to Color.White.copy(alpha = if (palette.isLight) 0.74f else 0.22f),
-                                    0.45f to restPillBg.copy(alpha = if (palette.isLight) 0.44f else 0.08f),
-                                    1.0f to (if (palette.isLight) Color.White.copy(alpha = 0.36f) else Color.White.copy(alpha = 0.13f)),
-                                ),
-                            )
-                            .border(
-                                width = 0.85.dp,
-                                brush = Brush.linearGradient(
-                                    colors = listOf(
-                                        Color.White.copy(alpha = if (palette.isLight) 0.88f else 0.48f),
-                                        Color.White.copy(alpha = 0.12f),
-                                        Color.White.copy(alpha = if (palette.isLight) 0.42f else 0.28f),
-                                    ),
-                                ),
-                                shape = RoundedCornerShape(27.dp),
-                            ),
-                    )
-                }
-
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
@@ -909,12 +1077,21 @@ private fun FloatingNavPill(
                 }
             }
 
-            // Overhanging optical 3D convex magnifying glass lens while holding & sliding
-            if (magnifierActive) {
-                val lensWidthDp = with(density) { (slotWidthPx * (0.94f + 0.14f * dragFocus)).toDp() }
+            // Optical 3D convex glass lens: gently domed at rest for Liquid Glass, expanding during hold & slide.
+            if (lensActive) {
+                val lensWidthDp = with(density) { (slotWidthPx * (0.92f + 0.16f * dragFocus)).toDp() }
                 val lensHeightDp = lerp(54.dp, 74.dp, dragFocus)
                 val lensShape = RoundedCornerShape(999.dp)
                 val lensOffsetPx = with(density) { (animatedCenterPx - lensWidthDp.toPx() * 0.5f).roundToInt() }
+                val lensAlpha = if (idleLensActive) {
+                    expandedAlpha
+                } else {
+                    (expandedAlpha * (dragFocus * 1.6f)).coerceIn(0f, 1f)
+                }
+                val lensScale = if (idleLensActive) 1f else (0.92f + 0.08f * dragFocus)
+                val lensElevationDp = if (idleLensActive) (4f + 10f * dragFocus).dp else (14f * dragFocus).dp
+                val sheenAlpha = if (idleLensActive) (0.68f + 0.32f * dragFocus) else dragFocus
+                val rimAlpha = if (idleLensActive) (0.72f + 0.28f * dragFocus) else dragFocus
 
                 Canvas(
                     modifier = Modifier
@@ -922,8 +1099,13 @@ private fun FloatingNavPill(
                         .offset { IntOffset(x = lensOffsetPx, y = 0) }
                         .width(lensWidthDp)
                         .height(lensHeightDp)
+                        .graphicsLayer {
+                            alpha = lensAlpha
+                            scaleX = lensScale
+                            scaleY = lensScale
+                        }
                         .shadow(
-                            elevation = (14f * dragFocus).dp,
+                            elevation = lensElevationDp,
                             shape = lensShape,
                             ambientColor = Color.Black.copy(alpha = 0.45f),
                             spotColor = Color.Black.copy(alpha = 0.55f),
@@ -937,54 +1119,127 @@ private fun FloatingNavPill(
                     val lensTopInBar = barHeightPx * 0.5f - h * 0.5f
                     val barDx = barRootOffset.x - (backdrop?.rootOffset?.x ?: 0f)
                     val barDy = barRootOffset.y - (backdrop?.rootOffset?.y ?: 0f)
-                    val path = Path().apply {
-                        addRoundRect(
-                            RoundRect(
-                                rect = androidx.compose.ui.geometry.Rect(Offset.Zero, size),
-                                cornerRadius = CornerRadius(radiusPx, radiusPx),
-                            ),
-                        )
+                    val path = drawCache.path
+                    path.rewind()
+                    path.addRoundRect(
+                        RoundRect(
+                            rect = androidx.compose.ui.geometry.Rect(Offset.Zero, size),
+                            cornerRadius = CornerRadius(radiusPx, radiusPx),
+                        ),
+                    )
+
+                    val bg = backdrop?.takeIf { it.hasRecorded && !it.isRecordingSource }
+                    val blurPx = 10.dp.toPx().coerceIn(4f, 48f)
+                    val cachedBlurEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        if (drawCache.cachedBlurEffect == null || abs(drawCache.lastBlurPx - blurPx) > 0.35f) {
+                            drawCache.lastBlurPx = blurPx
+                            drawCache.cachedBlurEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                NavMagnifierApi33Bridge.createBlurEffect(blurPx)
+                            } else {
+                                NavMagnifierApi31Bridge.createBlurEffect(blurPx)
+                            }
+                        }
+                        drawCache.cachedBlurEffect
+                    } else {
+                        null
+                    }
+                    val veilColor = if (palette.isLight) {
+                        Color.White.copy(alpha = 0.34f)
+                    } else {
+                        Color(0xFF101216).copy(alpha = 0.24f)
                     }
 
                     clipPath(path) {
                         val shader = magnifierShader
-                        val glassEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shader != null) {
+                        val renderedOptical = if (
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            shader != null &&
+                            cachedBlurEffect != null
+                        ) {
                             val padPx = ceil(20.dp.toPx().toDouble()).toInt().coerceIn(8, 56)
                             val padF = padPx.toFloat()
                             val bufW = (w.roundToInt().coerceAtLeast(1) + 2 * padPx)
                             val bufH = (h.roundToInt().coerceAtLeast(1) + 2 * padPx)
                             val bufSize = IntSize(bufW, bufH)
-                            val bg = backdrop?.takeIf { it.hasRecorded && !it.isRecordingSource }
 
                             // CRITICAL: Record magnifierBgLayer BEFORE magnifierGlassLayer.record (never nest
                             // LayoutNodeDrawScope.record calls — nested record() overflows CanvasDrawScope stack).
                             if (bg != null) {
-                                val blurPx = 10.dp.toPx().coerceIn(4f, 48f)
-                                magnifierBgLayer.clip = true
-                                magnifierBgLayer.renderEffect = NavMagnifierApi33Bridge.createBlurEffect(blurPx)
-                                magnifierBgLayer.record(size = bufSize) {
-                                    drawRect(palette.canvas)
-                                    translate(
-                                        left = padF - (barDx + lensLeftInBar),
-                                        top = padF - (barDy + lensTopInBar),
-                                    ) {
-                                        drawLayer(bg.graphicsLayer)
+                                val bgTx = padF - (barDx + lensLeftInBar)
+                                val bgTy = padF - (barDy + lensTopInBar)
+                                val canvasArgb = palette.canvas.toArgb()
+                                val bgDirty = !drawCache.hasBgLayer ||
+                                    drawCache.lastBgVersion != bg.version ||
+                                    drawCache.lastBgBufW != bufW ||
+                                    drawCache.lastBgBufH != bufH ||
+                                    abs(drawCache.lastBgTx - bgTx) > 0.25f ||
+                                    abs(drawCache.lastBgTy - bgTy) > 0.25f ||
+                                    abs(drawCache.lastBgBlurPx - blurPx) > 0.35f ||
+                                    drawCache.lastCanvasArgb != canvasArgb
+                                if (bgDirty) {
+                                    magnifierBgLayer.clip = true
+                                    magnifierBgLayer.renderEffect = cachedBlurEffect
+                                    magnifierBgLayer.record(size = bufSize) {
+                                        drawRect(palette.canvas)
+                                        translate(left = bgTx, top = bgTy) {
+                                            drawLayer(bg.graphicsLayer)
+                                        }
                                     }
+                                    drawCache.hasBgLayer = true
+                                    drawCache.lastBgVersion = bg.version
+                                    drawCache.lastBgBufW = bufW
+                                    drawCache.lastBgBufH = bufH
+                                    drawCache.lastBgTx = bgTx
+                                    drawCache.lastBgTy = bgTy
+                                    drawCache.lastBgBlurPx = blurPx
+                                    drawCache.lastCanvasArgb = canvasArgb
                                 }
+                            } else {
+                                drawCache.hasBgLayer = false
                             }
 
-                            val shaderEffect = NavMagnifierApi33Bridge.createLensEffect(
-                                shaderObj = shader,
-                                bufW = bufW.toFloat(),
-                                bufH = bufH.toFloat(),
-                                halfW = w * 0.5f,
-                                halfH = h * 0.5f,
-                                offsetPx = -padF,
-                                radiusPx = radiusPx,
-                                zoomPower = 0.18f * dragFocus,
-                                rimWidth = 18.dp.toPx(),
-                                chromaAberration = 1.0f * dragFocus,
-                            )
+                            val halfW = w * 0.5f
+                            val halfH = h * 0.5f
+                            val zoomPower = if (idleLensActive) (0.085f + 0.095f * dragFocus) else (0.18f * dragFocus)
+                            val rimPx = 18.dp.toPx()
+                            val chromaAberration = if (idleLensActive) (0.55f + 0.45f * dragFocus) else (1.0f * dragFocus)
+                            val lensDirty = drawCache.cachedLensEffect == null ||
+                                drawCache.lastLensBufW != bufW ||
+                                drawCache.lastLensBufH != bufH ||
+                                abs(drawCache.lastLensHalfW - halfW) > 0.25f ||
+                                abs(drawCache.lastLensHalfH - halfH) > 0.25f ||
+                                abs(drawCache.lastLensPadF - padF) > 0.25f ||
+                                abs(drawCache.lastLensRadius - radiusPx) > 0.25f ||
+                                abs(drawCache.lastLensZoom - zoomPower) > 1e-4f ||
+                                abs(drawCache.lastLensRim - rimPx) > 0.25f ||
+                                abs(drawCache.lastLensChroma - chromaAberration) > 1e-4f
+                            if (lensDirty) {
+                                val created = NavMagnifierApi33Bridge.createLensEffect(
+                                    shaderObj = shader,
+                                    bufW = bufW.toFloat(),
+                                    bufH = bufH.toFloat(),
+                                    halfW = halfW,
+                                    halfH = halfH,
+                                    offsetPx = -padF,
+                                    radiusPx = radiusPx,
+                                    zoomPower = zoomPower,
+                                    rimWidth = rimPx,
+                                    chromaAberration = chromaAberration,
+                                )
+                                drawCache.cachedLensEffect = created
+                                if (created != null) {
+                                    drawCache.lastLensBufW = bufW
+                                    drawCache.lastLensBufH = bufH
+                                    drawCache.lastLensHalfW = halfW
+                                    drawCache.lastLensHalfH = halfH
+                                    drawCache.lastLensPadF = padF
+                                    drawCache.lastLensRadius = radiusPx
+                                    drawCache.lastLensZoom = zoomPower
+                                    drawCache.lastLensRim = rimPx
+                                    drawCache.lastLensChroma = chromaAberration
+                                }
+                            }
+                            val shaderEffect = drawCache.cachedLensEffect
                             if (shaderEffect != null) {
                                 magnifierGlassLayer.clip = true
                                 magnifierGlassLayer.renderEffect = shaderEffect
@@ -992,13 +1247,7 @@ private fun FloatingNavPill(
                                     drawRect(palette.canvas)
                                     if (bg != null) {
                                         drawLayer(magnifierBgLayer)
-                                        drawRect(
-                                            if (palette.isLight) {
-                                                Color.White.copy(alpha = 0.36f)
-                                            } else {
-                                                Color(0xFF101216).copy(alpha = 0.22f)
-                                            },
-                                        )
+                                        drawRect(veilColor)
                                     } else {
                                         drawRect(palette.surface.copy(alpha = 0.68f))
                                     }
@@ -1013,58 +1262,118 @@ private fun FloatingNavPill(
                             } else {
                                 false
                             }
-                        } else {
-                            false
-                        }
-                        if (!glassEffect) {
-                            drawRect(
-                                color = if (palette.isLight) {
-                                    Color(0xFFF6F1E6).copy(alpha = 0.88f)
-                                } else {
-                                    androidx.compose.ui.graphics.lerp(
-                                        Color(0xFF141824),
-                                        palette.glassTint,
-                                        0.34f,
-                                    ).copy(alpha = 0.88f)
-                                },
-                            )
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedBlurEffect != null) {
+                            // Android 12 (API 31-32): real RenderEffect blur + convex lens zoom without RuntimeShader.
+                            val zoom = if (idleLensActive) (1.06f + 0.08f * dragFocus) else (1f + 0.14f * dragFocus)
+                            if (bg != null) {
+                                val bufSize = IntSize(w.roundToInt().coerceAtLeast(1), h.roundToInt().coerceAtLeast(1))
+                                magnifierBgLayer.clip = true
+                                if (Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2) {
+                                    magnifierBgLayer.renderEffect = null
+                                }
+                                magnifierBgLayer.renderEffect = cachedBlurEffect
+                                magnifierBgLayer.record(size = bufSize) {
+                                    drawRect(palette.canvas)
+                                    translate(
+                                        left = -(barDx + lensLeftInBar),
+                                        top = -(barDy + lensTopInBar),
+                                    ) {
+                                        drawLayer(bg.graphicsLayer)
+                                    }
+                                }
+                                scale(
+                                    scaleX = zoom,
+                                    scaleY = zoom,
+                                    pivot = Offset(w * 0.5f, h * 0.5f),
+                                ) {
+                                    drawLayer(magnifierBgLayer)
+                                }
+                                drawRect(veilColor)
+                            } else {
+                                drawRect(palette.surface.copy(alpha = 0.72f))
+                            }
                             translate(left = -lensLeftInBar, top = -lensTopInBar) {
                                 scale(
-                                    scaleX = 1f + 0.12f * dragFocus,
-                                    scaleY = 1f + 0.12f * dragFocus,
+                                    scaleX = zoom,
+                                    scaleY = zoom,
                                     pivot = Offset(animatedCenterPx, barHeightPx * 0.5f),
                                 ) {
                                     drawLayer(pillContentLayer)
                                 }
                             }
+                            true
+                        } else {
+                            // Android 9-11 (API 28-30): sample real downscaled LegacyFrostBlur bitmap under lens.
+                            val legacyImg = backdrop?.legacyBlurredBitmap
+                            val zoom = if (idleLensActive) (1.05f + 0.07f * dragFocus) else (1f + 0.12f * dragFocus)
+                            if (legacyImg != null &&
+                                backdrop.contentSize.width >= 4 &&
+                                backdrop.contentSize.height >= 4
+                            ) {
+                                val bgW = backdrop.contentSize.width.toFloat().coerceAtLeast(1f)
+                                val bgH = backdrop.contentSize.height.toFloat().coerceAtLeast(1f)
+                                val imgW = legacyImg.width.coerceAtLeast(1)
+                                val imgH = legacyImg.height.coerceAtLeast(1)
+                                val cropW = (w / zoom).coerceAtLeast(1f)
+                                val cropH = (h / zoom).coerceAtLeast(1f)
+                                val centerBgX = barDx + animatedCenterPx
+                                val centerBgY = barDy + barHeightPx * 0.5f
+                                val srcX = ((centerBgX - cropW * 0.5f) * imgW / bgW)
+                                    .roundToInt()
+                                    .coerceIn(0, imgW - 1)
+                                val srcY = ((centerBgY - cropH * 0.5f) * imgH / bgH)
+                                    .roundToInt()
+                                    .coerceIn(0, imgH - 1)
+                                val srcW = (cropW * imgW / bgW).roundToInt().coerceIn(1, imgW - srcX)
+                                val srcH = (cropH * imgH / bgH).roundToInt().coerceIn(1, imgH - srcY)
+                                drawImage(
+                                    image = legacyImg,
+                                    srcOffset = IntOffset(srcX, srcY),
+                                    srcSize = IntSize(srcW, srcH),
+                                    dstSize = IntSize(w.roundToInt().coerceAtLeast(1), h.roundToInt().coerceAtLeast(1)),
+                                    filterQuality = FilterQuality.Medium,
+                                )
+                                drawRect(veilColor)
+                            } else {
+                                drawRect(
+                                    color = if (palette.isLight) {
+                                        Color(0xFFF6F1E6).copy(alpha = 0.88f)
+                                    } else {
+                                        androidx.compose.ui.graphics.lerp(
+                                            Color(0xFF141824),
+                                            palette.glassTint,
+                                            0.34f,
+                                        ).copy(alpha = 0.88f)
+                                    },
+                                )
+                            }
+                            translate(left = -lensLeftInBar, top = -lensTopInBar) {
+                                scale(
+                                    scaleX = zoom,
+                                    scaleY = zoom,
+                                    pivot = Offset(animatedCenterPx, barHeightPx * 0.5f),
+                                ) {
+                                    drawLayer(pillContentLayer)
+                                }
+                            }
+                            true
+                        }
+                        if (!renderedOptical) {
+                            drawRect(palette.surface.copy(alpha = 0.84f))
                         }
 
                         // Specular curved water-droplet sheen + inner prism rim highlight
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                0.0f to Color.White.copy(alpha = (if (palette.isLight) 0.46f else 0.34f) * dragFocus),
-                                0.28f to Color.White.copy(alpha = 0.06f * dragFocus),
-                                0.72f to Color.Transparent,
-                                1.0f to Color(0xFFD6E6FF).copy(alpha = 0.18f * dragFocus),
-                            ),
-                        )
+                        drawRect(brush = specularBrush, alpha = sheenAlpha)
                     }
 
                     val strokePx = 1.6.dp.toPx()
                     val halfStroke = strokePx * 0.5f
                     drawRoundRect(
-                        brush = Brush.linearGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.92f * dragFocus),
-                                Color(0xFFBCE6FF).copy(alpha = 0.42f * dragFocus),
-                                Color.White.copy(alpha = 0.28f * dragFocus),
-                                Color(0xFFFFD8EC).copy(alpha = 0.48f * dragFocus),
-                                Color.White.copy(alpha = 0.80f * dragFocus),
-                            ),
-                        ),
+                        brush = prismRimBrush,
                         topLeft = Offset(halfStroke, halfStroke),
                         size = Size((w - strokePx).coerceAtLeast(0f), (h - strokePx).coerceAtLeast(0f)),
                         cornerRadius = CornerRadius((radiusPx - halfStroke).coerceAtLeast(0f)),
+                        alpha = rimAlpha,
                         style = Stroke(width = strokePx),
                     )
                 }
@@ -1118,7 +1427,9 @@ private fun FloatingMiniPlayerPill(
     } else {
         null
     }
-    val hasConnectedPeer = state.connectState.peers.any { it.connected }
+    val hasConnectedPeer =
+        state.connectState.peers.any { it.connected } ||
+            state.connectState.pendingApprovals.isNotEmpty()
     val displayTitle = activeRemotePeer?.nowPlayingTitle?.ifBlank { null } ?: cur?.title ?: "Ready to play"
     val displaySubtitle = when {
         activeRemotePeer != null -> "On ${activeRemotePeer.deviceName} · ${activeRemotePeer.nowPlayingArtist}"
@@ -1560,7 +1871,11 @@ fun FerricSnackbar(
 @Composable
 fun FerricUpdateDialogOverlay(
     outcome: UpdateCheckOutcome,
-    onUpdateNow: (String) -> Unit,
+    installState: ApkInstallStatus,
+    onStartUpdate: (String) -> Unit,
+    onInstallReady: (String, String) -> Unit,
+    onCancelDownload: () -> Unit,
+    onOpenReleaseFallback: (String) -> Unit,
     onLater: () -> Unit,
     onSkipVersion: (String) -> Unit,
 ) {
@@ -1569,6 +1884,19 @@ fun FerricUpdateDialogOverlay(
     val releaseTag = outcome.tag?.takeIf { it.isNotBlank() } ?: "Latest"
     val targetUrl = outcome.releaseUrl?.takeIf { it.isNotBlank() }
         ?: "https://github.com/Raflyf/Ferric/releases"
+    val isDownloading = installState is ApkInstallStatus.Downloading
+    val activeTag = outcome.tag?.takeIf { it.isNotBlank() }
+    val matchingDownload = (installState as? ApkInstallStatus.Downloading)
+        ?.takeIf { activeTag == null || it.tag == activeTag }
+    val matchingReady = (installState as? ApkInstallStatus.ReadyToInstall)
+        ?.takeIf { activeTag == null || it.tag == activeTag }
+    val matchingNeedsPerm = (installState as? ApkInstallStatus.NeedsInstallPermission)
+        ?.takeIf { activeTag == null || it.tag == activeTag }
+    val matchingInstalling = (installState as? ApkInstallStatus.Installing)
+        ?.takeIf { activeTag == null || it.tag == activeTag }
+    val matchingFailed = (installState as? ApkInstallStatus.Failed)
+        ?.takeIf { activeTag == null || it.tag == activeTag }
+    val readyApkPath = matchingReady?.apkPath ?: matchingNeedsPerm?.apkPath ?: matchingInstalling?.apkPath
     val cardCorner = if (palette.isLiquidGlass) {
         26.dp
     } else {
@@ -1758,7 +2086,7 @@ fun FerricUpdateDialogOverlay(
                     Spacer(Modifier.height(14.dp))
 
                     val summaryText = outcome.summary?.takeIf { it.isNotBlank() }
-                        ?: "A newer Ferric Android release ($releaseTag) is ready on GitHub."
+                        ?: "A newer Ferric Android release ($releaseTag) is ready to install."
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1772,6 +2100,64 @@ fun FerricUpdateDialogOverlay(
                         )
                     }
 
+                    if (matchingDownload != null) {
+                        Spacer(Modifier.height(14.dp))
+                        val pct = matchingDownload.percent
+                        val statusLabel = when {
+                            pct == null -> "Connecting to release server..."
+                            pct >= 100 -> "Verifying SHA-256 signature..."
+                            else -> "Downloading update ($pct%)..."
+                        }
+                        Text(
+                            text = statusLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(shadow = glassTextShadow),
+                            color = palette.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        if (pct == null || pct >= 100) {
+                            LinearProgressIndicator(
+                                color = palette.accent,
+                                trackColor = outlineBorderColor.copy(alpha = 0.4f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { pct / 100f },
+                                color = palette.accent,
+                                trackColor = outlineBorderColor.copy(alpha = 0.4f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                            )
+                        }
+                    } else if (readyApkPath != null) {
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            text = if (matchingNeedsPerm != null) {
+                                "Permission required: allow \"Install unknown apps\" to finish updating."
+                            } else {
+                                "Verified APK ready to install on this device."
+                            },
+                            style = MaterialTheme.typography.labelMedium.copy(shadow = glassTextShadow),
+                            color = palette.accent,
+                        )
+                    } else if (matchingFailed != null) {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = matchingFailed.message,
+                            style = MaterialTheme.typography.bodySmall.copy(shadow = glassTextShadow),
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
                     Spacer(Modifier.height(18.dp))
 
                     Row(
@@ -1779,43 +2165,76 @@ fun FerricUpdateDialogOverlay(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         OutlinedButton(
-                            onClick = onLater,
+                            onClick = {
+                                if (isDownloading) {
+                                    onCancelDownload()
+                                } else {
+                                    onLater()
+                                }
+                            },
                             shape = buttonShape,
                             border = BorderStroke(1.dp, outlineBorderColor),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(
-                                text = "Later",
+                                text = if (isDownloading) "Cancel" else "Later",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = titleColor,
                             )
                         }
-                        Button(
-                            onClick = { onUpdateNow(targetUrl) },
-                            shape = buttonShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = palette.accent,
-                                contentColor = onAccentColor,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
-                            modifier = Modifier.weight(1.35f),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CloudDownload,
-                                contentDescription = null,
-                                modifier = Modifier.size(17.dp),
-                            )
-                            Spacer(Modifier.width(7.dp))
-                            Text(
-                                text = "Update",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                        if (matchingDownload == null) {
+                            Button(
+                                onClick = {
+                                    when {
+                                        readyApkPath != null -> onInstallReady(releaseTag, readyApkPath)
+                                        !outcome.tag.isNullOrBlank() -> onStartUpdate(outcome.tag)
+                                        else -> onOpenReleaseFallback(targetUrl)
+                                    }
+                                },
+                                shape = buttonShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.accent,
+                                    contentColor = onAccentColor,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
+                                modifier = Modifier.weight(1.35f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudDownload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                                Spacer(Modifier.width(7.dp))
+                                Text(
+                                    text = when {
+                                        readyApkPath != null -> "Install Now"
+                                        matchingFailed != null -> "Retry"
+                                        else -> "Update"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
 
-                    if (!outcome.tag.isNullOrBlank()) {
+                    if (matchingFailed != null) {
+                        TextButton(
+                            onClick = { onOpenReleaseFallback(targetUrl) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .padding(top = 6.dp)
+                                .heightIn(min = 32.dp),
+                        ) {
+                            Text(
+                                text = "Download manually from GitHub",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = bodyColor.copy(alpha = 0.85f),
+                            )
+                        }
+                    } else if (!isDownloading && !outcome.tag.isNullOrBlank()) {
                         TextButton(
                             onClick = { onSkipVersion(outcome.tag) },
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
@@ -1835,6 +2254,16 @@ fun FerricUpdateDialogOverlay(
             }
         }
     }
+}
+
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.S)
+private object NavMagnifierApi31Bridge {
+    fun createBlurEffect(blurPx: Float): androidx.compose.ui.graphics.RenderEffect =
+        RenderEffect.createBlurEffect(
+            blurPx,
+            blurPx,
+            Shader.TileMode.CLAMP,
+        ).asComposeRenderEffect()
 }
 
 @androidx.annotation.RequiresApi(Build.VERSION_CODES.TIRAMISU)

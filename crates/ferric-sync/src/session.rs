@@ -2,9 +2,9 @@
 //! Relay runtime shared identically by Ferric Android (`ferric-controller`) and Ferric Desktop.
 
 use crate::crypto::{
-    AeadChannel, AeadReceiver, AeadSender, LocalRoomKeys, MatchedRoomSlot, RoomKey,
-    compute_handshake_mac, ct_eq, decode_room_tags_hex, derive_qr_room, derive_relay_topic,
-    encode_room_tags_hex,
+    AeadChannel, AeadReceiver, AeadSender, EphemeralPairKey, LocalRoomKeys, MatchedRoomSlot,
+    RoomKey, compute_handshake_mac, compute_pair_confirm_mac, ct_eq, decode_room_tags_hex,
+    derive_qr_room, derive_relay_topic, encode_room_tags_hex, pair_key_fingerprint,
 };
 use crate::lan::{
     DiscoveredPeer, LanDiscoveryBeacon, detect_local_lan_ip, is_lan_or_loopback,
@@ -17,11 +17,11 @@ use crate::{
     resolve_active_speaker_tie_break,
 };
 use ferric_core::models::RepeatMode;
-use ferric_core::secrets::{csprng_fill, csprng_hex};
-use std::collections::{HashMap, HashSet};
+use ferric_core::secrets::{csprng_fill, csprng_hex, zeroize_bytes};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,7 +41,71 @@ const BG_BEACON_INTERVAL: Duration = Duration::from_secs(20);
 const BG_PING_INTERVAL: Duration = Duration::from_secs(15);
 const BG_RELAY_HELLO_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_CONNECTED_PEERS: usize = 8;
+const MAX_PENDING_PEERS: usize = 12;
+const MAX_TRUSTED_PEERS: usize = 32;
+const MAX_INFLIGHT_HANDSHAKES: usize = 8;
 const MAX_HANDSHAKE_ID_LEN: usize = 64;
+const APPROVAL_RETRY_INTERVAL: Duration = Duration::from_millis(2_500);
+const DISMISSED_PEER_TTL: Duration = Duration::from_secs(600);
+const RECENT_CONFIRM_TTL: Duration = Duration::from_secs(30);
+
+struct InflightHandshakeGuard(Arc<AtomicUsize>);
+
+impl Drop for InflightHandshakeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Persisted trust record for a device approved via 1-click TOFU X25519 key exchange.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TrustedDeviceRecord {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_kind: DeviceKind,
+    pub pair_key: [u8; 32],
+    pub trusted_at_utc: i64,
+}
+
+impl std::fmt::Debug for TrustedDeviceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustedDeviceRecord")
+            .field("device_id", &self.device_id)
+            .field("device_name", &self.device_name)
+            .field("device_kind", &self.device_kind)
+            .field("fingerprint", &pair_key_fingerprint(&self.pair_key))
+            .field("trusted_at_utc", &self.trusted_at_utc)
+            .finish()
+    }
+}
+
+impl Drop for TrustedDeviceRecord {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.pair_key);
+    }
+}
+
+/// Public UI-safe summary of a trusted device (never exposes raw pair key material).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedDeviceInfo {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_kind: DeviceKind,
+    pub fingerprint: String,
+    pub trusted_at_utc: i64,
+    pub connected: bool,
+}
+
+/// Discovered account peer awaiting 1-click user approval before playback/control access is granted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApprovalPeer {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_kind: DeviceKind,
+    pub via_relay: bool,
+    pub peer_already_approved: bool,
+    pub locally_approved: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct ConnectConfig {
@@ -50,6 +114,10 @@ pub struct ConnectConfig {
     pub device_kind: DeviceKind,
     /// When true (tests), bind UDP discovery to an ephemeral port instead of `43821`.
     pub bind_ephemeral_udp: bool,
+    /// Trusted peers previously approved via TOFU X25519 key exchange.
+    pub trusted_devices: Vec<TrustedDeviceRecord>,
+    /// Enforce 1-click device approval + per-pair private key isolation for account peers.
+    pub require_device_approval: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +191,7 @@ impl ConnectPeerInfo {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConnectSnapshot {
+    pub enabled: bool,
     pub local_device_id: String,
     pub local_device_name: String,
     pub local_device_kind: DeviceKind,
@@ -134,6 +203,8 @@ pub struct ConnectSnapshot {
     pub is_account_ready: bool,
     pub relay_connected: bool,
     pub peers: Vec<ConnectPeerInfo>,
+    pub pending_approvals: Vec<PendingApprovalPeer>,
+    pub trusted_devices: Vec<TrustedDeviceInfo>,
     pub active_queue: Vec<QueueEntry>,
     pub active_queue_index: usize,
 }
@@ -151,6 +222,8 @@ pub enum ConnectEvent {
         new_speaker_id: String,
         new_speaker_name: String,
     },
+    TrustedDeviceAdded(TrustedDeviceRecord),
+    TrustedDeviceRemoved(String),
     Toast(String),
 }
 
@@ -158,6 +231,7 @@ enum EngineCommand {
     UpdateAccounts {
         spotify_user_id: String,
         youtube_account_id: String,
+        room_secret: String,
     },
     UpdateLocalPlayback(Box<LocalPlaybackSnapshot>),
     IngestMdnsPeer {
@@ -172,6 +246,16 @@ enum EngineCommand {
         target_device_id: String,
     },
     SendRemoteAction(RemoteAction),
+    ApprovePeer {
+        device_id: String,
+    },
+    DenyPeer {
+        device_id: String,
+    },
+    RevokeTrustedDevice {
+        device_id: String,
+    },
+    ArmGuestQr,
     PairWithQrUri {
         uri: String,
     },
@@ -201,12 +285,14 @@ enum InternalMsg {
         device_id: String,
         device_name: String,
         device_kind: DeviceKind,
+        slot: MatchedRoomSlot,
         addr: SocketAddr,
         conn_id: u64,
-        writer: Arc<Mutex<PeerWriter>>,
+        writer: PeerLanTx,
     },
     PeerFrame {
         device_id: String,
+        slot: MatchedRoomSlot,
         frame: SyncFrame,
     },
     PeerClosed {
@@ -233,19 +319,80 @@ impl PeerWriter {
     }
 }
 
+/// Non-blocking bounded per-peer LAN TCP sender so a stalled/half-open Wi-Fi peer can never
+/// block the single-threaded `EngineRunner` event loop.
+struct PeerLanTx {
+    tx: mpsc::SyncSender<SyncFrame>,
+    stream: Option<TcpStream>,
+}
+
+impl PeerLanTx {
+    fn spawn(mut writer: PeerWriter) -> Self {
+        let stream = writer.stream.try_clone().ok();
+        let (tx, rx) = mpsc::sync_channel::<SyncFrame>(32);
+        let _ = thread::Builder::new()
+            .name("ferric-conn-tx".to_string())
+            .spawn(move || {
+                while let Ok(frame) = rx.recv() {
+                    let is_goodbye = matches!(frame, SyncFrame::Goodbye { .. });
+                    if writer.send_frame(&frame).is_err() || is_goodbye {
+                        let _ = writer.stream.shutdown(std::net::Shutdown::Write);
+                        break;
+                    }
+                }
+            });
+        Self { tx, stream }
+    }
+
+    fn try_send(&self, frame: SyncFrame) -> bool {
+        self.tx.try_send(frame).is_ok()
+    }
+
+    fn shutdown_socket(&self) {
+        if let Some(s) = &self.stream {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 struct ConnectedPeer {
     device_id: String,
     device_name: String,
     device_kind: DeviceKind,
+    auth_slot: MatchedRoomSlot,
     lan_addr: Option<SocketAddr>,
     lan_conn_id: u64,
-    lan_writer: Option<Arc<Mutex<PeerWriter>>>,
+    lan_writer: Option<PeerLanTx>,
     relay_slot: Option<MatchedRoomSlot>,
     relay_last_seen: Option<Instant>,
     clock_offset_ms: Option<i64>,
     last_state: Option<SessionState>,
     last_queue: Vec<QueueEntry>,
     last_queue_index: usize,
+    last_queue_revision: u64,
+    recent_cmd_ids: VecDeque<u64>,
+}
+
+struct PendingPeerState {
+    device_id: String,
+    device_name: String,
+    device_kind: DeviceKind,
+    lan_addr: Option<SocketAddr>,
+    lan_conn_id: u64,
+    lan_writer: Option<PeerLanTx>,
+    relay_slot: Option<MatchedRoomSlot>,
+    last_seen: Instant,
+    local_ephemeral: Option<EphemeralPairKey>,
+    peer_pubkey: Option<[u8; 32]>,
+    locally_approved: bool,
+    last_approval_sent_at: Option<Instant>,
+}
+
+struct RecentPairConfirm {
+    local_pk: [u8; 32],
+    peer_pk: [u8; 32],
+    confirm_mac: [u8; 32],
+    created_at: Instant,
 }
 
 type LostPeerSnapshot = (
@@ -281,6 +428,8 @@ pub struct ConnectEngine {
     latest_snapshot: Arc<Mutex<ConnectSnapshot>>,
     qr_uri: Arc<Mutex<String>>,
     shutdown_flag: Arc<AtomicBool>,
+    accept_foreground: Arc<AtomicBool>,
+    accept_worker: Mutex<Option<thread::JoinHandle<()>>>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -337,7 +486,32 @@ impl ConnectEngine {
         let initial_qr_uri =
             initial_qr_payload.to_uri_with_addr(Some(&format_host_port(&local_ip, local_tcp_port)));
 
+        let mut initial_trusted = HashMap::new();
+        for mut rec in cfg.trusted_devices.into_iter().take(MAX_TRUSTED_PEERS) {
+            if !rec.device_id.is_empty() && rec.device_id != cfg.device_id {
+                rec.device_name = sanitize_device_name(&rec.device_name);
+                initial_trusted.insert(rec.device_id.clone(), rec);
+            }
+        }
+        let mut initial_trusted_infos: Vec<TrustedDeviceInfo> = initial_trusted
+            .values()
+            .map(|rec| TrustedDeviceInfo {
+                device_id: rec.device_id.clone(),
+                device_name: rec.device_name.clone(),
+                device_kind: rec.device_kind,
+                fingerprint: pair_key_fingerprint(&rec.pair_key),
+                trusted_at_utc: rec.trusted_at_utc,
+                connected: false,
+            })
+            .collect();
+        initial_trusted_infos.sort_by(|a, b| {
+            a.device_name
+                .cmp(&b.device_name)
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+
         let initial_snapshot = ConnectSnapshot {
+            enabled: true,
             local_device_id: cfg.device_id.clone(),
             local_device_name: clean_name.clone(),
             local_device_kind: cfg.device_kind,
@@ -349,6 +523,8 @@ impl ConnectEngine {
             is_account_ready: false,
             relay_connected: false,
             peers: Vec::new(),
+            pending_approvals: Vec::new(),
+            trusted_devices: initial_trusted_infos,
             active_queue: Vec::new(),
             active_queue_index: 0,
         };
@@ -356,15 +532,17 @@ impl ConnectEngine {
         let latest_snapshot = Arc::new(Mutex::new(initial_snapshot));
         let qr_uri = Arc::new(Mutex::new(initial_qr_uri));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let accept_foreground = Arc::new(AtomicBool::new(true));
         let (ev_tx, ev_rx) = mpsc::channel::<RunnerMsg>();
 
-        if enable_lan {
+        let accept_handle = if enable_lan {
             let accept_tx = ev_tx.clone();
             let accept_shutdown = Arc::clone(&shutdown_flag);
-            let _ = thread::Builder::new()
+            let accept_fg = Arc::clone(&accept_foreground);
+            thread::Builder::new()
                 .name("ferric-conn-acc".to_string())
                 .spawn(move || {
-                    while !accept_shutdown.load(Ordering::Relaxed) {
+                    while !accept_shutdown.load(Ordering::Acquire) {
                         match listener.accept() {
                             Ok((stream, addr)) => {
                                 if is_lan_or_loopback(addr.ip()) {
@@ -374,17 +552,24 @@ impl ConnectEngine {
                                 }
                             }
                             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(140));
+                                let sleep_ms = if accept_fg.load(Ordering::Relaxed) {
+                                    150
+                                } else {
+                                    350
+                                };
+                                thread::sleep(Duration::from_millis(sleep_ms));
                             }
                             Err(_) => {
-                                thread::sleep(Duration::from_millis(200));
+                                thread::sleep(Duration::from_millis(250));
                             }
                         }
                     }
-                });
+                })
+                .ok()
         } else {
             drop(listener);
-        }
+            None
+        };
 
         let relay_tx = ev_tx.clone();
         let relay_client = RelayClient::start(
@@ -401,6 +586,7 @@ impl ConnectEngine {
         let dev_id = cfg.device_id.clone();
         let dev_name = clean_name.clone();
         let dev_kind = cfg.device_kind;
+        let require_approval = cfg.require_device_approval;
         let cmd_tx = ev_tx.clone();
 
         let handle = thread::Builder::new()
@@ -413,10 +599,12 @@ impl ConnectEngine {
                     local_ip,
                     local_tcp_port,
                     enable_lan,
+                    require_device_approval: require_approval,
+                    guest_relay_armed: false,
                     keys: LocalRoomKeys {
                         spotify: None,
                         ytm: None,
-                        guest: derive_qr_room(&initial_token),
+                        guest: None,
                     },
                     qr_token_hex: initial_token,
                     beacon,
@@ -434,10 +622,15 @@ impl ConnectEngine {
                     cmd_seq: 1,
                     discovered: HashMap::new(),
                     connected: HashMap::new(),
+                    trusted_peers: initial_trusted,
+                    pending_peers: HashMap::new(),
+                    dismissed_peers: HashMap::new(),
+                    recent_pair_confirms: HashMap::new(),
                     last_dial_attempt: HashMap::new(),
                     last_beacon_at: None,
                     last_lan_ping_at: None,
                     next_conn_id: std::sync::atomic::AtomicU64::new(1),
+                    inflight_inbound: Arc::new(AtomicUsize::new(0)),
                     mono_epoch: Instant::now(),
                     yielded_guard_until: None,
                     pending_local_takeover: None,
@@ -458,6 +651,8 @@ impl ConnectEngine {
             latest_snapshot,
             qr_uri,
             shutdown_flag,
+            accept_foreground,
+            accept_worker: Mutex::new(accept_handle),
             worker: Mutex::new(Some(handle)),
         })
     }
@@ -499,6 +694,7 @@ impl ConnectEngine {
 
     #[must_use]
     pub fn qr_pairing_uri(&self) -> String {
+        let _ = self.cmd_tx.send(RunnerMsg::Cmd(EngineCommand::ArmGuestQr));
         self.qr_uri
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -506,11 +702,21 @@ impl ConnectEngine {
     }
 
     pub fn update_accounts(&self, spotify_user_id: String, youtube_account_id: String) {
+        self.update_accounts_with_secret(spotify_user_id, youtube_account_id, String::new());
+    }
+
+    pub fn update_accounts_with_secret(
+        &self,
+        spotify_user_id: String,
+        youtube_account_id: String,
+        room_secret: String,
+    ) {
         let _ = self
             .cmd_tx
             .send(RunnerMsg::Cmd(EngineCommand::UpdateAccounts {
                 spotify_user_id,
                 youtube_account_id,
+                room_secret,
             }));
     }
 
@@ -565,6 +771,26 @@ impl ConnectEngine {
             .send(RunnerMsg::Cmd(EngineCommand::SendRemoteAction(action)));
     }
 
+    pub fn approve_peer(&self, device_id: String) {
+        let _ = self
+            .cmd_tx
+            .send(RunnerMsg::Cmd(EngineCommand::ApprovePeer { device_id }));
+    }
+
+    pub fn deny_peer(&self, device_id: String) {
+        let _ = self
+            .cmd_tx
+            .send(RunnerMsg::Cmd(EngineCommand::DenyPeer { device_id }));
+    }
+
+    pub fn revoke_trusted_device(&self, device_id: String) {
+        let _ = self
+            .cmd_tx
+            .send(RunnerMsg::Cmd(EngineCommand::RevokeTrustedDevice {
+                device_id,
+            }));
+    }
+
     pub fn pair_with_qr_uri(&self, uri: String) {
         let _ = self
             .cmd_tx
@@ -587,6 +813,7 @@ impl ConnectEngine {
     }
 
     pub fn set_foreground(&self, foreground: bool) {
+        self.accept_foreground.store(foreground, Ordering::Relaxed);
         let _ = self
             .cmd_tx
             .send(RunnerMsg::Cmd(EngineCommand::SetForeground(foreground)));
@@ -595,7 +822,20 @@ impl ConnectEngine {
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(RunnerMsg::Cmd(EngineCommand::Shutdown));
-        if let Some(handle) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let worker = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(handle) = worker
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+        let accept = self
+            .accept_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(handle) = accept
+            && handle.thread().id() != thread::current().id()
+        {
             let _ = handle.join();
         }
     }
@@ -624,6 +864,8 @@ struct EngineRunner {
     local_ip: String,
     local_tcp_port: u16,
     enable_lan: bool,
+    require_device_approval: bool,
+    guest_relay_armed: bool,
     keys: LocalRoomKeys,
     qr_token_hex: String,
     beacon: LanDiscoveryBeacon,
@@ -641,10 +883,15 @@ struct EngineRunner {
     cmd_seq: u64,
     discovered: HashMap<String, DiscoveredPeer>,
     connected: HashMap<String, ConnectedPeer>,
+    trusted_peers: HashMap<String, TrustedDeviceRecord>,
+    pending_peers: HashMap<String, PendingPeerState>,
+    dismissed_peers: HashMap<String, Instant>,
+    recent_pair_confirms: HashMap<String, RecentPairConfirm>,
     last_dial_attempt: HashMap<String, Instant>,
     last_beacon_at: Option<Instant>,
     last_lan_ping_at: Option<Instant>,
     next_conn_id: std::sync::atomic::AtomicU64,
+    inflight_inbound: Arc<AtomicUsize>,
     mono_epoch: Instant,
     yielded_guard_until: Option<Instant>,
     pending_local_takeover: Option<(String, Instant)>,
@@ -663,19 +910,85 @@ impl EngineRunner {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn is_channel_trusted(
+        &self,
+        peer_id: &str,
+        slot: MatchedRoomSlot,
+        relay_peer_id: Option<&str>,
+    ) -> bool {
+        match slot {
+            MatchedRoomSlot::GuestQr => true,
+            MatchedRoomSlot::TrustedPair => {
+                self.trusted_peers.contains_key(peer_id)
+                    && relay_peer_id.is_none_or(|expected| expected == peer_id)
+            }
+            MatchedRoomSlot::Spotify | MatchedRoomSlot::YouTubeMusic => {
+                !self.require_device_approval
+            }
+        }
+    }
+
+    fn is_dismissed(&self, peer_id: &str) -> bool {
+        self.dismissed_peers
+            .get(peer_id)
+            .is_some_and(|at| at.elapsed() < DISMISSED_PEER_TTL)
+    }
+
+    fn has_account_room(&self) -> bool {
+        self.keys.spotify.is_some() || self.keys.ytm.is_some()
+    }
+
     fn send_goodbye_to_peers(&mut self) {
         let frame = SyncFrame::Goodbye {
             device_id: self.local_device_id.clone(),
         };
+        let mut sent_lan = false;
         for peer in self.connected.values() {
             if let Some(writer) = &peer.lan_writer
-                && let Ok(mut w) = writer.lock()
+                && writer.try_send(frame.clone())
             {
-                let _ = w.send_frame(&frame);
-                let _ = w.stream.shutdown(std::net::Shutdown::Write);
+                sent_lan = true;
+            }
+        }
+        for pending in self.pending_peers.values() {
+            if let Some(writer) = &pending.lan_writer
+                && writer.try_send(frame.clone())
+            {
+                sent_lan = true;
+            }
+        }
+        if sent_lan {
+            // Brief flush window so non-blocking `ferric-conn-tx` writers push Goodbye before socket teardown.
+            thread::sleep(Duration::from_millis(20));
+        }
+        for peer in self.connected.values() {
+            if let Some(writer) = &peer.lan_writer {
+                writer.shutdown_socket();
+            }
+        }
+        for pending in self.pending_peers.values() {
+            if let Some(writer) = &pending.lan_writer {
+                writer.shutdown_socket();
             }
         }
         if self.relay_connected && self.keys.has_any_room() {
+            if self.has_account_room() {
+                for (peer_id, rec) in &self.trusted_peers {
+                    let key = RoomKey::from_bytes(&rec.pair_key);
+                    let topic = derive_relay_topic(key.as_bytes());
+                    self.relay_client.publish_envelope(
+                        &topic,
+                        key,
+                        RelayEnvelope {
+                            sender_id: self.local_device_id.clone(),
+                            sender_name: self.local_device_name.clone(),
+                            sender_kind: self.local_device_kind,
+                            target_id: Some(peer_id.clone()),
+                            frame: frame.clone(),
+                        },
+                    );
+                }
+            }
             for slot in [
                 MatchedRoomSlot::Spotify,
                 MatchedRoomSlot::YouTubeMusic,
@@ -699,6 +1012,16 @@ impl EngineRunner {
         }
     }
 
+    fn first_active_relay_slot(&self) -> Option<MatchedRoomSlot> {
+        [
+            MatchedRoomSlot::Spotify,
+            MatchedRoomSlot::YouTubeMusic,
+            MatchedRoomSlot::GuestQr,
+        ]
+        .into_iter()
+        .find(|slot| self.keys.key_and_tag_for_slot(*slot).is_some())
+    }
+
     fn failover_active_speaker_to_local(
         &mut self,
         lost_peer_id: &str,
@@ -717,6 +1040,9 @@ impl EngineRunner {
         self.active_speaker_id = self.local_device_id.clone();
         self.yielded_guard_until = None;
         self.revision += 1;
+        // Publish active-speaker authority BEFORE firing BecomeActiveSpeaker so downstream
+        // controller handoff workers observe `is_local_active_speaker == true`.
+        self.publish_snapshot();
 
         if let Some((peer_name, state_opt, queue, idx, offset_ms)) = lost_snapshot {
             if let Some(mut st) = state_opt
@@ -768,7 +1094,15 @@ impl EngineRunner {
         self.broadcast_frame(&ping, self.relay_connected);
     }
     fn sync_relay_rooms(&self, include_guest: bool) {
-        let mut specs = Vec::with_capacity(3);
+        let mut specs = Vec::with_capacity(3 + self.trusted_peers.len());
+        if self.has_account_room() {
+            for (peer_id, rec) in &self.trusted_peers {
+                specs.push(RelayRoomSpec::for_trusted_peer(
+                    peer_id.clone(),
+                    RoomKey::from_bytes(&rec.pair_key),
+                ));
+            }
+        }
         if let Some(sp) = &self.keys.spotify {
             specs.push(RelayRoomSpec::from_key(
                 MatchedRoomSlot::Spotify,
@@ -799,11 +1133,31 @@ impl EngineRunner {
             device_name: self.local_device_name.clone(),
             device_kind: self.local_device_kind,
         };
+        if self.has_account_room() {
+            for (peer_id, rec) in &self.trusted_peers {
+                let key = RoomKey::from_bytes(&rec.pair_key);
+                let topic = derive_relay_topic(key.as_bytes());
+                self.relay_client.publish_envelope(
+                    &topic,
+                    key,
+                    RelayEnvelope {
+                        sender_id: self.local_device_id.clone(),
+                        sender_name: self.local_device_name.clone(),
+                        sender_kind: self.local_device_kind,
+                        target_id: Some(peer_id.clone()),
+                        frame: hello.clone(),
+                    },
+                );
+            }
+        }
         for slot in [
             MatchedRoomSlot::Spotify,
             MatchedRoomSlot::YouTubeMusic,
             MatchedRoomSlot::GuestQr,
         ] {
+            if slot == MatchedRoomSlot::GuestQr && !self.guest_relay_armed {
+                continue;
+            }
             if let Some((key, _)) = self.keys.key_and_tag_for_slot(slot) {
                 let topic = derive_relay_topic(key.as_bytes());
                 self.relay_client.publish_envelope(
@@ -823,7 +1177,6 @@ impl EngineRunner {
 
     fn run(&mut self, ev_rx: mpsc::Receiver<RunnerMsg>, shutdown: Arc<AtomicBool>) {
         self.publish_snapshot();
-        let mut guest_relay_armed = false;
         let mut pending_msg: Option<RunnerMsg> = None;
 
         while !shutdown.load(Ordering::Relaxed) {
@@ -845,25 +1198,39 @@ impl EngineRunner {
                     RunnerMsg::Cmd(EngineCommand::UpdateAccounts {
                         spotify_user_id,
                         youtube_account_id,
+                        room_secret,
                     }) => {
                         let new_keys = LocalRoomKeys {
-                            spotify: crate::crypto::derive_spotify_room(&spotify_user_id),
-                            ytm: crate::crypto::derive_ytm_room(&youtube_account_id),
+                            spotify: crate::crypto::derive_spotify_room_with_secret(
+                                &spotify_user_id,
+                                &room_secret,
+                            ),
+                            ytm: crate::crypto::derive_ytm_room_with_secret(
+                                &youtube_account_id,
+                                &room_secret,
+                            ),
                             guest: self.keys.guest.clone(),
                         };
-                        let changed = new_keys.advertised_tags() != self.keys.advertised_tags();
+                        let changed = new_keys.advertised_tags() != self.keys.advertised_tags()
+                            || new_keys.spotify != self.keys.spotify
+                            || new_keys.ytm != self.keys.ytm;
                         self.keys = new_keys;
-                        self.sync_relay_rooms(guest_relay_armed);
+                        self.sync_relay_rooms(self.guest_relay_armed);
                         if changed {
                             // Revoke existing LAN sessions whose room keys no longer match.
-                            for peer in self.connected.values() {
-                                if let Some(writer) = &peer.lan_writer
-                                    && let Ok(w) = writer.lock()
-                                {
-                                    let _ = w.stream.shutdown(std::net::Shutdown::Both);
+                            for (peer_id, peer) in &self.connected {
+                                self.beacon.set_peer_connected(peer_id, false);
+                                if let Some(writer) = &peer.lan_writer {
+                                    writer.shutdown_socket();
                                 }
                             }
                             self.connected.clear();
+                            for pending in self.pending_peers.values() {
+                                if let Some(writer) = &pending.lan_writer {
+                                    writer.shutdown_socket();
+                                }
+                            }
+                            self.pending_peers.clear();
                             if self.active_speaker_id != self.local_device_id {
                                 self.active_speaker_id = self.local_device_id.clone();
                             }
@@ -944,15 +1311,40 @@ impl EngineRunner {
                     RunnerMsg::Cmd(EngineCommand::SendRemoteAction(action)) => {
                         self.handle_local_remote_action(action);
                     }
+                    RunnerMsg::Cmd(EngineCommand::ApprovePeer { device_id }) => {
+                        if self.handle_approve_peer(&device_id) {
+                            dirty = true;
+                        }
+                    }
+                    RunnerMsg::Cmd(EngineCommand::DenyPeer { device_id }) => {
+                        if self.handle_deny_peer(&device_id) {
+                            dirty = true;
+                        }
+                    }
+                    RunnerMsg::Cmd(EngineCommand::RevokeTrustedDevice { device_id }) => {
+                        if self.handle_revoke_trusted_device(&device_id) {
+                            dirty = true;
+                        }
+                    }
+                    RunnerMsg::Cmd(EngineCommand::ArmGuestQr) => {
+                        if self.keys.guest.is_none() {
+                            self.keys.guest = derive_qr_room(&self.qr_token_hex);
+                            self.guest_relay_armed = true;
+                            self.sync_relay_rooms(true);
+                            self.last_beacon_at = None;
+                            self.last_relay_hello_at = None;
+                            dirty = true;
+                        }
+                    }
                     RunnerMsg::Cmd(EngineCommand::PairWithQrUri { uri }) => {
-                        guest_relay_armed = true;
+                        self.guest_relay_armed = true;
                         self.handle_pair_qr_uri(&uri);
                         self.sync_relay_rooms(true);
                         self.last_relay_hello_at = None;
                         dirty = true;
                     }
                     RunnerMsg::Cmd(EngineCommand::RegenerateQrToken { reply }) => {
-                        guest_relay_armed = true;
+                        self.guest_relay_armed = true;
                         let tok = csprng_hex(16);
                         self.qr_token_hex = tok.clone();
                         self.keys.guest = derive_qr_room(&tok);
@@ -985,36 +1377,65 @@ impl EngineRunner {
                         device_id,
                         device_name,
                         device_kind,
+                        slot,
                         addr,
                         conn_id,
                         writer,
                     }) => {
-                        self.on_peer_established(
+                        if self.on_peer_established(
                             device_id,
                             device_name,
                             device_kind,
+                            slot,
                             addr,
                             conn_id,
                             writer,
-                        );
-                        dirty = true;
+                        ) {
+                            dirty = true;
+                        }
                     }
-                    RunnerMsg::Int(InternalMsg::PeerFrame { device_id, frame }) => {
-                        if self.on_peer_frame(&device_id, frame) {
+                    RunnerMsg::Int(InternalMsg::PeerFrame {
+                        device_id,
+                        slot,
+                        frame,
+                    }) => {
+                        if self.on_lan_peer_frame(&device_id, slot, frame) {
                             dirty = true;
                         }
                     }
                     RunnerMsg::Int(InternalMsg::PeerClosed { device_id, conn_id }) => {
+                        if let Some(pending) = self.pending_peers.get_mut(&device_id)
+                            && pending.lan_conn_id == conn_id
+                        {
+                            pending.lan_writer = None;
+                            pending.lan_addr = None;
+                            if pending.relay_slot.is_none() {
+                                self.pending_peers.remove(&device_id);
+                                dirty = true;
+                            }
+                        }
+                        let fallback_slot = if self.trusted_peers.contains_key(&device_id) {
+                            Some(MatchedRoomSlot::TrustedPair)
+                        } else if !self.require_device_approval {
+                            self.first_active_relay_slot()
+                        } else {
+                            self.connected
+                                .get(&device_id)
+                                .filter(|p| p.auth_slot == MatchedRoomSlot::GuestQr)
+                                .map(|_| MatchedRoomSlot::GuestQr)
+                        };
                         let mut expired_snapshot = None;
                         if let Some(peer) = self.connected.get_mut(&device_id)
                             && peer.lan_conn_id == conn_id
                         {
                             peer.lan_writer = None;
                             peer.lan_addr = None;
-                            let relay_recent = peer.relay_last_seen.is_some_and(|t| {
-                                self.relay_connected && t.elapsed() < Duration::from_secs(5)
-                            });
-                            if !peer.is_connected() || !relay_recent {
+                            self.beacon.set_peer_connected(&device_id, false);
+                            if self.relay_connected && peer.relay_slot.is_none() {
+                                peer.relay_slot = fallback_slot;
+                            }
+                            let relay_alive = self.relay_connected && peer.relay_slot.is_some();
+                            if !relay_alive {
                                 expired_snapshot = self.connected.remove(&device_id).map(|p| {
                                     (
                                         p.device_name,
@@ -1025,6 +1446,10 @@ impl EngineRunner {
                                     )
                                 });
                             } else {
+                                // Keep peer alive on Relay across Wi-Fi <-> 5G transitions by
+                                // refreshing the grace window unconditionally and firing Hello.
+                                peer.relay_last_seen = Some(Instant::now());
+                                self.last_relay_hello_at = None;
                                 dirty = true;
                             }
                         }
@@ -1083,20 +1508,16 @@ impl EngineRunner {
                         dirty = true;
                     }
                     if self.keys.has_any_room() {
-                        let (title, artist) = self
-                            .local_playback
-                            .current_track
-                            .as_ref()
-                            .map(|t| (t.title.as_str(), t.artist.as_str()))
-                            .unwrap_or(("", ""));
+                        // Never leak live track metadata over unencrypted LAN UDP broadcasts;
+                        // now-playing info is delivered over the AEAD-encrypted channel post-handshake.
                         let _ = self.beacon.broadcast_announce_v2(
                             &self.local_device_name,
                             self.local_device_kind,
                             self.keys.advertised_tags(),
                             self.local_tcp_port,
                             self.active_speaker_id == self.local_device_id,
-                            title,
-                            artist,
+                            "",
+                            "",
                         );
                     }
                 }
@@ -1144,7 +1565,10 @@ impl EngineRunner {
                 dirty = true;
             }
 
-            if !self.connected.is_empty()
+            if (!self.connected.is_empty()
+                || !self.pending_peers.is_empty()
+                || !self.dismissed_peers.is_empty()
+                || !self.recent_pair_confirms.is_empty())
                 && self.last_relay_sweep_at.elapsed() >= Duration::from_secs(2)
             {
                 self.last_relay_sweep_at = Instant::now();
@@ -1168,6 +1592,52 @@ impl EngineRunner {
                         self.failover_active_speaker_to_local(&id, Some(snap));
                     }
                     dirty = true;
+                }
+                let expired_pending: Vec<String> = self
+                    .pending_peers
+                    .iter()
+                    .filter(|(_, p)| {
+                        p.lan_writer.is_none() && p.last_seen.elapsed() >= RELAY_PEER_TTL
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in expired_pending {
+                    self.pending_peers.remove(&id);
+                    dirty = true;
+                }
+                self.dismissed_peers
+                    .retain(|_, at| at.elapsed() < DISMISSED_PEER_TTL);
+                self.recent_pair_confirms
+                    .retain(|_, c| c.created_at.elapsed() < RECENT_CONFIRM_TTL);
+
+                let retry_ids: Vec<(String, [u8; 32])> = self
+                    .pending_peers
+                    .iter()
+                    .filter_map(|(id, p)| {
+                        if p.locally_approved
+                            && p.last_approval_sent_at
+                                .is_none_or(|t| t.elapsed() >= APPROVAL_RETRY_INTERVAL)
+                        {
+                            p.local_ephemeral
+                                .as_ref()
+                                .map(|kp| (id.clone(), kp.public_bytes()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for (id, pk) in retry_ids {
+                    if let Some(p) = self.pending_peers.get_mut(&id) {
+                        p.last_approval_sent_at = Some(Instant::now());
+                    }
+                    self.send_discovery_frame(
+                        &id,
+                        &SyncFrame::PairApproval {
+                            pubkey: pk,
+                            reply_to: None,
+                            confirm_mac: None,
+                        },
+                    );
                 }
             }
 
@@ -1193,8 +1663,10 @@ impl EngineRunner {
                     });
                 }
             }
-            if !self.connected.is_empty() {
-                wait = wait.min(until_next(self.last_lan_ping_at, ping_interval));
+            if !self.connected.is_empty() || !self.pending_peers.is_empty() {
+                if !self.connected.is_empty() {
+                    wait = wait.min(until_next(self.last_lan_ping_at, ping_interval));
+                }
                 wait = wait.min(until_next(
                     Some(self.last_relay_sweep_at),
                     Duration::from_secs(2),
@@ -1223,10 +1695,38 @@ impl EngineRunner {
         let mut fresh_map = HashMap::with_capacity(peers.len());
 
         for p in peers {
-            if let Some((slot, _, room_key)) = self.keys.match_remote_tags_zeroizing(&p.room_tags) {
-                let needs_lan = match self.connected.get(&p.device_id) {
-                    None => true,
-                    Some(existing) => !existing.has_lan(),
+            if let Some((matched_slot, _, matched_key)) =
+                self.keys.match_remote_tags_zeroizing(&p.room_tags)
+            {
+                let (dial_slot, dial_key) = if let Some(rec) = self.trusted_peers.get(&p.device_id)
+                {
+                    (
+                        MatchedRoomSlot::TrustedPair,
+                        RoomKey::from_bytes(&rec.pair_key),
+                    )
+                } else {
+                    (matched_slot, matched_key)
+                };
+                let untrusted_account = self.require_device_approval
+                    && matches!(
+                        dial_slot,
+                        MatchedRoomSlot::Spotify | MatchedRoomSlot::YouTubeMusic
+                    );
+                if untrusted_account && self.is_dismissed(&p.device_id) {
+                    continue;
+                }
+                let already_pending_lan = untrusted_account
+                    && self
+                        .pending_peers
+                        .get(&p.device_id)
+                        .is_some_and(|pend| pend.lan_writer.is_some());
+                let needs_lan = if untrusted_account {
+                    !already_pending_lan && self.pending_peers.len() < MAX_PENDING_PEERS
+                } else {
+                    match self.connected.get(&p.device_id) {
+                        None => true,
+                        Some(existing) => !existing.has_lan(),
+                    }
                 };
                 if needs_lan && self.connected.len() < MAX_CONNECTED_PEERS {
                     let should_dial = self.local_device_id < p.device_id
@@ -1250,7 +1750,12 @@ impl EngineRunner {
                     {
                         self.last_dial_attempt
                             .insert(p.device_id.clone(), Instant::now());
-                        self.spawn_outbound_handshake(addr, slot, room_key, p.device_id.clone());
+                        self.spawn_outbound_handshake(
+                            addr,
+                            dial_slot,
+                            dial_key,
+                            p.device_id.clone(),
+                        );
                     }
                 }
                 fresh_map.insert(p.device_id.clone(), p);
@@ -1294,16 +1799,17 @@ impl EngineRunner {
                     if !expected_peer_id.is_empty() && peer_id != expected_peer_id {
                         return;
                     }
-                    let writer_arc = Arc::new(Mutex::new(writer));
+                    let writer_tx = PeerLanTx::spawn(writer);
                     let _ = int_tx.send(RunnerMsg::Int(InternalMsg::PeerEstablished {
                         device_id: peer_id.clone(),
                         device_name: peer_name,
                         device_kind: peer_kind,
+                        slot,
                         addr,
                         conn_id,
-                        writer: Arc::clone(&writer_arc),
+                        writer: writer_tx,
                     }));
-                    run_peer_reader(peer_id, conn_id, rx_stream, aead_rx, int_tx);
+                    run_peer_reader(peer_id, slot, conn_id, rx_stream, aead_rx, int_tx);
                 }
             });
     }
@@ -1312,76 +1818,129 @@ impl EngineRunner {
         if self.connected.len() >= MAX_CONNECTED_PEERS || !self.keys.has_any_room() {
             return;
         }
+        let prev = self.inflight_inbound.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_INFLIGHT_HANDSHAKES {
+            self.inflight_inbound.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        let guard = InflightHandshakeGuard(Arc::clone(&self.inflight_inbound));
         let keys = self.keys.clone();
+        let trusted_keys: HashMap<String, RoomKey> = self
+            .trusted_peers
+            .iter()
+            .map(|(id, rec)| (id.clone(), RoomKey::from_bytes(&rec.pair_key)))
+            .collect();
         let local_id = self.local_device_id.clone();
         let local_name = self.local_device_name.clone();
         let local_kind = self.local_device_kind;
         let int_tx = self.int_tx.clone();
         let conn_id = self.alloc_conn_id();
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name("ferric-conn-in".to_string())
             .spawn(move || {
-                if let Ok((peer_id, peer_name, peer_kind, writer, rx_stream, aead_rx)) =
-                    perform_inbound_handshake(stream, &keys, &local_id, &local_name, local_kind)
+                let _inflight_guard = guard;
+                if let Ok((peer_id, peer_name, peer_kind, slot, writer, rx_stream, aead_rx)) =
+                    perform_inbound_handshake(
+                        stream,
+                        &keys,
+                        &trusted_keys,
+                        &local_id,
+                        &local_name,
+                        local_kind,
+                    )
                 {
-                    let writer_arc = Arc::new(Mutex::new(writer));
+                    drop(_inflight_guard);
+                    let writer_tx = PeerLanTx::spawn(writer);
                     let _ = int_tx.send(RunnerMsg::Int(InternalMsg::PeerEstablished {
                         device_id: peer_id.clone(),
                         device_name: peer_name,
                         device_kind: peer_kind,
+                        slot,
                         addr,
                         conn_id,
-                        writer: Arc::clone(&writer_arc),
+                        writer: writer_tx,
                     }));
-                    run_peer_reader(peer_id, conn_id, rx_stream, aead_rx, int_tx);
+                    run_peer_reader(peer_id, slot, conn_id, rx_stream, aead_rx, int_tx);
                 }
-            });
+            })
+            .is_err()
+        {
+            // `guard` was moved into closure only on spawn attempt; if spawn failed it drops here.
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_peer_established(
         &mut self,
         device_id: String,
         device_name: String,
         device_kind: DeviceKind,
+        slot: MatchedRoomSlot,
         addr: SocketAddr,
         conn_id: u64,
-        writer: Arc<Mutex<PeerWriter>>,
-    ) {
+        writer: PeerLanTx,
+    ) -> bool {
         if device_id == self.local_device_id {
-            return;
+            writer.shutdown_socket();
+            return false;
         }
         let clean_name = sanitize_device_name(&device_name);
-        let was_known = self.connected.contains_key(&device_id);
-        if let Some(existing) = self.connected.get_mut(&device_id) {
-            if let Some(old_writer) = &existing.lan_writer
-                && let Ok(w) = old_writer.lock()
-            {
-                let _ = w.stream.shutdown(std::net::Shutdown::Both);
+
+        if !self.is_channel_trusted(&device_id, slot, None) {
+            if self.connected.contains_key(&device_id) || self.is_dismissed(&device_id) {
+                // Reject downgrade attempts for actively connected peers and mute dismissed peers.
+                writer.shutdown_socket();
+                return false;
             }
-            existing.device_name = clean_name.clone();
-            existing.device_kind = device_kind;
-            existing.lan_addr = Some(addr);
-            existing.lan_conn_id = conn_id;
-            existing.lan_writer = Some(Arc::clone(&writer));
-        } else {
-            self.connected.insert(
-                device_id.clone(),
-                ConnectedPeer {
-                    device_id: device_id.clone(),
-                    device_name: clean_name.clone(),
-                    device_kind,
-                    lan_addr: Some(addr),
-                    lan_conn_id: conn_id,
-                    lan_writer: Some(Arc::clone(&writer)),
-                    relay_slot: None,
-                    relay_last_seen: None,
-                    clock_offset_ms: None,
-                    last_state: None,
-                    last_queue: Vec::new(),
-                    last_queue_index: 0,
-                },
-            );
+            if !self.pending_peers.contains_key(&device_id)
+                && self.pending_peers.len() >= MAX_PENDING_PEERS
+            {
+                writer.shutdown_socket();
+                return false;
+            }
+            let already_trusted_offline = self.trusted_peers.contains_key(&device_id);
+            let mut should_toast = false;
+            if let Some(existing) = self.pending_peers.get_mut(&device_id) {
+                if let Some(old_w) = &existing.lan_writer {
+                    old_w.shutdown_socket();
+                }
+                existing.device_name = clean_name.clone();
+                existing.device_kind = device_kind;
+                existing.lan_addr = Some(addr);
+                existing.lan_conn_id = conn_id;
+                existing.lan_writer = Some(writer);
+                existing.last_seen = Instant::now();
+            } else {
+                should_toast = !already_trusted_offline;
+                self.pending_peers.insert(
+                    device_id.clone(),
+                    PendingPeerState {
+                        device_id,
+                        device_name: clean_name.clone(),
+                        device_kind,
+                        lan_addr: Some(addr),
+                        lan_conn_id: conn_id,
+                        lan_writer: Some(writer),
+                        relay_slot: None,
+                        last_seen: Instant::now(),
+                        local_ephemeral: None,
+                        peer_pubkey: None,
+                        locally_approved: false,
+                        last_approval_sent_at: None,
+                    },
+                );
+            }
+            if should_toast {
+                (self.on_event)(ConnectEvent::Toast(format!(
+                    "New device wants to connect: {clean_name}"
+                )));
+            }
+            return !already_trusted_offline;
         }
+
+        // Trusted peer (`TrustedPair`, `GuestQr`, or approval disabled): clear any pending state.
+        self.pending_peers.remove(&device_id);
+        let was_known = self.connected.contains_key(&device_id);
 
         // Immediately sync our current playback snapshot, queue, and clock ping over the LAN channel.
         let state_frame = SyncFrame::StateSnapshot(Box::new(self.build_local_session_state()));
@@ -1394,14 +1953,78 @@ impl EngineRunner {
             client_send_mono_ms: self.mono_ms(),
             client_wall_utc_ms: unix_now_utc_ms(),
         };
-        if let Ok(mut w) = writer.lock() {
-            let _ = w.send_frame(&state_frame);
-            let _ = w.send_frame(&queue_frame);
-            let _ = w.send_frame(&ping_frame);
+        let _ = writer.try_send(state_frame);
+        let _ = writer.try_send(queue_frame);
+        let _ = writer.try_send(ping_frame);
+
+        if let Some(existing) = self.connected.get_mut(&device_id) {
+            if let Some(old_writer) = &existing.lan_writer {
+                old_writer.shutdown_socket();
+            }
+            existing.device_name = clean_name.clone();
+            existing.device_kind = device_kind;
+            existing.auth_slot = slot;
+            existing.lan_addr = Some(addr);
+            existing.lan_conn_id = conn_id;
+            existing.lan_writer = Some(writer);
+        } else {
+            self.connected.insert(
+                device_id.clone(),
+                ConnectedPeer {
+                    device_id: device_id.clone(),
+                    device_name: clean_name.clone(),
+                    device_kind,
+                    auth_slot: slot,
+                    lan_addr: Some(addr),
+                    lan_conn_id: conn_id,
+                    lan_writer: Some(writer),
+                    relay_slot: if slot == MatchedRoomSlot::TrustedPair {
+                        Some(MatchedRoomSlot::TrustedPair)
+                    } else if slot == MatchedRoomSlot::GuestQr {
+                        Some(MatchedRoomSlot::GuestQr)
+                    } else {
+                        None
+                    },
+                    relay_last_seen: None,
+                    clock_offset_ms: None,
+                    last_state: None,
+                    last_queue: Vec::new(),
+                    last_queue_index: 0,
+                    last_queue_revision: 0,
+                    recent_cmd_ids: VecDeque::new(),
+                },
+            );
         }
+        if let Some(rec) = self.trusted_peers.get_mut(&device_id)
+            && !clean_name.is_empty()
+            && rec.device_name != clean_name
+        {
+            rec.device_name = clean_name.clone();
+        }
+        self.beacon.set_peer_connected(&device_id, true);
+        let _ =
+            self.beacon
+                .update_authenticated_peer_ip(&device_id, addr.ip(), None, unix_now_ms());
+
         if !was_known {
             (self.on_event)(ConnectEvent::Toast(format!("Connected to {clean_name}")));
         }
+        true
+    }
+
+    fn on_lan_peer_frame(
+        &mut self,
+        peer_id: &str,
+        slot: MatchedRoomSlot,
+        frame: SyncFrame,
+    ) -> bool {
+        if !self.is_channel_trusted(peer_id, slot, None) {
+            return self.handle_untrusted_frame(peer_id, None, None, None, frame);
+        }
+        if matches!(frame, SyncFrame::PairRevoke { .. }) {
+            return self.handle_incoming_revoke(peer_id);
+        }
+        self.on_peer_frame(peer_id, frame)
     }
 
     fn on_relay_event(&mut self, ev: RelayEvent) -> bool {
@@ -1415,35 +2038,67 @@ impl EngineRunner {
                 }
                 changed
             }
-            RelayEvent::Inbound { slot, envelope } => {
+            RelayEvent::Inbound {
+                slot,
+                peer_id: relay_peer_id,
+                envelope,
+            } => {
                 let envelope = *envelope;
                 let peer_id = envelope.sender_id.clone();
                 if peer_id == self.local_device_id || peer_id.is_empty() {
                     return false;
                 }
                 let clean_name = sanitize_device_name(&envelope.sender_name);
+
+                if !self.is_channel_trusted(&peer_id, slot, relay_peer_id.as_deref()) {
+                    return self.handle_untrusted_frame(
+                        &peer_id,
+                        Some(&clean_name),
+                        Some(envelope.sender_kind),
+                        Some(slot),
+                        envelope.frame,
+                    );
+                }
+
+                if matches!(envelope.frame, SyncFrame::PairRevoke { .. }) {
+                    return self.handle_incoming_revoke(&peer_id);
+                }
+
+                self.pending_peers.remove(&peer_id);
                 let is_new_peer = !self.connected.contains_key(&peer_id);
                 let mut had_lan = false;
 
                 if let Some(peer) = self.connected.get_mut(&peer_id) {
-                    peer.device_name = clean_name.clone();
+                    if !envelope.sender_name.trim().is_empty() {
+                        peer.device_name = clean_name.clone();
+                    }
                     peer.device_kind = envelope.sender_kind;
                     peer.relay_last_seen = Some(Instant::now());
                     had_lan = peer.has_lan();
-                    let should_replace_slot = match peer.relay_slot {
-                        None => true,
-                        Some(cur) => (slot as u8) < (cur as u8),
-                    };
-                    if should_replace_slot && self.keys.key_and_tag_for_slot(slot).is_some() {
-                        peer.relay_slot = Some(slot);
+                    if slot == MatchedRoomSlot::TrustedPair {
+                        peer.auth_slot = MatchedRoomSlot::TrustedPair;
+                        peer.relay_slot = Some(MatchedRoomSlot::TrustedPair);
+                    } else {
+                        let should_replace_slot = match peer.relay_slot {
+                            None => true,
+                            Some(MatchedRoomSlot::TrustedPair) => false,
+                            Some(cur) => (slot as u8) < (cur as u8),
+                        };
+                        if should_replace_slot && self.keys.key_and_tag_for_slot(slot).is_some() {
+                            peer.relay_slot = Some(slot);
+                        }
                     }
                 } else {
+                    if self.connected.len() >= MAX_CONNECTED_PEERS {
+                        return false;
+                    }
                     self.connected.insert(
                         peer_id.clone(),
                         ConnectedPeer {
                             device_id: peer_id.clone(),
                             device_name: clean_name.clone(),
                             device_kind: envelope.sender_kind,
+                            auth_slot: slot,
                             lan_addr: None,
                             lan_conn_id: 0,
                             lan_writer: None,
@@ -1453,12 +2108,20 @@ impl EngineRunner {
                             last_state: None,
                             last_queue: Vec::new(),
                             last_queue_index: 0,
+                            last_queue_revision: 0,
+                            recent_cmd_ids: VecDeque::new(),
                         },
                     );
                 }
+                if let Some(rec) = self.trusted_peers.get_mut(&peer_id)
+                    && !clean_name.is_empty()
+                    && rec.device_name != clean_name
+                {
+                    rec.device_name = clean_name.clone();
+                }
 
                 if is_new_peer && !matches!(envelope.frame, SyncFrame::Goodbye { .. }) {
-                    // Send initial StateSnapshot, QueueFull, and Ping so newly joined relay peer syncs at once.
+                    // Send initial StateSnapshot, QueueFull, and Ping so newly joined trusted peer syncs at once.
                     let state_frame =
                         SyncFrame::StateSnapshot(Box::new(self.build_local_session_state()));
                     let queue_frame = SyncFrame::QueueFull {
@@ -1483,6 +2146,518 @@ impl EngineRunner {
                     || (is_new_peer && self.connected.contains_key(&peer_id))
             }
         }
+    }
+
+    fn handle_untrusted_frame(
+        &mut self,
+        peer_id: &str,
+        sender_name: Option<&str>,
+        sender_kind: Option<DeviceKind>,
+        relay_slot: Option<MatchedRoomSlot>,
+        frame: SyncFrame,
+    ) -> bool {
+        if self.is_dismissed(peer_id) || self.connected.contains_key(peer_id) {
+            return false;
+        }
+
+        // If `peer_id` is already in `trusted_peers` (meaning we have a stored `K_pair`),
+        // ignore normal discovery `Hello` traffic while `TrustedPair` connects automatically.
+        // Only answer an explicit `recent_pair_confirms` retry OR surface a fresh X25519
+        // initiation request (`reply_to: None, confirm_mac: None`) if the peer reinstalled or
+        // missed an offline revoke so the user can 1-click re-pair without deleting stale DB rows.
+        if self.trusted_peers.contains_key(peer_id) {
+            if let SyncFrame::PairApproval {
+                pubkey,
+                reply_to: None,
+                confirm_mac: None,
+            } = frame
+            {
+                if let Some(cached) = self.recent_pair_confirms.get(peer_id)
+                    && cached.created_at.elapsed() < RECENT_CONFIRM_TTL
+                    && ct_eq(&cached.peer_pk, &pubkey)
+                    && let Some(slot) = relay_slot
+                    && let Some((key, _)) = self.keys.key_and_tag_for_slot(slot)
+                {
+                    let topic = derive_relay_topic(key.as_bytes());
+                    self.relay_client.publish_envelope(
+                        &topic,
+                        key,
+                        RelayEnvelope {
+                            sender_id: self.local_device_id.clone(),
+                            sender_name: self.local_device_name.clone(),
+                            sender_kind: self.local_device_kind,
+                            target_id: Some(peer_id.to_string()),
+                            frame: SyncFrame::PairApproval {
+                                pubkey: cached.local_pk,
+                                reply_to: Some(cached.peer_pk),
+                                confirm_mac: Some(cached.confirm_mac),
+                            },
+                        },
+                    );
+                    return false;
+                }
+                let clean = sanitize_device_name(sender_name.unwrap_or("Ferric Device"));
+                let kind = sender_kind.unwrap_or(DeviceKind::Desktop);
+                return self.handle_incoming_pair_approval(
+                    peer_id, &clean, kind, relay_slot, pubkey, None, None,
+                );
+            }
+            return false;
+        }
+
+        match frame {
+            SyncFrame::Hello {
+                device_name,
+                device_kind,
+                ..
+            } => {
+                let clean = sanitize_device_name(if device_name.trim().is_empty() {
+                    sender_name.unwrap_or("Ferric Device")
+                } else {
+                    &device_name
+                });
+                self.upsert_pending_peer(peer_id, &clean, device_kind, relay_slot)
+            }
+            SyncFrame::Goodbye { device_id } => {
+                if !device_id.is_empty() && device_id != peer_id {
+                    return false;
+                }
+                if let Some(p) = self.pending_peers.remove(peer_id) {
+                    if let Some(w) = &p.lan_writer {
+                        w.shutdown_socket();
+                    }
+                    return true;
+                }
+                false
+            }
+            SyncFrame::PairReject { device_id } => {
+                if !device_id.is_empty() && device_id != peer_id {
+                    return false;
+                }
+                if let Some(p) = self.pending_peers.get_mut(peer_id) {
+                    let was_waiting = p.locally_approved;
+                    p.locally_approved = false;
+                    p.local_ephemeral = None;
+                    p.last_approval_sent_at = None;
+                    if was_waiting {
+                        let name = p.device_name.clone();
+                        (self.on_event)(ConnectEvent::Toast(format!("{name} declined connection")));
+                        return true;
+                    }
+                }
+                false
+            }
+            SyncFrame::PairApproval {
+                pubkey,
+                reply_to,
+                confirm_mac,
+            } => {
+                let clean = sanitize_device_name(sender_name.unwrap_or("Ferric Device"));
+                let kind = sender_kind.unwrap_or(DeviceKind::Desktop);
+                self.handle_incoming_pair_approval(
+                    peer_id,
+                    &clean,
+                    kind,
+                    relay_slot,
+                    pubkey,
+                    reply_to,
+                    confirm_mac,
+                )
+            }
+            // Drop ALL playback state, queue, commands, pings, and revokes from untrusted peers.
+            _ => false,
+        }
+    }
+
+    fn upsert_pending_peer(
+        &mut self,
+        peer_id: &str,
+        clean_name: &str,
+        device_kind: DeviceKind,
+        relay_slot: Option<MatchedRoomSlot>,
+    ) -> bool {
+        if let Some(existing) = self.pending_peers.get_mut(peer_id) {
+            let mut changed = false;
+            if !clean_name.is_empty() && existing.device_name != clean_name {
+                existing.device_name = clean_name.to_string();
+                changed = true;
+            }
+            if existing.device_kind != device_kind {
+                existing.device_kind = device_kind;
+                changed = true;
+            }
+            if relay_slot.is_some() && existing.relay_slot.is_none() {
+                existing.relay_slot = relay_slot;
+                changed = true;
+            }
+            existing.last_seen = Instant::now();
+            return changed;
+        }
+        if self.pending_peers.len() >= MAX_PENDING_PEERS {
+            return false;
+        }
+        self.pending_peers.insert(
+            peer_id.to_string(),
+            PendingPeerState {
+                device_id: peer_id.to_string(),
+                device_name: clean_name.to_string(),
+                device_kind,
+                lan_addr: None,
+                lan_conn_id: 0,
+                lan_writer: None,
+                relay_slot,
+                last_seen: Instant::now(),
+                local_ephemeral: None,
+                peer_pubkey: None,
+                locally_approved: false,
+                last_approval_sent_at: None,
+            },
+        );
+        (self.on_event)(ConnectEvent::Toast(format!(
+            "New device wants to connect: {clean_name}"
+        )));
+        true
+    }
+
+    fn send_discovery_frame(&mut self, peer_id: &str, frame: &SyncFrame) {
+        let mut sent_lan = false;
+        let mut relay_slot = None;
+        if let Some(pending) = self.pending_peers.get(peer_id) {
+            if let Some(writer) = &pending.lan_writer {
+                sent_lan = writer.try_send(frame.clone());
+            }
+            relay_slot = pending.relay_slot;
+        }
+        if self.relay_connected
+            && let Some(slot) = relay_slot.or_else(|| self.first_active_relay_slot())
+            && slot != MatchedRoomSlot::TrustedPair
+            && let Some((key, _)) = self.keys.key_and_tag_for_slot(slot)
+        {
+            let topic = derive_relay_topic(key.as_bytes());
+            self.relay_client.publish_envelope(
+                &topic,
+                key,
+                RelayEnvelope {
+                    sender_id: self.local_device_id.clone(),
+                    sender_name: self.local_device_name.clone(),
+                    sender_kind: self.local_device_kind,
+                    target_id: Some(peer_id.to_string()),
+                    frame: frame.clone(),
+                },
+            );
+        } else if !sent_lan {
+            // Best-effort delivery when offline or disconnected.
+        }
+    }
+
+    fn handle_approve_peer(&mut self, peer_id: &str) -> bool {
+        self.dismissed_peers.remove(peer_id);
+        let Some(pending) = self.pending_peers.get_mut(peer_id) else {
+            return false;
+        };
+        pending.locally_approved = true;
+        if pending.local_ephemeral.is_none() {
+            let Ok(kp) = EphemeralPairKey::generate() else {
+                return false;
+            };
+            pending.local_ephemeral = Some(kp);
+        }
+        let local_pk = pending
+            .local_ephemeral
+            .as_ref()
+            .map(EphemeralPairKey::public_bytes)
+            .unwrap_or([0u8; 32]);
+        if let Some(peer_pk) = pending.peer_pubkey {
+            let Some(ephem) = pending.local_ephemeral.take() else {
+                return false;
+            };
+            let Ok(pair_key) = ephem.agree_pair_key(&self.local_device_id, peer_id, &peer_pk)
+            else {
+                return false;
+            };
+            let our_mac = compute_pair_confirm_mac(
+                pair_key.as_bytes(),
+                &self.local_device_id,
+                peer_id,
+                &local_pk,
+                &peer_pk,
+            );
+            let confirm_frame = SyncFrame::PairApproval {
+                pubkey: local_pk,
+                reply_to: Some(peer_pk),
+                confirm_mac: Some(our_mac),
+            };
+            self.send_discovery_frame(peer_id, &confirm_frame);
+            self.recent_pair_confirms.insert(
+                peer_id.to_string(),
+                RecentPairConfirm {
+                    local_pk,
+                    peer_pk,
+                    confirm_mac: our_mac,
+                    created_at: Instant::now(),
+                },
+            );
+            self.finalize_trusted_peer(peer_id, pair_key);
+            return true;
+        }
+        pending.last_approval_sent_at = Some(Instant::now());
+        let name = pending.device_name.clone();
+        self.send_discovery_frame(
+            peer_id,
+            &SyncFrame::PairApproval {
+                pubkey: local_pk,
+                reply_to: None,
+                confirm_mac: None,
+            },
+        );
+        (self.on_event)(ConnectEvent::Toast(format!(
+            "Waiting for approval on {name}..."
+        )));
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_incoming_pair_approval(
+        &mut self,
+        peer_id: &str,
+        clean_name: &str,
+        device_kind: DeviceKind,
+        relay_slot: Option<MatchedRoomSlot>,
+        peer_pk: [u8; 32],
+        reply_to: Option<[u8; 32]>,
+        confirm_mac: Option<[u8; 32]>,
+    ) -> bool {
+        let mut changed = self.upsert_pending_peer(peer_id, clean_name, device_kind, relay_slot);
+        let Some(pending) = self.pending_peers.get_mut(peer_id) else {
+            return changed;
+        };
+        if !pending.locally_approved {
+            if pending.peer_pubkey != Some(peer_pk) {
+                pending.peer_pubkey = Some(peer_pk);
+                if self.trusted_peers.contains_key(peer_id) {
+                    (self.on_event)(ConnectEvent::Toast(format!(
+                        "{} wants to re-link",
+                        pending.device_name
+                    )));
+                }
+                changed = true;
+            }
+            return changed;
+        }
+        let Some(local_pk) = pending
+            .local_ephemeral
+            .as_ref()
+            .map(EphemeralPairKey::public_bytes)
+        else {
+            return changed;
+        };
+        if let Some(r) = reply_to
+            && !ct_eq(&r, &local_pk)
+        {
+            return changed;
+        }
+        let Some(ephem) = pending.local_ephemeral.take() else {
+            return changed;
+        };
+        let Ok(pair_key) = ephem.agree_pair_key(&self.local_device_id, peer_id, &peer_pk) else {
+            if let Ok(fresh) = EphemeralPairKey::generate() {
+                let fresh_pk = fresh.public_bytes();
+                pending.local_ephemeral = Some(fresh);
+                pending.last_approval_sent_at = Some(Instant::now());
+                self.send_discovery_frame(
+                    peer_id,
+                    &SyncFrame::PairApproval {
+                        pubkey: fresh_pk,
+                        reply_to: None,
+                        confirm_mac: None,
+                    },
+                );
+            }
+            return changed;
+        };
+        if let Some(mac) = confirm_mac {
+            let expected = compute_pair_confirm_mac(
+                pair_key.as_bytes(),
+                peer_id,
+                &self.local_device_id,
+                &peer_pk,
+                &local_pk,
+            );
+            if !ct_eq(&mac, &expected) {
+                if let Ok(fresh) = EphemeralPairKey::generate() {
+                    let fresh_pk = fresh.public_bytes();
+                    pending.local_ephemeral = Some(fresh);
+                    pending.last_approval_sent_at = Some(Instant::now());
+                    self.send_discovery_frame(
+                        peer_id,
+                        &SyncFrame::PairApproval {
+                            pubkey: fresh_pk,
+                            reply_to: None,
+                            confirm_mac: None,
+                        },
+                    );
+                }
+                return changed;
+            }
+        }
+        let our_mac = compute_pair_confirm_mac(
+            pair_key.as_bytes(),
+            &self.local_device_id,
+            peer_id,
+            &local_pk,
+            &peer_pk,
+        );
+        self.send_discovery_frame(
+            peer_id,
+            &SyncFrame::PairApproval {
+                pubkey: local_pk,
+                reply_to: Some(peer_pk),
+                confirm_mac: Some(our_mac),
+            },
+        );
+        self.recent_pair_confirms.insert(
+            peer_id.to_string(),
+            RecentPairConfirm {
+                local_pk,
+                peer_pk,
+                confirm_mac: our_mac,
+                created_at: Instant::now(),
+            },
+        );
+        self.finalize_trusted_peer(peer_id, pair_key);
+        true
+    }
+
+    fn finalize_trusted_peer(&mut self, peer_id: &str, pair_key: RoomKey) {
+        let pending = self.pending_peers.remove(peer_id);
+        let (clean_name, device_kind, lan_addr_opt) = match pending {
+            Some(p) => {
+                // Dropping `p.lan_writer` lets `ferric-conn-tx` flush any queued PairApproval ACK cleanly.
+                (p.device_name, p.device_kind, p.lan_addr)
+            }
+            None => ("Ferric Device".to_string(), DeviceKind::Desktop, None),
+        };
+        let record = TrustedDeviceRecord {
+            device_id: peer_id.to_string(),
+            device_name: clean_name.clone(),
+            device_kind,
+            pair_key: *pair_key.as_bytes(),
+            trusted_at_utc: unix_now_utc_ms() / 1_000,
+        };
+        self.trusted_peers
+            .insert(peer_id.to_string(), record.clone());
+        (self.on_event)(ConnectEvent::TrustedDeviceAdded(record));
+        self.sync_relay_rooms(self.guest_relay_armed);
+
+        // Immediately dial authenticated `TrustedPair` LAN TCP if LAN address is known.
+        let known_lan_addr = lan_addr_opt.or_else(|| {
+            self.discovered
+                .get(peer_id)
+                .and_then(|d| d.addr.parse::<SocketAddr>().ok())
+                .filter(|a| is_lan_or_loopback(a.ip()))
+        });
+        if self.enable_lan
+            && let Some(addr) = known_lan_addr
+        {
+            self.last_dial_attempt
+                .insert(peer_id.to_string(), Instant::now());
+            self.spawn_outbound_handshake(
+                addr,
+                MatchedRoomSlot::TrustedPair,
+                RoomKey::from_bytes(pair_key.as_bytes()),
+                peer_id.to_string(),
+            );
+        }
+
+        if self.relay_connected {
+            let hello_frame = SyncFrame::Hello {
+                device_id: self.local_device_id.clone(),
+                device_name: self.local_device_name.clone(),
+                device_kind: self.local_device_kind,
+            };
+            self.send_to_peer_targeted(peer_id, &hello_frame);
+        }
+        // Schedule a crisp follow-up Relay Hello in 350ms so even if the remote peer finishes
+        // subscribing to the new private `K_pair` MQTT topic slightly after us, it syncs immediately.
+        self.last_relay_hello_at = Instant::now()
+            .checked_sub(RELAY_HELLO_INTERVAL.saturating_sub(Duration::from_millis(350)));
+        self.last_beacon_at = None;
+        (self.on_event)(ConnectEvent::Toast(format!("Approved {clean_name}")));
+    }
+
+    fn handle_deny_peer(&mut self, peer_id: &str) -> bool {
+        let reject = SyncFrame::PairReject {
+            device_id: self.local_device_id.clone(),
+        };
+        self.send_discovery_frame(peer_id, &reject);
+        self.dismissed_peers
+            .insert(peer_id.to_string(), Instant::now());
+        if let Some(p) = self.pending_peers.remove(peer_id) {
+            (self.on_event)(ConnectEvent::Toast(format!("Blocked {}", p.device_name)));
+            return true;
+        }
+        false
+    }
+
+    fn handle_revoke_trusted_device(&mut self, peer_id: &str) -> bool {
+        let Some(rec) = self.trusted_peers.get(peer_id).cloned() else {
+            return false;
+        };
+        // Notify peer over its authenticated private `K_pair` channel before tearing down.
+        let revoke = SyncFrame::PairRevoke {
+            device_id: self.local_device_id.clone(),
+        };
+        self.send_to_peer_targeted(peer_id, &revoke);
+        self.trusted_peers.remove(peer_id);
+        self.recent_pair_confirms.remove(peer_id);
+        self.sync_relay_rooms(self.guest_relay_armed);
+        self.discovered.remove(peer_id);
+        self.beacon.remove_peer(peer_id);
+        if let Some(p) = self.connected.remove(peer_id) {
+            let snap = (
+                p.device_name,
+                p.last_state,
+                p.last_queue,
+                p.last_queue_index,
+                p.clock_offset_ms,
+            );
+            self.failover_active_speaker_to_local(peer_id, Some(snap));
+        }
+        (self.on_event)(ConnectEvent::TrustedDeviceRemoved(peer_id.to_string()));
+        (self.on_event)(ConnectEvent::Toast(format!(
+            "Removed trusted device: {}",
+            rec.device_name
+        )));
+        true
+    }
+
+    fn handle_incoming_revoke(&mut self, peer_id: &str) -> bool {
+        let Some(rec) = self.trusted_peers.remove(peer_id) else {
+            return false;
+        };
+        self.recent_pair_confirms.remove(peer_id);
+        self.sync_relay_rooms(self.guest_relay_armed);
+        self.discovered.remove(peer_id);
+        self.beacon.remove_peer(peer_id);
+        if let Some(p) = self.connected.remove(peer_id) {
+            if let Some(w) = &p.lan_writer {
+                w.shutdown_socket();
+            }
+            let snap = (
+                p.device_name,
+                p.last_state,
+                p.last_queue,
+                p.last_queue_index,
+                p.clock_offset_ms,
+            );
+            self.failover_active_speaker_to_local(peer_id, Some(snap));
+        }
+        (self.on_event)(ConnectEvent::TrustedDeviceRemoved(peer_id.to_string()));
+        (self.on_event)(ConnectEvent::Toast(format!(
+            "{} removed this device",
+            rec.device_name
+        )));
+        true
     }
 
     fn on_peer_frame(&mut self, peer_id: &str, frame: SyncFrame) -> bool {
@@ -1510,10 +2685,8 @@ impl EngineRunner {
                 self.discovered.remove(&target_id);
                 self.beacon.remove_peer(&target_id);
                 let removed = self.connected.remove(&target_id).map(|p| {
-                    if let Some(w) = &p.lan_writer
-                        && let Ok(w_guard) = w.lock()
-                    {
-                        let _ = w_guard.stream.shutdown(std::net::Shutdown::Both);
+                    if let Some(w) = &p.lan_writer {
+                        w.shutdown_socket();
                     }
                     (
                         p.device_name,
@@ -1577,7 +2750,10 @@ impl EngineRunner {
                     changed = material_diff;
                 }
 
-                if remote_assigned_local && self.active_speaker_id != self.local_device_id {
+                let takeover_needed = remote_assigned_local
+                    && (self.active_speaker_id != self.local_device_id
+                        || (st.revision > self.revision && !self.local_playback.is_playing));
+                if takeover_needed {
                     self.active_speaker_id = self.local_device_id.clone();
                     self.pending_local_takeover = None;
                     self.yielded_guard_until = None;
@@ -1597,11 +2773,13 @@ impl EngineRunner {
                     if let Some(off) = offset_ms {
                         state.anchor_utc_ms = state.anchor_utc_ms.saturating_sub(off);
                     }
+                    self.publish_snapshot();
                     (self.on_event)(ConnectEvent::BecameActiveSpeaker {
                         state,
                         queue,
                         current_index: idx,
                     });
+                    self.broadcast_local_state(true);
                     return true;
                 }
 
@@ -1627,15 +2805,20 @@ impl EngineRunner {
                     };
                     let winner = resolve_active_speaker_tie_break(&local_auth, &remote_auth);
                     if winner == peer_id {
+                        let was_playing = self.local_playback.is_playing;
                         self.active_speaker_id = peer_id.to_string();
                         self.pending_local_takeover = None;
-                        self.revision = self.revision.max(st.revision).saturating_add(1);
+                        self.local_playback.is_playing = false;
+                        // Match winner's revision instead of overshooting (+1), so subsequent
+                        // active-speaker snapshots from `peer_id` are never rejected as stale.
+                        self.revision = self.revision.max(st.revision);
                         let speaker_name = self
                             .connected
                             .get(peer_id)
                             .map(|p| p.device_name.clone())
                             .unwrap_or_else(|| "Remote Device".to_string());
-                        if self.local_playback.is_playing {
+                        self.publish_snapshot();
+                        if was_playing {
                             (self.on_event)(ConnectEvent::YieldedActiveSpeaker {
                                 new_speaker_id: peer_id.to_string(),
                                 new_speaker_name: speaker_name,
@@ -1658,11 +2841,17 @@ impl EngineRunner {
                 changed
             }
             SyncFrame::QueueFull {
+                revision,
                 tracks,
                 current_index,
-                ..
             } => {
                 if let Some(peer) = self.connected.get_mut(peer_id) {
+                    if revision > 0 && revision < peer.last_queue_revision {
+                        return false;
+                    }
+                    if revision > peer.last_queue_revision {
+                        peer.last_queue_revision = revision;
+                    }
                     let diff = peer.last_queue_index != current_index
                         || peer.last_queue.len() != tracks.len()
                         || peer
@@ -1676,8 +2865,14 @@ impl EngineRunner {
                 }
                 false
             }
-            SyncFrame::QueueMutation { op, .. } => {
+            SyncFrame::QueueMutation { revision, op } => {
                 if let Some(peer) = self.connected.get_mut(peer_id) {
+                    if revision > 0 && revision < peer.last_queue_revision {
+                        return false;
+                    }
+                    if revision > peer.last_queue_revision {
+                        peer.last_queue_revision = revision;
+                    }
                     match op {
                         QueueOp::Append(entry) => peer.last_queue.push(entry),
                         QueueOp::RemoveAt(idx) => {
@@ -1694,19 +2889,51 @@ impl EngineRunner {
                 }
                 false
             }
-            SyncFrame::Command { action, .. } => match action {
-                RemoteAction::TransferActiveSpeaker {
-                    new_speaker,
-                    start_playing,
-                } => {
-                    self.handle_incoming_transfer(peer_id, new_speaker, start_playing);
-                    true
+            SyncFrame::Command { cmd_id, action } => {
+                if cmd_id > 0
+                    && let Some(peer) = self.connected.get_mut(peer_id)
+                {
+                    if peer.recent_cmd_ids.contains(&cmd_id) {
+                        return false;
+                    }
+                    if peer.recent_cmd_ids.len() >= 32 {
+                        peer.recent_cmd_ids.pop_front();
+                    }
+                    peer.recent_cmd_ids.push_back(cmd_id);
                 }
-                other => {
-                    (self.on_event)(ConnectEvent::ExecuteRemoteAction(other));
-                    false
+                match action {
+                    RemoteAction::TransferActiveSpeaker {
+                        new_speaker,
+                        start_playing,
+                    } => {
+                        self.handle_incoming_transfer(peer_id, new_speaker, start_playing);
+                        true
+                    }
+                    RemoteAction::SetVolume {
+                        target_device,
+                        volume_norm,
+                    } => {
+                        let targets_local = target_device == self.local_device_id
+                            || (target_device.is_empty()
+                                && self.active_speaker_id == self.local_device_id);
+                        if targets_local {
+                            (self.on_event)(ConnectEvent::ExecuteRemoteAction(
+                                RemoteAction::SetVolume {
+                                    target_device,
+                                    volume_norm,
+                                },
+                            ));
+                        }
+                        false
+                    }
+                    other => {
+                        if self.active_speaker_id == self.local_device_id {
+                            (self.on_event)(ConnectEvent::ExecuteRemoteAction(other));
+                        }
+                        false
+                    }
                 }
-            },
+            }
             SyncFrame::Ping {
                 client_send_mono_ms,
                 ..
@@ -1735,9 +2962,11 @@ impl EngineRunner {
                     let peer_mid = server_recv_utc_ms
                         .saturating_add(server_send_utc_ms.saturating_sub(server_recv_utc_ms) / 2);
                     let local_mid = unix_now_utc_ms().saturating_sub((rtt / 2) as i64);
-                    let sample = peer_mid.saturating_sub(local_mid);
+                    let sample = peer_mid
+                        .saturating_sub(local_mid)
+                        .clamp(-86_400_000, 86_400_000);
                     peer.clock_offset_ms = Some(match peer.clock_offset_ms {
-                        Some(prev) => (prev * 3 + sample) / 4,
+                        Some(prev) => ((i128::from(prev) * 3 + i128::from(sample)) / 4) as i64,
                         None => sample,
                     });
                 }
@@ -1760,9 +2989,15 @@ impl EngineRunner {
             } else {
                 from_peer_id.to_string()
             };
+            let source_peer_rev = self
+                .connected
+                .get(&source_peer_id)
+                .and_then(|p| p.last_state.as_ref())
+                .map_or(0, |s| s.revision);
             self.active_speaker_id = self.local_device_id.clone();
             self.yielded_guard_until = None;
-            self.revision += 1;
+            self.revision = self.revision.max(source_peer_rev) + 1;
+            self.publish_snapshot();
             if let Some(peer) = self.connected.get(&source_peer_id) {
                 let mut st = peer
                     .last_state
@@ -1784,8 +3019,13 @@ impl EngineRunner {
             self.broadcast_local_state(true);
         } else if self.active_speaker_id == self.local_device_id {
             // Yield active speaker cleanly: ship latest queue + exact position snapshot first.
+            let target_rev = self
+                .connected
+                .get(&new_speaker)
+                .and_then(|p| p.last_state.as_ref())
+                .map_or(0, |s| s.revision);
             let mut handoff_state = self.build_local_session_state();
-            self.revision += 1;
+            self.revision = self.revision.max(target_rev) + 1;
             handoff_state.revision = self.revision;
             handoff_state.active_speaker = Some(new_speaker.clone());
             handoff_state.is_playing = start_playing;
@@ -1794,7 +3034,9 @@ impl EngineRunner {
             }
 
             self.active_speaker_id = new_speaker.clone();
+            self.local_playback.is_playing = false;
             self.yielded_guard_until = Some(Instant::now() + Duration::from_millis(900));
+            self.publish_snapshot();
             let target_name = self
                 .connected
                 .get(&new_speaker)
@@ -1839,8 +3081,9 @@ impl EngineRunner {
             }
             if let Some(peer) = self.connected.get(&target_device_id) {
                 let target_name = peer.device_name.clone();
+                let target_rev = peer.last_state.as_ref().map_or(0, |s| s.revision);
                 let mut handoff_state = self.build_local_session_state();
-                self.revision += 1;
+                self.revision = self.revision.max(target_rev) + 1;
                 handoff_state.revision = self.revision;
                 handoff_state.active_speaker = Some(target_device_id.clone());
                 handoff_state.is_playing = self.local_playback.is_playing;
@@ -1849,7 +3092,9 @@ impl EngineRunner {
                 }
 
                 self.active_speaker_id = target_device_id.clone();
+                self.local_playback.is_playing = false;
                 self.yielded_guard_until = Some(Instant::now() + Duration::from_millis(900));
+                self.publish_snapshot();
 
                 let queue_frame = SyncFrame::QueueFull {
                     revision: self.revision,
@@ -1954,7 +3199,12 @@ impl EngineRunner {
             && let Ok(addr) = addr_str.parse::<SocketAddr>()
             && is_lan_or_loopback(addr.ip())
         {
-            self.spawn_outbound_handshake(addr, MatchedRoomSlot::GuestQr, room_key, String::new());
+            self.spawn_outbound_handshake(
+                addr,
+                MatchedRoomSlot::GuestQr,
+                room_key,
+                payload.endpoint_id.clone(),
+            );
             (self.on_event)(ConnectEvent::Toast(format!(
                 "Pairing with {}...",
                 payload.device_name
@@ -2115,9 +3365,40 @@ impl EngineRunner {
                         return cand;
                     }
                 }
-                frame.clone()
+                let (mut single, idx) = Self::slice_tracks_for_relay(tracks, *start_index, 1);
+                for t in &mut single {
+                    t.thumbnail_url = None;
+                }
+                SyncFrame::Command {
+                    cmd_id: *cmd_id,
+                    action: RemoteAction::PlayQueue {
+                        tracks: single,
+                        start_index: idx,
+                        context: String::new(),
+                    },
+                }
             }
             other => other.clone(),
+        }
+    }
+
+    fn relay_key_for_peer(&self, peer_id: &str, slot: MatchedRoomSlot) -> Option<RoomKey> {
+        match slot {
+            MatchedRoomSlot::TrustedPair => self
+                .trusted_peers
+                .get(peer_id)
+                .map(|r| RoomKey::from_bytes(&r.pair_key)),
+            MatchedRoomSlot::GuestQr => self
+                .keys
+                .key_and_tag_for_slot(MatchedRoomSlot::GuestQr)
+                .map(|(k, _)| k),
+            MatchedRoomSlot::Spotify | MatchedRoomSlot::YouTubeMusic => {
+                if self.require_device_approval {
+                    None
+                } else {
+                    self.keys.key_and_tag_for_slot(slot).map(|(k, _)| k)
+                }
+            }
         }
     }
 
@@ -2127,23 +3408,48 @@ impl EngineRunner {
 
         if let Some(peer) = self.connected.get(peer_id) {
             if let Some(writer) = &peer.lan_writer {
-                let sent = writer.lock().is_ok_and(|mut w| w.send_frame(frame).is_ok());
-                if sent {
+                if writer.try_send(frame.clone()) {
                     return;
                 }
+                writer.shutdown_socket();
                 drop_lan = true;
             }
             if peer.has_live_relay() || drop_lan {
                 fallback_slot = peer.relay_slot;
             }
+        } else if self.trusted_peers.contains_key(peer_id) {
+            fallback_slot = Some(MatchedRoomSlot::TrustedPair);
         }
+        let active_relay_fallback = if drop_lan && self.relay_connected {
+            if self.trusted_peers.contains_key(peer_id) {
+                Some(MatchedRoomSlot::TrustedPair)
+            } else if !self.require_device_approval {
+                self.first_active_relay_slot()
+            } else {
+                self.connected
+                    .get(peer_id)
+                    .filter(|p| p.auth_slot == MatchedRoomSlot::GuestQr)
+                    .map(|_| MatchedRoomSlot::GuestQr)
+            }
+        } else {
+            None
+        };
         if drop_lan && let Some(peer) = self.connected.get_mut(peer_id) {
             peer.lan_writer = None;
             peer.lan_addr = None;
+            self.beacon.set_peer_connected(peer_id, false);
+            if self.relay_connected {
+                if peer.relay_slot.is_none() {
+                    peer.relay_slot = active_relay_fallback;
+                    fallback_slot = active_relay_fallback;
+                }
+                peer.relay_last_seen = Some(Instant::now());
+                self.last_relay_hello_at = None;
+            }
         }
         if self.relay_connected
             && let Some(slot) = fallback_slot
-            && let Some((key, _)) = self.keys.key_and_tag_for_slot(slot)
+            && let Some(key) = self.relay_key_for_peer(peer_id, slot)
         {
             let topic = derive_relay_topic(key.as_bytes());
             let capped = Self::cap_frame_for_relay(frame);
@@ -2163,35 +3469,86 @@ impl EngineRunner {
 
     fn broadcast_frame(&mut self, frame: &SyncFrame, send_relay: bool) {
         let mut broken_lan_ids = Vec::new();
-        let mut relay_slots_needed: HashSet<MatchedRoomSlot> = HashSet::new();
+        let mut relay_targets: Vec<(String, MatchedRoomSlot)> = Vec::new();
+        let mut shared_relay_slots: HashSet<MatchedRoomSlot> = HashSet::new();
 
         for (id, peer) in &self.connected {
             let mut sent_over_lan = false;
             if let Some(writer) = &peer.lan_writer {
-                if writer.lock().is_ok_and(|mut w| w.send_frame(frame).is_ok()) {
+                if writer.try_send(frame.clone()) {
                     sent_over_lan = true;
                 } else {
+                    writer.shutdown_socket();
                     broken_lan_ids.push(id.clone());
                 }
             }
             if !sent_over_lan
                 && send_relay
-                && let Some(slot) = peer.relay_slot
                 && peer.has_live_relay()
+                && let Some(slot) = peer.relay_slot
             {
-                relay_slots_needed.insert(slot);
+                if slot == MatchedRoomSlot::TrustedPair {
+                    relay_targets.push((id.clone(), slot));
+                } else if slot == MatchedRoomSlot::GuestQr || !self.require_device_approval {
+                    shared_relay_slots.insert(slot);
+                }
             }
         }
         for id in broken_lan_ids {
+            let fallback = if self.trusted_peers.contains_key(&id) {
+                Some(MatchedRoomSlot::TrustedPair)
+            } else if !self.require_device_approval {
+                self.first_active_relay_slot()
+            } else {
+                self.connected
+                    .get(&id)
+                    .filter(|p| p.auth_slot == MatchedRoomSlot::GuestQr)
+                    .map(|_| MatchedRoomSlot::GuestQr)
+            };
             if let Some(peer) = self.connected.get_mut(&id) {
                 peer.lan_writer = None;
                 peer.lan_addr = None;
+                self.beacon.set_peer_connected(&id, false);
+                if self.relay_connected {
+                    if peer.relay_slot.is_none() {
+                        peer.relay_slot = fallback;
+                    }
+                    if send_relay && let Some(slot) = peer.relay_slot {
+                        if slot == MatchedRoomSlot::TrustedPair {
+                            relay_targets.push((id.clone(), slot));
+                        } else if slot == MatchedRoomSlot::GuestQr || !self.require_device_approval
+                        {
+                            shared_relay_slots.insert(slot);
+                        }
+                    }
+                    peer.relay_last_seen = Some(Instant::now());
+                    self.last_relay_hello_at = None;
+                }
             }
         }
 
-        if send_relay && self.relay_connected && !relay_slots_needed.is_empty() {
+        if send_relay
+            && self.relay_connected
+            && (!relay_targets.is_empty() || !shared_relay_slots.is_empty())
+        {
             let capped = Self::cap_frame_for_relay(frame);
-            for slot in relay_slots_needed {
+            for (peer_id, slot) in relay_targets {
+                if let Some(key) = self.relay_key_for_peer(&peer_id, slot) {
+                    let topic = derive_relay_topic(key.as_bytes());
+                    self.relay_client.publish_envelope(
+                        &topic,
+                        key,
+                        RelayEnvelope {
+                            sender_id: self.local_device_id.clone(),
+                            sender_name: self.local_device_name.clone(),
+                            sender_kind: self.local_device_kind,
+                            target_id: Some(peer_id),
+                            frame: capped.clone(),
+                        },
+                    );
+                }
+            }
+            for slot in shared_relay_slots {
                 if let Some((key, _)) = self.keys.key_and_tag_for_slot(slot) {
                     let topic = derive_relay_topic(key.as_bytes());
                     self.relay_client.publish_envelope(
@@ -2250,7 +3607,13 @@ impl EngineRunner {
             });
         }
         for dp in self.discovered.values() {
-            if self.connected.contains_key(&dp.device_id) {
+            if self.connected.contains_key(&dp.device_id)
+                || self.pending_peers.contains_key(&dp.device_id)
+                || self.is_dismissed(&dp.device_id)
+            {
+                continue;
+            }
+            if self.require_device_approval && !self.trusted_peers.contains_key(&dp.device_id) {
                 continue;
             }
             peers.push(ConnectPeerInfo {
@@ -2282,7 +3645,47 @@ impl EngineRunner {
                 .then_with(|| a.device_id.cmp(&b.device_id))
         });
 
+        let mut pending_approvals: Vec<PendingApprovalPeer> = self
+            .pending_peers
+            .values()
+            .filter(|p| !self.trusted_peers.contains_key(&p.device_id) || p.peer_pubkey.is_some())
+            .map(|p| PendingApprovalPeer {
+                device_id: p.device_id.clone(),
+                device_name: p.device_name.clone(),
+                device_kind: p.device_kind,
+                via_relay: p.lan_writer.is_none(),
+                peer_already_approved: p.peer_pubkey.is_some(),
+                locally_approved: p.locally_approved,
+            })
+            .collect();
+        pending_approvals.sort_by(|a, b| {
+            b.peer_already_approved
+                .cmp(&a.peer_already_approved)
+                .then_with(|| a.device_name.cmp(&b.device_name))
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+
+        let mut trusted_devices: Vec<TrustedDeviceInfo> = self
+            .trusted_peers
+            .values()
+            .map(|rec| TrustedDeviceInfo {
+                device_id: rec.device_id.clone(),
+                device_name: rec.device_name.clone(),
+                device_kind: rec.device_kind,
+                fingerprint: pair_key_fingerprint(&rec.pair_key),
+                trusted_at_utc: rec.trusted_at_utc,
+                connected: self.connected.contains_key(&rec.device_id),
+            })
+            .collect();
+        trusted_devices.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| a.device_name.cmp(&b.device_name))
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+
         let snap = ConnectSnapshot {
+            enabled: true,
             local_device_id: self.local_device_id.clone(),
             local_device_name: self.local_device_name.clone(),
             local_device_kind: self.local_device_kind,
@@ -2294,6 +3697,8 @@ impl EngineRunner {
             is_account_ready: self.keys.spotify.is_some() || self.keys.ytm.is_some(),
             relay_connected: self.relay_connected,
             peers,
+            pending_approvals,
+            trusted_devices,
             active_queue,
             active_queue_index,
         };
@@ -2408,6 +3813,7 @@ fn perform_outbound_handshake(
 fn perform_inbound_handshake(
     mut stream: TcpStream,
     keys: &LocalRoomKeys,
+    trusted_keys: &HashMap<String, RoomKey>,
     local_id: &str,
     local_name: &str,
     local_kind: DeviceKind,
@@ -2415,6 +3821,7 @@ fn perform_inbound_handshake(
     String,
     String,
     DeviceKind,
+    MatchedRoomSlot,
     PeerWriter,
     TcpStream,
     AeadReceiver,
@@ -2434,10 +3841,6 @@ fn perform_inbound_handshake(
         return Err(SyncError::AuthFailed);
     }
     let slot = MatchedRoomSlot::from_u8(hdr[4]).ok_or(SyncError::AuthFailed)?;
-    let Some((room_key, _)) = keys.key_and_tag_for_slot(slot) else {
-        let _ = stream.write_all(&[b'F', b'C', b'H', b'1', 0, 0]);
-        return Err(SyncError::AuthFailed);
-    };
     let peer_id_len = usize::from(hdr[5]);
     if peer_id_len == 0 || peer_id_len > MAX_HANDSHAKE_ID_LEN {
         return Err(SyncError::AuthFailed);
@@ -2448,6 +3851,22 @@ fn perform_inbound_handshake(
     if peer_id == local_id {
         return Err(SyncError::AuthFailed);
     }
+    let room_key = match slot {
+        MatchedRoomSlot::TrustedPair => match trusted_keys.get(&peer_id) {
+            Some(k) => k.clone(),
+            None => {
+                let _ = stream.write_all(&[b'F', b'C', b'H', b'1', 0, 0]);
+                return Err(SyncError::AuthFailed);
+            }
+        },
+        other => match keys.key_and_tag_for_slot(other) {
+            Some((k, _)) => k,
+            None => {
+                let _ = stream.write_all(&[b'F', b'C', b'H', b'1', 0, 0]);
+                return Err(SyncError::AuthFailed);
+            }
+        },
+    };
 
     let mut nonce_a = [0u8; 16];
     stream.read_exact(&mut nonce_a)?;
@@ -2501,7 +3920,53 @@ fn perform_inbound_handshake(
     let _ = writer
         .stream
         .set_write_timeout(Some(Duration::from_secs(5)));
-    Ok((peer_id, peer_name, peer_kind, writer, rx_stream_mut, rx))
+    Ok((
+        peer_id,
+        peer_name,
+        peer_kind,
+        slot,
+        writer,
+        rx_stream_mut,
+        rx,
+    ))
+}
+
+fn read_encrypted_frame_with_idle_timeout(
+    stream: &mut TcpStream,
+    rx: &mut AeadReceiver,
+) -> SyncResult<Option<SyncFrame>> {
+    let mut len_buf = [0u8; 4];
+    // Read the first byte separately so an idle timeout at a clean frame boundary returns
+    // `Ok(None)` without ever risking mid-frame TCP stream desync.
+    let first_read = loop {
+        match stream.read(&mut len_buf[..1]) {
+            Ok(0) => {
+                return Err(SyncError::Io(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "peer closed connection",
+                )));
+            }
+            Ok(1) => break true,
+            Ok(_) => unreachable!(),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                break false;
+            }
+            Err(e) => return Err(SyncError::Io(e)),
+        }
+    };
+    if !first_read {
+        return Ok(None);
+    }
+    stream.read_exact(&mut len_buf[1..])?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_BYTES + 16 {
+        return Err(SyncError::FrameTooLarge(len));
+    }
+    let mut ct = vec![0u8; len];
+    stream.read_exact(&mut ct)?;
+    let pt = rx.open(&ct)?;
+    decode_frame_payload(&pt).map(Some)
 }
 
 fn read_encrypted_frame(stream: &mut TcpStream, rx: &mut AeadReceiver) -> SyncResult<SyncFrame> {
@@ -2519,6 +3984,7 @@ fn read_encrypted_frame(stream: &mut TcpStream, rx: &mut AeadReceiver) -> SyncRe
 
 fn run_peer_reader(
     peer_id: String,
+    slot: MatchedRoomSlot,
     conn_id: u64,
     mut stream: TcpStream,
     mut rx: AeadReceiver,
@@ -2526,12 +3992,13 @@ fn run_peer_reader(
 ) {
     let mut idle_timeouts = 0u8;
     loop {
-        match read_encrypted_frame(&mut stream, &mut rx) {
-            Ok(frame) => {
+        match read_encrypted_frame_with_idle_timeout(&mut stream, &mut rx) {
+            Ok(Some(frame)) => {
                 idle_timeouts = 0;
                 if int_tx
                     .send(RunnerMsg::Int(InternalMsg::PeerFrame {
                         device_id: peer_id.clone(),
+                        slot,
                         frame,
                     }))
                     .is_err()
@@ -2539,13 +4006,10 @@ fn run_peer_reader(
                     break;
                 }
             }
-            Err(SyncError::Io(ref e))
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-                    && idle_timeouts < 2 =>
-            {
+            Ok(None) if idle_timeouts < 2 => {
                 idle_timeouts += 1;
             }
-            Err(_) => {
+            Ok(None) | Err(_) => {
                 let _ = int_tx.send(RunnerMsg::Int(InternalMsg::PeerClosed {
                     device_id: peer_id,
                     conn_id,
@@ -2583,6 +4047,8 @@ mod tests {
                 device_name: "RAFLYF Desktop".to_string(),
                 device_kind: DeviceKind::Desktop,
                 bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
             },
             Arc::new(move |ev| d_ev.lock().expect("lock").push(ev)),
         )
@@ -2595,6 +4061,8 @@ mod tests {
                 device_name: "Pixel Phone".to_string(),
                 device_kind: DeviceKind::Phone,
                 bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
             },
             Arc::new(move |ev| p_ev.lock().expect("lock").push(ev)),
         )
@@ -2642,12 +4110,35 @@ mod tests {
             &phone_snap.room_tags_hex,
         );
 
+        // First-time account peers must appear as pending approval (NOT connected yet)
         assert!(
             wait_until(4_000, || {
+                desktop
+                    .snapshot()
+                    .pending_approvals
+                    .iter()
+                    .any(|p| p.device_id == "z_android_phone")
+                    && phone
+                        .snapshot()
+                        .pending_approvals
+                        .iter()
+                        .any(|p| p.device_id == "a_desktop_pc")
+            }),
+            "first-time peers must request 1-click TOFU approval before syncing playback"
+        );
+        assert!(desktop.snapshot().peers.iter().all(|p| !p.connected));
+        assert!(phone.snapshot().peers.iter().all(|p| !p.connected));
+
+        // 1-click approve on both sides -> X25519 pair key exchange + TrustedPair upgrade
+        desktop.approve_peer("z_android_phone".to_string());
+        phone.approve_peer("a_desktop_pc".to_string());
+
+        assert!(
+            wait_until(5_000, || {
                 desktop.snapshot().peers.iter().any(|p| p.connected)
                     && phone.snapshot().peers.iter().any(|p| p.connected)
             }),
-            "desktop and phone should auto-connect via YTM room tag"
+            "desktop and phone should connect over TrustedPair after 1-click approval"
         );
 
         // Phone should recognize Desktop as active speaker with live song metadata
@@ -2707,6 +4198,8 @@ mod tests {
                 device_name: "Desk".to_string(),
                 device_kind: DeviceKind::Desktop,
                 bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
             },
             Arc::new(|_| {}),
         )
@@ -2717,6 +4210,8 @@ mod tests {
                 device_name: "Stranger".to_string(),
                 device_kind: DeviceKind::Phone,
                 bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
             },
             Arc::new(|_| {}),
         )
@@ -2760,6 +4255,8 @@ mod tests {
                 device_name: "Home Workstation".to_string(),
                 device_kind: DeviceKind::Desktop,
                 bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
             },
             Arc::new(move |ev| d_ev.lock().expect("lock").push(ev)),
             false,
@@ -2774,6 +4271,8 @@ mod tests {
                 device_name: "Pixel 5G".to_string(),
                 device_kind: DeviceKind::Phone,
                 bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
             },
             Arc::new(move |ev| p_ev.lock().expect("lock").push(ev)),
             false,
@@ -2825,10 +4324,36 @@ mod tests {
                 let p = phone.snapshot();
                 d.relay_connected
                     && p.relay_connected
-                    && d.peers.iter().any(|x| x.connected && x.via_relay)
-                    && p.peers.iter().any(|x| x.connected && x.via_relay)
+                    && d.pending_approvals
+                        .iter()
+                        .any(|x| x.device_id == "phone_cross_02")
+                    && p.pending_approvals
+                        .iter()
+                        .any(|x| x.device_id == "pc_cross_01")
             }),
-            "desktop and phone must discover & connect across relay with LAN disabled"
+            "desktop and phone must discover each other via relay and require TOFU approval first"
+        );
+        // Untrusted peer must NOT receive playback state or queue
+        assert!(phone.snapshot().peers.is_empty());
+        assert!(phone.snapshot().active_queue.is_empty());
+
+        desktop.approve_peer("phone_cross_02".to_string());
+        phone.approve_peer("pc_cross_01".to_string());
+
+        assert!(
+            wait_until(6_000, || {
+                let d = desktop.snapshot();
+                let p = phone.snapshot();
+                d.peers.iter().any(|x| x.connected && x.via_relay)
+                    && p.peers.iter().any(|x| x.connected && x.via_relay)
+                    && d.trusted_devices
+                        .iter()
+                        .any(|t| t.device_id == "phone_cross_02")
+                    && p.trusted_devices
+                        .iter()
+                        .any(|t| t.device_id == "pc_cross_01")
+            }),
+            "desktop and phone must link over private per-pair Relay channel after 1-click approval"
         );
 
         assert!(wait_until(4_000, || {
@@ -2886,6 +4411,8 @@ mod tests {
                 device_name: "Alice PC".to_string(),
                 device_kind: DeviceKind::Desktop,
                 bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
             },
             Arc::new(|_| {}),
             false,
@@ -2899,6 +4426,8 @@ mod tests {
                 device_name: "Bob Phone".to_string(),
                 device_kind: DeviceKind::Phone,
                 bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
             },
             Arc::new(|_| {}),
             false,
@@ -2930,6 +4459,8 @@ mod tests {
                 device_name: "Live Test PC".to_string(),
                 device_kind: DeviceKind::Desktop,
                 bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: false,
             },
             Arc::new(|_| {}),
             false,
@@ -2942,6 +4473,8 @@ mod tests {
                 device_name: "Live Test Phone".to_string(),
                 device_kind: DeviceKind::Phone,
                 bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: false,
             },
             Arc::new(|_| {}),
             false,
@@ -2972,6 +4505,7 @@ mod tests {
         let desktop_events: Arc<Mutex<Vec<ConnectEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let phone_events: Arc<Mutex<Vec<ConnectEvent>>> = Arc::new(Mutex::new(Vec::new()));
 
+        let shared_pair_key = [0x42u8; 32];
         let d_ev = Arc::clone(&desktop_events);
         let desktop = ConnectEngine::start_with_options(
             ConnectConfig {
@@ -2979,6 +4513,14 @@ mod tests {
                 device_name: "Failover PC".to_string(),
                 device_kind: DeviceKind::Desktop,
                 bind_ephemeral_udp: true,
+                trusted_devices: vec![TrustedDeviceRecord {
+                    device_id: "z_phone_failover".to_string(),
+                    device_name: "Failover Phone".to_string(),
+                    device_kind: DeviceKind::Phone,
+                    pair_key: shared_pair_key,
+                    trusted_at_utc: 1_750_000_000,
+                }],
+                require_device_approval: true,
             },
             Arc::new(move |ev| d_ev.lock().expect("lock").push(ev)),
             true,
@@ -2993,6 +4535,14 @@ mod tests {
                 device_name: "Failover Phone".to_string(),
                 device_kind: DeviceKind::Phone,
                 bind_ephemeral_udp: true,
+                trusted_devices: vec![TrustedDeviceRecord {
+                    device_id: "a_pc_failover".to_string(),
+                    device_name: "Failover PC".to_string(),
+                    device_kind: DeviceKind::Desktop,
+                    pair_key: shared_pair_key,
+                    trusted_at_utc: 1_750_000_000,
+                }],
+                require_device_approval: true,
             },
             Arc::new(move |ev| p_ev.lock().expect("lock").push(ev)),
             true,
@@ -3082,5 +4632,700 @@ mod tests {
             raw_remote_anchor_utc_ms.saturating_sub(offset_ms),
             1_700_000_000
         );
+    }
+
+    #[test]
+    fn logged_out_engine_stays_silent_until_qr_armed_and_shuts_down_cleanly() {
+        let engine = ConnectEngine::start_with_options(
+            ConnectConfig {
+                device_id: "pc_silent_test".to_string(),
+                device_name: "Silent PC".to_string(),
+                device_kind: DeviceKind::Desktop,
+                bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
+            },
+            Arc::new(|_| {}),
+            true,
+            None,
+        )
+        .expect("start engine");
+
+        assert!(!engine.snapshot().is_account_ready);
+        let uri = engine.qr_pairing_uri();
+        assert!(uri.starts_with("ferric://pair?"));
+        let (parsed, addr_opt) = PairingPayload::parse_uri_with_addr(&uri).expect("parse qr");
+        assert_eq!(parsed.endpoint_id, "pc_silent_test");
+        assert!(addr_opt.is_some());
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn slice_queue_window_around_centers_start_index_beyond_200_tracks() {
+        let tracks: Vec<ferric_core::models::Track> = (0..300)
+            .map(|i| ferric_core::models::Track {
+                id: format!("trk_{i}"),
+                title: format!("Song {i}"),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                duration_ms: 180_000,
+                path: None,
+                source: ferric_core::models::TrackSource::Local,
+                codec: "FLAC".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                bitrate_kbps: 900,
+                isrc: None,
+                spotify_id: None,
+                youtube_video_id: None,
+                thumbnail_url: None,
+                replay_gain_db: 0,
+                liked: false,
+            })
+            .collect();
+        let (window, rel_idx) = crate::slice_queue_window_around(&tracks, 250, 200);
+        assert_eq!(window.len(), 200);
+        assert_eq!(window[rel_idx].track_id, "trk_250");
+        assert_eq!(window[0].track_id, "trk_100");
+        assert_eq!(window[199].track_id, "trk_299");
+    }
+
+    #[test]
+    fn cap_frame_for_relay_strips_oversized_single_track_thumbnail() {
+        let huge = QueueEntry {
+            track_id: "trk_huge".to_string(),
+            title: "Huge".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            duration_ms: 200_000,
+            spotify_id: None,
+            youtube_video_id: None,
+            thumbnail_url: Some("https://example.com/".to_string() + &"a".repeat(80_000)),
+        };
+        let frame = SyncFrame::Command {
+            cmd_id: 7,
+            action: RemoteAction::PlayQueue {
+                tracks: vec![huge],
+                start_index: 0,
+                context: "Test".to_string(),
+            },
+        };
+        let capped = EngineRunner::cap_frame_for_relay(&frame);
+        let bytes = encode_frame_payload(&capped).expect("encode capped frame");
+        assert!(
+            bytes.len() <= MAX_RELAY_QUEUE_BYTES,
+            "capped frame size {} exceeds limit {}",
+            bytes.len(),
+            MAX_RELAY_QUEUE_BYTES
+        );
+    }
+
+    #[test]
+    fn session_runner_enforces_queue_revision_cmd_dedup_speaker_gate_and_tiebreak() {
+        let received = Arc::new(Mutex::new(Vec::<ConnectEvent>::new()));
+        let rec_cb = Arc::clone(&received);
+        let (int_tx, _int_rx) = mpsc::channel::<RunnerMsg>();
+        let beacon = LanDiscoveryBeacon::bind_nonblocking("z_local", 0).expect("bind udp");
+        let relay_client =
+            RelayClient::start("z_local".to_string(), Some(Vec::new()), Arc::new(|_| {}));
+        let now_anchor = unix_now_utc_ms();
+        let entry = |id: &str| QueueEntry {
+            track_id: id.to_string(),
+            title: id.to_string(),
+            artist: "A".to_string(),
+            album: "B".to_string(),
+            duration_ms: 1000,
+            spotify_id: None,
+            youtube_video_id: None,
+            thumbnail_url: None,
+        };
+        let mut runner = EngineRunner {
+            local_device_id: "z_local".to_string(),
+            local_device_name: "Local PC".to_string(),
+            local_device_kind: DeviceKind::Desktop,
+            local_ip: "127.0.0.1".to_string(),
+            local_tcp_port: 43821,
+            enable_lan: false,
+            require_device_approval: true,
+            guest_relay_armed: false,
+            keys: LocalRoomKeys::default(),
+            qr_token_hex: String::new(),
+            beacon,
+            relay_client,
+            relay_connected: false,
+            foreground: true,
+            last_relay_hello_at: None,
+            last_relay_state_at: None,
+            last_relay_state_sig: None,
+            last_relay_pos_ms: 0,
+            last_relay_sweep_at: Instant::now(),
+            local_playback: LocalPlaybackSnapshot {
+                is_playing: true,
+                current_track: Some(entry("local_t")),
+                anchor_utc_ms: now_anchor,
+                ..LocalPlaybackSnapshot::default()
+            },
+            active_speaker_id: "z_local".to_string(),
+            revision: 5,
+            cmd_seq: 1,
+            discovered: HashMap::new(),
+            connected: HashMap::new(),
+            trusted_peers: HashMap::new(),
+            pending_peers: HashMap::new(),
+            dismissed_peers: HashMap::new(),
+            recent_pair_confirms: HashMap::new(),
+            last_dial_attempt: HashMap::new(),
+            last_beacon_at: None,
+            last_lan_ping_at: None,
+            next_conn_id: std::sync::atomic::AtomicU64::new(1),
+            inflight_inbound: Arc::new(AtomicUsize::new(0)),
+            mono_epoch: Instant::now(),
+            yielded_guard_until: None,
+            pending_local_takeover: None,
+            int_tx,
+            on_event: Arc::new(move |ev| rec_cb.lock().expect("lock").push(ev)),
+            latest_snapshot: Arc::new(Mutex::new(ConnectSnapshot {
+                enabled: true,
+                local_device_id: "z_local".to_string(),
+                local_device_name: "Local PC".to_string(),
+                local_device_kind: DeviceKind::Desktop,
+                local_ip: "127.0.0.1".to_string(),
+                local_tcp_port: 43821,
+                room_tags_hex: String::new(),
+                active_speaker_id: "z_local".to_string(),
+                is_local_active_speaker: true,
+                is_account_ready: false,
+                relay_connected: false,
+                peers: Vec::new(),
+                pending_approvals: Vec::new(),
+                trusted_devices: Vec::new(),
+                active_queue: Vec::new(),
+                active_queue_index: 0,
+            })),
+            qr_uri: Arc::new(Mutex::new(String::new())),
+        };
+        runner.connected.insert(
+            "a_peer".to_string(),
+            ConnectedPeer {
+                device_id: "a_peer".to_string(),
+                device_name: "Remote Phone".to_string(),
+                device_kind: DeviceKind::Phone,
+                auth_slot: MatchedRoomSlot::TrustedPair,
+                lan_addr: None,
+                lan_conn_id: 0,
+                lan_writer: None,
+                relay_slot: Some(MatchedRoomSlot::TrustedPair),
+                relay_last_seen: Some(Instant::now()),
+                clock_offset_ms: None,
+                last_state: None,
+                last_queue: Vec::new(),
+                last_queue_index: 0,
+                last_queue_revision: 0,
+                recent_cmd_ids: VecDeque::new(),
+            },
+        );
+
+        // 1. QueueFull enforces monotonic revision
+        assert!(runner.on_peer_frame(
+            "a_peer",
+            SyncFrame::QueueFull {
+                revision: 10,
+                tracks: vec![entry("t10")],
+                current_index: 0,
+            }
+        ));
+        assert!(!runner.on_peer_frame(
+            "a_peer",
+            SyncFrame::QueueFull {
+                revision: 9,
+                tracks: vec![entry("t9_stale")],
+                current_index: 0,
+            }
+        ));
+        assert_eq!(runner.connected["a_peer"].last_queue[0].track_id, "t10");
+
+        // 2. Duplicate cmd_id is dropped while active speaker accepts first occurrence
+        let _ = runner.on_peer_frame(
+            "a_peer",
+            SyncFrame::Command {
+                cmd_id: 42,
+                action: RemoteAction::SkipNext,
+            },
+        );
+        let _ = runner.on_peer_frame(
+            "a_peer",
+            SyncFrame::Command {
+                cmd_id: 42,
+                action: RemoteAction::SkipNext,
+            },
+        );
+        let exec_count = received
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|e| matches!(e, ConnectEvent::ExecuteRemoteAction(RemoteAction::SkipNext)))
+            .count();
+        assert_eq!(exec_count, 1, "duplicate cmd_id must execute only once");
+
+        // 3. Tie-break loss ("a_peer" < "z_local") yields without overshooting revision
+        let winning = SessionState {
+            revision: 5,
+            active_speaker: Some("a_peer".to_string()),
+            is_playing: true,
+            track_id: Some("t10".to_string()),
+            track_title: "t10".to_string(),
+            track_artist: "A".to_string(),
+            track_thumbnail_url: None,
+            duration_ms: 1_000,
+            base_position_ms: 0,
+            anchor_utc_ms: now_anchor,
+            volume_norm: 1.0,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            device_name: "Remote Phone".to_string(),
+        };
+        assert!(runner.on_peer_frame("a_peer", SyncFrame::StateSnapshot(Box::new(winning))));
+        assert_eq!(runner.active_speaker_id, "a_peer");
+        assert_eq!(runner.revision, 5, "tie-break loss must not overshoot rev");
+        assert!(
+            !runner.local_playback.is_playing,
+            "yielding active speaker must clear local_playback.is_playing"
+        );
+
+        // 4. Non-active speaker drops SkipNext commands
+        let _ = runner.on_peer_frame(
+            "a_peer",
+            SyncFrame::Command {
+                cmd_id: 43,
+                action: RemoteAction::SkipNext,
+            },
+        );
+        let exec_count_after = received
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|e| matches!(e, ConnectEvent::ExecuteRemoteAction(RemoteAction::SkipNext)))
+            .count();
+        assert_eq!(
+            exec_count_after, 1,
+            "non-active speaker must drop non-transfer playback commands"
+        );
+
+        runner.relay_client.shutdown();
+    }
+
+    #[test]
+    fn snapshot_updates_before_became_active_speaker_and_lan_drop_preserves_relay_peer() {
+        let seen_local_speaker_during_event = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let seen_clone = Arc::clone(&seen_local_speaker_during_event);
+        let latest_snapshot = Arc::new(Mutex::new(ConnectSnapshot {
+            enabled: true,
+            local_device_id: "z_local".to_string(),
+            local_device_name: "Local PC".to_string(),
+            local_device_kind: DeviceKind::Desktop,
+            local_ip: "127.0.0.1".to_string(),
+            local_tcp_port: 43822,
+            room_tags_hex: String::new(),
+            active_speaker_id: "a_peer".to_string(),
+            is_local_active_speaker: false,
+            is_account_ready: true,
+            relay_connected: true,
+            peers: Vec::new(),
+            pending_approvals: Vec::new(),
+            trusted_devices: Vec::new(),
+            active_queue: Vec::new(),
+            active_queue_index: 0,
+        }));
+        let snap_for_cb = Arc::clone(&latest_snapshot);
+
+        let (int_tx, _int_rx) = mpsc::channel::<RunnerMsg>();
+        let beacon = LanDiscoveryBeacon::bind_nonblocking("z_local", 0).expect("bind udp");
+        let relay_client =
+            RelayClient::start("z_local".to_string(), Some(Vec::new()), Arc::new(|_| {}));
+        let keys = LocalRoomKeys {
+            spotify: crate::crypto::derive_spotify_room("spotify:user:wave6"),
+            ytm: None,
+            guest: None,
+        };
+        let entry = QueueEntry {
+            track_id: "subsonic:srv1:99".to_string(),
+            title: "Lossless Track".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            duration_ms: 210_000,
+            spotify_id: None,
+            youtube_video_id: None,
+            thumbnail_url: None,
+        };
+        assert!(entry.clone().into_track().codec.is_empty());
+
+        let mut runner = EngineRunner {
+            local_device_id: "z_local".to_string(),
+            local_device_name: "Local PC".to_string(),
+            local_device_kind: DeviceKind::Desktop,
+            local_ip: "127.0.0.1".to_string(),
+            local_tcp_port: 43822,
+            enable_lan: false,
+            require_device_approval: true,
+            guest_relay_armed: false,
+            keys,
+            qr_token_hex: String::new(),
+            beacon,
+            relay_client,
+            relay_connected: true,
+            foreground: true,
+            last_relay_hello_at: Some(Instant::now()),
+            last_relay_state_at: None,
+            last_relay_state_sig: None,
+            last_relay_pos_ms: 0,
+            last_relay_sweep_at: Instant::now(),
+            local_playback: LocalPlaybackSnapshot::default(),
+            active_speaker_id: "a_peer".to_string(),
+            revision: 4,
+            cmd_seq: 1,
+            discovered: HashMap::new(),
+            connected: HashMap::new(),
+            trusted_peers: HashMap::new(),
+            pending_peers: HashMap::new(),
+            dismissed_peers: HashMap::new(),
+            recent_pair_confirms: HashMap::new(),
+            last_dial_attempt: HashMap::new(),
+            last_beacon_at: None,
+            last_lan_ping_at: None,
+            next_conn_id: std::sync::atomic::AtomicU64::new(1),
+            inflight_inbound: Arc::new(AtomicUsize::new(0)),
+            mono_epoch: Instant::now(),
+            yielded_guard_until: None,
+            pending_local_takeover: None,
+            int_tx,
+            on_event: Arc::new(move |ev| {
+                if matches!(ev, ConnectEvent::BecameActiveSpeaker { .. }) {
+                    let s = snap_for_cb.lock().expect("snap lock");
+                    seen_clone
+                        .lock()
+                        .expect("seen lock")
+                        .push(s.is_local_active_speaker);
+                }
+            }),
+            latest_snapshot,
+            qr_uri: Arc::new(Mutex::new(String::new())),
+        };
+        runner.connected.insert(
+            "a_peer".to_string(),
+            ConnectedPeer {
+                device_id: "a_peer".to_string(),
+                device_name: "Phone".to_string(),
+                device_kind: DeviceKind::Phone,
+                auth_slot: MatchedRoomSlot::TrustedPair,
+                lan_addr: None,
+                lan_conn_id: 1,
+                lan_writer: None,
+                relay_slot: None,
+                relay_last_seen: None,
+                clock_offset_ms: None,
+                last_state: Some(SessionState {
+                    revision: 12,
+                    active_speaker: Some("a_peer".to_string()),
+                    is_playing: true,
+                    track_id: Some(entry.track_id.clone()),
+                    track_title: entry.title.clone(),
+                    track_artist: entry.artist.clone(),
+                    track_thumbnail_url: None,
+                    duration_ms: entry.duration_ms,
+                    base_position_ms: 10_000,
+                    anchor_utc_ms: unix_now_utc_ms(),
+                    volume_norm: 1.0,
+                    repeat_mode: RepeatMode::Off,
+                    shuffle_enabled: false,
+                    device_name: "Phone".to_string(),
+                }),
+                last_queue: vec![entry],
+                last_queue_index: 0,
+                last_queue_revision: 12,
+                recent_cmd_ids: VecDeque::new(),
+            },
+        );
+
+        // 1. Incoming transfer updates shared snapshot BEFORE firing BecameActiveSpeaker, and incorporates peer revision.
+        runner.handle_incoming_transfer("a_peer", "z_local".to_string(), true);
+        assert_eq!(*seen_local_speaker_during_event.lock().unwrap(), vec![true]);
+        assert!(runner.revision >= 13);
+
+        // 2. Yield back and test LAN-drop fallback onto live relay slot + failover snapshot order.
+        runner.active_speaker_id = "a_peer".to_string();
+        runner.publish_snapshot();
+        let snap = runner.connected.get("a_peer").map(|p| {
+            (
+                p.device_name.clone(),
+                p.last_state.clone(),
+                p.last_queue.clone(),
+                p.last_queue_index,
+                p.clock_offset_ms,
+            )
+        });
+        runner.failover_active_speaker_to_local("a_peer", snap);
+        assert_eq!(
+            *seen_local_speaker_during_event.lock().unwrap(),
+            vec![true, true]
+        );
+
+        runner.relay_client.shutdown();
+    }
+
+    #[test]
+    fn tofu_blocks_public_room_spoofing_and_supports_authenticated_revoke() {
+        let (broker_url, stop, broker_handle) = crate::relay::tests::spawn_mock_mqtt_ws_broker();
+        let victim_events: Arc<Mutex<Vec<ConnectEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let v_cb = Arc::clone(&victim_events);
+
+        let victim = ConnectEngine::start_with_options(
+            ConnectConfig {
+                device_id: "pc_victim".to_string(),
+                device_name: "Victim PC".to_string(),
+                device_kind: DeviceKind::Desktop,
+                bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
+            },
+            Arc::new(move |ev| v_cb.lock().expect("lock").push(ev)),
+            false,
+            Some(vec![broker_url.clone()]),
+        )
+        .expect("start victim");
+
+        let legit_phone = ConnectEngine::start_with_options(
+            ConnectConfig {
+                device_id: "phone_legit".to_string(),
+                device_name: "Legit Phone".to_string(),
+                device_kind: DeviceKind::Phone,
+                bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
+            },
+            Arc::new(|_| {}),
+            false,
+            Some(vec![broker_url.clone()]),
+        )
+        .expect("start legit phone");
+
+        // Attacker knows Victim's public Spotify handle!
+        let attacker = ConnectEngine::start_with_options(
+            ConnectConfig {
+                device_id: "phone_evil".to_string(),
+                device_name: "Evil Device".to_string(),
+                device_kind: DeviceKind::Phone,
+                bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: false,
+            },
+            Arc::new(|_| {}),
+            false,
+            Some(vec![broker_url.clone()]),
+        )
+        .expect("start attacker");
+
+        let public_spotify_id = "rafly_public_handle".to_string();
+        victim.update_accounts(public_spotify_id.clone(), String::new());
+        legit_phone.update_accounts(public_spotify_id.clone(), String::new());
+        attacker.update_accounts(public_spotify_id.clone(), String::new());
+
+        // Victim sees both pending peers; attacker cannot execute commands or read playback.
+        assert!(wait_until(6_000, || {
+            let s = victim.snapshot();
+            s.pending_approvals
+                .iter()
+                .any(|p| p.device_id == "phone_legit")
+                && s.pending_approvals
+                    .iter()
+                    .any(|p| p.device_id == "phone_evil")
+        }));
+        attacker.send_remote_action(RemoteAction::SkipNext);
+        thread::sleep(Duration::from_millis(250));
+        assert!(
+            victim_events
+                .lock()
+                .expect("lock")
+                .iter()
+                .all(|e| !matches!(e, ConnectEvent::ExecuteRemoteAction(_))),
+            "unapproved attacker must NEVER execute remote commands"
+        );
+
+        // Victim denies attacker and approves legit phone.
+        victim.deny_peer("phone_evil".to_string());
+        victim.approve_peer("phone_legit".to_string());
+        legit_phone.approve_peer("pc_victim".to_string());
+
+        assert!(wait_until(6_000, || {
+            let v = victim.snapshot();
+            let l = legit_phone.snapshot();
+            v.peers
+                .iter()
+                .any(|p| p.connected && p.device_id == "phone_legit")
+                && l.peers
+                    .iter()
+                    .any(|p| p.connected && p.device_id == "pc_victim")
+                && v.pending_approvals.is_empty()
+                && v.peers.iter().all(|p| p.device_id != "phone_evil")
+        }));
+
+        // Spoofing legit_phone's device_id directly on the public Spotify topic MUST be dropped!
+        let spoof_client = RelayClient::start(
+            "phone_legit".to_string(),
+            Some(vec![broker_url]),
+            Arc::new(|_| {}),
+        );
+        let public_room = crate::crypto::derive_spotify_room(&public_spotify_id).expect("room");
+        let public_topic = derive_relay_topic(public_room.room_key().as_bytes());
+        spoof_client.update_rooms(vec![RelayRoomSpec::from_key(
+            MatchedRoomSlot::Spotify,
+            public_room.room_key(),
+        )]);
+        assert!(wait_until(4_000, || spoof_client.is_connected()));
+        spoof_client.publish_envelope(
+            &public_topic,
+            public_room.room_key(),
+            RelayEnvelope {
+                sender_id: "phone_legit".to_string(),
+                sender_name: "Spoofed Phone".to_string(),
+                sender_kind: DeviceKind::Phone,
+                target_id: Some("pc_victim".to_string()),
+                frame: SyncFrame::Command {
+                    cmd_id: 999,
+                    action: RemoteAction::SkipNext,
+                },
+            },
+        );
+        // Also attempt forged PairRevoke on public room -> MUST be ignored!
+        spoof_client.publish_envelope(
+            &public_topic,
+            public_room.room_key(),
+            RelayEnvelope {
+                sender_id: "phone_legit".to_string(),
+                sender_name: "Spoofed Phone".to_string(),
+                sender_kind: DeviceKind::Phone,
+                target_id: Some("pc_victim".to_string()),
+                frame: SyncFrame::PairRevoke {
+                    device_id: "phone_legit".to_string(),
+                },
+            },
+        );
+        thread::sleep(Duration::from_millis(350));
+        assert!(
+            victim_events
+                .lock()
+                .expect("lock")
+                .iter()
+                .all(|e| !matches!(e, ConnectEvent::ExecuteRemoteAction(_))),
+            "spoofed Command on public account topic must be rejected"
+        );
+        assert!(
+            victim
+                .snapshot()
+                .trusted_devices
+                .iter()
+                .any(|t| t.device_id == "phone_legit"),
+            "forged PairRevoke on public account topic must NOT revoke trusted device"
+        );
+
+        // Authenticated revoke from Victim over private K_pair removes trust cleanly on BOTH sides.
+        victim.revoke_trusted_device("phone_legit".to_string());
+        assert!(wait_until(5_000, || {
+            victim.snapshot().trusted_devices.is_empty()
+                && victim.snapshot().peers.is_empty()
+                && legit_phone.snapshot().trusted_devices.is_empty()
+                && legit_phone.snapshot().peers.is_empty()
+        }));
+
+        spoof_client.shutdown();
+        attacker.shutdown();
+        legit_phone.shutdown();
+        victim.shutdown();
+        stop.store(true, Ordering::Release);
+        let _ = broker_handle.join();
+    }
+
+    #[test]
+    fn tofu_repairs_when_one_side_loses_trust_while_offline() {
+        let (broker_url, stop, broker_handle) = crate::relay::tests::spawn_mock_mqtt_ws_broker();
+        // Simulate Phone wiped / reinstalled (no trusted peers) while Desktop still holds stale K_pair.
+        let stale_desktop = ConnectEngine::start_with_options(
+            ConnectConfig {
+                device_id: "pc_stale".to_string(),
+                device_name: "Stale PC".to_string(),
+                device_kind: DeviceKind::Desktop,
+                bind_ephemeral_udp: true,
+                trusted_devices: vec![TrustedDeviceRecord {
+                    device_id: "phone_fresh".to_string(),
+                    device_name: "Fresh Phone".to_string(),
+                    device_kind: DeviceKind::Phone,
+                    pair_key: [0x99u8; 32],
+                    trusted_at_utc: 1_750_000_000,
+                }],
+                require_device_approval: true,
+            },
+            Arc::new(|_| {}),
+            false,
+            Some(vec![broker_url.clone()]),
+        )
+        .expect("start stale pc");
+
+        let fresh_phone = ConnectEngine::start_with_options(
+            ConnectConfig {
+                device_id: "phone_fresh".to_string(),
+                device_name: "Fresh Phone".to_string(),
+                device_kind: DeviceKind::Phone,
+                bind_ephemeral_udp: true,
+                trusted_devices: Vec::new(),
+                require_device_approval: true,
+            },
+            Arc::new(|_| {}),
+            false,
+            Some(vec![broker_url]),
+        )
+        .expect("start fresh phone");
+
+        stale_desktop.update_accounts("repair_acct".to_string(), String::new());
+        fresh_phone.update_accounts("repair_acct".to_string(), String::new());
+
+        // Phone discovers PC as pending; PC stays quiet on normal Hello until Phone initiates pairing.
+        assert!(wait_until(6_000, || {
+            fresh_phone
+                .snapshot()
+                .pending_approvals
+                .iter()
+                .any(|p| p.device_id == "pc_stale")
+        }));
+        assert!(stale_desktop.snapshot().pending_approvals.is_empty());
+
+        // Phone clicks Allow -> sends X25519 initiation -> PC surfaces 1-click re-pair request.
+        fresh_phone.approve_peer("pc_stale".to_string());
+        assert!(wait_until(6_000, || {
+            stale_desktop
+                .snapshot()
+                .pending_approvals
+                .iter()
+                .any(|p| p.device_id == "phone_fresh" && p.peer_already_approved)
+        }));
+
+        // PC clicks Allow -> rotates K_pair and connects seamlessly!
+        stale_desktop.approve_peer("phone_fresh".to_string());
+        assert!(wait_until(6_000, || {
+            stale_desktop
+                .snapshot()
+                .peers
+                .iter()
+                .any(|p| p.connected && p.device_id == "phone_fresh")
+                && fresh_phone
+                    .snapshot()
+                    .peers
+                    .iter()
+                    .any(|p| p.connected && p.device_id == "pc_stale")
+        }));
+
+        fresh_phone.shutdown();
+        stale_desktop.shutdown();
+        stop.store(true, Ordering::Release);
+        let _ = broker_handle.join();
     }
 }

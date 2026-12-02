@@ -4,6 +4,27 @@ All notable changes to Ferric are documented in this file.
 
 ---
 
+## v0.1.4 (2026-12-02)
+
+Unified Windows Desktop and Android release strengthening playback quality & reliability, Connect speaker handoff continuity, Share Studio creativity, high-resolution artwork, liquid glass/acrylic theming, and resource efficiency.
+
+### Added
+
+- **Connect Off, 1-Click TOFU Device Approval, Android QR Scan & Unified Release Pipeline:** Added persistent `Connect On / Off` toggles, 1-click TOFU *Device Approval* with X25519 per-device E2EE key isolation (stored encrypted via Windows DPAPI / Android Keystore) and *Trusted Devices* revocation across Windows Desktop and Android, in-app Android QR scanning (Google Code Scanner, no camera permission required) + `ferric://pair` system camera deep-link, unified both platforms under single `v*` release tags, and added a Desktop Subsonic `Disconnect` control plus automatic Android `ConnectivityManager.NetworkCallback` reconnect on network changes.
+- **Android In-App APK Updates:** Download and SHA-256 verify Android release APKs directly inside the app with live progress and one-tap package installer launch instead of redirecting to a GitHub release page in an external browser.
+- **Share Studio Customization & Subject Effects:** Added adjustable `Card Size` (`65%–105%`) for Photo & Video share cards with pixel-accurate Liquid Glass scaling, improved ML Kit Behind-Subject segmentation accuracy (`enableMultipleSubjects` + morphological/component filtering), added 6 Behind-Subject outline/glow/sticker/chroma styles, and expanded Poster overlays to 9 effects (`Stars`, `Hearts`, `Embers`, `Bokeh`, `Leaks`, `Prism`, `Grain`, `Beams`, `Confetti`).
+- **Queue History, Refresh Queue & Full Player Offline Download:** Preserved played track history in Android Queue alongside `Refresh Up Next` on both platforms, and added direct offline download/status actions on the Android Full Player.
+
+### Fixed & Improved
+
+- **High-Precision Audio Engine & Default-Off ReplayGain:** Disabled `ReplayGain` loudness normalization by default with a one-time v0.1.4 migration while enabling genuine loudness scaling when opted in, upgraded the 10-band EQ to 64-bit `DirectForm1<f64>`, added 256-tap Blackman-Harris sinc resampling with TPDF dither & stereo-linked peak limiting, tuned Android Oboe to `SampleRateConversionQuality::Best`, and excluded multi-channel/auto-dubbed tracks during stream format selection.
+- **High-Resolution Covers & Eager Prefetch:** Raised cover resolution (`w600`, `maxresdefault.jpg` / `hqdefault.jpg` upgrades for cached `mqdefault.jpg` artwork, 4:3 YouTube letterbox cropping, and multi-tier Android `w120..w1200` buckets), increased desktop artwork workers (`1 -> 3`), fixed Detail/Album/Artist/Playlist cover key resolution, and eliminated blurry buffering flashes in Desktop Lyrics mode.
+- **Playback, Lifecycle & Connect Handoff Continuity:** Fixed swipe-from-Recents and cold widget Play/Next/Prev recovery on Android via Foreground Service dispatch and resume candidate resolution, fixed LAN-to-Relay failover frame delivery and tie-breaking, synchronized non-active speaker guards, and preserved real peer names on LWT failover toasts.
+- **Desktop Acrylic EQ, Lyrics Heart & Android Liquid Glass Polish:** Integrated Desktop 10-band EQ graph (`FerricEqGraph`) and sliders into Native Acrylic & adaptive cover tinting, fixed Desktop fullscreen Lyrics `Like` button red heart feedback (`#F43F5E`), added 3D optical Liquid Glass refraction to both idle and held Android Navigation Bar pill states without hiding icons, eliminated Android 10 Full-Player pill dark flash & Android 12 emulator `RenderEffect` backdrop freezes, and humanized offline/network error popups.
+- **CPU, RAM & GPU Efficiency:** Added dynamic DSP spectrum gating, ~18 FPS ambient backdrop drift, zero-clone Desktop library view filtering & O(1) recent lookup, throttled Theme Studio live previews (`compositionLocalOf`), trimmed Coil 3 memory budgets on UI hide, and adaptive Connect accept/backoff wakeup intervals.
+
+---
+
 ## Android v0.1.3 (2026-11-30)
 
 ### Fixed

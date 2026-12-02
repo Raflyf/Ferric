@@ -13,7 +13,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -27,7 +26,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.chrisbanes.haze.HazeState
 import dev.livelydesk.ferric.R
 import uniffi.ferric_mobile_ffi.FfiBackgroundMode
 import uniffi.ferric_mobile_ffi.FfiThemeConfig
@@ -63,8 +61,7 @@ data class FerricVisualPalette(
 val FerricEaseOut = CubicBezierEasing(0.25f, 0.08f, 0.18f, 1.0f)
 const val FERRIC_MOTION_MS = 300
 
-val LocalFerricPalette = staticCompositionLocalOf { FerricVisualPalette() }
-val LocalHazeState = compositionLocalOf<HazeState?> { null }
+val LocalFerricPalette = compositionLocalOf { FerricVisualPalette() }
 
 @OptIn(ExperimentalTextApi::class)
 private fun variableFontFamily(resId: Int): FontFamily = FontFamily(
@@ -318,7 +315,7 @@ fun buildFerricTypography(fontName: String, editorialMode: Boolean): Typography 
 }
 
 fun ferricDialogContainerColor(palette: FerricVisualPalette): Color =
-    if (palette.isLiquidGlass && !palette.isLight) Color(0xE0131824) else palette.elevated
+    if (palette.isLiquidGlass && !palette.isLight) Color(0xEB131824) else palette.elevated
 
 /**
  * Applies Liquid Glass optical blur + luminous frosted finish when Liquid Glass mode is active,
@@ -326,7 +323,6 @@ fun ferricDialogContainerColor(palette: FerricVisualPalette): Color =
  */
 fun Modifier.ferricGlassSurface(
     palette: FerricVisualPalette,
-    @Suppress("UNUSED_PARAMETER") hazeState: HazeState? = null,
     cornerRadius: Dp = palette.cornerRadiusDp,
     tier: GlassTier = GlassTier.FROSTED_PANEL,
     accentGlow: Color = Color.Unspecified,
@@ -357,7 +353,6 @@ fun Modifier.ferricGlassSurface(
 fun FerricTheme(
     themeConfig: FfiThemeConfig? = null,
     coverShade: CoverShadeColors = CoverShadeColors(),
-    hazeState: HazeState? = null,
     backdropState: FerricBackdropState? = null,
     content: @Composable () -> Unit,
 ) {
@@ -373,7 +368,16 @@ fun FerricTheme(
     val palette = remember(themeConfig, effectiveCoverShade) {
         buildVisualPalette(themeConfig, effectiveCoverShade ?: CoverShadeColors())
     }
-    val scheme = remember(palette) {
+    val scheme = remember(
+        palette.isLight,
+        palette.accent,
+        palette.canvas,
+        palette.surface,
+        palette.elevated,
+        palette.border,
+        palette.textPrimary,
+        palette.textSecondary,
+    ) {
         if (palette.isLight) {
             lightColorScheme(
                 primary = palette.accent,
@@ -410,7 +414,6 @@ fun FerricTheme(
 
     CompositionLocalProvider(
         LocalFerricPalette provides palette,
-        LocalHazeState provides hazeState,
         LocalBackdropState provides backdropState,
     ) {
         MaterialTheme(

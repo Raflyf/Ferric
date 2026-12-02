@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Save
@@ -57,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.livelydesk.ferric.core.PlaybackProgress
 import dev.livelydesk.ferric.core.PlaybackUiState
+import dev.livelydesk.ferric.core.shouldTriggerAutoQueueExtend
 import dev.livelydesk.ferric.formatDurationMs
 import dev.livelydesk.ferric.ui.components.ArtworkThumb
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
@@ -80,6 +82,7 @@ fun QueueSheet(
     onSeek: (Long) -> Unit,
     onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
+    onJumpHistory: (Int) -> Unit = {},
     onJumpUpcoming: (Int) -> Unit,
     onMoveUp: (Int) -> Unit,
     onMoveDown: (Int) -> Unit,
@@ -87,7 +90,8 @@ fun QueueSheet(
     onClearUpNext: () -> Unit,
     onSaveQueue: (String) -> Unit,
     onCopyQueue: () -> Unit,
-    onLoadMoreQueue: () -> Unit = {},
+    onRefreshQueue: () -> Unit = {},
+    onLoadMoreQueue: (Boolean) -> Unit = {},
 ) {
     val palette = LocalFerricPalette.current
     var showSaveDialog by remember { mutableStateOf(false) }
@@ -106,6 +110,12 @@ fun QueueSheet(
     val remoteIdx = state.connectState.activeRemoteQueueIndex.toInt()
         .coerceIn(0, (remoteQueue.size - 1).coerceAtLeast(0))
 
+    val displayHistory: List<FfiTrack> = if (isRemote) {
+        val histStart = (remoteIdx - 50).coerceAtLeast(0)
+        if (remoteIdx > 0 && remoteQueue.isNotEmpty()) remoteQueue.subList(histStart, remoteIdx) else emptyList()
+    } else {
+        state.queueHistory
+    }
     val displayCurrent: FfiTrack? = if (isRemote) {
         remoteQueue.getOrNull(remoteIdx) ?: activeRemote.nowPlayingTitle.takeIf { it.isNotBlank() }?.let { t ->
             FfiTrack(
@@ -139,6 +149,10 @@ fun QueueSheet(
     val displayShuffle = activeRemote?.shuffleEnabled ?: state.shuffle
     val displayRepeat = activeRemote?.repeatMode ?: state.repeatMode
 
+    var lastExtendAnchor by remember { mutableStateOf<Pair<String?, Int>?>(null) }
+    LaunchedEffect(displayCurrent?.id) {
+        lastExtendAnchor = null
+    }
     val nearEnd by remember {
         derivedStateOf {
             val layout = listState.layoutInfo
@@ -146,17 +160,44 @@ fun QueueSheet(
             layout.totalItemsCount > 0 && lastVisible >= (layout.totalItemsCount - 6)
         }
     }
-    LaunchedEffect(nearEnd, displayUpNext.size, state.isExtendingQueue, isRemote) {
-        if (!isRemote && nearEnd && !state.isExtendingQueue && displayCurrent != null) {
-            onLoadMoreQueue()
+    LaunchedEffect(
+        nearEnd,
+        displayUpNext.size,
+        state.isExtendingQueue,
+        state.queueExtendExhausted,
+        isRemote,
+        displayCurrent?.id,
+    ) {
+        val anchor = displayCurrent?.id to displayUpNext.size
+        if (shouldTriggerAutoQueueExtend(
+                isRemote = isRemote,
+                nearEnd = nearEnd,
+                isExtending = state.isExtendingQueue,
+                isExhausted = state.queueExtendExhausted,
+                hasCurrentTrack = displayCurrent != null,
+                currentAnchor = anchor,
+                lastAttemptAnchor = lastExtendAnchor,
+            )
+        ) {
+            lastExtendAnchor = anchor
+            onLoadMoreQueue(false)
         }
     }
 
-    val totalSongs = (if (displayCurrent != null) 1 else 0) + displayUpNext.size
-    val totalMs = (displayCurrent?.durationMs?.toLong() ?: 0L) +
+    val totalSongs = displayHistory.size + (if (displayCurrent != null) 1 else 0) + displayUpNext.size
+    val totalMs = displayHistory.sumOf { it.durationMs.toLong() } +
+        (displayCurrent?.durationMs?.toLong() ?: 0L) +
         displayUpNext.sumOf { it.durationMs.toLong() }
 
     // Stable occurrence-counted keys so moving rows does not break item identity.
+    val historyKeys = remember(displayHistory) {
+        val counts = HashMap<String, Int>(displayHistory.size)
+        displayHistory.map { t ->
+            val occ = (counts[t.id] ?: 0) + 1
+            counts[t.id] = occ
+            "hist_${t.id}#$occ"
+        }
+    }
     val queueKeys = remember(displayUpNext) {
         val counts = HashMap<String, Int>(displayUpNext.size)
         displayUpNext.map { t ->
@@ -273,8 +314,23 @@ fun QueueSheet(
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.textPrimary,
                 )
-                if (!isRemote) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (displayCurrent != null) {
+                        IconButton(
+                            onClick = {
+                                lastExtendAnchor = null
+                                onRefreshQueue()
+                            },
+                            enabled = isRemote || !state.isExtendingQueue,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh Up Next",
+                                tint = palette.accent,
+                            )
+                        }
+                    }
+                    if (!isRemote) {
                         TextButton(onClick = { showSaveDialog = true }) {
                             Icon(Icons.Rounded.Save, contentDescription = null, tint = palette.accent, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(4.dp))
@@ -294,7 +350,7 @@ fun QueueSheet(
                 }
             }
 
-            if (displayUpNext.isEmpty()) {
+            if (displayHistory.isEmpty() && displayUpNext.isEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = if (!isRemote && state.isExtendingQueue) {
@@ -307,7 +363,12 @@ fun QueueSheet(
                         color = palette.textSecondary,
                     )
                     if (!isRemote && displayCurrent != null && !state.isExtendingQueue) {
-                        TextButton(onClick = onLoadMoreQueue) {
+                        TextButton(
+                            onClick = {
+                                lastExtendAnchor = null
+                                onLoadMoreQueue(true)
+                            },
+                        ) {
                             Text("Load Up Next Radio", color = palette.accent)
                         }
                     }
@@ -319,124 +380,226 @@ fun QueueSheet(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.heightIn(max = 460.dp),
                 ) {
-                    itemsIndexed(displayUpNext, key = { idx, _ -> queueKeys[idx] }) { idx, track ->
-                        val rowRadius = (palette.cornerRadiusDp.value * 0.6f).coerceIn(4f, 14f).dp
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(rowRadius))
-                                .clickable { onJumpUpcoming(idx) }
-                                .padding(start = 6.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                    if (displayHistory.isNotEmpty()) {
+                        item(key = "queue_history_header") {
                             Text(
-                                text = String.format(Locale.US, "%02d", idx + 2),
-                                style = MaterialTheme.typography.labelSmall,
+                                text = "Played (${displayHistory.size})",
+                                style = MaterialTheme.typography.labelMedium,
                                 color = palette.textSecondary,
-                                modifier = Modifier.width(28.dp),
+                                modifier = Modifier.padding(start = 6.dp, top = 2.dp, bottom = 2.dp),
                             )
-                            ArtworkThumb(
-                                url = track.thumbnailUrl,
-                                size = 42.dp,
-                                cornerRadius = (rowRadius.value * 0.7f).coerceIn(4f, 10f).dp,
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
+                        }
+                        itemsIndexed(displayHistory, key = { idx, _ -> historyKeys[idx] }) { idx, track ->
+                            val rowRadius = (palette.cornerRadiusDp.value * 0.6f).coerceIn(4f, 14f).dp
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(rowRadius))
+                                    .clickable { onJumpHistory(idx) }
+                                    .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Text(
-                                    text = track.title,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = palette.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = track.artist,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (track.durationMs > 0uL) {
-                                Text(
-                                    text = formatDurationMs(track.durationMs.toLong()),
+                                    text = String.format(Locale.US, "%02d", idx + 1),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = palette.textSecondary,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                    color = palette.textSecondary.copy(alpha = 0.72f),
+                                    modifier = Modifier.width(28.dp),
                                 )
-                            }
-                            if (!isRemote) {
-                                IconButton(
-                                    onClick = { onMoveUp(idx) },
-                                    enabled = idx > 0,
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.ArrowUpward,
-                                        contentDescription = "Move up",
-                                        tint = if (idx > 0) palette.textPrimary else palette.border,
-                                        modifier = Modifier.size(16.dp),
+                                ArtworkThumb(
+                                    url = track.thumbnailUrl,
+                                    size = 40.dp,
+                                    cornerRadius = (rowRadius.value * 0.7f).coerceIn(4f, 10f).dp,
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = track.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = palette.textPrimary.copy(alpha = 0.78f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = track.artist,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.textSecondary.copy(alpha = 0.72f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                IconButton(
-                                    onClick = { onMoveDown(idx) },
-                                    enabled = idx < displayUpNext.lastIndex,
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.ArrowDownward,
-                                        contentDescription = "Move down",
-                                        tint = if (idx < displayUpNext.lastIndex) palette.textPrimary else palette.border,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { onRemove(idx) },
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.Close,
-                                        contentDescription = "Remove from queue",
-                                        tint = palette.textSecondary,
-                                        modifier = Modifier.size(16.dp),
+                                if (track.durationMs > 0uL) {
+                                    Text(
+                                        text = formatDurationMs(track.durationMs.toLong()),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.textSecondary.copy(alpha = 0.72f),
+                                        modifier = Modifier.padding(horizontal = 4.dp),
                                     )
                                 }
                             }
+                        }
+                        item(key = "queue_upnext_divider") {
+                            Text(
+                                text = "Up Next (${displayUpNext.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.accent,
+                                modifier = Modifier.padding(start = 6.dp, top = 8.dp, bottom = 2.dp),
+                            )
                         }
                     }
 
-                    if (!isRemote) {
-                        item(key = "queue_infinite_footer") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 12.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (state.isExtendingQueue) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = palette.accent,
-                                )
-                                Spacer(Modifier.width(8.dp))
+                    if (displayUpNext.isEmpty()) {
+                        item(key = "queue_upnext_empty") {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
                                 Text(
-                                    text = "Loading more Up Next...",
-                                    style = MaterialTheme.typography.labelMedium,
+                                    text = if (!isRemote && state.isExtendingQueue) {
+                                        "Loading personalized Up Next tracks..."
+                                    } else if (isRemote) {
+                                        "Up Next queue from ${activeRemote.deviceName} is empty."
+                                    } else {
+                                        "Up Next is empty. Refresh or load more recommendations."
+                                    },
                                     color = palette.textSecondary,
                                 )
-                            } else {
-                                TextButton(onClick = onLoadMoreQueue) {
-                                    Text(
-                                        text = "Load more Up Next",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = palette.accent,
-                                    )
+                                if (!isRemote && displayCurrent != null && !state.isExtendingQueue) {
+                                    TextButton(
+                                        onClick = {
+                                            lastExtendAnchor = null
+                                            onLoadMoreQueue(true)
+                                        },
+                                    ) {
+                                        Text("Load Up Next Radio", color = palette.accent)
+                                    }
                                 }
                             }
                         }
-                    }
+                    } else {
+                        itemsIndexed(displayUpNext, key = { idx, _ -> queueKeys[idx] }) { idx, track ->
+                            val rowRadius = (palette.cornerRadiusDp.value * 0.6f).coerceIn(4f, 14f).dp
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(rowRadius))
+                                    .clickable { onJumpUpcoming(idx) }
+                                    .padding(start = 6.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "%02d", displayHistory.size + 2 + idx),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textSecondary,
+                                    modifier = Modifier.width(28.dp),
+                                )
+                                ArtworkThumb(
+                                    url = track.thumbnailUrl,
+                                    size = 42.dp,
+                                    cornerRadius = (rowRadius.value * 0.7f).coerceIn(4f, 10f).dp,
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = track.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = track.artist,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (track.durationMs > 0uL) {
+                                    Text(
+                                        text = formatDurationMs(track.durationMs.toLong()),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.textSecondary,
+                                        modifier = Modifier.padding(horizontal = 4.dp),
+                                    )
+                                }
+                                if (!isRemote) {
+                                    IconButton(
+                                        onClick = { onMoveUp(idx) },
+                                        enabled = idx > 0,
+                                        modifier = Modifier.size(30.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.ArrowUpward,
+                                            contentDescription = "Move up",
+                                            tint = if (idx > 0) palette.textPrimary else palette.border,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onMoveDown(idx) },
+                                        enabled = idx < displayUpNext.lastIndex,
+                                        modifier = Modifier.size(30.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.ArrowDownward,
+                                            contentDescription = "Move down",
+                                            tint = if (idx < displayUpNext.lastIndex) palette.textPrimary else palette.border,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onRemove(idx) },
+                                        modifier = Modifier.size(30.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Close,
+                                            contentDescription = "Remove from queue",
+                                            tint = palette.textSecondary,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!isRemote) {
+                            item(key = "queue_infinite_footer") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (state.isExtendingQueue) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                            color = palette.accent,
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = "Loading more Up Next...",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.textSecondary,
+                                        )
+                                    } else {
+                                        TextButton(
+                                            onClick = {
+                                                lastExtendAnchor = null
+                                                onLoadMoreQueue(true)
+                                            },
+                                        ) {
+                                            Text(
+                                                text = "Load more Up Next",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = palette.accent,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

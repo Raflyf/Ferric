@@ -334,10 +334,17 @@ pub enum BgMessage {
         error: String,
     },
     SubsonicSynced {
+        sync_gen: u64,
+        base_url: String,
+        username: String,
+        password: String,
         tracks: Vec<Track>,
         playlists: Vec<(Playlist, Vec<Track>)>,
     },
-    SubsonicFailed(String),
+    SubsonicFailed {
+        sync_gen: u64,
+        error: String,
+    },
     UpdateChecked {
         manual: bool,
         result: Result<Option<ReleaseInfo>, String>,
@@ -393,10 +400,10 @@ fn resolved_track_thumb(track: &Track) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"));
+        return Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"));
     }
     if let Some(vid) = track.id.strip_prefix("yt:video:").filter(|s| !s.is_empty()) {
-        return Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"));
+        return Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"));
     }
     None
 }

@@ -245,8 +245,17 @@ pub fn parse_spotify_embed_html(
         .and_then(Value::as_array)
         .and_then(|arr| {
             arr.iter()
-                .filter_map(|s| s.get("url").and_then(Value::as_str))
-                .next()
+                .filter_map(|s| {
+                    let url = s.get("url").and_then(Value::as_str)?;
+                    let area = s
+                        .get("width")
+                        .and_then(Value::as_u64)
+                        .or_else(|| s.get("height").and_then(Value::as_u64))
+                        .unwrap_or(0);
+                    Some((area, url))
+                })
+                .max_by_key(|(area, _)| *area)
+                .map(|(_, u)| u)
         })
         .map(ToOwned::to_owned);
 
@@ -411,7 +420,7 @@ pub fn import_youtube_public_url(raw_url: &str) -> ProviderResult<(Playlist, Vec
                 .and_then(Value::as_str)
                 .unwrap_or("YouTube Music");
             let cleaned = clean_youtube_metadata(raw_title, raw_author);
-            let thumb = Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"));
+            let thumb = Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"));
             let track = Track {
                 id: format!("yt:video:{vid}"),
                 title: cleaned.title.clone(),
@@ -617,7 +626,7 @@ fn collect_youtube_renderers_inner(
                         isrc: None,
                         spotify_id: None,
                         youtube_video_id: Some(vid.to_string()),
-                        thumbnail_url: Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg")),
+                        thumbnail_url: Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
                         replay_gain_db: 0,
                         liked: false,
                     });

@@ -7,6 +7,7 @@ pub struct PlayQueue {
     tracks: Vec<Track>,
     order: Vec<usize>,
     cursor: Option<usize>,
+    manual_up_next_count: usize,
     pub shuffle: bool,
     pub repeat: RepeatMode,
 }
@@ -28,6 +29,7 @@ impl PlayQueue {
 
     pub fn set_tracks(&mut self, tracks: Vec<Track>, start_index: Option<usize>) {
         self.tracks = tracks;
+        self.manual_up_next_count = 0;
         self.rebuild_order(start_index);
     }
 
@@ -86,6 +88,9 @@ impl PlayQueue {
         self.tracks.push(track);
         let insert_pos = self.cursor.map_or(0, |c| (c + 1).min(self.order.len()));
         self.order.insert(insert_pos, idx);
+        if self.cursor.is_some() {
+            self.manual_up_next_count = self.manual_up_next_count.saturating_add(1);
+        }
     }
 
     /// Append a single track to the end of the active queue (allowing explicit re-queueing).
@@ -121,6 +126,8 @@ impl PlayQueue {
         let track_idx = self.order.remove(target);
         if target < pos {
             self.cursor = Some(pos - 1);
+        } else if offset < self.manual_up_next_count {
+            self.manual_up_next_count = self.manual_up_next_count.saturating_sub(1);
         }
         let removed = self.tracks.get(track_idx).cloned();
         self.compact_unreferenced_tracks();
@@ -150,8 +157,10 @@ impl PlayQueue {
     pub fn remove_track_by_id(&mut self, track_id: &str) -> bool {
         let mut removed_any = false;
         let orig_cp = self.cursor;
+        let orig_manual = self.manual_up_next_count;
         let mut new_order = Vec::with_capacity(self.order.len());
         let mut removed_before_cursor = 0usize;
+        let mut kept_manual_count = 0usize;
         let mut removed_cursor = false;
         for (ord_pos, &track_idx) in self.order.iter().enumerate() {
             let matches = self.tracks.get(track_idx).is_some_and(|t| t.id == track_id);
@@ -165,11 +174,18 @@ impl PlayQueue {
                     }
                 }
             } else {
+                if let Some(cp) = orig_cp
+                    && ord_pos > cp
+                    && ord_pos <= cp.saturating_add(orig_manual)
+                {
+                    kept_manual_count += 1;
+                }
                 new_order.push(track_idx);
             }
         }
         if removed_any {
             self.order = new_order;
+            let mut wrapped_to_zero = false;
             self.cursor = if self.order.is_empty() {
                 None
             } else {
@@ -179,6 +195,7 @@ impl PlayQueue {
                         if adjusted < self.order.len() {
                             Some(adjusted)
                         } else if self.repeat == RepeatMode::All {
+                            wrapped_to_zero = true;
                             Some(0)
                         } else {
                             None
@@ -188,6 +205,21 @@ impl PlayQueue {
                     }
                 })
             };
+            if let Some(new_cp) = self.cursor {
+                if wrapped_to_zero {
+                    self.manual_up_next_count = 0;
+                } else if removed_cursor {
+                    // The first surviving post-cursor item becomes the active track at `new_cp`.
+                    self.manual_up_next_count = kept_manual_count
+                        .saturating_sub(1)
+                        .min(self.order.len().saturating_sub(new_cp + 1));
+                } else {
+                    self.manual_up_next_count =
+                        kept_manual_count.min(self.order.len().saturating_sub(new_cp + 1));
+                }
+            } else {
+                self.manual_up_next_count = 0;
+            }
             self.compact_unreferenced_tracks();
         }
         removed_any
@@ -235,9 +267,17 @@ impl PlayQueue {
             None => offset,
         };
         if target < self.order.len() {
+            if self.cursor.is_some() {
+                self.manual_up_next_count = self
+                    .manual_up_next_count
+                    .saturating_sub(offset.saturating_add(1));
+            } else {
+                self.manual_up_next_count = 0;
+            }
             self.cursor = Some(target);
             self.current()
         } else if self.repeat == RepeatMode::All && !self.order.is_empty() {
+            self.manual_up_next_count = 0;
             self.cursor = Some(target % self.order.len());
             self.current()
         } else {
@@ -288,7 +328,40 @@ impl PlayQueue {
         };
         let target = start.saturating_add(window_idx).min(len - 1);
         self.cursor = Some(target);
+        self.manual_up_next_count = 0;
         self.current()
+    }
+
+    /// Jumps to a track by exact `track_id` (preferring upcoming entries after the cursor so
+    /// Relay-trimmed queue windows never jump to the wrong index), falling back to window index.
+    pub fn jump_to_track_id_or_window_index(
+        &mut self,
+        track_id: &str,
+        window_idx: usize,
+        max_len: usize,
+    ) -> Option<&Track> {
+        let trimmed = track_id.trim();
+        if !trimmed.is_empty() && !self.order.is_empty() {
+            let len = self.order.len();
+            let cur_pos = self.cursor.unwrap_or(0).min(len - 1);
+            if let Some(rel) = self.order[cur_pos + 1..]
+                .iter()
+                .position(|&idx| self.tracks.get(idx).is_some_and(|t| t.id == trimmed))
+            {
+                self.cursor = Some(cur_pos + 1 + rel);
+                self.manual_up_next_count = 0;
+                return self.current();
+            }
+            if let Some(pos) = self.order[..=cur_pos]
+                .iter()
+                .position(|&idx| self.tracks.get(idx).is_some_and(|t| t.id == trimmed))
+            {
+                self.cursor = Some(pos);
+                self.manual_up_next_count = 0;
+                return self.current();
+            }
+        }
+        self.jump_to_connect_window_index(window_idx, max_len)
     }
 
     pub fn len(&self) -> usize {
@@ -361,6 +434,7 @@ impl PlayQueue {
         if track_idx >= self.tracks.len() {
             return None;
         }
+        self.manual_up_next_count = 0;
         if let Some(pos) = self.order.iter().position(|&idx| idx == track_idx) {
             self.cursor = Some(pos);
         } else {
@@ -388,17 +462,25 @@ impl PlayQueue {
                 self.cursor = Some(pos);
             }
             (Some(pos), RepeatMode::All) => {
-                self.cursor = Some((pos + 1) % self.order.len());
+                let next_pos = (pos + 1) % self.order.len();
+                self.cursor = Some(next_pos);
+                if next_pos == pos + 1 {
+                    self.manual_up_next_count = self.manual_up_next_count.saturating_sub(1);
+                } else {
+                    self.manual_up_next_count = 0;
+                }
             }
             (Some(pos), RepeatMode::Off) => {
                 if pos + 1 < self.order.len() {
                     self.cursor = Some(pos + 1);
+                    self.manual_up_next_count = self.manual_up_next_count.saturating_sub(1);
                 } else {
                     return None;
                 }
             }
             (None, _) => {
                 self.cursor = Some(0);
+                self.manual_up_next_count = 0;
             }
         }
         self.current()
@@ -414,14 +496,17 @@ impl PlayQueue {
             Some(pos) => {
                 if pos + 1 < self.order.len() {
                     self.cursor = Some(pos + 1);
+                    self.manual_up_next_count = self.manual_up_next_count.saturating_sub(1);
                 } else if self.repeat != RepeatMode::Off {
                     self.cursor = Some(0);
+                    self.manual_up_next_count = 0;
                 } else {
                     return None;
                 }
             }
             None => {
                 self.cursor = Some(0);
+                self.manual_up_next_count = 0;
             }
         }
         self.current()
@@ -431,6 +516,7 @@ impl PlayQueue {
         if self.order.is_empty() {
             return None;
         }
+        self.manual_up_next_count = 0;
         match self.cursor {
             Some(0) => {
                 self.cursor = if self.repeat == RepeatMode::All {
@@ -445,12 +531,71 @@ impl PlayQueue {
         self.current()
     }
 
+    /// Peek already-played tracks before the active cursor in queue order.
+    pub fn peek_history(&self, limit: usize) -> Vec<&Track> {
+        let Some(cursor) = self.cursor else {
+            return Vec::new();
+        };
+        if limit == 0 || self.order.is_empty() {
+            return Vec::new();
+        }
+        let pos = cursor.min(self.order.len());
+        let start = pos.saturating_sub(limit);
+        self.order[start..pos]
+            .iter()
+            .filter_map(|&idx| self.tracks.get(idx))
+            .collect()
+    }
+
+    /// Jump directly to a track inside the `peek_history(limit)` slice.
+    pub fn jump_to_history(&mut self, history_index: usize, limit: usize) -> Option<&Track> {
+        let pos = self.cursor?.min(self.order.len());
+        if limit == 0 || self.order.is_empty() {
+            return None;
+        }
+        let start = pos.saturating_sub(limit);
+        let target = start.checked_add(history_index)?;
+        if target >= pos || target >= self.order.len() {
+            return None;
+        }
+        self.cursor = Some(target);
+        self.manual_up_next_count = 0;
+        self.current()
+    }
+
+    /// Remove everything after the current cursor while keeping played history intact.
+    pub fn clear_up_next_preserving_history(&mut self) {
+        if let Some(pos) = self.cursor {
+            let keep = pos.saturating_add(1).min(self.order.len());
+            self.order.truncate(keep);
+            self.manual_up_next_count = 0;
+            self.compact_unreferenced_tracks();
+        } else {
+            self.set_tracks(Vec::new(), None);
+        }
+    }
+
+    /// Remove auto-generated Up Next items after any explicit Play Next tracks while keeping history intact.
+    pub fn clear_auto_up_next_preserving_history_and_manual(&mut self) {
+        if let Some(pos) = self.cursor {
+            let keep = pos
+                .saturating_add(1)
+                .saturating_add(self.manual_up_next_count)
+                .min(self.order.len());
+            self.order.truncate(keep);
+            self.manual_up_next_count = keep.saturating_sub(pos.saturating_add(1));
+            self.compact_unreferenced_tracks();
+        } else {
+            self.set_tracks(Vec::new(), None);
+        }
+    }
+
     /// Peek upcoming tracks (for Up Next pane & Deck B gapless pre-buffering).
     pub fn peek_upcoming(&self, limit: usize) -> Vec<&Track> {
         let Some(pos) = self.cursor else {
             return Vec::new();
         };
-        let capped = limit.min(self.order.len());
+        let capped = limit.min(self.order.len().saturating_sub(1));
         let mut out = Vec::with_capacity(capped);
         for offset in 1..=capped {
             let Some(next_pos) = pos.checked_add(offset) else {
@@ -471,6 +616,7 @@ impl PlayQueue {
     }
 
     fn rebuild_order(&mut self, anchor_track: Option<usize>) {
+        self.manual_up_next_count = 0;
         let n = self.tracks.len();
         if n == 0 {
             self.order.clear();
@@ -667,5 +813,166 @@ mod tests {
         let (win_after, cur_after) = q.ordered_queue_window(200);
         assert_eq!(cur_after, 3);
         assert_eq!(win_after[0].id, "4");
+    }
+
+    #[test]
+    fn jump_to_track_id_or_window_index_prefers_exact_track_id_over_drifted_index() {
+        let tracks: Vec<Track> = (0..12)
+            .map(|i| dummy_track(&format!("trk_{i}"), &format!("Artist {i}")))
+            .collect();
+        let mut q = PlayQueue::new();
+        q.set_tracks(tracks, Some(2)); // playing trk_2
+
+        // Even if the remote window index drifted (e.g., 1 instead of 7), exact track_id wins.
+        let jumped = q.jump_to_track_id_or_window_index("trk_7", 1, 200).cloned();
+        assert_eq!(jumped.as_ref().map(|t| t.id.as_str()), Some("trk_7"));
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("trk_7"));
+
+        // Unmatched track_id falls back cleanly to window index.
+        let fallback = q
+            .jump_to_track_id_or_window_index("trk_nonexistent", 2, 200)
+            .cloned();
+        assert!(fallback.is_some());
+    }
+
+    #[test]
+    fn peek_history_and_jump_to_history_preserve_played_prefix() {
+        let mut q = PlayQueue::new();
+        q.set_tracks(
+            vec![
+                dummy_track("t1", "A"),
+                dummy_track("t2", "B"),
+                dummy_track("t3", "C"),
+                dummy_track("t4", "D"),
+            ],
+            Some(0),
+        );
+        assert!(q.peek_history(10).is_empty());
+        assert_eq!(q.next_track().map(|t| t.id.as_str()), Some("t2"));
+        assert_eq!(q.next_track().map(|t| t.id.as_str()), Some("t3"));
+
+        let hist: Vec<&str> = q.peek_history(10).iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(hist, vec!["t1", "t2"]);
+
+        let jumped = q.jump_to_history(0, 10).cloned();
+        assert_eq!(jumped.as_ref().map(|t| t.id.as_str()), Some("t1"));
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("t1"));
+        assert_eq!(
+            q.peek_upcoming(5)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t2", "t3", "t4"]
+        );
+    }
+
+    #[test]
+    fn clear_up_next_preserving_history_keeps_played_prefix() {
+        let mut q = PlayQueue::new();
+        q.set_tracks(
+            vec![
+                dummy_track("t1", "A"),
+                dummy_track("t2", "B"),
+                dummy_track("t3", "C"),
+                dummy_track("t4", "D"),
+            ],
+            Some(2), // playing t3; history = [t1, t2]; up_next = [t4]
+        );
+        q.clear_up_next_preserving_history();
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("t3"));
+        assert!(q.peek_upcoming(10).is_empty());
+        assert_eq!(
+            q.peek_history(10)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t1", "t2"]
+        );
+    }
+
+    #[test]
+    fn clear_auto_up_next_preserves_history_and_manual_play_next() {
+        let mut q = PlayQueue::new();
+        q.set_tracks(
+            vec![
+                dummy_track("h1", "H"),
+                dummy_track("cur", "C"),
+                dummy_track("auto1", "A1"),
+                dummy_track("auto2", "A2"),
+            ],
+            Some(1),
+        );
+        q.insert_play_next(dummy_track("pn1", "PN"));
+        q.clear_auto_up_next_preserving_history_and_manual();
+
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("cur"));
+        assert_eq!(
+            q.peek_history(10)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h1"]
+        );
+        assert_eq!(
+            q.peek_upcoming(10)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pn1"]
+        );
+    }
+
+    #[test]
+    fn peek_upcoming_repeat_all_never_duplicates_active_track() {
+        let mut q = PlayQueue::new();
+        q.set_tracks(vec![dummy_track("solo", "S")], Some(0));
+        q.repeat = RepeatMode::All;
+        assert!(q.peek_upcoming(10).is_empty());
+
+        q.set_tracks(
+            vec![
+                dummy_track("t1", "A"),
+                dummy_track("t2", "B"),
+                dummy_track("t3", "C"),
+            ],
+            Some(2),
+        );
+        q.repeat = RepeatMode::All;
+        let up: Vec<&str> = q.peek_upcoming(10).iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(up, vec!["t1", "t2"]);
+    }
+
+    #[test]
+    fn manual_up_next_count_survives_cursor_removal_and_repeat_one() {
+        let mut q = PlayQueue::new();
+        q.set_tracks(
+            vec![dummy_track("c", "C"), dummy_track("auto1", "A1")],
+            Some(0),
+        );
+        q.repeat = RepeatMode::All;
+        q.insert_play_next(dummy_track("m2", "M2"));
+        q.insert_play_next(dummy_track("m1", "M1"));
+        assert!(q.remove_track_by_id("c"));
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("m1"));
+
+        q.clear_auto_up_next_preserving_history_and_manual();
+        assert_eq!(
+            q.peek_upcoming(10)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m2"]
+        );
+
+        q.repeat = RepeatMode::One;
+        assert_eq!(q.next_track().map(|t| t.id.as_str()), Some("m1"));
+        q.clear_auto_up_next_preserving_history_and_manual();
+        assert_eq!(
+            q.peek_upcoming(10)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m2"]
+        );
     }
 }

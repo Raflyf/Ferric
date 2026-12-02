@@ -2,12 +2,15 @@
 
 use crate::FerricController;
 use ferric_audio::engine::EngineCommand;
+use ferric_core::db::PairedDeviceRow;
 use ferric_core::models::{Track, TrackSource};
 use ferric_sync::{
     ConnectConfig, ConnectEngine, ConnectEvent, ConnectSnapshot, DeviceKind, LocalPlaybackSnapshot,
-    QrMatrix, QueueEntry, RemoteAction, SessionState,
+    QrMatrix, QueueEntry, RemoteAction, SessionState, TrustedDeviceInfo, TrustedDeviceRecord,
+    hex_decode_32, hex_encode, pair_key_fingerprint,
 };
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,12 +26,43 @@ impl FerricController {
         if !self.cfg.enable_connect {
             return;
         }
+        let (enabled, trusted_devices) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let trusted = st
+                .db
+                .list_paired_devices()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|row| {
+                    let pair_key = hex_decode_32(&row.pair_key_hex)?;
+                    Some(TrustedDeviceRecord {
+                        device_id: row.device_id.clone(),
+                        device_name: row.device_name.clone(),
+                        device_kind: DeviceKind::parse(&row.device_kind),
+                        pair_key,
+                        trusted_at_utc: row.trusted_at_utc,
+                    })
+                })
+                .collect::<Vec<_>>();
+            (st.connect_enabled, trusted)
+        };
+        if !enabled {
+            return;
+        }
+        {
+            let guard = self.connect.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_some() {
+                return;
+            }
+        }
         let weak: Weak<Self> = Arc::downgrade(self);
         let cfg = ConnectConfig {
             device_id: self.cfg.device_id.clone(),
             device_name: self.cfg.device_name.clone(),
             device_kind: self.cfg.device_kind,
             bind_ephemeral_udp: self.cfg.headless_audio,
+            trusted_devices,
+            require_device_approval: true,
         };
         let on_event = Arc::new(move |ev: ConnectEvent| {
             let Some(ctrl) = weak.upgrade() else {
@@ -40,10 +74,54 @@ impl FerricController {
             let engine = Arc::new(engine);
             {
                 let mut slot = self.connect.lock().unwrap_or_else(|p| p.into_inner());
+                if slot.is_some() {
+                    drop(slot);
+                    engine.shutdown();
+                    return;
+                }
                 *slot = Some(Arc::clone(&engine));
             }
             self.sync_connect_accounts();
             self.push_connect_playback_snapshot();
+        }
+    }
+
+    #[must_use]
+    pub fn is_connect_enabled(&self) -> bool {
+        if !self.cfg.enable_connect {
+            return false;
+        }
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.connect_enabled
+    }
+
+    /// Persist and apply Ferric Connect enabled/disabled state without touching local playback
+    /// or linked music service accounts.
+    pub fn set_connect_enabled(self: &Arc<Self>, enabled: bool) {
+        if !self.cfg.enable_connect {
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.connect_enabled = enabled;
+            st.handoff_gen = st.handoff_gen.wrapping_add(1);
+            let _ = st.db.save_connect_enabled(enabled);
+        }
+        if !enabled {
+            let conn = self
+                .connect
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(conn) = conn {
+                conn.shutdown();
+            }
+            self.sink.on_connect_state_changed(self.get_connect_state());
+            self.sink.on_toast("Ferric Connect turned off".to_string());
+        } else {
+            self.start_connect_engine();
+            self.sink.on_connect_state_changed(self.get_connect_state());
+            self.sink.on_toast("Ferric Connect turned on".to_string());
         }
     }
 
@@ -93,12 +171,20 @@ impl FerricController {
             return;
         };
         let tele = self.telemetry();
-        let is_playing = is_playing_override.unwrap_or(tele.is_playing);
         let snap = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let position_ms = pos_override_ms
-                .or(st.pending_handoff_seek_ms)
-                .unwrap_or(tele.position_ms);
+            let is_playing = if st.awaiting_local_load {
+                false
+            } else {
+                is_playing_override.unwrap_or(tele.is_playing)
+            };
+            let position_ms = if st.awaiting_local_load {
+                pos_override_ms.or(st.pending_handoff_seek_ms).unwrap_or(0)
+            } else {
+                pos_override_ms
+                    .or(st.pending_handoff_seek_ms)
+                    .unwrap_or(tele.position_ms)
+            };
             let current_track = st.queue.current().map(QueueEntry::from_track);
             let (ordered, current_index) = st.queue.ordered_queue_window(200);
             let queue: Vec<QueueEntry> = ordered.into_iter().map(QueueEntry::from_track).collect();
@@ -160,7 +246,27 @@ impl FerricController {
         if let Some(e) = engine {
             e.snapshot()
         } else {
+            let trusted_devices = {
+                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.db
+                    .list_paired_devices()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|row| {
+                        let key = hex_decode_32(&row.pair_key_hex)?;
+                        Some(TrustedDeviceInfo {
+                            device_id: row.device_id.clone(),
+                            device_name: row.device_name.clone(),
+                            device_kind: DeviceKind::parse(&row.device_kind),
+                            fingerprint: pair_key_fingerprint(&key),
+                            trusted_at_utc: row.trusted_at_utc,
+                            connected: false,
+                        })
+                    })
+                    .collect()
+            };
             ConnectSnapshot {
+                enabled: false,
                 local_device_id: self.cfg.device_id.clone(),
                 local_device_name: self.cfg.device_name.clone(),
                 local_device_kind: self.cfg.device_kind,
@@ -172,6 +278,8 @@ impl FerricController {
                 is_account_ready: false,
                 relay_connected: false,
                 peers: Vec::new(),
+                pending_approvals: Vec::new(),
+                trusted_devices,
                 active_queue: Vec::new(),
                 active_queue_index: 0,
             }
@@ -261,6 +369,49 @@ impl FerricController {
         }
     }
 
+    pub fn connect_approve_peer(&self, device_id: String) {
+        let engine = {
+            self.connect
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
+        if let Some(e) = engine {
+            e.approve_peer(device_id);
+        }
+    }
+
+    pub fn connect_deny_peer(&self, device_id: String) {
+        let engine = {
+            self.connect
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
+        if let Some(e) = engine {
+            e.deny_peer(device_id);
+        }
+    }
+
+    pub fn connect_revoke_trusted_device(&self, device_id: String) {
+        let engine = {
+            self.connect
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
+        if let Some(e) = engine {
+            e.revoke_trusted_device(device_id);
+        } else {
+            {
+                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = st.db.remove_paired_device(&device_id);
+            }
+            self.sink.on_connect_state_changed(self.get_connect_state());
+            self.sink.on_toast("Removed trusted device".to_string());
+        }
+    }
+
     #[must_use]
     pub fn connect_get_qr_uri(&self) -> String {
         let engine = {
@@ -314,8 +465,32 @@ impl FerricController {
             ConnectEvent::YieldedActiveSpeaker {
                 new_speaker_name, ..
             } => {
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.resolve_gen = st.resolve_gen.wrapping_add(1);
+                    st.handoff_gen = st.handoff_gen.wrapping_add(1);
+                    st.paused_while_resolving = true;
+                    st.pending_handoff_seek_ms = None;
+                    st.awaiting_local_load = false;
+                }
                 self.send_audio(EngineCommand::Pause);
+                self.push_connect_playback_snapshot_override(Some(false), None);
                 self.sink.on_toast(format!("Playing on {new_speaker_name}"));
+            }
+            ConnectEvent::TrustedDeviceAdded(rec) => {
+                let row = PairedDeviceRow {
+                    device_id: rec.device_id.clone(),
+                    device_name: rec.device_name.clone(),
+                    device_kind: rec.device_kind.as_str().to_string(),
+                    pair_key_hex: hex_encode(&rec.pair_key),
+                    trusted_at_utc: rec.trusted_at_utc,
+                };
+                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = st.db.upsert_paired_device(&row);
+            }
+            ConnectEvent::TrustedDeviceRemoved(device_id) => {
+                let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = st.db.remove_paired_device(&device_id);
             }
             ConnectEvent::Toast(msg) => {
                 self.sink.on_toast(msg);
@@ -343,11 +518,10 @@ impl FerricController {
             RemoteAction::SeekTo { position_ms } => {
                 {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let is_pending_online = st
-                        .queue
-                        .current()
-                        .and_then(|t| t.path.as_ref())
-                        .is_none_or(|p| !p.is_file());
+                    let is_pending_online = st.awaiting_local_load
+                        && st.queue.current().is_none_or(|t| {
+                            !crate::FerricController::is_track_locally_available(&st.db, t)
+                        });
                     st.pending_handoff_seek_ms = if is_pending_online {
                         Some(position_ms)
                     } else {
@@ -367,17 +541,33 @@ impl FerricController {
             RemoteAction::JumpToQueueIndex { index } => {
                 let _ = self.jump_to_connect_window_local_only(index);
             }
+            RemoteAction::JumpToQueueTrack { track_id, index } => {
+                let _ = self.jump_to_connect_track_local_only(&track_id, index);
+            }
             RemoteAction::PlayQueue {
                 tracks,
                 start_index,
                 context,
             } => {
+                let req_gen = {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.handoff_gen = st.handoff_gen.wrapping_add(1);
+                    st.handoff_gen
+                };
                 let this = Arc::clone(self);
                 let _ = std::thread::Builder::new()
                     .name("ferric-connect-queue".to_string())
                     .spawn(move || {
+                        if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                            return;
+                        }
                         let hydrated = this.hydrate_connect_tracks(tracks);
-                        if !hydrated.is_empty() {
+                        let still_valid = {
+                            let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            st.handoff_gen == req_gen
+                                && !this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
+                        } && !this.is_controlling_remote();
+                        if still_valid && !hydrated.is_empty() {
                             let idx = start_index.min(hydrated.len() - 1);
                             let _ = this.play_queue_local_only(hydrated, idx, context);
                         }
@@ -428,6 +618,9 @@ impl FerricController {
             RemoteAction::ClearUpNext => {
                 self.clear_up_next_local_only();
             }
+            RemoteAction::RefreshQueue => {
+                let _ = self.refresh_queue_up_next_local_only();
+            }
             RemoteAction::TransferActiveSpeaker { .. } | RemoteAction::SetSimulcastMode { .. } => {}
         }
     }
@@ -438,11 +631,16 @@ impl FerricController {
         queue: Vec<QueueEntry>,
         current_index: usize,
     ) {
+        let req_gen = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.handoff_gen = st.handoff_gen.wrapping_add(1);
+            st.handoff_gen
+        };
         let this = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("ferric-connect-handoff".to_string())
             .spawn(move || {
-                this.apply_became_active_speaker_worker(state, queue, current_index);
+                this.apply_became_active_speaker_worker(state, queue, current_index, req_gen);
             });
     }
 
@@ -451,7 +649,11 @@ impl FerricController {
         state: SessionState,
         queue: Vec<QueueEntry>,
         current_index: usize,
+        req_gen: u64,
     ) {
+        if self.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+            return;
+        }
         let mut tracks = self.hydrate_connect_tracks(queue);
         if tracks.is_empty()
             && let Some(tid) = state.track_id.clone()
@@ -495,8 +697,14 @@ impl FerricController {
             adj_seek
         };
 
+        if self.monitor_sync.shutdown_flag.load(Ordering::Acquire) || self.is_controlling_remote() {
+            return;
+        }
         {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.handoff_gen != req_gen {
+                return;
+            }
             st.queue.repeat = state.repeat_mode;
             st.queue.set_shuffle(state.shuffle_enabled);
         }
@@ -522,16 +730,14 @@ impl FerricController {
                 if !state.is_playing {
                     self.send_audio(EngineCommand::Pause);
                 }
-                self.push_connect_playback_snapshot_override(
-                    Some(state.is_playing),
-                    Some(seek_target_ms),
-                );
                 self.sink
                     .on_toast("Switched playback to this device".to_string());
             }
             Err(_) => {
                 let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 st.pending_handoff_seek_ms = None;
+                drop(st);
+                self.push_connect_playback_snapshot_override(Some(false), None);
             }
         }
     }

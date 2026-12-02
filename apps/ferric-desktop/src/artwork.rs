@@ -14,18 +14,17 @@ use std::time::{Duration, Instant};
 const FAILED_TTL: Duration = Duration::from_secs(120);
 const MAX_FAILED_ENTRIES: usize = 256;
 
-/// Single lean sequential decoder thread avoids parallel full-res JPEG/PNG decode RAM spikes
-/// while decoding disk-cached covers rapidly.
-const WORKER_THREADS: usize = 1;
-/// Hard LRU cap for 160x160 grid/sidebar/queue thumbnails (~100 KB each, <= 11.2 MB VRAM total;
-/// CPU `Vec<u32>` freed immediately on D3D11 upload). Hero 256x256 artwork lives in its own
+/// Decode pool (3 threads) keeps parallel HTTP/disk cover decodes responsive across grids and heroes
+/// without starving audio threads or exploding decoded memory.
+const WORKER_THREADS: usize = 3;
+/// Hard LRU cap for 256x256 grid/sidebar/queue thumbnails. Hero 640x640 artwork lives in its own
 /// dedicated single slot (`hero_entry`) so high-res covers never accumulate across long sessions.
-const MAX_CACHED_TEXTURES: usize = 112;
+const MAX_CACHED_TEXTURES: usize = 160;
 /// Crisp card thumbnail size (area-box downscaled + hardware D3D11 linear filtering: sharp on
-/// 200px Grid/Shelf/Station cards without stair-stepping or memory bloat).
-const THUMB_MAX_DIM: usize = 160;
+/// Grid/Shelf/Station cards without stair-stepping or memory bloat).
+const THUMB_MAX_DIM: usize = 256;
 /// High-detail size reserved solely for the currently playing hero/fullscreen artwork.
-const HERO_MAX_DIM: usize = 256;
+const HERO_MAX_DIM: usize = 640;
 
 #[derive(Clone)]
 pub struct CachedArtwork {
@@ -169,9 +168,18 @@ impl ArtworkCache {
     }
 
     fn enqueue_job(&self, job: ArtworkJob) {
+        let is_hero = match &job {
+            ArtworkJob::Url { max_dim, .. } | ArtworkJob::LocalFile { max_dim, .. } => {
+                *max_dim >= HERO_MAX_DIM
+            }
+        };
         let (lock, cvar) = &*self.job_queue;
         if let Ok(mut guard) = lock.lock() {
-            guard.push_back(job);
+            if is_hero {
+                guard.push_front(job);
+            } else {
+                guard.push_back(job);
+            }
             cvar.notify_one();
         }
     }
@@ -205,7 +213,7 @@ impl ArtworkCache {
             .filter(|s| !s.is_empty())
             .or_else(|| track.id.strip_prefix("yt:video:").filter(|s| !s.is_empty()))
         {
-            return Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"));
+            return Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"));
         }
         // Avoid synchronous `Path::is_file()` syscalls during UI render; worker thread verifies existence.
         if let Some(path) = track.path.as_ref().filter(|p| !p.as_os_str().is_empty()) {
@@ -400,6 +408,13 @@ impl ArtworkCache {
         !self.in_flight.is_empty()
     }
 
+    pub fn is_in_flight_for_track(&self, track: &Track) -> bool {
+        let Some(key) = Self::key_for_track(track) else {
+            return false;
+        };
+        self.in_flight.contains(&(key.clone(), true)) || self.in_flight.contains(&(key, false))
+    }
+
     /// Release every decoded cover texture while hidden in System Tray and pause background
     /// artwork decoding so hidden track changes never pile up unread RGBA buffers in `done_rx`.
     pub fn clear_all_for_tray(&mut self, cx: &mut Cx) {
@@ -455,7 +470,11 @@ impl ArtworkCache {
     }
 
     pub fn snapshot(&self) -> HashMap<String, CachedArtwork> {
-        self.entries.clone()
+        let mut out = self.entries.clone();
+        if let Some((hk, hv)) = &self.hero_entry {
+            out.insert(hk.clone(), hv.clone());
+        }
+        out
     }
 
     pub fn clear_memory(&mut self) {
@@ -622,10 +641,58 @@ fn decode_and_downscale(bytes: &[u8], max_dim: usize) -> Option<ImageBuffer> {
     {
         return None;
     }
+    let decoded = crop_yt_letterbox_bars(decoded);
     if decoded.width <= max_dim && decoded.height <= max_dim {
         return Some(decoded);
     }
     Some(downscale_area_box(&decoded, max_dim))
+}
+
+/// Crop pure black 4:3 letterbox bars (e.g. YouTube `hqdefault.jpg` 480x360) down to centered
+/// 16:9 content when both top and bottom strips are nearly pure black.
+fn crop_yt_letterbox_bars(buf: ImageBuffer) -> ImageBuffer {
+    let w = buf.width;
+    let h = buf.height;
+    if w < 120 || h < 90 {
+        return buf;
+    }
+    let aspect = w as f32 / h as f32;
+    if !(1.28..=1.38).contains(&aspect) {
+        return buf;
+    }
+    let band_h = (h / 10).max(6);
+    if band_h * 2 >= h {
+        return buf;
+    }
+    let avg_luma = |rows: std::ops::Range<usize>| -> u32 {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for y in rows {
+            let row_off = y * w;
+            for x in (0..w).step_by(4) {
+                let px = buf.data[row_off + x];
+                let b = px & 0xFF;
+                let g = (px >> 8) & 0xFF;
+                let r = (px >> 16) & 0xFF;
+                sum += u64::from((r + g + b) / 3);
+                count += 1;
+            }
+        }
+        sum.checked_div(count).map_or(255, |v| v as u32)
+    };
+    if avg_luma(0..band_h) >= 14 || avg_luma((h - band_h)..h) >= 14 {
+        return buf;
+    }
+    let target_h = ((w * 9) / 16).clamp(32, h);
+    let y0 = (h - target_h) / 2;
+    let start = y0 * w;
+    let end = (y0 + target_h) * w;
+    ImageBuffer {
+        width: w,
+        height: target_h,
+        data: buf.data[start..end].to_vec(),
+        animation: None,
+    }
 }
 
 /// High-quality aspect-preserving area/box-filter downscaler over packed BGRA `u32` pixels.

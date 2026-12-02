@@ -9,10 +9,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -60,9 +63,12 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.BlurOn
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Celebration
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Diamond
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -72,6 +78,7 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.FlipToBack
 import androidx.compose.material.icons.rounded.FlipToFront
+import androidx.compose.material.icons.rounded.Grain
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Layers
@@ -82,6 +89,7 @@ import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -159,14 +167,17 @@ import dev.livelydesk.ferric.util.ShareCardAspect
 import dev.livelydesk.ferric.util.ShareCardRenderer
 import dev.livelydesk.ferric.util.ShareCardStyle
 import dev.livelydesk.ferric.util.ShareCollageItem
+import dev.livelydesk.ferric.util.SubjectCutoutEffect
 import dev.livelydesk.ferric.util.SubjectCutoutHelper
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.ferric_mobile_ffi.FfiLyricsState
 import uniffi.ferric_mobile_ffi.FfiTrack
 
@@ -240,10 +251,11 @@ fun ShareCollageEditor(
     val lyricsLoadingIds = remember { mutableStateMapOf<String, Boolean>() }
 
     // Foreground subject cutout bitmap cached on (photo, aspect, subjectCutoutEnabled, crop transform)
+    var cutoutEffect by remember { mutableStateOf(SubjectCutoutEffect.NONE) }
     var subjectCutoutBmp by remember { mutableStateOf<Bitmap?>(null) }
+    var stylizedCutoutBmp by remember { mutableStateOf<Bitmap?>(null) }
     var cutoutTransform by remember { mutableStateOf(Triple(0f, 0f, 1f)) }
     var extractingCutout by remember { mutableStateOf(false) }
-    var cutoutFailureNotified by remember { mutableStateOf(false) }
 
     val galleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -282,6 +294,7 @@ fun ShareCollageEditor(
         mutableStateOf(defaultCoverUrl ?: cardItems.firstOrNull()?.track?.thumbnailUrl)
     }
     val bgModel: Any? = customBgUri ?: fixedCoverBgUrl
+    var cutoutFailureNotified by remember(bgModel) { mutableStateOf(false) }
 
     val effBgOx = if (customBgUri != null) bgOffsetX else 0f
     val effBgOy = if (customBgUri != null) bgOffsetY else 0f
@@ -333,8 +346,28 @@ fun ShareCollageEditor(
         extractingCutout = false
     }
 
+    LaunchedEffect(subjectCutoutBmp, cutoutEffect, coverShade.accent) {
+        val baseBmp = subjectCutoutBmp
+        if (baseBmp == null || baseBmp.isRecycled || cutoutEffect == SubjectCutoutEffect.NONE) {
+            stylizedCutoutBmp = null
+            return@LaunchedEffect
+        }
+        val accentArgb = coverShade.accent.toArgb()
+        val styled = try {
+            withContext(Dispatchers.Default) {
+                SubjectCutoutHelper.applyCutoutEffect(baseBmp, cutoutEffect, accentArgb)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        stylizedCutoutBmp = styled
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            stylizedCutoutBmp = null
             subjectCutoutBmp = null
         }
     }
@@ -664,7 +697,9 @@ fun ShareCollageEditor(
                         LocalFerricPalette provides (if (cardStyle == ShareCardStyle.LIQUID_GLASS) liquidPreviewPalette else palette),
                     ) {
                         behindCards.forEachIndexed { idx, item ->
-                            RenderInteractiveCard(item, idx)
+                            androidx.compose.runtime.key(item.id) {
+                                RenderInteractiveCard(item, idx)
+                            }
                         }
                         if (subjectCutoutEnabled && cutout != null) {
                             val dimScale = (1f - bgDarken.coerceIn(0f, 0.85f) * 0.40f).coerceIn(0.45f, 1f)
@@ -682,8 +717,10 @@ fun ShareCollageEditor(
                             }
                             val (cutOx, cutOy, cutScale) = cutoutTransform
                             val relScale = effBgScale / cutScale.coerceAtLeast(1f)
+                            val displayCutout = stylizedCutoutBmp ?: cutout
+                            val displayCutoutImg = remember(displayCutout) { displayCutout.asImageBitmap() }
                             Image(
-                                bitmap = cutout.asImageBitmap(),
+                                bitmap = displayCutoutImg,
                                 contentDescription = null,
                                 contentScale = ContentScale.FillBounds,
                                 colorFilter = dimFilter,
@@ -698,7 +735,9 @@ fun ShareCollageEditor(
                             )
                         }
                         frontCards.forEachIndexed { idx, item ->
-                            RenderInteractiveCard(item, behindCards.size + idx)
+                            androidx.compose.runtime.key(item.id) {
+                                RenderInteractiveCard(item, behindCards.size + idx)
+                            }
                         }
                     }
 
@@ -1312,6 +1351,31 @@ fun ShareCollageEditor(
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
+                                AnimatedVisibility(
+                                    visible = subjectCutoutEnabled,
+                                    enter = fadeIn(tween(180)) + expandVertically(tween(200)),
+                                    exit = fadeOut(tween(150)) + shrinkVertically(tween(180)),
+                                ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = "Subject Outline & Glow",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.textSecondary,
+                                        )
+                                        LazyRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            items(SubjectCutoutEffect.entries, key = { it.name }) { fx ->
+                                                PosterChip(
+                                                    label = fx.label,
+                                                    selected = cutoutEffect == fx,
+                                                    onClick = { cutoutEffect = fx },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = "Custom Frame Overlay Effects",
                                     style = MaterialTheme.typography.labelSmall,
@@ -1328,6 +1392,11 @@ fun ShareCollageEditor(
                                             PosterParticleEffect.HEARTS -> Icons.Rounded.Favorite
                                             PosterParticleEffect.EMBERS -> Icons.Rounded.LocalFireDepartment
                                             PosterParticleEffect.AURORA_BOKEH -> Icons.Rounded.BlurOn
+                                            PosterParticleEffect.LIGHT_LEAKS -> Icons.Rounded.WbSunny
+                                            PosterParticleEffect.PRISM_SHARDS -> Icons.Rounded.Diamond
+                                            PosterParticleEffect.FILM_GRAIN -> Icons.Rounded.Grain
+                                            PosterParticleEffect.NEON_BEAMS -> Icons.Rounded.Bolt
+                                            PosterParticleEffect.CONFETTI -> Icons.Rounded.Celebration
                                         }
                                         PosterActionPill(
                                             label = fx.label,
@@ -1505,6 +1574,7 @@ fun ShareCollageEditor(
                                 bgDarken = bgDarken,
                                 bgBlurFraction = bgBlurFraction,
                                 subjectCutoutEnabled = subjectCutoutEnabled,
+                                subjectCutoutEffect = cutoutEffect,
                                 bgOffsetX = effBgOx,
                                 bgOffsetY = effBgOy,
                                 bgScale = effBgScale,
@@ -1572,6 +1642,7 @@ fun ShareCollageEditor(
                                     bgDarken = bgDarken,
                                     bgBlurFraction = bgBlurFraction,
                                     subjectCutoutEnabled = subjectCutoutEnabled,
+                                    subjectCutoutEffect = cutoutEffect,
                                     bgOffsetX = effBgOx,
                                     bgOffsetY = effBgOy,
                                     bgScale = effBgScale,

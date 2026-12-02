@@ -50,21 +50,37 @@ pub struct AudioTelemetry {
     pub(crate) active_epoch: AtomicU32,
     /// Set to `true` when WASAPI/cpal reports a stream disconnect or device stall.
     pub(crate) device_lost: AtomicBool,
+    /// Preserves intent to resume playback once a disconnected audio output recovers.
+    pub(crate) resume_on_recovery: AtomicBool,
     /// Incremented by the audio output callback on every render burst to detect silent stalls.
     pub(crate) cb_heartbeat: AtomicU64,
     /// Set to `true` once paused/stopped playback has finished microfade + ring-buffer drain so
     /// the host WASAPI stream can pause at 0 Hz CPU until the next play command.
     pub(crate) idle_silent: AtomicBool,
+    /// Monotonic counter incremented when primary/crossfade deck open succeeds.
+    pub load_ok_seq: AtomicU64,
+    /// Monotonic counter incremented when primary/crossfade deck open fails.
+    pub load_error_seq: AtomicU64,
+    /// Monotonic counter incremented when an explicit `SeekMs` fails.
+    pub seek_error_seq: AtomicU64,
+    /// Human-readable error message from the most recent decode/seek failure (never locked in RT callback).
+    last_error: Mutex<Option<String>>,
+    /// Immediate wake signal for the background audio recovery supervisor thread.
+    pub(crate) supervisor_wake: (Mutex<bool>, Condvar),
 }
 
 impl AudioTelemetry {
     #[inline]
     pub fn snapshot(&self) -> TelemetrySnapshot {
-        // Acquire-load `track_finished_seq` FIRST so subsequent loads observe the metadata and
-        // `auto_transitioned` writes published before `track_finished_seq.fetch_add(1, AcqRel)`.
+        // Acquire-load sequence counters FIRST so subsequent loads observe the metadata and
+        // `auto_transitioned` writes published before `fetch_add(1, AcqRel)`.
         let track_finished_seq = self.track_finished_seq.load(Ordering::Acquire);
+        let load_ok_seq = self.load_ok_seq.load(Ordering::Acquire);
+        let load_error_seq = self.load_error_seq.load(Ordering::Acquire);
+        let seek_error_seq = self.seek_error_seq.load(Ordering::Acquire);
         let auto_transitioned = self.auto_transitioned.load(Ordering::Acquire);
-        let is_playing = self.is_playing.load(Ordering::Acquire);
+        let device_lost = self.device_lost.load(Ordering::Acquire);
+        let is_playing = self.is_playing.load(Ordering::Acquire) && !device_lost;
         let mut bins = [0_u32; 8];
         if !self.spectrum_disabled.load(Ordering::Relaxed) {
             for (dst, slot) in bins.iter_mut().zip(&self.spectrum_bins) {
@@ -81,7 +97,43 @@ impl AudioTelemetry {
             auto_transitioned,
             is_crossfading: self.is_crossfading.load(Ordering::Relaxed),
             spectrum_bins: bins,
+            load_ok_seq,
+            load_error_seq,
+            seek_error_seq,
+            device_lost,
         }
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn record_load_error(&self, msg: String) {
+        *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+        self.load_error_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn record_seek_error(&self, msg: String) {
+        *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+        self.seek_error_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn wake_supervisor(&self) {
+        let (lock, cv) = &self.supervisor_wake;
+        let mut flag = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *flag = true;
+        cv.notify_all();
+    }
+
+    pub(crate) fn mark_device_lost(&self) {
+        if self.is_playing.swap(false, Ordering::AcqRel) {
+            self.resume_on_recovery.store(true, Ordering::Release);
+        }
+        self.device_lost.store(true, Ordering::Release);
+        self.wake_supervisor();
     }
 
     #[inline]
@@ -110,6 +162,10 @@ pub struct TelemetrySnapshot {
     pub auto_transitioned: bool,
     pub is_crossfading: bool,
     pub spectrum_bins: [u32; 8],
+    pub load_ok_seq: u64,
+    pub load_error_seq: u64,
+    pub seek_error_seq: u64,
+    pub device_lost: bool,
 }
 
 #[derive(Debug)]
@@ -370,7 +426,7 @@ fn build_output_stream_and_producer(
     let err_telemetry = Arc::clone(telemetry);
 
     let err_fn = move |_err| {
-        err_telemetry.device_lost.store(true, Ordering::Release);
+        err_telemetry.mark_device_lost();
     };
 
     let max_skip = ring_frames.min(16_384);
@@ -403,20 +459,39 @@ fn build_output_stream_and_producer(
         ),
         cpal::SampleFormat::I16 => device.build_output_stream(
             stream_cfg,
-            move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                cb_telemetry.cb_heartbeat.fetch_add(1, Ordering::Relaxed);
-                let cur_epoch = cb_telemetry.active_epoch.load(Ordering::Acquire);
-                for frame in data.chunks_exact_mut(out_channels) {
-                    let [l, r] =
-                        pop_epoch_frame_smooth(&mut consumer, cur_epoch, max_skip, &mut last_i16);
-                    let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                    if out_channels == 1 {
-                        frame[0] = to_i16(0.5 * (l + r));
-                    } else {
-                        frame[0] = to_i16(l);
-                        frame[1] = to_i16(r);
-                        for ch in frame.iter_mut().skip(2) {
-                            *ch = 0;
+            {
+                let mut dither_state: u32 = 0x9E37_79B9;
+                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                    cb_telemetry.cb_heartbeat.fetch_add(1, Ordering::Relaxed);
+                    let cur_epoch = cb_telemetry.active_epoch.load(Ordering::Acquire);
+                    // Triangular-PDF (TPDF) 1-LSB dither eliminates harmonic quantization distortion at 16-bit output.
+                    let mut next_tpdf = || -> f32 {
+                        let mut next_u = || -> f32 {
+                            dither_state ^= dither_state << 13;
+                            dither_state ^= dither_state >> 17;
+                            dither_state ^= dither_state << 5;
+                            (dither_state >> 8) as f32 * (1.0 / 16_777_216.0)
+                        };
+                        (next_u() - next_u()) * (1.0 / 32_767.0)
+                    };
+                    for frame in data.chunks_exact_mut(out_channels) {
+                        let [l, r] = pop_epoch_frame_smooth(
+                            &mut consumer,
+                            cur_epoch,
+                            max_skip,
+                            &mut last_i16,
+                        );
+                        let dl = l + next_tpdf();
+                        let dr = r + next_tpdf();
+                        let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        if out_channels == 1 {
+                            frame[0] = to_i16(0.5 * (dl + dr));
+                        } else {
+                            frame[0] = to_i16(dl);
+                            frame[1] = to_i16(dr);
+                            for ch in frame.iter_mut().skip(2) {
+                                *ch = 0;
+                            }
                         }
                     }
                 }
@@ -526,9 +601,10 @@ fn poll_recovery_inner(
     };
     drop(old_stream);
 
-    let want_play = telemetry.is_playing.load(Ordering::Acquire);
+    let want_play = telemetry.is_playing.load(Ordering::Acquire)
+        || telemetry.resume_on_recovery.load(Ordering::Acquire);
     match build_output_stream_and_producer(telemetry, preferred_device.as_deref(), want_play) {
-        Ok((new_stream, new_producer, new_rate, active_name)) => {
+        Ok((mut new_stream, new_producer, new_rate, active_name)) => {
             let mut slot = slot_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -537,8 +613,15 @@ fn poll_recovery_inner(
                 drop(new_stream);
                 return false;
             }
+            let should_play = telemetry.is_playing.load(Ordering::Acquire)
+                || telemetry.resume_on_recovery.swap(false, Ordering::AcqRel);
+            if should_play {
+                telemetry.is_playing.store(true, Ordering::Release);
+            } else if want_play {
+                let _ = new_stream.pause();
+            }
             slot.stream = Some(new_stream);
-            slot.stream_paused = !want_play;
+            slot.stream_paused = !should_play;
             telemetry.device_lost.store(false, Ordering::Release);
             slot.active_device_name = active_name;
             let _ = cmd_tx.send(EngineCommand::ReplaceOutputRing {
@@ -548,14 +631,14 @@ fn poll_recovery_inner(
             true
         }
         Err(_) => {
-            // Preserve telemetry.is_playing so the next recovery retry resumes automatically
-            // once Bluetooth/USB audio routing settles.
+            // Move active playback intent into resume_on_recovery so decode_loop sleeps
+            // instead of spinning while recovery waits, and Pause still cancels resume.
+            telemetry.mark_device_lost();
             let mut slot = slot_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if slot.switch_epoch == expected_epoch {
                 slot.stream_paused = true;
-                telemetry.device_lost.store(true, Ordering::Release);
             }
             false
         }
@@ -568,7 +651,6 @@ pub struct AudioEngine {
     output_slot: Arc<Mutex<OutputSlotState>>,
     decode_handle: Option<thread::JoinHandle<()>>,
     supervisor_stop: Arc<AtomicBool>,
-    supervisor_wake: Arc<(Mutex<bool>, Condvar)>,
     supervisor_handle: Option<thread::JoinHandle<()>>,
     headless: bool,
     preferred_device: Option<String>,
@@ -639,17 +721,15 @@ impl AudioEngine {
             switch_epoch: 0,
         }));
         let supervisor_stop = Arc::new(AtomicBool::new(false));
-        let supervisor_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let supervisor_handle = if with_supervisor {
             let sup_slot = Arc::clone(&output_slot);
             let sup_tel = Arc::clone(&telemetry);
             let sup_tx = cmd_tx.clone();
             let sup_stop = Arc::clone(&supervisor_stop);
-            let sup_wake = Arc::clone(&supervisor_wake);
             thread::Builder::new()
                 .name("ferric-audio-sup".to_string())
                 .spawn(move || {
-                    let (wake_lock, wake_cv) = &*sup_wake;
+                    let (wake_lock, wake_cv) = &sup_tel.supervisor_wake;
                     while !sup_stop.load(Ordering::Acquire) {
                         poll_recovery_inner(&sup_slot, &sup_tel, &sup_tx);
                         let active = sup_tel.is_playing.load(Ordering::Acquire)
@@ -690,7 +770,6 @@ impl AudioEngine {
             output_slot,
             decode_handle: Some(handle),
             supervisor_stop,
-            supervisor_wake,
             supervisor_handle,
             headless: false,
             preferred_device: cleaned_pref,
@@ -724,7 +803,6 @@ impl AudioEngine {
             })),
             decode_handle: handle,
             supervisor_stop: Arc::new(AtomicBool::new(true)),
-            supervisor_wake: Arc::new((Mutex::new(false), Condvar::new())),
             supervisor_handle: None,
             headless: true,
             preferred_device: None,
@@ -759,7 +837,8 @@ impl AudioEngine {
         if self.headless {
             return Ok(self.active_device_name.clone());
         }
-        let want_play = self.telemetry.is_playing.load(Ordering::Acquire);
+        let want_play = self.telemetry.is_playing.load(Ordering::Acquire)
+            || self.telemetry.resume_on_recovery.load(Ordering::Acquire);
         let (old_stream, expected_epoch) = {
             let mut slot = self
                 .output_slot
@@ -773,7 +852,7 @@ impl AudioEngine {
         drop(old_stream);
         match build_output_stream_and_producer(&self.telemetry, cleaned_pref.as_deref(), want_play)
         {
-            Ok((new_stream, new_producer, new_rate, active_name)) => {
+            Ok((mut new_stream, new_producer, new_rate, active_name)) => {
                 let mut slot = self
                     .output_slot
                     .lock()
@@ -785,8 +864,19 @@ impl AudioEngine {
                     self.active_device_name = cur_name.clone();
                     return Ok(cur_name);
                 }
+                let should_play = self.telemetry.is_playing.load(Ordering::Acquire)
+                    || self
+                        .telemetry
+                        .resume_on_recovery
+                        .swap(false, Ordering::AcqRel);
+                if should_play {
+                    self.telemetry.is_playing.store(true, Ordering::Release);
+                    self.telemetry.idle_silent.store(false, Ordering::Release);
+                } else if want_play {
+                    let _ = new_stream.pause();
+                }
                 slot.stream = Some(new_stream);
-                slot.stream_paused = !want_play;
+                slot.stream_paused = !should_play;
                 self.telemetry.device_lost.store(false, Ordering::Release);
                 slot.active_device_name = active_name.clone();
                 self.active_device_name = active_name.clone();
@@ -797,7 +887,7 @@ impl AudioEngine {
                 Ok(active_name)
             }
             Err(err) => {
-                self.telemetry.is_playing.store(false, Ordering::Release);
+                self.telemetry.mark_device_lost();
                 let mut slot = self
                     .output_slot
                     .lock()
@@ -805,6 +895,8 @@ impl AudioEngine {
                 if slot.switch_epoch == expected_epoch {
                     slot.stream_paused = true;
                 }
+                drop(slot);
+                self.wake_supervisor();
                 Err(err)
             }
         }
@@ -830,10 +922,7 @@ impl AudioEngine {
     }
 
     fn wake_supervisor(&self) {
-        let (lock, cv) = &*self.supervisor_wake;
-        let mut flag = lock.lock().unwrap_or_else(|p| p.into_inner());
-        *flag = true;
-        cv.notify_all();
+        self.telemetry.wake_supervisor();
     }
 
     pub fn send(&self, cmd: EngineCommand) {
@@ -870,6 +959,11 @@ impl AudioEngine {
     #[inline]
     pub fn telemetry(&self) -> TelemetrySnapshot {
         self.telemetry.snapshot()
+    }
+
+    #[inline]
+    pub fn last_error(&self) -> Option<String> {
+        self.telemetry.last_error()
     }
 
     #[inline]
@@ -1016,6 +1110,10 @@ struct ActiveDeck {
     pos_ms_f64: f64,
     replay_gain_db: i32,
     replay_gain_linear: f32,
+    has_explicit_rg: bool,
+    integrated_rms: f32,
+    auto_rg_linear: f32,
+    rg_current_linear: f32,
     last_chunk_rms: f32,
     quiet_outro_frames: usize,
     eof: bool,
@@ -1207,13 +1305,18 @@ impl ActiveDeck {
         let clamped_speed = safe_speed(playback_speed);
         let needs_resampler = sample_rate != out_rate || (clamped_speed - 1.0).abs() > 1e-4;
         let resampler = if needs_resampler {
-            StereoResampler::new(sample_rate, out_rate, clamped_speed).ok()
+            Some(StereoResampler::new(sample_rate, out_rate, clamped_speed)?)
         } else {
             None
         };
 
         let rg_clamped = replay_gain_db.clamp(-12, 0);
-        let replay_gain_linear = db_to_linear(rg_clamped as f32);
+        let has_explicit_rg = rg_clamped < 0;
+        let replay_gain_linear = if has_explicit_rg {
+            db_to_linear(rg_clamped as f32)
+        } else {
+            1.0
+        };
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -1231,6 +1334,10 @@ impl ActiveDeck {
             pos_ms_f64: 0.0,
             replay_gain_db: rg_clamped,
             replay_gain_linear,
+            has_explicit_rg,
+            integrated_rms: 0.0,
+            auto_rg_linear: 1.0,
+            rg_current_linear: 1.0,
             last_chunk_rms: 1.0,
             quiet_outro_frames: 0,
             eof: false,
@@ -1409,9 +1516,23 @@ impl ActiveDeck {
             self.quiet_outro_frames = 0;
         }
 
-        if apply_replay_gain {
-            l *= self.replay_gain_linear;
-            r *= self.replay_gain_linear;
+        let target_rg = if apply_replay_gain {
+            if self.has_explicit_rg {
+                self.replay_gain_linear
+            } else {
+                self.auto_rg_linear
+            }
+        } else {
+            1.0
+        };
+        if (target_rg - self.rg_current_linear).abs() > 1e-4 {
+            self.rg_current_linear += (target_rg - self.rg_current_linear) * 0.0025;
+        } else {
+            self.rg_current_linear = target_rg;
+        }
+        if (self.rg_current_linear - 1.0).abs() > 1e-4 {
+            l *= self.rg_current_linear;
+            r *= self.rg_current_linear;
         }
         Some((l, r))
     }
@@ -1512,29 +1633,36 @@ impl ActiveDeck {
                         self.stereo_scratch.clear();
                         self.stereo_scratch.reserve((raw_buf.len() / ch) * 2);
                         for frame in raw_buf.chunks_exact(ch) {
-                            let c = if ch >= 3 {
-                                frame[2] * 0.707_106_77
-                            } else {
-                                0.0
-                            };
-                            self.stereo_scratch.push((frame[0] + c).clamp(-1.0, 1.0));
-                            self.stereo_scratch.push((frame[1] + c).clamp(-1.0, 1.0));
+                            let (dl, dr) = downmix_multichannel_frame(frame);
+                            self.stereo_scratch.push(dl);
+                            self.stereo_scratch.push(dr);
                         }
                         res.process_stereo(&self.stereo_scratch, &mut self.pending_stereo);
                     } else {
                         self.pending_stereo.reserve((raw_buf.len() / ch) * 2);
                         for frame in raw_buf.chunks_exact(ch) {
-                            let c = if ch >= 3 {
-                                frame[2] * 0.707_106_77
-                            } else {
-                                0.0
-                            };
-                            self.pending_stereo.push((frame[0] + c).clamp(-1.0, 1.0));
-                            self.pending_stereo.push((frame[1] + c).clamp(-1.0, 1.0));
+                            let (dl, dr) = downmix_multichannel_frame(frame);
+                            self.pending_stereo.push(dl);
+                            self.pending_stereo.push(dr);
                         }
                     }
                     if self.pending_stereo.len() >= 2 {
-                        self.last_chunk_rms = compute_rms(&self.pending_stereo);
+                        let (chunk_rms, chunk_peak) = compute_rms_and_peak(&self.pending_stereo);
+                        self.last_chunk_rms = chunk_rms;
+                        if !self.has_explicit_rg
+                            && chunk_rms.is_finite()
+                            && chunk_peak.is_finite()
+                            && chunk_rms >= 0.015
+                        {
+                            self.integrated_rms = if self.integrated_rms <= 0.0 {
+                                chunk_rms
+                            } else {
+                                self.integrated_rms * 0.85 + chunk_rms * 0.15
+                            };
+                            let target = (0.20 / self.integrated_rms.max(0.01)).clamp(0.28, 2.0);
+                            let safe_headroom = 0.96 / chunk_peak.max(0.01);
+                            self.auto_rg_linear = target.min(safe_headroom).clamp(0.25, 2.0);
+                        }
                         return true;
                     }
                 }
@@ -1555,16 +1683,88 @@ impl ActiveDeck {
     }
 }
 
+/// ITU-R BS.775 stereo downmix handling 3.0, 4.0, 5.1, and 7.1 surround channel layouts while
+/// skipping the LFE channel (`frame[3]`) on >=5ch streams and attenuating cleanly before limiting.
+#[inline]
+fn downmix_multichannel_frame(frame: &[f32]) -> (f32, f32) {
+    const CENTER_ATTEN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let ch = frame.len();
+    if ch < 2 {
+        let m = frame.first().copied().unwrap_or(0.0);
+        return (m, m);
+    }
+    let fl = frame[0];
+    let fr = frame[1];
+    let (l, r, norm) = match ch {
+        3 => {
+            let fc = frame[2] * CENTER_ATTEN;
+            (fl + fc, fr + fc, 0.72_f32)
+        }
+        4 => {
+            // 4.0 quad: FL, FR, RL, RR
+            (
+                fl + frame[2] * CENTER_ATTEN,
+                fr + frame[3] * CENTER_ATTEN,
+                0.70_f32,
+            )
+        }
+        5 | 6 => {
+            // 5.0 / 5.1: FL, FR, FC, (LFE skipped), BL/SL, BR/SR
+            let fc = frame[2] * CENTER_ATTEN;
+            let (ls, rs) = if ch == 6 {
+                (frame[4] * CENTER_ATTEN, frame[5] * CENTER_ATTEN)
+            } else {
+                (frame[3] * CENTER_ATTEN, frame[4] * CENTER_ATTEN)
+            };
+            (fl + fc + ls, fr + fc + rs, 0.54_f32)
+        }
+        _ => {
+            // 7.1 (8ch+): FL, FR, FC, LFE(3 skipped), BL, BR, SL, SR
+            let fc = frame[2] * CENTER_ATTEN;
+            let back_l = frame[4] * CENTER_ATTEN;
+            let back_r = frame[5] * CENTER_ATTEN;
+            let side_l = frame.get(6).copied().unwrap_or(0.0) * CENTER_ATTEN;
+            let side_r = frame.get(7).copied().unwrap_or(0.0) * CENTER_ATTEN;
+            (
+                fl + fc + back_l + side_l,
+                fr + fc + back_r + side_r,
+                0.45_f32,
+            )
+        }
+    };
+    ((l * norm).clamp(-1.0, 1.0), (r * norm).clamp(-1.0, 1.0))
+}
+
 #[inline]
 fn compute_rms(samples: &[f32]) -> f32 {
+    compute_rms_and_peak(samples).0
+}
+
+#[inline]
+fn compute_rms_and_peak(samples: &[f32]) -> (f32, f32) {
     if samples.is_empty() {
-        return 0.0;
+        return (0.0, 0.0);
     }
-    let mut sum = 0.0_f32;
+    let mut sum = 0.0_f64;
+    let mut peak = 0.0_f32;
+    let mut valid_count = 0usize;
     for &s in samples {
-        sum += s * s;
+        if !s.is_finite() {
+            continue;
+        }
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        let sd = f64::from(s);
+        sum += sd * sd;
+        valid_count += 1;
     }
-    (sum / (samples.len() as f32)).sqrt()
+    if valid_count == 0 {
+        return (0.0, 0.0);
+    }
+    let rms = (sum / (valid_count as f64)).sqrt();
+    (if rms.is_finite() { rms as f32 } else { 0.0 }, peak)
 }
 
 struct StereoResampler {
@@ -1577,7 +1777,7 @@ impl StereoResampler {
     fn new(in_rate: u32, out_rate: u32, playback_speed: f32) -> AudioResult<Self> {
         let base_ratio = f64::from(out_rate.max(8_000)) / f64::from(in_rate.max(8_000));
         let chunk_frames = 512;
-        let sinc_params = SincInterpolationParameters::new(128, WindowFunction::BlackmanHarris2);
+        let sinc_params = SincInterpolationParameters::new(256, WindowFunction::BlackmanHarris);
         let mut inner = Async::<f32>::new_sinc(
             base_ratio,
             2.2,
@@ -1689,6 +1889,7 @@ fn build_codec_registry() -> CodecRegistry {
 
 /// Decode `[start_ms .. start_ms + duration_ms]` from any supported local/cached audio path into
 /// a 16-bit stereo PCM WAV file at `target_rate` Hz with smooth fade-in and fade-out ramps.
+#[allow(clippy::too_many_arguments)]
 pub fn export_audio_clip_wav(
     path: &Path,
     start_ms: u64,
@@ -1696,6 +1897,7 @@ pub fn export_audio_clip_wav(
     target_rate: u32,
     fallback_duration_ms: u64,
     replay_gain_db: i32,
+    apply_replay_gain: bool,
     out_wav: &Path,
 ) -> AudioResult<u64> {
     use std::io::{BufWriter, Write};
@@ -1714,12 +1916,26 @@ pub fn export_audio_clip_wav(
 
     let mut landed_ms = 0u64;
     if start_ms > 20 {
-        landed_ms = decoder.seek_ms(start_ms, 1.0).unwrap_or(0);
+        landed_ms = match decoder.seek_ms(start_ms, 1.0) {
+            Ok(ms) => ms,
+            Err(err) if start_ms > 12_000 => {
+                return Err(AudioError::Decode(format!(
+                    "could not seek clip to {start_ms}ms: {err}"
+                )));
+            }
+            Err(_) => 0,
+        };
     }
 
     let mut raw_buf = Vec::with_capacity(4096);
     if start_ms > landed_ms {
-        let skip_frames = ((start_ms - landed_ms).saturating_mul(u64::from(out_rate))) / 1_000;
+        let gap_ms = start_ms - landed_ms;
+        if gap_ms > 12_000 {
+            return Err(AudioError::Decode(format!(
+                "clip seek landed too far from target ({landed_ms}ms vs {start_ms}ms)"
+            )));
+        }
+        let skip_frames = (gap_ms.saturating_mul(u64::from(out_rate))) / 1_000;
         let max_skip = (u64::from(out_rate)).saturating_mul(12);
         for _ in 0..skip_frames.min(max_skip) {
             if decoder
@@ -1731,15 +1947,21 @@ pub fn export_audio_clip_wav(
         }
     }
 
+    if apply_replay_gain && decoder.has_explicit_rg {
+        decoder.rg_current_linear = decoder.replay_gain_linear;
+    }
+
     let target_frames = ((clamped_dur_ms.saturating_mul(u64::from(out_rate))) / 1_000) as usize;
     let mut pcm_stereo: Vec<f32> =
         Vec::with_capacity(target_frames.min(out_rate as usize * 65) * 2);
     for _ in 0..target_frames {
-        let Some((l, r)) = decoder.next_stereo_frame(&mut raw_buf, out_rate, 1.0, true) else {
+        let Some((l, r)) =
+            decoder.next_stereo_frame(&mut raw_buf, out_rate, 1.0, apply_replay_gain)
+        else {
             break;
         };
-        pcm_stereo.push(l.clamp(-1.0, 1.0));
-        pcm_stereo.push(r.clamp(-1.0, 1.0));
+        pcm_stereo.push(crate::dsp::soft_limit(l));
+        pcm_stereo.push(crate::dsp::soft_limit(r));
     }
 
     let total_frames = pcm_stereo.len() / 2;
@@ -1765,7 +1987,7 @@ pub fn export_audio_clip_wav(
         pcm_stereo[frame_idx * 2 + 1] *= env;
     }
 
-    if let Some(parent) = out_wav.parent() {
+    if let Some(parent) = out_wav.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let data_bytes = (pcm_stereo.len() * 2) as u32;
@@ -2097,8 +2319,10 @@ impl DecodeRuntime {
                         self.dsp.playback_speed,
                     );
                 }
-                if seek_ms > 1_000 {
-                    let _ = deck.seek_ms(seek_ms, self.dsp.playback_speed);
+                if seek_ms > 0
+                    && let Err(err) = deck.seek_ms(seek_ms, self.dsp.playback_speed)
+                {
+                    telemetry.record_seek_error(err.to_string());
                 }
                 telemetry.bump_epoch();
                 telemetry.auto_transitioned.store(false, Ordering::Release);
@@ -2113,6 +2337,7 @@ impl DecodeRuntime {
                     .position_ms
                     .store(deck.current_pos_ms(), Ordering::Relaxed);
                 telemetry.is_playing.store(start_playing, Ordering::Release);
+                telemetry.load_ok_seq.fetch_add(1, Ordering::AcqRel);
                 self.eq.reset();
                 self.bass_swap.reset();
                 self.crossfade_state = None;
@@ -2132,9 +2357,13 @@ impl DecodeRuntime {
                 };
                 self.deck_a = Some(deck);
             }
-            Err(_err) => {
+            Err(err) => {
+                telemetry.bump_epoch();
                 telemetry.is_playing.store(false, Ordering::Release);
                 telemetry.is_crossfading.store(false, Ordering::Relaxed);
+                telemetry.position_ms.store(0, Ordering::Relaxed);
+                telemetry.duration_ms.store(0, Ordering::Relaxed);
+                telemetry.record_load_error(err.to_string());
                 self.deck_a = None;
                 self.deck_b = None;
                 self.queued_next = None;
@@ -2214,11 +2443,16 @@ impl DecodeRuntime {
                 });
                 telemetry.is_crossfading.store(true, Ordering::Relaxed);
                 telemetry.is_playing.store(true, Ordering::Release);
+                telemetry.load_ok_seq.fetch_add(1, Ordering::AcqRel);
                 self.micro_fade = MicroFade::Steady(1.0);
             }
-            Err(_err) => {
+            Err(err) => {
+                telemetry.bump_epoch();
                 telemetry.is_playing.store(false, Ordering::Release);
                 telemetry.is_crossfading.store(false, Ordering::Relaxed);
+                telemetry.position_ms.store(0, Ordering::Relaxed);
+                telemetry.duration_ms.store(0, Ordering::Relaxed);
+                telemetry.record_load_error(err.to_string());
                 self.deck_a = None;
                 self.deck_b = None;
                 self.queued_next = None;
@@ -2331,6 +2565,7 @@ fn decode_loop(
         while let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
             match cmd {
                 EngineCommand::LoadAndPlay(path) => {
+                    telemetry.resume_on_recovery.store(false, Ordering::Release);
                     rt.load_primary(&path, 0, 0, out_rate, &telemetry);
                 }
                 EngineCommand::LoadAndPlayTrack {
@@ -2338,6 +2573,7 @@ fn decode_loop(
                     replay_gain_db,
                     fallback_duration_ms,
                 } => {
+                    telemetry.resume_on_recovery.store(false, Ordering::Release);
                     rt.load_primary(
                         &path,
                         replay_gain_db,
@@ -2352,6 +2588,7 @@ fn decode_loop(
                     fallback_duration_ms,
                     seek_ms,
                 } => {
+                    telemetry.resume_on_recovery.store(false, Ordering::Release);
                     rt.load_primary_with_state(
                         &path,
                         replay_gain_db,
@@ -2368,6 +2605,7 @@ fn decode_loop(
                     fallback_duration_ms,
                     overlap_ms,
                 } => {
+                    telemetry.resume_on_recovery.store(false, Ordering::Release);
                     rt.crossfade_to_primary(
                         &path,
                         replay_gain_db,
@@ -2396,25 +2634,36 @@ fn decode_loop(
                 }
                 EngineCommand::Play => {
                     if rt.deck_a.is_some() {
-                        let start_gain = if telemetry.is_playing.load(Ordering::Relaxed) {
-                            rt.micro_fade.current_gain()
+                        if telemetry.device_lost.load(Ordering::Acquire) {
+                            telemetry.resume_on_recovery.store(true, Ordering::Release);
+                            telemetry.is_playing.store(false, Ordering::Release);
                         } else {
-                            0.0
-                        };
-                        telemetry.is_playing.store(true, Ordering::Release);
-                        rt.micro_fade = if rt.dsp.fade_in_play_ms > 0 {
-                            MicroFade::FadingIn {
-                                start_gain,
-                                elapsed_frames: 0,
-                                total_frames: ms_to_frames(rt.dsp.fade_in_play_ms, out_rate).max(1),
-                            }
-                        } else {
-                            MicroFade::Steady(1.0)
-                        };
+                            telemetry.resume_on_recovery.store(false, Ordering::Release);
+                            let start_gain = if telemetry.is_playing.load(Ordering::Relaxed) {
+                                rt.micro_fade.current_gain()
+                            } else {
+                                0.0
+                            };
+                            telemetry.is_playing.store(true, Ordering::Release);
+                            rt.micro_fade = if rt.dsp.fade_in_play_ms > 0 {
+                                MicroFade::FadingIn {
+                                    start_gain,
+                                    elapsed_frames: 0,
+                                    total_frames: ms_to_frames(rt.dsp.fade_in_play_ms, out_rate)
+                                        .max(1),
+                                }
+                            } else {
+                                MicroFade::Steady(1.0)
+                            };
+                        }
                     }
                 }
                 EngineCommand::Pause => {
-                    if rt.deck_a.is_some() && telemetry.is_playing.load(Ordering::Relaxed) {
+                    telemetry.resume_on_recovery.store(false, Ordering::Release);
+                    if rt.deck_a.is_some()
+                        && telemetry.is_playing.load(Ordering::Relaxed)
+                        && !telemetry.device_lost.load(Ordering::Acquire)
+                    {
                         if !matches!(rt.micro_fade, MicroFade::Pausing { .. }) {
                             rt.micro_fade = MicroFade::Pausing {
                                 start_gain: rt.micro_fade.current_gain(),
@@ -2429,15 +2678,27 @@ fn decode_loop(
                 }
                 EngineCommand::TogglePlayPause => {
                     if rt.deck_a.is_some() {
-                        let actively_playing = telemetry.is_playing.load(Ordering::Relaxed)
+                        let lost = telemetry.device_lost.load(Ordering::Acquire);
+                        let actively_playing = (telemetry.is_playing.load(Ordering::Relaxed)
+                            || (lost && telemetry.resume_on_recovery.load(Ordering::Acquire)))
                             && !matches!(rt.micro_fade, MicroFade::Pausing { .. });
                         if actively_playing {
-                            rt.micro_fade = MicroFade::Pausing {
-                                start_gain: rt.micro_fade.current_gain(),
-                                elapsed_frames: 0,
-                                total_frames: ms_to_frames(120, out_rate).max(1),
-                            };
+                            telemetry.resume_on_recovery.store(false, Ordering::Release);
+                            if lost {
+                                telemetry.is_playing.store(false, Ordering::Release);
+                                rt.micro_fade = MicroFade::Steady(0.0);
+                            } else {
+                                rt.micro_fade = MicroFade::Pausing {
+                                    start_gain: rt.micro_fade.current_gain(),
+                                    elapsed_frames: 0,
+                                    total_frames: ms_to_frames(120, out_rate).max(1),
+                                };
+                            }
+                        } else if lost {
+                            telemetry.resume_on_recovery.store(true, Ordering::Release);
+                            telemetry.is_playing.store(false, Ordering::Release);
                         } else {
+                            telemetry.resume_on_recovery.store(false, Ordering::Release);
                             let start_gain = if telemetry.is_playing.load(Ordering::Relaxed) {
                                 rt.micro_fade.current_gain()
                             } else {
@@ -2460,6 +2721,7 @@ fn decode_loop(
                 EngineCommand::Stop => {
                     telemetry.bump_epoch();
                     telemetry.is_playing.store(false, Ordering::Release);
+                    telemetry.resume_on_recovery.store(false, Ordering::Release);
                     telemetry.is_crossfading.store(false, Ordering::Relaxed);
                     telemetry.auto_transitioned.store(false, Ordering::Release);
                     telemetry.position_ms.store(0, Ordering::Relaxed);
@@ -2478,44 +2740,52 @@ fn decode_loop(
                         .is_some_and(|xf| xf.ui_handed_off || xf.is_manual_switch)
                         && rt.deck_b.is_some();
                     let speed = rt.dsp.playback_speed;
-                    let seek_res = if seek_deck_b {
-                        rt.deck_b
-                            .as_mut()
-                            .and_then(|db| db.seek_ms(ms, speed).ok())
-                            .inspect(|_| {
-                                rt.promote_deck_b(&telemetry, false);
-                            })
-                    } else {
-                        rt.deck_a.as_mut().and_then(|da| da.seek_ms(ms, speed).ok())
-                    };
-                    if let Some(actual) = seek_res {
-                        telemetry.bump_epoch();
-                        telemetry.position_ms.store(actual, Ordering::Relaxed);
-                        rt.eq.reset();
-                        if rt.crossfade_state.is_some() {
-                            rt.crossfade_state = None;
-                            if let Some(old_b) = rt.deck_b.take()
-                                && rt.queued_next.is_none()
-                            {
-                                rt.queued_next = Some(QueuedTrackSpec {
-                                    path: old_b.path,
-                                    same_album_consecutive: rt.deck_b_same_album,
-                                    replay_gain_db: old_b.replay_gain_db,
-                                    fallback_duration_ms: old_b.duration_ms,
-                                });
-                            }
-                            telemetry.is_crossfading.store(false, Ordering::Relaxed);
-                            rt.bass_swap.reset();
+                    let seek_res: Option<AudioResult<u64>> = if seek_deck_b {
+                        let res = rt.deck_b.as_mut().map(|db| db.seek_ms(ms, speed));
+                        if matches!(res, Some(Ok(_))) {
+                            rt.promote_deck_b(&telemetry, false);
                         }
-                        if rt.dsp.fade_in_play_ms > 0
-                            && telemetry.is_playing.load(Ordering::Relaxed)
-                            && !matches!(rt.micro_fade, MicroFade::Pausing { .. })
-                        {
-                            rt.micro_fade = MicroFade::FadingIn {
-                                start_gain: 0.0,
-                                elapsed_frames: 0,
-                                total_frames: ms_to_frames(rt.dsp.fade_in_play_ms, out_rate).max(1),
-                            };
+                        res
+                    } else {
+                        rt.deck_a.as_mut().map(|da| da.seek_ms(ms, speed))
+                    };
+                    match seek_res {
+                        Some(Ok(actual)) => {
+                            telemetry.bump_epoch();
+                            telemetry.position_ms.store(actual, Ordering::Relaxed);
+                            rt.eq.reset();
+                            if rt.crossfade_state.is_some() {
+                                rt.crossfade_state = None;
+                                if let Some(old_b) = rt.deck_b.take()
+                                    && rt.queued_next.is_none()
+                                {
+                                    rt.queued_next = Some(QueuedTrackSpec {
+                                        path: old_b.path,
+                                        same_album_consecutive: rt.deck_b_same_album,
+                                        replay_gain_db: old_b.replay_gain_db,
+                                        fallback_duration_ms: old_b.duration_ms,
+                                    });
+                                }
+                                telemetry.is_crossfading.store(false, Ordering::Relaxed);
+                                rt.bass_swap.reset();
+                            }
+                            if rt.dsp.fade_in_play_ms > 0
+                                && telemetry.is_playing.load(Ordering::Relaxed)
+                                && !matches!(rt.micro_fade, MicroFade::Pausing { .. })
+                            {
+                                rt.micro_fade = MicroFade::FadingIn {
+                                    start_gain: 0.0,
+                                    elapsed_frames: 0,
+                                    total_frames: ms_to_frames(rt.dsp.fade_in_play_ms, out_rate)
+                                        .max(1),
+                                };
+                            }
+                        }
+                        Some(Err(err)) => {
+                            telemetry.record_seek_error(err.to_string());
+                        }
+                        None => {
+                            telemetry.record_seek_error("no active audio deck to seek".to_string());
                         }
                     }
                 }
@@ -2574,7 +2844,13 @@ fn decode_loop(
         }
 
         let is_playing = telemetry.is_playing.load(Ordering::Relaxed);
-        if !is_playing || rt.deck_a.is_none() {
+        let device_lost = telemetry.device_lost.load(Ordering::Acquire);
+        if !is_playing || rt.deck_a.is_none() || device_lost {
+            if is_playing && rt.deck_a.is_some() && device_lost {
+                // Move active playback intent out of is_playing so decode_loop sleeps
+                // rather than spinning while the audio device is unavailable.
+                telemetry.mark_device_lost();
+            }
             let idle_bins = rt.spectrum.decay_idle();
             telemetry.store_spectrum(idle_bins);
             if idle_bins == [0; 8] {
@@ -2613,7 +2889,7 @@ fn decode_loop(
                     stall_ticks = stall_ticks.saturating_add(1);
                     // ~450 ms with zero output callback progress => WASAPI stream silently died.
                     if stall_ticks >= 45 {
-                        telemetry.device_lost.store(true, Ordering::Release);
+                        telemetry.mark_device_lost();
                         stall_ticks = 0;
                     }
                 } else {
@@ -3082,13 +3358,254 @@ mod tests {
         let tracks = ensure_demo_tracks(&dir).expect("demo wav");
         let src_wav = tracks[0].path.clone().expect("wav path");
         let out_wav = dir.join("clip_out.wav");
-        let dur_ms = export_audio_clip_wav(&src_wav, 1_000, 5_000, 48_000, 10_000, 0, &out_wav)
-            .expect("export clip");
+        let dur_ms =
+            export_audio_clip_wav(&src_wav, 1_000, 5_000, 48_000, 10_000, 0, false, &out_wav)
+                .expect("export clip");
         assert!((4_900..=5_050).contains(&dur_ms), "unexpected dur {dur_ms}");
         let bytes = std::fs::read(&out_wav).expect("read out wav");
         assert!(bytes.len() > 44);
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_audio_clip_wav_with_replay_gain_off_and_positive_tag_preserves_unity() {
+        let dir = std::env::temp_dir().join(format!("ferric_clip_unity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src_wav = dir.join("quiet_src.wav");
+        // Write 6 seconds at 0.25 peak so ReplayGain ON would auto-boost, whereas OFF keeps 0.25.
+        let frames = 48_000usize * 6;
+        let data_bytes = (frames * 4) as u32;
+        let mut raw = Vec::with_capacity(44 + data_bytes as usize);
+        raw.extend_from_slice(b"RIFF");
+        raw.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        raw.extend_from_slice(b"WAVEfmt ");
+        raw.extend_from_slice(&16_u32.to_le_bytes());
+        raw.extend_from_slice(&1_u16.to_le_bytes());
+        raw.extend_from_slice(&2_u16.to_le_bytes());
+        raw.extend_from_slice(&48_000_u32.to_le_bytes());
+        raw.extend_from_slice(&(48_000_u32 * 4).to_le_bytes());
+        raw.extend_from_slice(&4_u16.to_le_bytes());
+        raw.extend_from_slice(&16_u16.to_le_bytes());
+        raw.extend_from_slice(b"data");
+        raw.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0;
+            let sample = (phase.sin() * 0.25 * 32767.0).round() as i16;
+            raw.extend_from_slice(&sample.to_le_bytes());
+            raw.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&src_wav, raw).expect("write src wav");
+
+        let out_wav = dir.join("clip_unity.wav");
+        export_audio_clip_wav(&src_wav, 0, 5_000, 48_000, 6_000, 6, false, &out_wav)
+            .expect("export unity clip");
+        let bytes = std::fs::read(&out_wav).expect("read unity clip");
+        let mut peak = 0_i32;
+        for chunk in bytes[44..].as_chunks::<2>().0 {
+            let s = i32::from(i16::from_le_bytes(*chunk)).abs();
+            if s > peak {
+                peak = s;
+            }
+        }
+        let peak_norm = (peak as f32) / 32_767.0;
+        assert!(
+            (0.23..=0.27).contains(&peak_norm),
+            "expected ~0.25 unity peak with apply_replay_gain=false, got {peak_norm}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_audio_file_increments_load_error_seq_and_seek_without_deck_records_error() {
+        let dir = std::env::temp_dir().join(format!("ferric_bad_audio_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tracks = ensure_demo_tracks(&dir).expect("demo wav");
+        let good_wav = tracks[0].path.clone().expect("good wav");
+        let bad_file = dir.join("corrupt.mp3");
+        std::fs::write(&bad_file, b"definitely-not-valid-audio-bytes").expect("write bad file");
+
+        let engine = AudioEngine::start_headless(EqConfig::default());
+        engine.send(EngineCommand::LoadAndPlay(good_wav));
+        let mut loaded_ok = false;
+        for _ in 0..100 {
+            let s = engine.telemetry();
+            if s.load_ok_seq >= 1 && s.is_playing && s.duration_ms > 0 {
+                loaded_ok = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(loaded_ok, "valid wav must increment load_ok_seq and play");
+
+        engine.send(EngineCommand::LoadAndPlay(bad_file));
+        let mut errored = false;
+        for _ in 0..100 {
+            let s = engine.telemetry();
+            if s.load_error_seq >= 1 {
+                assert!(!s.is_playing, "failed load must clear is_playing");
+                assert_eq!(s.position_ms, 0, "failed load must zero position_ms");
+                assert_eq!(s.duration_ms, 0, "failed load must zero duration_ms");
+                assert!(
+                    engine.last_error().is_some(),
+                    "failed load must record last_error"
+                );
+                errored = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(errored, "corrupt file must increment load_error_seq");
+
+        let before_seek_err = engine.telemetry().seek_error_seq;
+        engine.send(EngineCommand::SeekMs(5_000));
+        let mut seek_errored = false;
+        for _ in 0..100 {
+            if engine.telemetry().seek_error_seq > before_seek_err {
+                seek_errored = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            seek_errored,
+            "seek with no active deck must increment seek_error_seq"
+        );
+
+        engine.send(EngineCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_while_device_lost_clears_playing_and_recovery_resume() {
+        let dir = std::env::temp_dir().join(format!("ferric_dev_lost_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tracks = ensure_demo_tracks(&dir).expect("demo wav");
+        let wav_path = tracks[0].path.clone().expect("wav path");
+
+        let engine = AudioEngine::start_headless(EqConfig::default());
+        engine.send(EngineCommand::LoadAndPlay(wav_path));
+        let mut started = false;
+        for _ in 0..100 {
+            let s = engine.telemetry();
+            if s.is_playing && s.load_ok_seq >= 1 {
+                started = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started, "headless engine must start playing");
+
+        engine.telemetry.mark_device_lost();
+        assert!(!engine.telemetry.is_playing.load(Ordering::Acquire));
+        assert!(engine.telemetry.resume_on_recovery.load(Ordering::Acquire));
+        assert!(engine.telemetry().device_lost);
+
+        engine.send(EngineCommand::Pause);
+        let mut cleared = false;
+        for _ in 0..100 {
+            if !engine.telemetry.resume_on_recovery.load(Ordering::Acquire) {
+                cleared = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            cleared,
+            "Pause while device_lost must clear resume_on_recovery immediately"
+        );
+        assert!(!engine.telemetry().is_playing);
+
+        engine.send(EngineCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_device_lost_sets_supervisor_wake_immediately() {
+        let telemetry = AudioTelemetry::default();
+        assert!(!*telemetry.supervisor_wake.0.lock().unwrap());
+        telemetry.is_playing.store(true, Ordering::Release);
+        telemetry.mark_device_lost();
+        assert!(telemetry.device_lost.load(Ordering::Acquire));
+        assert!(telemetry.resume_on_recovery.load(Ordering::Acquire));
+        assert!(*telemetry.supervisor_wake.0.lock().unwrap());
+    }
+
+    #[test]
+    fn replay_gain_normalizes_tagged_and_untagged_tracks_while_off_is_unity() {
+        let dir = std::env::temp_dir().join(format!("ferric_rg_norm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let quiet_wav = dir.join("quiet.wav");
+        let loud_wav = dir.join("loud.wav");
+        write_test_wav(&quiet_wav, 44_100, 0.06);
+        write_test_wav(&loud_wav, 44_100, 0.80);
+
+        let codecs = build_codec_registry();
+        let mut raw_buf = Vec::new();
+        let mut quiet_off =
+            ActiveDeck::open(&quiet_wav, 48_000, 1.0, 0, 0, &codecs).expect("open quiet off");
+        let mut quiet_on =
+            ActiveDeck::open(&quiet_wav, 48_000, 1.0, 0, 0, &codecs).expect("open quiet auto");
+        let mut tagged_attenuated =
+            ActiveDeck::open(&loud_wav, 48_000, 1.0, -8, 0, &codecs).expect("open tagged -8dB");
+
+        let mut off_sum = 0.0_f32;
+        let mut on_sum = 0.0_f32;
+        let mut atten_sum = 0.0_f32;
+        let n = 4_000usize;
+        for _ in 0..n {
+            if let Some((l, _)) = quiet_off.next_stereo_frame(&mut raw_buf, 48_000, 1.0, false) {
+                off_sum += l * l;
+            }
+            if let Some((l, _)) = quiet_on.next_stereo_frame(&mut raw_buf, 48_000, 1.0, true) {
+                on_sum += l * l;
+            }
+            if let Some((l, _)) =
+                tagged_attenuated.next_stereo_frame(&mut raw_buf, 48_000, 1.0, true)
+            {
+                atten_sum += l * l;
+            }
+        }
+        let rms_off = (off_sum / n as f32).sqrt();
+        let rms_on = (on_sum / n as f32).sqrt();
+        let rms_atten = (atten_sum / n as f32).sqrt();
+        assert!(
+            rms_on > rms_off * 1.4,
+            "untagged quiet track with ReplayGain ON ({rms_on}) must be louder than OFF ({rms_off})"
+        );
+        assert!(
+            rms_atten < 0.40,
+            "tagged loud track with -8 dB ReplayGain ON ({rms_atten}) must attenuate below original ~0.56 RMS"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_wav(path: &Path, sample_rate: u32, amp: f32) {
+        let frames = (sample_rate / 2) as usize;
+        let data_bytes = (frames * 4) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16_u32.to_le_bytes());
+        buf.extend_from_slice(&1_u16.to_le_bytes());
+        buf.extend_from_slice(&2_u16.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        buf.extend_from_slice(&4_u16.to_le_bytes());
+        buf.extend_from_slice(&16_u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sample_rate as f32);
+            let sample = (phase.sin() * amp * 32767.0).round() as i16;
+            buf.extend_from_slice(&sample.to_le_bytes());
+            buf.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, buf).expect("write test wav");
     }
 }

@@ -112,7 +112,7 @@ if (-not $wixBin) {
     if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $archiveHash) {
         throw "WiX archive checksum mismatch; left untouched: $archive"
     }
-    $wixBin = Join-Path $tools ('wix-3.14-build-' + [guid]::NewGuid().ToString('N'))
+    $wixBin = Join-Path ([IO.Path]::GetTempPath()) ('ferric-wix-314-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $wixBin | Out-Null
     $sysTar = Join-Path $env:SystemRoot 'System32\tar.exe'
     & $sysTar -xf $archive -C $wixBin
@@ -129,7 +129,7 @@ $candle = Join-Path $wixBin 'candle.exe'
 $light = Join-Path $wixBin 'light.exe'
 
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
-$staging = Join-Path $tools ('installer-app-' + [guid]::NewGuid().ToString('N'))
+$staging = Join-Path ([IO.Path]::GetTempPath()) ('ferric-installer-stage-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $staging | Out-Null
 $packagedExe = Join-Path $staging 'ferric.exe'
 [IO.File]::Copy($exe, $packagedExe, $false)

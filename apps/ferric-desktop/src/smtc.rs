@@ -273,7 +273,7 @@ fn resolve_smtc_cover_url(track: &Track) -> (Option<String>, bool) {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or_else(|| track.id.strip_prefix("yt:video:").filter(|s| !s.is_empty()))
-                .map(|vid| format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"))
+                .map(|vid| format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"))
         });
 
     if let Some(ref url) = remote_url

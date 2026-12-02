@@ -602,8 +602,8 @@ fn pick_best_cover_url(sources: Option<&Value>) -> Option<String> {
             .and_then(Value::as_u64)
             .or_else(|| src.get("width").and_then(Value::as_u64))
             .unwrap_or(300);
-        // Prefer ~300px square covers for crisp cards without wasting RAM on huge 640px+ textures.
-        let dist = height.abs_diff(300);
+        // Prefer ~640px square covers so hero/fullscreen and Android Share cards stay sharp.
+        let dist = height.abs_diff(640);
         if best.as_ref().is_none_or(|(best_dist, _)| dist < *best_dist) {
             best = Some((dist, url.to_string()));
         }
@@ -1932,7 +1932,7 @@ mod tests {
         assert_eq!(tracks[0].duration_ms, 201_000);
         assert_eq!(
             tracks[0].thumbnail_url.as_deref(),
-            Some("https://i.scdn.co/image/med")
+            Some("https://i.scdn.co/image/big")
         );
         assert!(tracks[0].liked);
 

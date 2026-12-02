@@ -11,7 +11,9 @@ import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -71,9 +73,9 @@ object LegacyFrostBlur {
         radius: Int = 8,
         saturation: Float = 1.32f,
         scratch: LegacyBlurScratch? = null,
-    ): Bitmap {
+    ): Bitmap? {
         val safeSrc = if (src.config == Bitmap.Config.HARDWARE) {
-            src.copy(Bitmap.Config.ARGB_8888, false) ?: return src
+            src.copy(Bitmap.Config.ARGB_8888, false) ?: return null
         } else {
             src
         }
@@ -204,13 +206,13 @@ class LegacyBlurTransformation(
 
     override suspend fun transform(input: Bitmap, size: Size): Bitmap =
         withContext(Dispatchers.Default) {
-            runCatching {
+            dev.livelydesk.ferric.core.runCatchingCancelSafe {
                 LegacyFrostBlur.blurDownscaled(
                     src = input,
                     maxDim = maxDim,
                     radius = radius,
                     saturation = saturation,
-                )
+                ) ?: input
             }.getOrDefault(input)
         }
 }
@@ -224,6 +226,7 @@ class LegacyBlurTransformation(
 fun LegacyStaticBackdropBlurEffect(
     backdrop: FerricBackdropState?,
     enabled: Boolean = true,
+    paused: Boolean = false,
     debounceMs: Long = 80L,
     throttleMs: Long = 0L,
     blurRadius: Int = 9,
@@ -232,17 +235,26 @@ fun LegacyStaticBackdropBlurEffect(
 ) {
     if (!enabled || backdrop == null || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
 
+    val currentThrottleMs by rememberUpdatedState(throttleMs)
+    val currentDebounceMs by rememberUpdatedState(debounceMs)
+    val currentPaused by rememberUpdatedState(paused)
     val signalChannel = remember(backdrop) { Channel<Unit>(Channel.CONFLATED) }
 
     DisposableEffect(backdrop) {
         backdrop.legacyBlurConsumers++
+        var lastSignaledVersion = -1L
         val observer = object : FerricBackdropObserver {
             override fun onBackdropUpdated() {
-                signalChannel.trySend(Unit)
+                val ver = backdrop.version
+                if (!currentPaused && ver != lastSignaledVersion) {
+                    lastSignaledVersion = ver
+                    signalChannel.trySend(Unit)
+                }
             }
         }
         backdrop.attachObserver(observer)
-        if (backdrop.hasRecorded) {
+        if (!currentPaused && backdrop.hasRecorded) {
+            lastSignaledVersion = backdrop.version
             signalChannel.trySend(Unit)
         }
         onDispose {
@@ -255,17 +267,24 @@ fun LegacyStaticBackdropBlurEffect(
         }
     }
 
-    LaunchedEffect(backdrop, throttleMs, debounceMs, blurRadius, saturation, maxDim) {
+    LaunchedEffect(backdrop, paused) {
+        if (!paused && backdrop.hasRecorded && backdrop.legacyBlurredVersion != backdrop.version) {
+            signalChannel.trySend(Unit)
+        }
+    }
+
+    LaunchedEffect(backdrop, blurRadius, saturation, maxDim) {
         if (!backdrop.hasRecorded) {
             withFrameNanos { }
         }
-        if (backdrop.hasRecorded && backdrop.legacyBlurredBitmap == null) {
+        if (!currentPaused && backdrop.hasRecorded && backdrop.legacyBlurredBitmap == null) {
             signalChannel.trySend(Unit)
         }
         var lastCaptureEndMs = 0L
         val scratch = LegacyBlurScratch()
         for (ignored in signalChannel) {
-            if (!backdrop.hasRecorded ||
+            if (currentPaused ||
+                !backdrop.hasRecorded ||
                 backdrop.contentSize.width < 4 ||
                 backdrop.contentSize.height < 4
             ) {
@@ -275,19 +294,24 @@ fun LegacyStaticBackdropBlurEffect(
                 continue
             }
             if (backdrop.legacyBlurredBitmap != null) {
-                if (throttleMs > 0L) {
+                val activeThrottle = currentThrottleMs
+                val activeDebounce = currentDebounceMs
+                if (activeThrottle > 0L) {
                     val elapsed = SystemClock.uptimeMillis() - lastCaptureEndMs
-                    val waitMs = throttleMs - elapsed
+                    val waitMs = activeThrottle - elapsed
                     if (waitMs > 0L) {
                         delay(waitMs)
                     }
-                } else if (debounceMs > 0L) {
-                    delay(debounceMs)
+                } else if (activeDebounce > 0L) {
+                    delay(activeDebounce)
                 }
+            }
+            if (currentPaused) {
+                continue
             }
             val targetVersion = backdrop.version
             try {
-                val captured = runCatching { backdrop.graphicsLayer.toImageBitmap() }.getOrNull() ?: continue
+                val captured = backdrop.graphicsLayer.toImageBitmap()
                 val blurred = withContext(Dispatchers.Default) {
                     val androidBmp = captured.asAndroidBitmap()
                     val blurredBmp = LegacyFrostBlur.blurDownscaled(
@@ -300,10 +324,12 @@ fun LegacyStaticBackdropBlurEffect(
                     if (blurredBmp !== androidBmp && !androidBmp.isRecycled) {
                         androidBmp.recycle()
                     }
-                    blurredBmp.asImageBitmap()
+                    blurredBmp?.asImageBitmap()
                 }
-                backdrop.legacyBlurredBitmap = blurred
-                backdrop.legacyBlurredVersion = targetVersion
+                if (blurred != null) {
+                    backdrop.legacyBlurredBitmap = blurred
+                    backdrop.legacyBlurredVersion = targetVersion
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {

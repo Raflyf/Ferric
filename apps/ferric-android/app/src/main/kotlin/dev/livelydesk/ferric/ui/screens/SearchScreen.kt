@@ -1,5 +1,7 @@
 package dev.livelydesk.ferric.ui.screens
 
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -54,6 +56,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,30 +89,33 @@ private enum class SearchCategory(val label: String) {
 
 private data class BrowseGenreTile(
     val title: String,
-    val query: String,
     val startColor: Color,
     val endColor: Color,
 )
 
 private val BROWSE_GENRES = listOf(
-    BrowseGenreTile("Pop", "Pop hits", Color(0xFF8B2F52), Color(0xFF3E1528)),
-    BrowseGenreTile("Indie", "Indie chill", Color(0xFF2E5C4E), Color(0xFF142B24)),
-    BrowseGenreTile("Rock", "Alternative rock", Color(0xFF7A3828), Color(0xFF361811)),
-    BrowseGenreTile("Hip Hop", "Hip Hop beats", Color(0xFF6B4E1E), Color(0xFF2D200C)),
-    BrowseGenreTile("Acoustic", "Acoustic coffeehouse", Color(0xFF475776), Color(0xFF1C2333)),
-    BrowseGenreTile("Jazz", "Late night jazz", Color(0xFF53396F), Color(0xFF21162E)),
-    BrowseGenreTile("K-Pop", "K-Pop hits", Color(0xFF8A3569), Color(0xFF3A152C)),
-    BrowseGenreTile("Chill", "Chill lofi", Color(0xFF2B5B6E), Color(0xFF112630)),
-    BrowseGenreTile("Focus", "Deep focus instrumental", Color(0xFF3B4D70), Color(0xFF171F2E)),
-    BrowseGenreTile("Workout", "Workout energy", Color(0xFF8C4120), Color(0xFF3B1A0D)),
-    BrowseGenreTile("R&B", "R&B soul", Color(0xFF69335E), Color(0xFF2B1427)),
-    BrowseGenreTile("Sleep", "Ambient sleep", Color(0xFF263B5C), Color(0xFF0F1827)),
+    BrowseGenreTile("Pop", Color(0xFF8B2F52), Color(0xFF3E1528)),
+    BrowseGenreTile("Indie", Color(0xFF2E5C4E), Color(0xFF142B24)),
+    BrowseGenreTile("Rock", Color(0xFF7A3828), Color(0xFF361811)),
+    BrowseGenreTile("Hip Hop", Color(0xFF6B4E1E), Color(0xFF2D200C)),
+    BrowseGenreTile("Acoustic", Color(0xFF475776), Color(0xFF1C2333)),
+    BrowseGenreTile("Jazz", Color(0xFF53396F), Color(0xFF21162E)),
+    BrowseGenreTile("K-Pop", Color(0xFF8A3569), Color(0xFF3A152C)),
+    BrowseGenreTile("Chill", Color(0xFF2B5B6E), Color(0xFF112630)),
+    BrowseGenreTile("Focus", Color(0xFF3B4D70), Color(0xFF171F2E)),
+    BrowseGenreTile("Workout", Color(0xFF8C4120), Color(0xFF3B1A0D)),
+    BrowseGenreTile("R&B", Color(0xFF69335E), Color(0xFF2B1427)),
+    BrowseGenreTile("Sleep", Color(0xFF263B5C), Color(0xFF0F1827)),
 )
 
 @Composable
 fun SearchScreen(
     state: PlaybackUiState,
     listState: LazyListState = rememberLazyListState(),
+    query: String,
+    onQueryChange: (String) -> Unit,
+    activeGenre: String?,
+    onActiveGenreChange: (String?) -> Unit,
     onInstantLocalSearch: (String) -> Unit,
     onOnlineSearch: (String) -> Unit,
     onBrowseGenre: (String) -> Unit,
@@ -126,32 +133,64 @@ fun SearchScreen(
     onDeleteOffline: (String) -> Unit,
 ) {
     val palette = LocalFerricPalette.current
-    var query by rememberSaveable { mutableStateOf(state.searchResults.query) }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     var searchScope by rememberSaveable { mutableStateOf(SearchScope.ONLINE) }
     var selectedCategory by rememberSaveable { mutableStateOf(SearchCategory.ALL) }
     var showUrlImport by rememberSaveable { mutableStateOf(false) }
     var urlInput by rememberSaveable { mutableStateOf("") }
-    var activeGenre by rememberSaveable { mutableStateOf<String?>(null) }
     var suppressNextOnlineSearch by remember { mutableStateOf(false) }
+
+    fun dismissSearchKeyboard() {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
+
+    // Dismiss IME strictly on user-initiated drag scrolls so programmatic BringIntoView scrolls
+    // when tapping the inline URL OutlinedTextField never collapse the keyboard.
+    val dismissKeyboardOnDrag = remember(focusManager, keyboardController) {
+        object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
+            override fun onPreScroll(
+                available: androidx.compose.ui.geometry.Offset,
+                source: androidx.compose.ui.input.nestedscroll.NestedScrollSource,
+            ): androidx.compose.ui.geometry.Offset {
+                if (source == androidx.compose.ui.input.nestedscroll.NestedScrollSource.UserInput &&
+                    kotlin.math.abs(available.y) > 2f
+                ) {
+                    dismissSearchKeyboard()
+                }
+                return androidx.compose.ui.geometry.Offset.Zero
+            }
+        }
+    }
 
     // Debounce live YouTube Music search while keeping local search instantaneous.
     LaunchedEffect(query, searchScope) {
         onInstantLocalSearch(query)
         val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            suppressNextOnlineSearch = false
+            if (activeGenre != null) {
+                onActiveGenreChange(null)
+            }
+            if (searchScope == SearchScope.ONLINE &&
+                (state.searchResults.query.isNotEmpty() ||
+                    state.searchResults.onlineTracks.isNotEmpty() ||
+                    state.searchResults.onlineCards.isNotEmpty())
+            ) {
+                onOnlineSearch("")
+            }
+            return@LaunchedEffect
+        }
         if (suppressNextOnlineSearch) {
             suppressNextOnlineSearch = false
             return@LaunchedEffect
         }
         val alreadyShowingSameQuery = trimmed.equals(state.searchResults.query, ignoreCase = true) &&
             (state.searchResults.onlineTracks.isNotEmpty() || state.searchResults.onlineCards.isNotEmpty())
-        if (searchScope == SearchScope.ONLINE) {
-            if (trimmed.length >= 2 && !(activeGenre == trimmed && alreadyShowingSameQuery)) {
-                delay(380L)
-                onOnlineSearch(trimmed)
-            } else if (trimmed.isEmpty()) {
-                activeGenre = null
-                onOnlineSearch("")
-            }
+        if (searchScope == SearchScope.ONLINE && !(activeGenre == trimmed && alreadyShowingSameQuery)) {
+            delay(if (trimmed.length == 1) 420L else 340L)
+            onOnlineSearch(trimmed)
         }
     }
 
@@ -180,7 +219,9 @@ fun SearchScreen(
 
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .nestedScroll(dismissKeyboardOnDrag),
         contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = 180.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
@@ -236,9 +277,9 @@ fun SearchScreen(
                             BasicTextField(
                                 value = query,
                                 onValueChange = {
-                                    activeGenre = null
+                                    onActiveGenreChange(null)
                                     suppressNextOnlineSearch = false
-                                    query = it
+                                    onQueryChange(it)
                                 },
                                 singleLine = true,
                                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = palette.textPrimary),
@@ -246,9 +287,10 @@ fun SearchScreen(
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                 keyboardActions = KeyboardActions(
                                     onSearch = {
+                                        dismissSearchKeyboard()
                                         val trimmed = query.trim()
                                         if (trimmed.isNotEmpty() && searchScope == SearchScope.ONLINE) {
-                                            activeGenre = null
+                                            onActiveGenreChange(null)
                                             onOnlineSearch(trimmed)
                                         }
                                     },
@@ -259,9 +301,9 @@ fun SearchScreen(
                         if (query.isNotEmpty()) {
                             IconButton(
                                 onClick = {
-                                    activeGenre = null
+                                    onActiveGenreChange(null)
                                     suppressNextOnlineSearch = false
-                                    query = ""
+                                    onQueryChange("")
                                 },
                                 modifier = Modifier.size(38.dp),
                             ) {
@@ -314,7 +356,10 @@ fun SearchScreen(
                                         Color.Transparent
                                     },
                                 )
-                                .clickable { searchScope = scopeOpt },
+                                .clickable {
+                                    dismissSearchKeyboard()
+                                    searchScope = scopeOpt
+                                },
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -390,6 +435,7 @@ fun SearchScreen(
                         Button(
                             onClick = {
                                 if (urlInput.isNotBlank()) {
+                                    dismissSearchKeyboard()
                                     onImportUrl(urlInput.trim())
                                     urlInput = ""
                                     showUrlImport = false
@@ -443,7 +489,10 @@ fun SearchScreen(
                             Modifier.ferricGlassSurface(palette, cornerRadius = 999.dp, fallbackColor = searchPillBg)
                         }
                         Box(
-                            modifier = chipModifier.clickable { selectedCategory = cat },
+                            modifier = chipModifier.clickable {
+                                dismissSearchKeyboard()
+                                selectedCategory = cat
+                            },
                         ) {
                             Text(
                                 text = cat.label,
@@ -486,10 +535,11 @@ fun SearchScreen(
                                     modifier = Modifier
                                         .ferricGlassSurface(palette, cornerRadius = 999.dp, fallbackColor = searchPillBg)
                                         .clickable {
-                                            activeGenre = null
+                                            dismissSearchKeyboard()
+                                            onActiveGenreChange(null)
                                             suppressNextOnlineSearch = false
                                             searchScope = SearchScope.ONLINE
-                                            query = term
+                                            onQueryChange(term)
                                         },
                                 ) {
                                     Text(
@@ -549,11 +599,12 @@ fun SearchScreen(
                             Box(
                                 modifier = tileMod
                                     .clickable {
+                                        dismissSearchKeyboard()
                                         searchScope = SearchScope.ONLINE
                                         selectedCategory = SearchCategory.ALL
-                                        activeGenre = genre.title
+                                        onActiveGenreChange(genre.title)
                                         suppressNextOnlineSearch = true
-                                        query = genre.title
+                                        onQueryChange(genre.title)
                                         onBrowseGenre(genre.title)
                                     }
                                     .padding(14.dp),
@@ -583,7 +634,10 @@ fun SearchScreen(
                         isActive = state.currentTrack?.id == track.id,
                         isOfflineDownloaded = track.id in state.offlineTrackIds,
                         downloadPercent = state.downloadProgress[track.id],
-                        onPlay = { onPlayQueue(listOf(track), 0, "${track.title} Radio") },
+                        onPlay = {
+                            dismissSearchKeyboard()
+                            onPlayQueue(listOf(track), 0, "${track.title} Radio")
+                        },
                         onToggleLike = { onToggleLike(track.id) },
                         onPlayNext = { onPlayNext(track) },
                         onAddToQueue = { onAddToQueue(track) },
@@ -611,7 +665,10 @@ fun SearchScreen(
                                     modifier = Modifier
                                         .width(136.dp)
                                         .clip(RoundedCornerShape(14.dp))
-                                        .clickable { onOpenCard(card) },
+                                        .clickable {
+                                            dismissSearchKeyboard()
+                                            onOpenCard(card)
+                                        },
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     ArtworkThumb(
@@ -657,7 +714,10 @@ fun SearchScreen(
                             isActive = state.currentTrack?.id == track.id,
                             isOfflineDownloaded = track.id in state.offlineTrackIds,
                             downloadPercent = state.downloadProgress[track.id],
-                            onPlay = { onPlayQueue(listOf(track), 0, "${track.title} Radio") },
+                            onPlay = {
+                            dismissSearchKeyboard()
+                            onPlayQueue(listOf(track), 0, "${track.title} Radio")
+                        },
                             onToggleLike = { onToggleLike(track.id) },
                             onPlayNext = { onPlayNext(track) },
                             onAddToQueue = { onAddToQueue(track) },
@@ -687,7 +747,10 @@ fun SearchScreen(
                         isActive = state.currentTrack?.id == track.id,
                         isOfflineDownloaded = track.id in state.offlineTrackIds,
                         downloadPercent = state.downloadProgress[track.id],
-                        onPlay = { onPlayQueue(listOf(track), 0, "${track.title} Radio") },
+                        onPlay = {
+                            dismissSearchKeyboard()
+                            onPlayQueue(listOf(track), 0, "${track.title} Radio")
+                        },
                         onToggleLike = { onToggleLike(track.id) },
                         onPlayNext = { onPlayNext(track) },
                         onAddToQueue = { onAddToQueue(track) },

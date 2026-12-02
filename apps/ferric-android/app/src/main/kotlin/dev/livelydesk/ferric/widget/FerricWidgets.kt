@@ -22,6 +22,7 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.View
 import android.widget.RemoteViews
@@ -42,6 +43,7 @@ import dev.livelydesk.ferric.core.PlaybackProgress
 import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.core.activeDisplayIsPlaying
 import dev.livelydesk.ferric.core.activeDisplayTrack
+import dev.livelydesk.ferric.core.runCatchingCancelSafe
 import dev.livelydesk.ferric.formatDurationMs
 import dev.livelydesk.ferric.playback.FerricPlaybackService
 import dev.livelydesk.ferric.ui.theme.CoverShadeColors
@@ -60,11 +62,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
-private const val ACTION_WIDGET_PREV = "dev.livelydesk.ferric.widget.ACTION_PREV"
-private const val ACTION_WIDGET_PLAY_PAUSE = "dev.livelydesk.ferric.widget.ACTION_PLAY_PAUSE"
-private const val ACTION_WIDGET_NEXT = "dev.livelydesk.ferric.widget.ACTION_NEXT"
-private const val ACTION_WIDGET_LIKE = "dev.livelydesk.ferric.widget.ACTION_LIKE"
+internal const val ACTION_WIDGET_PREV = "dev.livelydesk.ferric.widget.ACTION_PREV"
+internal const val ACTION_WIDGET_PLAY_PAUSE = "dev.livelydesk.ferric.widget.ACTION_PLAY_PAUSE"
+internal const val ACTION_WIDGET_NEXT = "dev.livelydesk.ferric.widget.ACTION_NEXT"
+internal const val ACTION_WIDGET_LIKE = "dev.livelydesk.ferric.widget.ACTION_LIKE"
+
+internal fun shouldLaunchWidgetActionViaForegroundService(action: String?): Boolean =
+    action == ACTION_WIDGET_PLAY_PAUSE || action == ACTION_WIDGET_NEXT || action == ACTION_WIDGET_PREV
 
 enum class FerricWidgetStyle(val id: String, val label: String) {
     GLASS("glass", "Glass"),
@@ -229,9 +235,10 @@ object FerricWidgetPrefs {
     }
 
     fun save(context: Context, appWidgetId: Int, cfg: FerricWidgetConfig) {
+        if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID || appWidgetId <= 0) return
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         sp.edit().apply {
-            val prefix = if (appWidgetId > 0) "w_${appWidgetId}_" else "default_"
+            val prefix = "w_${appWidgetId}_"
             putString("${prefix}style", cfg.style.id)
             putInt("${prefix}accent", cfg.accentSwatchIndex)
             putFloat("${prefix}shine", cfg.glassShine)
@@ -390,7 +397,16 @@ data class CachedWidgetTrack(
 )
 
 class CompactStripWidgetProvider : AppWidgetProvider() {
+    override fun onEnabled(context: Context) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
+    }
+
+    override fun onDisabled(context: Context) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
+    }
+
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
         FerricWidgetUpdater.updateAll(context)
     }
 
@@ -399,12 +415,22 @@ class CompactStripWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
         FerricWidgetPrefs.deleteForIds(context, appWidgetIds)
     }
 }
 
 class SquareCoverWidgetProvider : AppWidgetProvider() {
+    override fun onEnabled(context: Context) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
+    }
+
+    override fun onDisabled(context: Context) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
+    }
+
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
         FerricWidgetUpdater.updateAll(context)
     }
 
@@ -413,12 +439,22 @@ class SquareCoverWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
         FerricWidgetPrefs.deleteForIds(context, appWidgetIds)
     }
 }
 
 class LiquidGlassWidgetProvider : AppWidgetProvider() {
+    override fun onEnabled(context: Context) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
+    }
+
+    override fun onDisabled(context: Context) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
+    }
+
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
         FerricWidgetUpdater.updateAll(context)
     }
 
@@ -427,53 +463,78 @@ class LiquidGlassWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        FerricWidgetUpdater.invalidateWidgetPresenceCache()
         FerricWidgetPrefs.deleteForIds(context, appWidgetIds)
+    }
+}
+
+internal const val EXTRA_WIDGET_TOKEN = "dev.livelydesk.ferric.extra.WIDGET_TOKEN"
+
+internal object WidgetActionAuth {
+    private const val PREFS = "ferric_widget_auth"
+    private const val KEY_TOKEN = "action_token_hex"
+
+    @Volatile
+    private var cachedToken: String? = null
+
+    fun token(context: Context): String {
+        cachedToken?.let { return it }
+        synchronized(this) {
+            cachedToken?.let { return it }
+            val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val existing = prefs.getString(KEY_TOKEN, null)?.takeIf { it.length == 32 }
+            if (existing != null) {
+                cachedToken = existing
+                return existing
+            }
+            val bytes = ByteArray(16)
+            java.security.SecureRandom().nextBytes(bytes)
+            val hex = bytes.joinToString("") { "%02x".format(it) }
+            prefs.edit().putString(KEY_TOKEN, hex).apply()
+            cachedToken = hex
+            return hex
+        }
+    }
+
+    fun isValid(context: Context, supplied: String?): Boolean {
+        if (supplied.isNullOrBlank()) return false
+        val expected = token(context)
+        return java.security.MessageDigest.isEqual(
+            expected.toByteArray(Charsets.UTF_8),
+            supplied.toByteArray(Charsets.UTF_8),
+        )
     }
 }
 
 class WidgetActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (shouldLaunchWidgetActionViaForegroundService(intent.action)) {
+            val svcIntent = Intent(context, FerricPlaybackService::class.java).apply {
+                action = intent.action
+                putExtra(EXTRA_WIDGET_TOKEN, WidgetActionAuth.token(context))
+            }
+            if (runCatching { ContextCompat.startForegroundService(context, svcIntent) }.isSuccess) {
+                return
+            }
+        }
         val app = context.applicationContext as? FerricApp ?: return
         val store = app.store
         val pendingResult = goAsync()
         FerricWidgetUpdater.runWidgetAction {
             try {
-                val isLocalSpeaker = store.uiState.value.connectState.isLocalActiveSpeaker
-                when (intent.action) {
-                    ACTION_WIDGET_PREV -> {
-                        if (isLocalSpeaker) startPlaybackService(context)
-                        store.prev()
-                    }
-                    ACTION_WIDGET_PLAY_PAUSE -> {
-                        if (isLocalSpeaker) startPlaybackService(context)
-                        store.togglePlayPause()
-                    }
-                    ACTION_WIDGET_NEXT -> {
-                        if (isLocalSpeaker) startPlaybackService(context)
-                        store.next()
-                    }
-                    ACTION_WIDGET_LIKE -> {
-                        val st = store.uiState.value
-                        val id = st.activeDisplayTrack()?.id
-                            ?: st.recentTracks.firstOrNull()?.id
-                            ?: FerricWidgetPrefs.loadLastTrack(context)?.trackId
-                        if (!id.isNullOrBlank()) {
-                            store.toggleLike(id)
-                        }
+                withTimeoutOrNull(4_500L) {
+                    when (intent.action) {
+                        ACTION_WIDGET_PREV -> store.handleWidgetPrevSuspend()
+                        ACTION_WIDGET_PLAY_PAUSE -> store.handleWidgetTogglePlayPauseSuspend()
+                        ACTION_WIDGET_NEXT -> store.handleWidgetNextSuspend()
+                        ACTION_WIDGET_LIKE -> store.handleWidgetLikeSuspend(
+                            FerricWidgetPrefs.loadLastTrack(context)?.trackId,
+                        )
                     }
                 }
             } finally {
                 pendingResult.finish()
             }
-        }
-    }
-
-    private fun startPlaybackService(context: Context) {
-        runCatching {
-            ContextCompat.startForegroundService(
-                context.applicationContext,
-                Intent(context.applicationContext, FerricPlaybackService::class.java),
-            )
         }
     }
 }
@@ -508,7 +569,7 @@ object FerricWidgetRenderer {
         accentArgb: Int,
         isLight: Boolean,
     ): Bitmap {
-        val side = 192
+        val side = 144
         val bmp = createBitmap(side, side, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val rect = RectF(0f, 0f, side.toFloat(), side.toFloat())
@@ -1203,8 +1264,8 @@ object FerricWidgetRenderer {
         accentArgb: Int,
         isLight: Boolean,
     ): Bitmap {
-        val w = 480
-        val h = 14
+        val w = 360
+        val h = 12
         val bmp = createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val r = h * 0.5f
@@ -1369,7 +1430,7 @@ object FerricWidgetRenderer {
         fgArgb: Int,
         roundFillArgb: Int? = null,
     ): Bitmap {
-        val s = 128
+        val s = 96
         val bmp = createBitmap(s, s, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val cx = s * 0.5f
@@ -1476,6 +1537,21 @@ object FerricWidgetUpdater {
     private var lastChronoPlaying: Boolean = false
     private var lastChronoTrackId: String? = null
 
+    @Volatile
+    private var cachedHasWidgets: Boolean? = null
+
+    @Volatile
+    private var cachedHasWidgetsMonoMs: Long = 0L
+
+    @Volatile
+    private var cachedGlassIds: IntArray? = null
+
+    fun invalidateWidgetPresenceCache() {
+        cachedHasWidgets = null
+        cachedHasWidgetsMonoMs = 0L
+        cachedGlassIds = null
+    }
+
     private fun formatWidgetClock(ms: Long): String {
         val totalSec = (ms / 1_000L).coerceAtLeast(0L)
         return String.format(java.util.Locale.US, "%02d:%02d", totalSec / 60L, totalSec % 60L)
@@ -1499,11 +1575,30 @@ object FerricWidgetUpdater {
         state: PlaybackUiState,
         progress: PlaybackProgress,
         persistToPrefs: Boolean = true,
+        forceStopped: Boolean = false,
     ): WidgetDisplaySnapshot {
         val live = state.activeDisplayTrack()
-        val recentFallback = if (live == null) state.recentTracks.firstOrNull() else null
         val diskFallback = FerricWidgetPrefs.loadLastTrack(context)
 
+        if (live == null && diskFallback != null) {
+            val durMs = diskFallback.durationMs.coerceAtLeast(0L)
+            val posMs = diskFallback.lastPositionMs.coerceIn(0L, if (durMs > 0L) durMs else diskFallback.lastPositionMs.coerceAtLeast(0L))
+            val liked = diskFallback.liked || state.likedTracks.any { it.id == diskFallback.trackId }
+            return WidgetDisplaySnapshot(
+                trackId = diskFallback.trackId,
+                title = diskFallback.title,
+                artist = diskFallback.artist,
+                album = diskFallback.album,
+                thumbnailUrl = diskFallback.thumbnailUrl,
+                durationMs = durMs,
+                positionMs = posMs,
+                liked = liked,
+                isPlaying = false,
+                cachedAccentArgb = diskFallback.accentArgb.takeIf { it != 0 },
+            )
+        }
+
+        val recentFallback = if (live == null) state.recentTracks.firstOrNull() else null
         val chosen = live ?: recentFallback
         if (chosen != null) {
             val isLiveTrack = live != null
@@ -1519,7 +1614,7 @@ object FerricWidgetUpdater {
             } else {
                 0L
             }
-            val playing = isLiveTrack && state.activeDisplayIsPlaying()
+            val playing = !forceStopped && isLiveTrack && state.activeDisplayIsPlaying()
             val title = chosen.title.ifBlank { diskFallback?.title.orEmpty() }.ifBlank { "Ready to play" }
             val artist = chosen.artist.ifBlank { diskFallback?.artist.orEmpty() }.ifBlank { "Ferric" }
             val liked = chosen.liked || state.likedTracks.any { it.id == chosen.id }
@@ -1602,64 +1697,82 @@ object FerricWidgetUpdater {
     }
 
     fun hasAnyWidgets(context: Context): Boolean {
+        val cached = cachedHasWidgets
+        val now = SystemClock.elapsedRealtime()
+        if (cached != null && (now - cachedHasWidgetsMonoMs) in 0L until 15_000L) {
+            return cached
+        }
         val manager = AppWidgetManager.getInstance(context)
-        return manager.getAppWidgetIds(ComponentName(context, LiquidGlassWidgetProvider::class.java)).isNotEmpty() ||
+        val hasAny = manager.getAppWidgetIds(ComponentName(context, LiquidGlassWidgetProvider::class.java)).isNotEmpty() ||
             manager.getAppWidgetIds(ComponentName(context, CompactStripWidgetProvider::class.java)).isNotEmpty() ||
             manager.getAppWidgetIds(ComponentName(context, SquareCoverWidgetProvider::class.java)).isNotEmpty()
+        cachedHasWidgets = hasAny
+        cachedHasWidgetsMonoMs = now
+        return hasAny
     }
 
     fun updateProgressOnly(context: Context, state: PlaybackUiState, progress: PlaybackProgress) {
-        val manager = AppWidgetManager.getInstance(context)
-        val glassIds = manager.getAppWidgetIds(ComponentName(context, LiquidGlassWidgetProvider::class.java))
-        val durMs = progress.durationMs.coerceAtLeast(state.activeDisplayTrack()?.durationMs?.toLong() ?: state.durationMs).coerceAtLeast(0L)
-        val posMs = progress.positionMs.coerceIn(0L, if (durMs > 0L) durMs else progress.positionMs.coerceAtLeast(0L))
-        if (state.activeDisplayTrack() != null) {
-            FerricWidgetPrefs.updateLastTrackPosition(context, posMs)
-        }
-        if (glassIds.isEmpty()) return
-
-        val frac = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
-        val totalStr = formatWidgetClock(durMs)
-        val snap = resolveDisplaySnapshot(context, state, progress, persistToPrefs = false)
-        val memArt = if (!snap.thumbnailUrl.isNullOrBlank() && snap.thumbnailUrl == cachedArtUrl) cachedArtBitmap else null
-
-        val nowMono = android.os.SystemClock.elapsedRealtime()
-        val expectedBase = nowMono - posMs
-        val needChrono = snap.isPlaying != lastChronoPlaying ||
-            snap.trackId != lastChronoTrackId ||
-            abs(expectedBase - lastChronoBaseMs) > 1_500L
-        val interactive = (context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive != false
-        if (!needChrono && !interactive) return
-        if (needChrono) {
-            lastChronoBaseMs = expectedBase
-            lastChronoPlaying = snap.isPlaying
-            lastChronoTrackId = snap.trackId
-        }
-
-        glassIds.forEach { widgetId ->
-            val cfg = FerricWidgetPrefs.load(context, widgetId)
-            if (!cfg.showProgressBar && !cfg.showTime) return@forEach
-            val isLight = cfg.style == FerricWidgetStyle.LIGHT
-            val accent = FerricWidgetRenderer.resolveAccentArgb(
-                cfg,
-                state.coverShade,
-                artBitmap = memArt,
-                cachedAccentArgb = snap.cachedAccentArgb ?: lastExtractedWidgetAccentArgb,
-                isLight = isLight,
+        val appCtx = context.applicationContext
+        scope.launch {
+            val manager = AppWidgetManager.getInstance(appCtx)
+            val glassIds = cachedGlassIds ?: manager
+                .getAppWidgetIds(ComponentName(appCtx, LiquidGlassWidgetProvider::class.java))
+                .also { cachedGlassIds = it }
+            val durMs = progress.durationMs
+                .coerceAtLeast(state.activeDisplayTrack()?.durationMs?.toLong() ?: state.durationMs)
+                .coerceAtLeast(0L)
+            val posMs = progress.positionMs.coerceIn(
+                0L,
+                if (durMs > 0L) durMs else progress.positionMs.coerceAtLeast(0L),
             )
-            val views = RemoteViews(context.packageName, R.layout.widget_liquid_glass).apply {
-                if (cfg.showTime) {
-                    if (needChrono) {
-                        setChronometer(R.id.widget_time_elapsed, expectedBase, null, snap.isPlaying)
-                    }
-                    setTextViewText(R.id.widget_time_total, totalStr)
-                }
-                if (cfg.showProgressBar && interactive) {
-                    val progBmp = FerricWidgetRenderer.renderProgressBitmap(frac, accent, isLight)
-                    setImageViewBitmap(R.id.widget_progress_track, progBmp)
-                }
+            if (state.activeDisplayTrack() != null) {
+                FerricWidgetPrefs.updateLastTrackPosition(appCtx, posMs)
             }
-            manager.partiallyUpdateAppWidget(widgetId, views)
+            if (glassIds.isEmpty()) return@launch
+
+            val frac = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+            val totalStr = formatWidgetClock(durMs)
+            val snap = resolveDisplaySnapshot(appCtx, state, progress, persistToPrefs = false)
+            val memArt = if (!snap.thumbnailUrl.isNullOrBlank() && snap.thumbnailUrl == cachedArtUrl) cachedArtBitmap else null
+
+            val nowMono = SystemClock.elapsedRealtime()
+            val expectedBase = nowMono - posMs
+            val needChrono = snap.isPlaying != lastChronoPlaying ||
+                snap.trackId != lastChronoTrackId ||
+                abs(expectedBase - lastChronoBaseMs) > 1_500L
+            val interactive = (appCtx.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive != false
+            if (!needChrono && !interactive) return@launch
+            if (needChrono) {
+                lastChronoBaseMs = expectedBase
+                lastChronoPlaying = snap.isPlaying
+                lastChronoTrackId = snap.trackId
+            }
+
+            glassIds.forEach { widgetId ->
+                val cfg = FerricWidgetPrefs.load(appCtx, widgetId)
+                if (!cfg.showProgressBar && !cfg.showTime) return@forEach
+                val isLight = cfg.style == FerricWidgetStyle.LIGHT
+                val accent = FerricWidgetRenderer.resolveAccentArgb(
+                    cfg,
+                    state.coverShade,
+                    artBitmap = memArt,
+                    cachedAccentArgb = snap.cachedAccentArgb ?: lastExtractedWidgetAccentArgb,
+                    isLight = isLight,
+                )
+                val views = RemoteViews(appCtx.packageName, R.layout.widget_liquid_glass).apply {
+                    if (cfg.showTime) {
+                        if (needChrono) {
+                            setChronometer(R.id.widget_time_elapsed, expectedBase, null, snap.isPlaying)
+                        }
+                        setTextViewText(R.id.widget_time_total, totalStr)
+                    }
+                    if (cfg.showProgressBar && interactive) {
+                        val progBmp = FerricWidgetRenderer.renderProgressBitmap(frac, accent, isLight)
+                        setImageViewBitmap(R.id.widget_progress_track, progBmp)
+                    }
+                }
+                runCatching { manager.partiallyUpdateAppWidget(widgetId, views) }
+            }
         }
     }
 
@@ -1667,6 +1780,7 @@ object FerricWidgetUpdater {
         context: Context,
         overrideState: PlaybackUiState? = null,
         persistToPrefs: Boolean = true,
+        forceStopped: Boolean = false,
     ) {
         val appCtx = context.applicationContext
         val app = appCtx as? FerricApp
@@ -1680,34 +1794,40 @@ object FerricWidgetUpdater {
             val stripIds = manager.getAppWidgetIds(ComponentName(appCtx, CompactStripWidgetProvider::class.java))
             val squareIds = manager.getAppWidgetIds(ComponentName(appCtx, SquareCoverWidgetProvider::class.java))
             val glassIds = manager.getAppWidgetIds(ComponentName(appCtx, LiquidGlassWidgetProvider::class.java))
+            cachedGlassIds = glassIds
             val noWidgets = stripIds.isEmpty() && squareIds.isEmpty() && glassIds.isEmpty()
+            cachedHasWidgets = !noWidgets
+            cachedHasWidgetsMonoMs = SystemClock.elapsedRealtime()
             if (noWidgets && !persistToPrefs) return@launch
 
-            val snap = resolveDisplaySnapshot(appCtx, state, progress, persistToPrefs = persistToPrefs)
+            val snap = resolveDisplaySnapshot(
+                appCtx,
+                state,
+                progress,
+                persistToPrefs = persistToPrefs,
+                forceStopped = forceStopped,
+            )
             if (noWidgets) return@launch
 
             val artUrl = snap.thumbnailUrl
-            val cachedBmp = if (!artUrl.isNullOrBlank() && artUrl == cachedArtUrl && cachedArtBitmap != null) {
-                cachedArtBitmap
-            } else {
-                FerricWidgetPrefs.loadLastCoverBitmap(appCtx, artUrl)?.also { diskBmp ->
-                    if (!artUrl.isNullOrBlank()) {
-                        cachedArtUrl = artUrl
-                        cachedArtBitmap = diskBmp
-                        val extracted = CoverShadeExtractor.extractFromBitmap(diskBmp).accent.toArgb()
-                        lastExtractedWidgetAccentArgb = extracted
-                        FerricWidgetPrefs.updateLastTrackAccent(appCtx, extracted)
-                    }
-                }
-            }
-            applyWidgets(appCtx, manager, state, snap.copy(cachedAccentArgb = snap.cachedAccentArgb ?: lastExtractedWidgetAccentArgb), cachedBmp, stripIds, squareIds, glassIds)
+            val cachedBmp = resolveCachedCoverBitmap(appCtx, artUrl)
+            applyWidgets(
+                appCtx,
+                manager,
+                state,
+                snap.copy(cachedAccentArgb = snap.cachedAccentArgb ?: lastExtractedWidgetAccentArgb),
+                cachedBmp,
+                stripIds,
+                squareIds,
+                glassIds,
+            )
 
-            if (!artUrl.isNullOrBlank() && (artUrl != cachedArtUrl || cachedBmp == null) && gen == updateGeneration.get()) {
-                val bmp = runCatching {
+            if (!forceStopped && !artUrl.isNullOrBlank() && (artUrl != cachedArtUrl || cachedBmp == null) && gen == updateGeneration.get()) {
+                val bmp = runCatchingCancelSafe {
                     val loader = SingletonImageLoader.get(appCtx)
                     val req = ImageRequest.Builder(appCtx)
-                        .data(artUrl)
-                        .size(256, 256)
+                        .data(dev.livelydesk.ferric.util.ArtworkUrls.forTarget(artUrl, 512))
+                        .size(512, 512)
                         .allowHardware(false)
                         .build()
                     val result = loader.execute(req)
@@ -1720,12 +1840,76 @@ object FerricWidgetUpdater {
                     lastExtractedWidgetAccentArgb = extracted
                     FerricWidgetPrefs.saveLastCoverBitmap(appCtx, artUrl, bmp)
                     FerricWidgetPrefs.updateLastTrackAccent(appCtx, extracted)
-                    val latest = app?.store?.uiState?.value ?: state
+                    val latest = overrideState ?: app?.store?.uiState?.value ?: state
                     val latestProg = app?.store?.playbackProgress?.value ?: progress
-                    val latestSnap = resolveDisplaySnapshot(appCtx, latest, latestProg)
+                    val latestSnap = resolveDisplaySnapshot(
+                        appCtx,
+                        latest,
+                        latestProg,
+                        persistToPrefs = persistToPrefs,
+                        forceStopped = forceStopped,
+                    )
                     if (gen == updateGeneration.get() && latestSnap.thumbnailUrl == artUrl) {
                         applyWidgets(appCtx, manager, latest, latestSnap.copy(cachedAccentArgb = extracted), bmp, stripIds, squareIds, glassIds)
                     }
+                }
+            }
+        }
+    }
+
+    fun updateAllSync(
+        context: Context,
+        overrideState: PlaybackUiState,
+        overrideProgress: PlaybackProgress? = null,
+        persistToPrefs: Boolean = true,
+        forceStopped: Boolean = true,
+    ) {
+        val appCtx = context.applicationContext
+        val app = appCtx as? FerricApp
+        val progress = overrideProgress ?: app?.store?.playbackProgress?.value ?: PlaybackProgress()
+        updateGeneration.incrementAndGet()
+        val manager = AppWidgetManager.getInstance(appCtx)
+        val stripIds = manager.getAppWidgetIds(ComponentName(appCtx, CompactStripWidgetProvider::class.java))
+        val squareIds = manager.getAppWidgetIds(ComponentName(appCtx, SquareCoverWidgetProvider::class.java))
+        val glassIds = manager.getAppWidgetIds(ComponentName(appCtx, LiquidGlassWidgetProvider::class.java))
+        val noWidgets = stripIds.isEmpty() && squareIds.isEmpty() && glassIds.isEmpty()
+        cachedHasWidgets = !noWidgets
+        cachedHasWidgetsMonoMs = SystemClock.elapsedRealtime()
+        if (noWidgets && !persistToPrefs) return
+
+        val snap = resolveDisplaySnapshot(
+            appCtx,
+            overrideState,
+            progress,
+            persistToPrefs = persistToPrefs,
+            forceStopped = forceStopped,
+        )
+        if (noWidgets) return
+
+        val cachedBmp = resolveCachedCoverBitmap(appCtx, snap.thumbnailUrl)
+        applyWidgets(
+            appCtx,
+            manager,
+            overrideState,
+            snap.copy(cachedAccentArgb = snap.cachedAccentArgb ?: lastExtractedWidgetAccentArgb),
+            cachedBmp,
+            stripIds,
+            squareIds,
+            glassIds,
+        )
+    }
+
+    private fun resolveCachedCoverBitmap(appCtx: Context, artUrl: String?): Bitmap? {
+        return if (!artUrl.isNullOrBlank() && artUrl == cachedArtUrl && cachedArtBitmap != null) {
+            cachedArtBitmap
+        } else {
+            FerricWidgetPrefs.loadLastCoverBitmap(appCtx, artUrl)?.also { diskBmp ->
+                if (!artUrl.isNullOrBlank()) {
+                    cachedArtUrl = artUrl
+                    cachedArtBitmap = diskBmp
+                    val extracted = CoverShadeExtractor.extractFromBitmap(diskBmp).accent.toArgb()
+                    lastExtractedWidgetAccentArgb = extracted
+                    FerricWidgetPrefs.updateLastTrackAccent(appCtx, extracted)
                 }
             }
         }
@@ -1749,7 +1933,8 @@ object FerricWidgetUpdater {
         val frac = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
         val elapsedStr = formatDurationMs(posMs)
         val totalStr = formatDurationMs(durMs)
-        val density = context.resources.displayMetrics.density
+        val metrics = context.resources.displayMetrics
+        val density = metrics.density
         val statsDays = state.listeningStats?.currentStreakDays?.toInt() ?: 0
         if (statsDays > 0) {
             FerricWidgetPrefs.saveLastKnownStreak(context, statsDays)
@@ -1766,13 +1951,26 @@ object FerricWidgetUpdater {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        fun actionPi(reqCode: Int, action: String): PendingIntent =
-            PendingIntent.getBroadcast(
+        fun actionPi(reqCode: Int, action: String): PendingIntent {
+            if (shouldLaunchWidgetActionViaForegroundService(action)) {
+                val svcIntent = Intent(context, FerricPlaybackService::class.java).apply {
+                    this.action = action
+                    putExtra(EXTRA_WIDGET_TOKEN, WidgetActionAuth.token(context))
+                }
+                return PendingIntent.getForegroundService(
+                    context,
+                    reqCode,
+                    svcIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
+            return PendingIntent.getBroadcast(
                 context,
                 reqCode,
                 Intent(context, WidgetActionReceiver::class.java).apply { this.action = action },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+        }
 
         fun measureTargetPx(widgetId: Int, defaultWdp: Int, defaultHdp: Int): Triple<Int, Int, Float> {
             val opts = manager.getAppWidgetOptions(widgetId)
@@ -1781,10 +1979,13 @@ object FerricWidgetUpdater {
             val minH = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0)
             val wDp = (if (maxW > 0) maxW else if (minW > 0) minW else defaultWdp).coerceAtLeast(48)
             val hDp = (if (minH > 0) minH else defaultHdp).coerceAtLeast(48)
-            val scale = min(density, 2.0f).coerceAtLeast(1.45f)
-            val wPx = (wDp * scale).roundToInt().coerceIn(240, 720)
-            val hPx = (hDp * scale).roundToInt().coerceIn(110, 420)
-            return Triple(wPx, hPx, wPx.toFloat() / wDp.toFloat())
+            return computeSafeWidgetBgDimensions(
+                wDp = wDp,
+                hDp = hDp,
+                density = density,
+                displayWidthPx = metrics.widthPixels,
+                displayHeightPx = metrics.heightPixels,
+            )
         }
 
         fun applySquareDpSize(views: RemoteViews, viewId: Int, dp: Float) {
@@ -1955,7 +2156,16 @@ object FerricWidgetUpdater {
                 setOnClickPendingIntent(R.id.widget_btn_play, actionPi(102, ACTION_WIDGET_PLAY_PAUSE))
                 setOnClickPendingIntent(R.id.widget_btn_next, actionPi(103, ACTION_WIDGET_NEXT))
             }
-            manager.updateAppWidget(widgetId, views)
+            updateAppWidgetSafe(
+                context = context,
+                manager = manager,
+                widgetId = widgetId,
+                layoutResId = R.layout.widget_compact_strip,
+                views = views,
+                title = title,
+                artist = artist,
+                openAppIntent = openAppIntent,
+            )
         }
 
         squareIds.forEach { widgetId ->
@@ -1999,7 +2209,16 @@ object FerricWidgetUpdater {
                 setOnClickPendingIntent(R.id.widget_btn_next, actionPi(203, ACTION_WIDGET_NEXT))
                 setOnClickPendingIntent(R.id.widget_btn_like, actionPi(204, ACTION_WIDGET_LIKE))
             }
-            manager.updateAppWidget(widgetId, views)
+            updateAppWidgetSafe(
+                context = context,
+                manager = manager,
+                widgetId = widgetId,
+                layoutResId = R.layout.widget_square_cover,
+                views = views,
+                title = title,
+                artist = artist,
+                openAppIntent = openAppIntent,
+            )
         }
 
         glassIds.forEach { widgetId ->
@@ -2020,9 +2239,66 @@ object FerricWidgetUpdater {
                 setOnClickPendingIntent(R.id.widget_btn_next, actionPi(303, ACTION_WIDGET_NEXT))
                 setOnClickPendingIntent(R.id.widget_btn_like, actionPi(304, ACTION_WIDGET_LIKE))
             }
-            manager.updateAppWidget(widgetId, views)
+            updateAppWidgetSafe(
+                context = context,
+                manager = manager,
+                widgetId = widgetId,
+                layoutResId = R.layout.widget_liquid_glass,
+                views = views,
+                title = title,
+                artist = artist,
+                openAppIntent = openAppIntent,
+            )
         }
     }
+
+    private fun updateAppWidgetSafe(
+        context: Context,
+        manager: AppWidgetManager,
+        widgetId: Int,
+        layoutResId: Int,
+        views: RemoteViews,
+        title: String,
+        artist: String,
+        openAppIntent: PendingIntent,
+    ) {
+        val posted = runCatching { manager.updateAppWidget(widgetId, views) }.isSuccess
+        if (!posted) {
+            // SystemServer enforces a strict 6 * screenW * screenH bitmap byte cap on RemoteViews;
+            // fall back cleanly to a bitmap-free text update if a low-RAM launcher rejects bitmaps.
+            runCatching {
+                val minimal = RemoteViews(context.packageName, layoutResId).apply {
+                    setTextViewText(R.id.widget_title, title)
+                    setTextViewText(R.id.widget_artist, artist)
+                    setOnClickPendingIntent(R.id.widget_root, openAppIntent)
+                }
+                manager.updateAppWidget(widgetId, minimal)
+            }
+        }
+    }
+}
+
+internal fun computeSafeWidgetBgDimensions(
+    wDp: Int,
+    hDp: Int,
+    density: Float,
+    displayWidthPx: Int,
+    displayHeightPx: Int,
+): Triple<Int, Int, Float> {
+    val safeWDp = wDp.coerceAtLeast(48)
+    val safeHDp = hDp.coerceAtLeast(48)
+    val scale = min(density, 2.0f).coerceAtLeast(1.35f)
+    var wPx = (safeWDp * scale).roundToInt().coerceIn(220, 560)
+    var hPx = (safeHDp * scale).roundToInt().coerceIn(100, 320)
+    val maxTotalBytes = (displayWidthPx.toLong() * displayHeightPx.toLong() * 6L).coerceAtLeast(1_500_000L)
+    val bgBudgetBytes = min(maxTotalBytes / 4L, 720_000L)
+    val curBytes = wPx.toLong() * hPx.toLong() * 4L
+    if (curBytes > bgBudgetBytes && curBytes > 0L) {
+        val ratio = sqrt(bgBudgetBytes.toDouble() / curBytes.toDouble()).toFloat()
+        wPx = (wPx * ratio).roundToInt().coerceAtLeast(120)
+        hPx = (hPx * ratio).roundToInt().coerceAtLeast(64)
+    }
+    return Triple(wPx, hPx, wPx.toFloat() / safeWDp.toFloat())
 }
 
 @androidx.annotation.RequiresApi(Build.VERSION_CODES.S)

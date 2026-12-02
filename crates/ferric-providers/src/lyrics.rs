@@ -122,7 +122,7 @@ impl SyncedLyrics {
             }
             for &ts_ms in &timestamps {
                 // LRC `[offset:+N]` means timestamps run early by N ms; subtract offset for true playback alignment.
-                let adjusted = (ts_ms as i64 - lrc_offset_ms).max(0) as u64;
+                let adjusted = ts_ms.saturating_add_signed(lrc_offset_ms.saturating_neg());
                 lines.push(LyricLine {
                     timestamp_ms: adjusted,
                     text: text.to_string(),

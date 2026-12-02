@@ -1,9 +1,12 @@
 package dev.livelydesk.ferric.core
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.graphics.toArgb
 import coil3.SingletonImageLoader
 import dev.livelydesk.ferric.BuildConfig
 import dev.livelydesk.ferric.auth.SilentSpotifyRefresher
@@ -23,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,6 +62,61 @@ import uniffi.ferric_mobile_ffi.FfiThemeConfig
 import uniffi.ferric_mobile_ffi.FfiTrack
 import uniffi.ferric_mobile_ffi.FfiTrackSource
 import uniffi.ferric_mobile_ffi.FfiVideoStreamsState
+
+internal fun humanizeUiError(raw: String?, context: String? = null): String {
+    val firstLine = raw.orEmpty()
+        .trim()
+        .removePrefix("provider error:")
+        .removePrefix("network request failed:")
+        .removePrefix("io error:")
+        .trim()
+        .lineSequence()
+        .firstOrNull()
+        ?.trim()
+        .orEmpty()
+    if (firstLine.isEmpty()) {
+        return if (!context.isNullOrBlank()) {
+            "Couldn't $context. Please try again."
+        } else {
+            "Something went wrong. Please try again."
+        }
+    }
+    val lower = firstLine.lowercase()
+    return when {
+        listOf(
+            "you're offline",
+            "no internet",
+            "network is unreachable",
+            "network unreachable",
+            "no route to host",
+            "failed to lookup",
+            "no such host",
+            "os error 11001",
+            "os error 101",
+            "os error 111",
+            "connection refused",
+            "unknownhostexception",
+            "dns",
+        ).any { lower.contains(it) } -> if (!context.isNullOrBlank()) {
+            "You're offline. Couldn't $context — check your internet connection."
+        } else {
+            "You're offline. Please check your internet connection and try again."
+        }
+        listOf("timed out", "timeout", "deadline", "os error 110", "os error 10060").any { lower.contains(it) } ->
+            if (!context.isNullOrBlank()) {
+                "Connection timed out while trying to $context. Try again."
+            } else {
+                "Connection timed out. Please check your internet and try again."
+            }
+        listOf("connection reset", "broken pipe", "unexpected eof", "tls", "ssl").any { lower.contains(it) } ->
+            "Connection was interrupted. Please try again."
+        lower.contains("429") || lower.contains("rate limit") ->
+            "Too many requests right now. Wait a moment and try again."
+        listOf("http 500", "http 502", "http 503", "http 504").any { lower.contains(it) } ->
+            "Music service is temporarily unavailable. Please try again shortly."
+        else -> firstLine.take(140)
+    }
+}
 
 /**
  * High-frequency (5 Hz) playback progress stream separated from [PlaybackUiState] so only
@@ -154,8 +213,10 @@ data class PlaybackUiState(
         isLoading = false,
     ),
     val currentTrack: FfiTrack? = null,
+    val queueHistory: List<FfiTrack> = emptyList(),
     val upNext: List<FfiTrack> = emptyList(),
     val isExtendingQueue: Boolean = false,
+    val queueExtendExhausted: Boolean = false,
     val miniPlayerDismissed: Boolean = false,
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
@@ -171,6 +232,7 @@ data class PlaybackUiState(
     val localVolume: Float = 1.0f,
     val activeOutputRoute: String = "Phone Speaker",
     val connectState: FfiConnectState = FfiConnectState(
+        enabled = true,
         localDeviceId = "",
         localDeviceName = "This phone",
         localDeviceKind = FfiDeviceKind.PHONE,
@@ -182,6 +244,8 @@ data class PlaybackUiState(
         isAccountReady = false,
         relayConnected = false,
         peers = emptyList(),
+        pendingApprovals = emptyList(),
+        trustedDevices = emptyList(),
         activeRemoteQueue = emptyList(),
         activeRemoteQueueIndex = 0u,
     ),
@@ -189,6 +253,7 @@ data class PlaybackUiState(
     val autoCheckUpdates: Boolean = true,
     val availableUpdate: UpdateCheckOutcome? = null,
     val startupUpdatePopup: UpdateCheckOutcome? = null,
+    val updateInstallState: ApkInstallStatus = ApkInstallStatus.Idle,
     val statusMessage: String? = null,
     val isReady: Boolean = false,
 )
@@ -242,6 +307,149 @@ fun PlaybackUiState.activeDisplayIsPlaying(): Boolean {
     return peer.isPlaying
 }
 
+fun PlaybackUiState.hasConnectedRemotePeer(): Boolean =
+    connectState.enabled && connectState.peers.any { it.connected }
+
+fun PlaybackUiState.hasActiveRemoteSpeaker(): Boolean =
+    connectState.enabled &&
+        !connectState.isLocalActiveSpeaker &&
+        connectState.peers.any { it.connected && it.deviceId == connectState.activeSpeakerId }
+
+fun PlaybackUiState.shouldPreserveSessionOnBack(): Boolean =
+    (isPlaying && connectState.isLocalActiveSpeaker) ||
+        hasActiveRemoteSpeaker() ||
+        hasConnectedRemotePeer()
+
+fun PlaybackUiState.asStoppedDisplayState(): PlaybackUiState =
+    copy(
+        isPlaying = false,
+        isCrossfading = false,
+        connectState = connectState.copy(
+            peers = connectState.peers.map { it.copy(isPlaying = false) },
+        ),
+    )
+
+internal fun shouldResumeLocalTrackOnPlay(
+    isLocalActiveSpeaker: Boolean,
+    currentTrackId: String?,
+): Boolean = isLocalActiveSpeaker && currentTrackId == null
+
+internal fun resolveResumeCandidateIds(
+    currentTrackId: String?,
+    cachedWidgetTrackId: String?,
+    recentFirstId: String?,
+    libraryFirstId: String?,
+): List<String> = listOfNotNull(
+    currentTrackId?.takeIf { it.isNotBlank() },
+    cachedWidgetTrackId?.takeIf { it.isNotBlank() },
+    recentFirstId?.takeIf { it.isNotBlank() },
+    libraryFirstId?.takeIf { it.isNotBlank() },
+).distinct()
+
+internal fun reconstructFfiTrackFromWidgetCache(
+    cached: dev.livelydesk.ferric.widget.CachedWidgetTrack,
+): FfiTrack? {
+    val id = cached.trackId.trim()
+    if (id.isEmpty() || cached.title.isBlank()) return null
+    val source: FfiTrackSource
+    val ytVid: String?
+    val spotifyId: String?
+    val codec: String
+    when {
+        id.startsWith("yt:video:") -> {
+            val vid = id.removePrefix("yt:video:").trim()
+            if (vid.isEmpty()) return null
+            source = FfiTrackSource.YOU_TUBE_MUSIC
+            ytVid = vid
+            spotifyId = null
+            codec = "OPUS"
+        }
+        id.startsWith("spotify:track:") || id.startsWith("sp:") -> {
+            source = FfiTrackSource.SPOTIFY
+            ytVid = null
+            spotifyId = id
+            codec = "AAC"
+        }
+        id.startsWith("subsonic:") -> {
+            source = FfiTrackSource.SUBSONIC
+            ytVid = null
+            spotifyId = null
+            codec = "STREAM"
+        }
+        else -> return null
+    }
+    return FfiTrack(
+        id = id,
+        title = cached.title,
+        artist = cached.artist,
+        album = cached.album,
+        durationMs = cached.durationMs.coerceAtLeast(0L).toULong(),
+        path = null,
+        source = source,
+        codec = codec,
+        sampleRate = 48_000u,
+        bitDepth = 16u,
+        bitrateKbps = 160u,
+        spotifyId = spotifyId,
+        youtubeVideoId = ytVid,
+        thumbnailUrl = cached.thumbnailUrl,
+        replayGainDb = 0,
+        liked = cached.liked,
+    )
+}
+
+internal fun applyDownloadProgressUpdate(
+    prev: Map<String, Int>,
+    trackId: String,
+    percent: UByte,
+): Map<String, Int> {
+    val pct = percent.toInt()
+    if (pct >= 100) {
+        if (!prev.containsKey(trackId)) return prev
+        return prev.toMutableMap().apply { remove(trackId) }
+    }
+    val clamped = pct.coerceIn(0, 99)
+    if (prev[trackId] == clamped) return prev
+    return prev.toMutableMap().apply { put(trackId, clamped) }
+}
+
+internal fun shouldTriggerAutoQueueExtend(
+    isRemote: Boolean,
+    nearEnd: Boolean,
+    isExtending: Boolean,
+    isExhausted: Boolean,
+    hasCurrentTrack: Boolean,
+    currentAnchor: Pair<String?, Int>,
+    lastAttemptAnchor: Pair<String?, Int>?,
+): Boolean =
+    !isRemote &&
+        nearEnd &&
+        !isExtending &&
+        !isExhausted &&
+        hasCurrentTrack &&
+        currentAnchor != lastAttemptAnchor
+
+internal fun shouldHandleSearchBackToBrowse(
+    isSearchTab: Boolean,
+    hasDetail: Boolean,
+    showFullPlayer: Boolean,
+    showShareCard: Boolean,
+    hasActiveSheets: Boolean,
+    showLaunchSplash: Boolean,
+    hasUpdatePopup: Boolean,
+    query: String,
+    activeGenre: String?,
+    resultQuery: String,
+): Boolean =
+    isSearchTab &&
+        !hasDetail &&
+        !showFullPlayer &&
+        !showShareCard &&
+        !hasActiveSheets &&
+        !showLaunchSplash &&
+        !hasUpdatePopup &&
+        (query.isNotEmpty() || activeGenre != null || resultQuery.isNotEmpty())
+
 /**
  * Pure state reducer kept JVM-testable without native `.so` loading.
  */
@@ -252,7 +460,11 @@ object PlaybackStateReducer {
         val rawPos = t.positionMs.toLong().coerceAtLeast(0L)
         val safePos = if (safeDur > 0L) rawPos.coerceIn(0L, safeDur) else rawPos
         val nextBins = if (t.spectrumBins.size == 8) {
-            t.spectrumBins.map { it.toInt().coerceIn(0, 1000) }
+            val same = prev.spectrumBins.size == 8 &&
+                (0 until 8).all { i ->
+                    prev.spectrumBins[i] == t.spectrumBins[i].toInt().coerceIn(0, 1000)
+                }
+            if (same) prev.spectrumBins else t.spectrumBins.map { it.toInt().coerceIn(0, 1000) }
         } else {
             prev.spectrumBins
         }
@@ -326,7 +538,9 @@ object UpdatePopupPolicy {
  * [StateFlow] snapshots. All FFI mutations execute off the Main Thread via [Dispatchers.IO].
  */
 class CoreStateStore(private val appContext: Context) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> },
+    )
     private val coreLock = Any()
 
     @Volatile
@@ -334,15 +548,21 @@ class CoreStateStore(private val appContext: Context) {
 
     private val appForeground = AtomicBoolean(true)
     private val startupUpdateChecked = AtomicBoolean(false)
+    private val lifecycleGen = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Volatile
     private var lastExtractedArtUrl: String? = null
 
-    private var localSearchJob: Job? = null
-    private var onlineSearchJob: Job? = null
-    private var autoEqSearchJob: Job? = null
-    private var sleepTimerPollJob: Job? = null
-    private var remoteProgressJob: Job? = null
+    private val localSearchJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
+    private val onlineSearchJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
+    private val autoEqSearchJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
+    private val sleepTimerPollJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
+    private val remoteProgressJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
+    private val updateDownloadJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
+
+    private fun replaceJob(slot: java.util.concurrent.atomic.AtomicReference<Job?>, next: Job?) {
+        slot.getAndSet(next)?.cancel()
+    }
 
     @Volatile
     private var remoteTickerKey: String = ""
@@ -364,6 +584,12 @@ class CoreStateStore(private val appContext: Context) {
 
     @Volatile
     private var lastWidgetProgressPushMonoMs: Long = 0L
+
+    @Volatile
+    private var extendAttemptTrackId: String? = null
+
+    @Volatile
+    private var extendAttemptUpNextSize: Int = -1
 
     private val _uiState = MutableStateFlow(
         PlaybackUiState(
@@ -404,6 +630,34 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
+    private val connectivityManager: ConnectivityManager? =
+        runCatching { appContext.getSystemService(ConnectivityManager::class.java) }.getOrNull()
+
+    private val netCallbackFirstPass = AtomicBoolean(true)
+
+    @Volatile
+    private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
+    init {
+        registerConnectNetworkCallback()
+    }
+
+    private fun registerConnectNetworkCallback() {
+        val cm = connectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (netCallbackFirstPass.compareAndSet(true, false)) return
+                if (_uiState.value.connectState.enabled && appForeground.get()) {
+                    scope.launch { core?.setConnectForeground(true) }
+                    nsdHelper.restartDiscoveryOnNetworkChange()
+                }
+            }
+        }
+        if (runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess) {
+            registeredNetworkCallback = cb
+        }
+    }
+
     private fun stableDeviceId(): String {
         val prefs = appContext.getSharedPreferences("ferric_device", Context.MODE_PRIVATE)
         val existing = prefs.getString("device_id", null)
@@ -431,6 +685,11 @@ class CoreStateStore(private val appContext: Context) {
             _playbackProgress.value = nextProg
             // Low-frequency state only triggers _uiState emission when discrete values actually change.
             _uiState.update { PlaybackStateReducer.applyLowFreqTelemetry(it, telemetry) }
+            if (!prevPlaying && telemetry.isPlaying && _uiState.value.connectState.isLocalActiveSpeaker) {
+                // Ensure Rust-initiated playback (e.g. Connect speaker takeover or remote Play)
+                // acquires Android AudioFocus and starts the foreground playback service.
+                PlaybackFocusCoordinator.requestFocusForPlayback()
+            }
             if (prevPlaying != telemetry.isPlaying) {
                 FerricWidgetUpdater.updateAll(appContext, _uiState.value)
             } else if (telemetry.isPlaying) {
@@ -456,8 +715,10 @@ class CoreStateStore(private val appContext: Context) {
             }
             _uiState.update {
                 val next = PlaybackStateReducer.applyNowPlaying(it, track)
-                if (track != null) next.copy(miniPlayerDismissed = false) else next
+                val clearedExhausted = if (track?.id != prevId) next.copy(queueExtendExhausted = false) else next
+                if (track != null) clearedExhausted.copy(miniPlayerDismissed = false) else clearedExhausted
             }
+            refreshQueueHistoryAsync()
             FerricWidgetUpdater.updateAll(appContext, _uiState.value)
             if (track != null && track.id != prevId) {
                 extractCoverShadeAsync(track.thumbnailUrl)
@@ -484,7 +745,33 @@ class CoreStateStore(private val appContext: Context) {
         }
 
         override fun onQueueChanged(upNext: List<FfiTrack>) {
-            _uiState.update { it.copy(upNext = upNext, isExtendingQueue = false) }
+            _uiState.update { prev ->
+                val curTrackId = prev.currentTrack?.id
+                val exhausted = if (prev.isExtendingQueue &&
+                    curTrackId == extendAttemptTrackId &&
+                    upNext.size <= extendAttemptUpNextSize
+                ) {
+                    true
+                } else if (upNext.size > extendAttemptUpNextSize || curTrackId != extendAttemptTrackId) {
+                    false
+                } else {
+                    prev.queueExtendExhausted
+                }
+                prev.copy(
+                    upNext = upNext,
+                    isExtendingQueue = false,
+                    queueExtendExhausted = exhausted,
+                )
+            }
+            refreshQueueHistoryAsync()
+        }
+
+        private fun refreshQueueHistoryAsync() {
+            val handle = core ?: return
+            scope.launch {
+                val hist = runCatching { handle.getQueueHistory(50u) }.getOrDefault(emptyList())
+                _uiState.update { it.copy(queueHistory = hist) }
+            }
         }
 
         override fun onLibraryChanged() {
@@ -524,8 +811,17 @@ class CoreStateStore(private val appContext: Context) {
 
         override fun onConnectStateChanged(state: FfiConnectState) {
             var trackSwitchedId: String? = null
+            var coverArtToExtract: String? = null
             var refreshWidgets = false
+            var acquiredLocalSpeaker = false
             _uiState.update { prev ->
+                trackSwitchedId = null
+                coverArtToExtract = null
+                refreshWidgets = false
+                acquiredLocalSpeaker = false
+                if (!prev.connectState.isLocalActiveSpeaker && state.isLocalActiveSpeaker) {
+                    acquiredLocalSpeaker = true
+                }
                 val prevDisplay = prev.activeDisplayTrack()
                 val prevPlaying = prev.activeDisplayIsPlaying()
                 val activeRemote = if (!state.isLocalActiveSpeaker) {
@@ -549,7 +845,7 @@ class CoreStateStore(private val appContext: Context) {
                     refreshWidgets = true
                 }
                 if (activeRemote != null && activeRemote.nowPlayingTitle.isNotBlank()) {
-                    extractCoverShadeAsync(nextDisplay?.thumbnailUrl ?: activeRemote.nowPlayingThumbnailUrl)
+                    coverArtToExtract = nextDisplay?.thumbnailUrl ?: activeRemote.nowPlayingThumbnailUrl
                 }
                 val nextId = nextDisplay?.id.orEmpty()
                 if (nextDisplay?.id != prevDisplay?.id && !state.isLocalActiveSpeaker && nextId.isNotBlank()) {
@@ -575,6 +871,9 @@ class CoreStateStore(private val appContext: Context) {
                     nextBase
                 }
             }
+            if (coverArtToExtract != null) {
+                extractCoverShadeAsync(coverArtToExtract)
+            }
             if (refreshWidgets) {
                 FerricWidgetUpdater.updateAll(appContext, _uiState.value)
             }
@@ -593,10 +892,22 @@ class CoreStateStore(private val appContext: Context) {
                     }
                 }
             }
+            if (acquiredLocalSpeaker && _uiState.value.isPlaying) {
+                PlaybackFocusCoordinator.requestFocusForPlayback()
+            } else if (!state.isLocalActiveSpeaker && state.enabled && appForeground.get()) {
+                val activeRemotePlaying = state.peers.any {
+                    it.connected && it.deviceId == state.activeSpeakerId && it.isPlaying
+                }
+                if (activeRemotePlaying && !dev.livelydesk.ferric.playback.FerricPlaybackService.isForegroundActive) {
+                    PlaybackFocusCoordinator.ensureServiceRunningForRemoteMirror()
+                }
+            }
             if (trackSwitchedId != null) {
                 loadLyricsForCurrent()
             }
-            if (state.localTcpPort.toInt() >= 1024) {
+            if (!state.enabled) {
+                nsdHelper.shutdown()
+            } else if (state.localTcpPort.toInt() >= 1024) {
                 nsdHelper.syncRegistration(
                     deviceId = state.localDeviceId,
                     deviceName = state.localDeviceName,
@@ -607,11 +918,21 @@ class CoreStateStore(private val appContext: Context) {
         }
 
         override fun onDownloadProgress(trackId: String, percent: UByte) {
-            val pct = percent.toInt().coerceIn(0, 100)
             _uiState.update { prev ->
-                val nextMap = prev.downloadProgress.toMutableMap()
-                if (pct >= 100) nextMap.remove(trackId) else nextMap[trackId] = pct
-                prev.copy(downloadProgress = nextMap)
+                prev.copy(
+                    downloadProgress = applyDownloadProgressUpdate(prev.downloadProgress, trackId, percent),
+                )
+            }
+        }
+
+        override fun onUpdateDownloadProgress(tag: String, percent: Int) {
+            _uiState.update { prev ->
+                val cur = prev.updateInstallState
+                if (cur !is ApkInstallStatus.Downloading || cur.tag != tag) {
+                    return@update prev
+                }
+                val normalized = if (percent < 0) null else percent.coerceIn(0, 100)
+                prev.copy(updateInstallState = cur.copy(percent = normalized))
             }
         }
 
@@ -627,8 +948,10 @@ class CoreStateStore(private val appContext: Context) {
     private fun extractCoverShadeAsync(artUrl: String?) {
         if (artUrl == lastExtractedArtUrl) return
         lastExtractedArtUrl = artUrl
+        val gen = lifecycleGen.get()
         scope.launch {
             val colors = CoverShadeExtractor.extract(appContext, artUrl)
+            if (gen != lifecycleGen.get()) return@launch
             _uiState.update { it.copy(coverShade = colors) }
             if (FerricWidgetUpdater.hasAnyWidgets(appContext)) {
                 FerricWidgetUpdater.updateAll(appContext, _uiState.value, persistToPrefs = false)
@@ -637,10 +960,13 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun bootstrapLibrary() {
+        val myGen = lifecycleGen.get()
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
+            if (myGen != lifecycleGen.get()) return@launch
             try {
                 handle.seedDemoIfEmpty()
+                if (myGen != lifecycleGen.get()) return@launch
                 refreshLibraryInternal()
                 val accounts = handle.getAccountStatus()
                 val recentSearches = handle.recentSearches()
@@ -671,6 +997,7 @@ class CoreStateStore(private val appContext: Context) {
                 val tzOffsetSecs = (TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L)
                 val stats = runCatching { handle.getListeningStats(tzOffsetSecs) }.getOrNull()
                 val autoCheckUpdates = prefs.getBoolean(PREF_AUTO_CHECK_UPDATES, true)
+                if (myGen != lifecycleGen.get()) return@launch
                 _uiState.update {
                     it.copy(
                         accountStatus = accounts,
@@ -688,17 +1015,20 @@ class CoreStateStore(private val appContext: Context) {
                     )
                 }
                 syncStreakAndWidgets(stats?.currentStreakDays?.toInt() ?: 0)
-                if (connect.localTcpPort.toInt() >= 1024) {
+                if (connect.enabled && connect.localTcpPort.toInt() >= 1024) {
                     nsdHelper.syncRegistration(
                         deviceId = connect.localDeviceId,
                         deviceName = connect.localDeviceName,
                         tcpPort = connect.localTcpPort.toInt(),
                         roomTagsHex = connect.roomTagsHex,
                     )
+                } else if (!connect.enabled) {
+                    nsdHelper.shutdown()
                 }
                 handle.loadHome(forceRefresh = false, moodIdx = null)
                 triggerStartupUpdateCheckIfEnabled(handle)
             } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
                 _uiState.update { it.copy(statusMessage = "Init failed: ${err.message}") }
             }
         }
@@ -722,6 +1052,9 @@ class CoreStateStore(private val appContext: Context) {
                     sink = eventSink,
                 )
                 core = created
+                if (registeredNetworkCallback == null) {
+                    registerConnectNetworkCallback()
+                }
                 created
             } catch (err: Exception) {
                 _uiState.update { it.copy(statusMessage = "Rust core failed: ${err.message}") }
@@ -743,14 +1076,15 @@ class CoreStateStore(private val appContext: Context) {
 
     fun setAppForeground(foreground: Boolean) {
         val changed = appForeground.getAndSet(foreground) != foreground
-        nsdHelper.setAppForeground(foreground)
+        if (_uiState.value.connectState.enabled) {
+            nsdHelper.setAppForeground(foreground)
+        }
         if (changed) {
             scope.launch { core?.setConnectForeground(foreground) }
             if (!foreground) {
                 if (!FerricWidgetUpdater.hasAnyWidgets(appContext)) {
                     remoteTickerKey = ""
-                    remoteProgressJob?.cancel()
-                    remoteProgressJob = null
+                    replaceJob(remoteProgressJob, null)
                 }
             } else {
                 refreshOutputRoute()
@@ -767,7 +1101,9 @@ class CoreStateStore(private val appContext: Context) {
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             runCatching { handle.playTrack(trackId) }
-                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+                .onFailure { err ->
+                    _uiState.update { it.copy(statusMessage = humanizeUiError(err.message, context = "play this song")) }
+                }
         }
     }
 
@@ -779,7 +1115,9 @@ class CoreStateStore(private val appContext: Context) {
             val handle = getOrCreateCore() ?: return@launch
             val idx = startIndex.coerceIn(0, tracks.lastIndex).toUInt()
             runCatching { handle.playQueue(tracks, idx, context) }
-                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+                .onFailure { err ->
+                    _uiState.update { it.copy(statusMessage = humanizeUiError(err.message, context = "play this song")) }
+                }
         }
     }
 
@@ -791,7 +1129,9 @@ class CoreStateStore(private val appContext: Context) {
             val handle = getOrCreateCore() ?: return@launch
             val shuffled = tracks.shuffled()
             runCatching { handle.playQueue(shuffled, 0u, context) }
-                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+                .onFailure { err ->
+                    _uiState.update { it.copy(statusMessage = humanizeUiError(err.message, context = "play this song")) }
+                }
         }
     }
 
@@ -811,7 +1151,7 @@ class CoreStateStore(private val appContext: Context) {
                     durationMs = prevProgress.durationMs.coerceAtLeast(prev.durationMs.toLong()).coerceAtLeast(prevState.durationMs).coerceAtLeast(0L),
                     liked = prev.liked || prevState.likedTracks.any { it.id == prev.id },
                     lastPositionMs = prevProgress.positionMs.coerceAtLeast(0L),
-                    accentArgb = prevState.coverShade.accent.hashCode().let { 0 },
+                    accentArgb = prevState.coverShade.accent.toArgb(),
                 ),
             )
         }
@@ -820,8 +1160,10 @@ class CoreStateStore(private val appContext: Context) {
                 miniPlayerDismissed = true,
                 isPlaying = false,
                 currentTrack = null,
+                queueHistory = emptyList(),
                 upNext = emptyList(),
                 isExtendingQueue = false,
+                queueExtendExhausted = false,
             )
         }
         _playbackProgress.update { PlaybackProgress() }
@@ -831,16 +1173,44 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
-    fun extendQueueUpNext() {
+    fun extendQueueUpNext(manual: Boolean = false) {
         val snap = _uiState.value
         if (snap.isExtendingQueue || snap.currentTrack == null) return
-        _uiState.update { it.copy(isExtendingQueue = true) }
+        if (!manual && snap.queueExtendExhausted) return
+        extendAttemptTrackId = snap.currentTrack.id
+        extendAttemptUpNextSize = snap.upNext.size
+        _uiState.update {
+            it.copy(
+                isExtendingQueue = true,
+                queueExtendExhausted = if (manual) false else it.queueExtendExhausted,
+            )
+        }
         scope.launch {
             val handle = getOrCreateCore()
             val started = handle?.let {
                 runCatching { it.extendQueueUpNext() }.getOrDefault(false)
             } ?: false
             if (!started) {
+                _uiState.update { it.copy(isExtendingQueue = false, queueExtendExhausted = true) }
+            }
+        }
+    }
+
+    fun refreshQueueUpNext() {
+        val snap = _uiState.value
+        if (snap.activeDisplayTrack() == null) return
+        val isLocal = snap.connectState.isLocalActiveSpeaker
+        if (isLocal) {
+            extendAttemptTrackId = snap.currentTrack?.id
+            extendAttemptUpNextSize = -1
+            _uiState.update { it.copy(isExtendingQueue = true, queueExtendExhausted = false) }
+        }
+        scope.launch {
+            val handle = getOrCreateCore()
+            val started = handle?.let {
+                runCatching { it.refreshQueueUpNext() }.getOrDefault(false)
+            } ?: false
+            if (isLocal && !started) {
                 _uiState.update { it.copy(isExtendingQueue = false) }
             }
         }
@@ -848,7 +1218,7 @@ class CoreStateStore(private val appContext: Context) {
 
     suspend fun fetchTrackLyrics(track: FfiTrack): Result<FfiLyricsState> =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
+            runCatchingCancelSafe {
                 val handle = getOrCreateCore() ?: error("Audio engine is still starting")
                 handle.fetchTrackLyrics(track)
             }
@@ -860,7 +1230,7 @@ class CoreStateStore(private val appContext: Context) {
         durationMs: Long,
         outputWavPath: String,
     ): Result<Long> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        runCatching {
+        runCatchingCancelSafe {
             val handle = getOrCreateCore() ?: error("Audio engine is still starting")
             handle.exportTrackAudioClipWav(
                 track = track,
@@ -870,6 +1240,33 @@ class CoreStateStore(private val appContext: Context) {
             ).toLong()
         }
     }
+
+    private fun tryPlayResumeCandidate(handle: FerricMobileCore, candidates: List<String>): Boolean {
+        val cachedWidget = dev.livelydesk.ferric.widget.FerricWidgetPrefs.loadLastTrack(appContext)
+        for (id in candidates) {
+            if (runCatching { handle.playTrack(id) }.isSuccess) {
+                _uiState.update { it.copy(miniPlayerDismissed = false) }
+                return true
+            }
+            if (cachedWidget != null && cachedWidget.trackId == id) {
+                val fallbackTrack = reconstructFfiTrackFromWidgetCache(cachedWidget)
+                if (fallbackTrack != null &&
+                    runCatching { handle.playQueue(listOf(fallbackTrack), 0u, "Widget Resume") }.isSuccess
+                ) {
+                    _uiState.update { it.copy(miniPlayerDismissed = false) }
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun buildResumeCandidates(state: PlaybackUiState): List<String> = resolveResumeCandidateIds(
+        currentTrackId = state.currentTrack?.id,
+        cachedWidgetTrackId = dev.livelydesk.ferric.widget.FerricWidgetPrefs.loadLastTrack(appContext)?.trackId,
+        recentFirstId = state.recentTracks.firstOrNull()?.id,
+        libraryFirstId = state.tracks.firstOrNull()?.id,
+    )
 
     fun togglePlayPause() {
         val state = _uiState.value
@@ -887,18 +1284,14 @@ class CoreStateStore(private val appContext: Context) {
         }
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
-            if (state.currentTrack == null && state.connectState.isLocalActiveSpeaker) {
-                val resumeId = state.recentTracks.firstOrNull()?.id
-                    ?: dev.livelydesk.ferric.widget.FerricWidgetPrefs.loadLastTrack(appContext)?.trackId
-                    ?: state.tracks.firstOrNull()?.id
-                if (!resumeId.isNullOrBlank()) {
-                    runCatching { handle.playTrack(resumeId) }
-                } else {
-                    runCatching { handle.togglePlayPause() }
+            val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
+            if (shouldResumeLocalTrackOnPlay(state.connectState.isLocalActiveSpeaker, liveCurrentId)) {
+                val candidates = buildResumeCandidates(_uiState.value)
+                if (tryPlayResumeCandidate(handle, candidates)) {
+                    return@launch
                 }
-            } else {
-                runCatching { handle.togglePlayPause() }
             }
+            runCatching { handle.togglePlayPause() }
         }
     }
 
@@ -917,23 +1310,150 @@ class CoreStateStore(private val appContext: Context) {
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             val state = _uiState.value
-            val resumeId = if (state.currentTrack == null) {
-                state.recentTracks.firstOrNull()?.id
-                    ?: dev.livelydesk.ferric.widget.FerricWidgetPrefs.loadLastTrack(appContext)?.trackId
-                    ?: state.tracks.firstOrNull()?.id
-            } else {
-                null
+            val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
+            if (shouldResumeLocalTrackOnPlay(state.connectState.isLocalActiveSpeaker, liveCurrentId)) {
+                val candidates = buildResumeCandidates(state)
+                if (tryPlayResumeCandidate(handle, candidates)) {
+                    return@launch
+                }
             }
-            if (!resumeId.isNullOrBlank()) {
-                runCatching { handle.playTrack(resumeId) }
-            } else {
-                runCatching { handle.play() }
-            }
+            runCatching { handle.play() }
         }
     }
 
     internal fun pauseInternal() {
         scope.launch { core?.pause() }
+    }
+
+    internal fun pauseLocalOnly() {
+        if (!_uiState.value.connectState.isLocalActiveSpeaker) return
+        scope.launch { core?.pause() }
+    }
+
+    internal fun pauseLocalOnlySync() {
+        if (!_uiState.value.connectState.isLocalActiveSpeaker) return
+        runCatching { core?.pause() }
+    }
+
+    private fun hydrateWidgetCoreMinimalSync(handle: FerricMobileCore) {
+        if (_uiState.value.isReady) return
+        runCatching { handle.seedDemoIfEmpty() }
+        val prefs = appContext.getSharedPreferences("ferric_device", Context.MODE_PRIVATE)
+        if (prefs.contains("user_local_volume")) {
+            val userVol = prefs.getFloat("user_local_volume", 1.0f).coerceIn(0f, 1.5f)
+            runCatching { handle.setVolume(userVol) }
+        }
+        val connect = runCatching { handle.getConnectState() }.getOrNull()
+        val recent = runCatching { handle.listRecentSongs() }.getOrDefault(emptyList())
+        val songs = runCatching { handle.listSongs("") }.getOrDefault(emptyList())
+        val liked = runCatching { handle.listLikedSongs() }.getOrDefault(emptyList())
+        val currentRes = runCatching { handle.getCurrentTrack() }
+        _uiState.update { prev ->
+            prev.copy(
+                connectState = connect ?: prev.connectState,
+                recentTracks = if (recent.isNotEmpty()) recent else prev.recentTracks,
+                tracks = if (songs.isNotEmpty()) songs else prev.tracks,
+                likedTracks = if (liked.isNotEmpty()) liked else prev.likedTracks,
+                currentTrack = if (currentRes.isSuccess) currentRes.getOrNull() else prev.currentTrack,
+            )
+        }
+    }
+
+    suspend fun handleWidgetTogglePlayPauseSuspend() {
+        withContext(Dispatchers.IO) {
+            val handle = getOrCreateCore() ?: return@withContext
+            hydrateWidgetCoreMinimalSync(handle)
+            val state = _uiState.value
+            val isLocal = state.connectState.isLocalActiveSpeaker
+            if (state.activeDisplayIsPlaying()) {
+                PlaybackFocusCoordinator.onExplicitPause()
+            } else if (isLocal) {
+                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) return@withContext
+            }
+            val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
+            if (shouldResumeLocalTrackOnPlay(isLocal, liveCurrentId)) {
+                val candidates = buildResumeCandidates(state)
+                if (tryPlayResumeCandidate(handle, candidates)) {
+                    return@withContext
+                }
+            }
+            runCatching { handle.togglePlayPause() }
+        }
+    }
+
+    suspend fun handleWidgetNextSuspend() {
+        withContext(Dispatchers.IO) {
+            val handle = getOrCreateCore() ?: return@withContext
+            hydrateWidgetCoreMinimalSync(handle)
+            val state = _uiState.value
+            val isLocal = state.connectState.isLocalActiveSpeaker
+            if (isLocal) {
+                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) return@withContext
+            }
+            val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
+            if (shouldResumeLocalTrackOnPlay(isLocal, liveCurrentId)) {
+                val candidates = buildResumeCandidates(state)
+                if (tryPlayResumeCandidate(handle, candidates)) {
+                    return@withContext
+                }
+            }
+            runCatching { handle.next() }
+        }
+    }
+
+    suspend fun handleWidgetPrevSuspend() {
+        withContext(Dispatchers.IO) {
+            val handle = getOrCreateCore() ?: return@withContext
+            hydrateWidgetCoreMinimalSync(handle)
+            val state = _uiState.value
+            val isLocal = state.connectState.isLocalActiveSpeaker
+            if (isLocal) {
+                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) return@withContext
+                if (_playbackProgress.value.positionMs > 3_500L) {
+                    _playbackProgress.update { it.copy(positionMs = 0L) }
+                    _uiState.update { it.copy(seekSyncNonce = it.seekSyncNonce + 1L) }
+                }
+            }
+            val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
+            if (shouldResumeLocalTrackOnPlay(isLocal, liveCurrentId)) {
+                val candidates = buildResumeCandidates(state)
+                if (tryPlayResumeCandidate(handle, candidates)) {
+                    return@withContext
+                }
+            }
+            runCatching { handle.prev() }
+        }
+    }
+
+    suspend fun handleWidgetLikeSuspend(fallbackTrackId: String?) {
+        withContext(Dispatchers.IO) {
+            val handle = getOrCreateCore() ?: return@withContext
+            hydrateWidgetCoreMinimalSync(handle)
+            val st = _uiState.value
+            val trackId = st.activeDisplayTrack()?.id
+                ?: st.recentTracks.firstOrNull()?.id
+                ?: fallbackTrackId
+                ?: return@withContext
+            val liked = runCatching { handle.toggleLike(trackId) }.getOrNull() ?: return@withContext
+            _uiState.update { cur ->
+                val curTrack = cur.currentTrack?.let { c -> if (c.id == trackId) c.copy(liked = liked) else c }
+                val nextRecent = cur.recentTracks.map { r -> if (r.id == trackId) r.copy(liked = liked) else r }
+                val nextLiked = if (liked) {
+                    if (cur.likedTracks.any { it.id == trackId }) {
+                        cur.likedTracks.map { if (it.id == trackId) it.copy(liked = true) else it }
+                    } else {
+                        val target = cur.activeDisplayTrack()?.takeIf { it.id == trackId }
+                            ?: nextRecent.firstOrNull { it.id == trackId }
+                        if (target != null) listOf(target.copy(liked = true)) + cur.likedTracks else cur.likedTracks
+                    }
+                } else {
+                    cur.likedTracks.filterNot { it.id == trackId }
+                }
+                cur.copy(currentTrack = curTrack, recentTracks = nextRecent, likedTracks = nextLiked)
+            }
+            dev.livelydesk.ferric.widget.FerricWidgetPrefs.updateLastTrackLiked(appContext, trackId, liked)
+            FerricWidgetUpdater.updateAllSync(appContext, _uiState.value, forceStopped = false)
+        }
     }
 
     fun next() {
@@ -943,12 +1463,10 @@ class CoreStateStore(private val appContext: Context) {
         }
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
-            if (state.currentTrack == null && state.connectState.isLocalActiveSpeaker) {
-                val resumeId = state.recentTracks.firstOrNull()?.id
-                    ?: dev.livelydesk.ferric.widget.FerricWidgetPrefs.loadLastTrack(appContext)?.trackId
-                    ?: state.tracks.firstOrNull()?.id
-                if (!resumeId.isNullOrBlank()) {
-                    runCatching { handle.playTrack(resumeId) }
+            val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
+            if (shouldResumeLocalTrackOnPlay(state.connectState.isLocalActiveSpeaker, liveCurrentId)) {
+                val candidates = buildResumeCandidates(_uiState.value)
+                if (tryPlayResumeCandidate(handle, candidates)) {
                     return@launch
                 }
             }
@@ -960,19 +1478,17 @@ class CoreStateStore(private val appContext: Context) {
         val state = _uiState.value
         if (state.connectState.isLocalActiveSpeaker) {
             PlaybackFocusCoordinator.requestFocusForPlayback()
-        }
-        if (_playbackProgress.value.positionMs > 3_500L) {
-            _playbackProgress.update { it.copy(positionMs = 0L) }
-            _uiState.update { it.copy(seekSyncNonce = it.seekSyncNonce + 1L) }
+            if (_playbackProgress.value.positionMs > 3_500L) {
+                _playbackProgress.update { it.copy(positionMs = 0L) }
+                _uiState.update { it.copy(seekSyncNonce = it.seekSyncNonce + 1L) }
+            }
         }
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
-            if (state.currentTrack == null && state.connectState.isLocalActiveSpeaker) {
-                val resumeId = state.recentTracks.firstOrNull()?.id
-                    ?: dev.livelydesk.ferric.widget.FerricWidgetPrefs.loadLastTrack(appContext)?.trackId
-                    ?: state.tracks.firstOrNull()?.id
-                if (!resumeId.isNullOrBlank()) {
-                    runCatching { handle.playTrack(resumeId) }
+            val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
+            if (shouldResumeLocalTrackOnPlay(state.connectState.isLocalActiveSpeaker, liveCurrentId)) {
+                val candidates = buildResumeCandidates(_uiState.value)
+                if (tryPlayResumeCandidate(handle, candidates)) {
                     return@launch
                 }
             }
@@ -1010,24 +1526,27 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     private fun restartSleepTimerPoller(active: Boolean) {
-        sleepTimerPollJob?.cancel()
-        sleepTimerPollJob = null
-        if (!active) return
-        sleepTimerPollJob = scope.launch {
-            while (true) {
-                delay(1_000L)
-                val rem = runCatching { core?.getSleepTimerRemainingSecs()?.toLong() ?: 0L }.getOrDefault(0L)
-                _uiState.update { it.copy(sleepTimerRemainingSecs = rem) }
-                if (rem <= 0L) break
-            }
+        if (!active) {
+            replaceJob(sleepTimerPollJob, null)
+            return
         }
+        replaceJob(
+            sleepTimerPollJob,
+            scope.launch {
+                while (true) {
+                    delay(1_000L)
+                    val rem = runCatching { core?.getSleepTimerRemainingSecs()?.toLong() ?: 0L }.getOrDefault(0L)
+                    _uiState.update { it.copy(sleepTimerRemainingSecs = rem) }
+                    if (rem <= 0L) break
+                }
+            },
+        )
     }
 
     private fun updateRemoteProgressTicker(connectState: FfiConnectState) {
         if (connectState.isLocalActiveSpeaker) {
             remoteTickerKey = ""
-            remoteProgressJob?.cancel()
-            remoteProgressJob = null
+            replaceJob(remoteProgressJob, null)
             return
         }
         val peer = connectState.peers.firstOrNull {
@@ -1035,8 +1554,7 @@ class CoreStateStore(private val appContext: Context) {
         }
         if (peer == null) {
             remoteTickerKey = ""
-            remoteProgressJob?.cancel()
-            remoteProgressJob = null
+            replaceJob(remoteProgressJob, null)
             return
         }
 
@@ -1069,16 +1587,16 @@ class CoreStateStore(private val appContext: Context) {
         // Keep ticking in the background when a home-screen widget is mirroring remote (desktop) playback.
         if (!peer.isPlaying || (!appForeground.get() && !FerricWidgetUpdater.hasAnyWidgets(appContext))) {
             remoteTickerKey = ""
-            remoteProgressJob?.cancel()
-            remoteProgressJob = null
+            replaceJob(remoteProgressJob, null)
             return
         }
-        if (nextKey == remoteTickerKey && remoteProgressJob?.isActive == true) {
+        if (nextKey == remoteTickerKey && remoteProgressJob.get()?.isActive == true) {
             return
         }
         remoteTickerKey = nextKey
-        remoteProgressJob?.cancel()
-        remoteProgressJob = scope.launch {
+        replaceJob(
+            remoteProgressJob,
+            scope.launch {
             while (true) {
                 delay(if (appForeground.get()) 200L else 1_000L)
                 val latest = _uiState.value.connectState
@@ -1100,7 +1618,8 @@ class CoreStateStore(private val appContext: Context) {
                     FerricWidgetUpdater.updateProgressOnly(appContext, _uiState.value, nextProg)
                 }
             }
-        }
+            },
+        )
     }
 
     fun toggleShuffle() {
@@ -1133,6 +1652,14 @@ class CoreStateStore(private val appContext: Context) {
             PlaybackFocusCoordinator.requestFocusForPlayback()
         }
         scope.launch { runCatching { getOrCreateCore()?.jumpToUpcoming(offset.toUInt()) } }
+    }
+
+    fun jumpToQueueHistory(index: Int) {
+        if (index < 0) return
+        if (_uiState.value.connectState.isLocalActiveSpeaker) {
+            PlaybackFocusCoordinator.requestFocusForPlayback()
+        }
+        scope.launch { runCatching { getOrCreateCore()?.jumpToHistory(index.toUInt()) } }
     }
 
     fun moveQueueItemUp(offset: Int) {
@@ -1230,12 +1757,14 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun searchAutoEq(query: String) {
-        autoEqSearchJob?.cancel()
-        autoEqSearchJob = scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
-            val matches = handle.searchAutoeq(query)
-            _uiState.update { it.copy(autoEqProfiles = matches) }
-        }
+        replaceJob(
+            autoEqSearchJob,
+            scope.launch {
+                val handle = getOrCreateCore() ?: return@launch
+                val matches = handle.searchAutoeq(query)
+                _uiState.update { it.copy(autoEqProfiles = matches) }
+            },
+        )
     }
 
     fun applyAutoEqProfile(profileName: String) {
@@ -1345,37 +1874,65 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun instantSearchLocal(query: String) {
-        localSearchJob?.cancel()
-        localSearchJob = scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
-            val hits = runCatching { handle.instantSearchLocal(query) }.getOrDefault(emptyList())
-            _uiState.update { st ->
-                st.copy(
-                    searchResults = st.searchResults.copy(
-                        query = query,
-                        localTracks = hits,
-                    ),
-                )
-            }
-        }
+        replaceJob(
+            localSearchJob,
+            scope.launch {
+                val handle = getOrCreateCore() ?: return@launch
+                val hits = runCatching { handle.instantSearchLocal(query) }.getOrDefault(emptyList())
+                _uiState.update { st ->
+                    st.copy(
+                        searchResults = st.searchResults.copy(
+                            query = query,
+                            localTracks = hits,
+                        ),
+                    )
+                }
+            },
+        )
     }
 
     fun searchOnline(query: String) {
-        onlineSearchJob?.cancel()
-        onlineSearchJob = scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
-            runCatching { handle.searchOnline(query) }
-                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+        replaceJob(
+            onlineSearchJob,
+            scope.launch {
+                val handle = getOrCreateCore() ?: return@launch
+                runCatching { handle.searchOnline(query) }
+                    .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+            },
+        )
+    }
+
+    fun clearSearchResults() {
+        replaceJob(localSearchJob, null)
+        replaceJob(onlineSearchJob, null)
+        _uiState.update { st ->
+            st.copy(
+                searchResults = FfiSearchResults(
+                    query = "",
+                    localTracks = emptyList(),
+                    onlineTracks = emptyList(),
+                    onlineCards = emptyList(),
+                    isLoading = false,
+                ),
+            )
         }
+        replaceJob(
+            onlineSearchJob,
+            scope.launch {
+                runCatchingCancelSafe { getOrCreateCore()?.searchOnline("") }
+            },
+        )
     }
 
     fun browseGenre(genre: String) {
-        onlineSearchJob?.cancel()
-        onlineSearchJob = scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
-            runCatching { handle.browseGenre(genre) }
-                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
-        }
+        replaceJob(
+            onlineSearchJob,
+            scope.launch {
+                val handle = getOrCreateCore() ?: return@launch
+                runCatching { handle.browseGenre(genre) }
+                    .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+            },
+        )
     }
 
     fun clearRecentSearches() {
@@ -1531,11 +2088,29 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
-    fun createPlaylist(name: String, description: String = "", trackIds: List<String> = emptyList()) {
+    fun createPlaylist(
+        name: String,
+        description: String = "",
+        trackIds: List<String> = emptyList(),
+        initialTrack: FfiTrack? = null,
+    ) {
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
-            runCatching { handle.createPlaylist(name, description, trackIds) }
-                .onSuccess { pl -> _uiState.update { it.copy(statusMessage = "Created \"${pl.name}\"") } }
+            runCatching {
+                val pl = handle.createPlaylist(name, description, trackIds)
+                if (initialTrack != null) {
+                    handle.addTrackToPlaylist(pl.id, initialTrack)
+                }
+                pl
+            }
+                .onSuccess { pl ->
+                    val msg = if (initialTrack != null) {
+                        "Created \"${pl.name}\" & added \"${initialTrack.title}\""
+                    } else {
+                        "Created \"${pl.name}\""
+                    }
+                    _uiState.update { it.copy(statusMessage = msg) }
+                }
                 .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
         }
     }
@@ -1798,7 +2373,43 @@ class CoreStateStore(private val appContext: Context) {
     // --- M4 Zero-Pairing Ferric Connect ---
 
     fun setConnectSheetOpen(open: Boolean) {
-        nsdHelper.setSheetDiscoveryBoost(open)
+        nsdHelper.setSheetDiscoveryBoost(open && _uiState.value.connectState.enabled)
+    }
+
+    fun currentThemeAndShade(): Pair<FfiThemeConfig?, CoverShadeColors> =
+        _uiState.value.let { it.themeConfig to it.coverShade }
+
+    fun setConnectEnabled(enabled: Boolean) {
+        if (!enabled) {
+            nsdHelper.shutdown()
+            remoteTickerKey = ""
+            replaceJob(remoteProgressJob, null)
+        }
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.setConnectEnabled(enabled) }
+                .onFailure { err ->
+                    _uiState.update { it.copy(statusMessage = err.message ?: "Connect toggle failed") }
+                }
+            val nextConnect = runCatching { handle.getConnectState() }.getOrNull() ?: return@launch
+            _uiState.update { prev ->
+                prev.copy(
+                    connectState = nextConnect,
+                    connectQrCode = if (enabled) prev.connectQrCode else null,
+                )
+            }
+            if (nextConnect.enabled && nextConnect.localTcpPort.toInt() >= 1024) {
+                nsdHelper.syncRegistration(
+                    deviceId = nextConnect.localDeviceId,
+                    deviceName = nextConnect.localDeviceName,
+                    tcpPort = nextConnect.localTcpPort.toInt(),
+                    roomTagsHex = nextConnect.roomTagsHex,
+                )
+            } else if (!nextConnect.enabled) {
+                nsdHelper.shutdown()
+            }
+            FerricWidgetUpdater.updateAll(appContext, _uiState.value)
+        }
     }
 
     fun switchConnectSpeaker(targetDeviceId: String) {
@@ -1830,7 +2441,41 @@ class CoreStateStore(private val appContext: Context) {
 
     fun pairConnectQrUri(uri: String) {
         scope.launch {
-            getOrCreateCore()?.connectPairQr(uri)
+            val handle = getOrCreateCore() ?: return@launch
+            if (!handle.isConnectEnabled()) {
+                runCatching { handle.setConnectEnabled(true) }
+                val nextConnect = runCatching { handle.getConnectState() }.getOrNull()
+                if (nextConnect != null) {
+                    _uiState.update { it.copy(connectState = nextConnect) }
+                    if (nextConnect.enabled && nextConnect.localTcpPort.toInt() >= 1024) {
+                        nsdHelper.syncRegistration(
+                            deviceId = nextConnect.localDeviceId,
+                            deviceName = nextConnect.localDeviceName,
+                            tcpPort = nextConnect.localTcpPort.toInt(),
+                            roomTagsHex = nextConnect.roomTagsHex,
+                        )
+                    }
+                }
+            }
+            runCatching { handle.connectPairQr(uri) }
+        }
+    }
+
+    fun approveConnectPeer(deviceId: String) {
+        scope.launch {
+            getOrCreateCore()?.connectApprovePeer(deviceId)
+        }
+    }
+
+    fun denyConnectPeer(deviceId: String) {
+        scope.launch {
+            getOrCreateCore()?.connectDenyPeer(deviceId)
+        }
+    }
+
+    fun revokeTrustedDevice(deviceId: String) {
+        scope.launch {
+            getOrCreateCore()?.connectRevokeTrustedDevice(deviceId)
         }
     }
 
@@ -1939,9 +2584,10 @@ class CoreStateStore(private val appContext: Context) {
         if (!startupUpdateChecked.compareAndSet(false, true)) return
         val prefs = appContext.getSharedPreferences(PREFS_DEVICE, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(PREF_AUTO_CHECK_UPDATES, true)) return
+        val localVersion = InAppApkInstaller.normalizeAppVersion(BuildConfig.VERSION_NAME)
         scope.launch {
-            val found = runCatching {
-                handle.checkLatestRelease(BuildConfig.VERSION_NAME)
+            val found = runCatchingCancelSafe {
+                handle.checkLatestRelease(localVersion)
             }.getOrNull() ?: return@launch
             val outcome = UpdateCheckOutcome(
                 hasUpdate = true,
@@ -1992,11 +2638,12 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun checkForUpdates(onResult: (UpdateCheckOutcome) -> Unit) {
+        val localVersion = InAppApkInstaller.normalizeAppVersion(BuildConfig.VERSION_NAME)
         scope.launch {
-            val outcome = runCatching {
+            val outcome = runCatchingCancelSafe {
                 val handle = getOrCreateCore()
                     ?: error("Core runtime unavailable")
-                val found = handle.checkLatestRelease(BuildConfig.VERSION_NAME)
+                val found = handle.checkLatestRelease(localVersion)
                 if (found != null) {
                     appContext.getSharedPreferences(PREFS_DEVICE, Context.MODE_PRIVATE)
                         .edit()
@@ -2011,12 +2658,12 @@ class CoreStateStore(private val appContext: Context) {
                 } else {
                     UpdateCheckOutcome(
                         upToDate = true,
-                        summary = "You are on the latest Ferric release (v${BuildConfig.VERSION_NAME}).",
+                        summary = "You are on the latest Ferric release (v$localVersion).",
                     )
                 }
             }.getOrElse { err ->
                 UpdateCheckOutcome(
-                    error = err.message ?: "Unable to reach GitHub Releases.",
+                    error = humanizeUiError(err.message, context = "check for updates"),
                 )
             }
             if (outcome.hasUpdate || outcome.upToDate) {
@@ -2032,23 +2679,154 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
+    fun startInAppUpdate(tag: String) {
+        val cleanTag = tag.trim()
+        if (cleanTag.isEmpty()) {
+            _uiState.update {
+                it.copy(updateInstallState = ApkInstallStatus.Failed(tag, "Missing update tag"))
+            }
+            return
+        }
+        val current = _uiState.value.updateInstallState
+        if (current is ApkInstallStatus.Downloading && current.tag == cleanTag) {
+            return
+        }
+        if (current is ApkInstallStatus.ReadyToInstall && current.tag == cleanTag && File(current.apkPath).isFile) {
+            _uiState.update { it.copy(updateInstallState = ApkInstallStatus.ReadyToInstall(cleanTag, current.apkPath)) }
+            return
+        }
+        replaceJob(updateDownloadJob, null)
+        core?.cancelAndroidUpdateDownload()
+        val gen = lifecycleGen.get()
+        val localVersion = InAppApkInstaller.normalizeAppVersion(BuildConfig.VERSION_NAME)
+        val abis = Build.SUPPORTED_ABIS.toList()
+        _uiState.update {
+            it.copy(updateInstallState = ApkInstallStatus.Downloading(tag = cleanTag, percent = null))
+        }
+        replaceJob(
+            updateDownloadJob,
+            scope.launch {
+                val result = runCatchingCancelSafe {
+                    val handle = getOrCreateCore()
+                        ?: error("Core runtime unavailable")
+                    handle.downloadAndroidUpdate(cleanTag, localVersion, abis)
+                }
+                if (gen != lifecycleGen.get()) return@launch
+                result.onSuccess { apkPath ->
+                    _uiState.update {
+                        it.copy(updateInstallState = ApkInstallStatus.ReadyToInstall(cleanTag, apkPath))
+                    }
+                }.onFailure { err ->
+                    val msg = humanizeUiError(err.message, context = "download update")
+                    _uiState.update {
+                        it.copy(
+                            updateInstallState = ApkInstallStatus.Failed(cleanTag, msg),
+                            statusMessage = msg,
+                        )
+                    }
+                }
+            },
+        )
+    }
+
+    fun cancelInAppUpdate() {
+        replaceJob(updateDownloadJob, null)
+        core?.cancelAndroidUpdateDownload()
+        _uiState.update { it.copy(updateInstallState = ApkInstallStatus.Idle) }
+    }
+
+    fun markUpdateNeedsPermission(tag: String, apkPath: String) {
+        _uiState.update {
+            it.copy(
+                updateInstallState = ApkInstallStatus.NeedsInstallPermission(tag, apkPath),
+                statusMessage = "Allow \"Install unknown apps\" for Ferric to continue updating",
+            )
+        }
+    }
+
+    fun markUpdateInstalling(tag: String, apkPath: String) {
+        _uiState.update {
+            it.copy(updateInstallState = ApkInstallStatus.Installing(tag, apkPath))
+        }
+    }
+
+    fun markUpdateInstallFailed(tag: String, message: String) {
+        val clean = humanizeUiError(message, context = "install update")
+        _uiState.update {
+            it.copy(
+                updateInstallState = ApkInstallStatus.Failed(tag, clean),
+                statusMessage = clean,
+            )
+        }
+    }
+
     companion object {
         private const val PREFS_DEVICE = "ferric_device"
         private const val PREF_AUTO_CHECK_UPDATES = "auto_check_updates"
         private const val PREF_SKIPPED_UPDATE_TAG = "skipped_update_tag"
     }
 
-    fun shutdown() {
-        sleepTimerPollJob?.cancel()
-        sleepTimerPollJob = null
-        remoteProgressJob?.cancel()
-        remoteProgressJob = null
+    fun shutdown(blocking: Boolean = false) {
+        lifecycleGen.incrementAndGet()
+        replaceJob(localSearchJob, null)
+        replaceJob(onlineSearchJob, null)
+        replaceJob(autoEqSearchJob, null)
+        replaceJob(sleepTimerPollJob, null)
+        replaceJob(remoteProgressJob, null)
+        replaceJob(updateDownloadJob, null)
+        remoteTickerKey = ""
+        scope.coroutineContext.cancelChildren()
+        registeredNetworkCallback?.let { cb ->
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
+        registeredNetworkCallback = null
+        netCallbackFirstPass.set(true)
         nsdHelper.shutdown()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            synchronized(coreLock) {
-                core?.shutdown()
-                core = null
-            }
+        val emptyState = PlaybackUiState()
+        _uiState.update { prev ->
+            prev.asStoppedDisplayState().copy(
+                isReady = false,
+                currentTrack = null,
+                upNext = emptyList(),
+                queueHistory = emptyList(),
+                activeDetail = null,
+                lyricsState = emptyState.lyricsState,
+                videoStreams = emptyState.videoStreams,
+                updateInstallState = ApkInstallStatus.Idle,
+                miniPlayerDismissed = false,
+                positionMs = 0L,
+                durationMs = 0L,
+                connectState = prev.connectState.copy(
+                    activeSpeakerId = prev.connectState.localDeviceId,
+                    isLocalActiveSpeaker = true,
+                    relayConnected = false,
+                    peers = emptyList(),
+                    activeRemoteQueue = emptyList(),
+                    activeRemoteQueueIndex = 0u,
+                ),
+            )
+        }
+        _playbackProgress.update {
+            it.copy(
+                positionMs = 0L,
+                durationMs = 0L,
+                spectrumBins = List(8) { 0 },
+            )
+        }
+        val oldCore = synchronized(coreLock) {
+            val c = core
+            core = null
+            c
+        }
+        val teardown = Runnable {
+            runCatching { oldCore?.shutdown() }
+        }
+        if (blocking) {
+            val worker = Thread(teardown, "ferric-core-shutdown").apply { isDaemon = true }
+            worker.start()
+            runCatching { worker.join(1_500L) }
+        } else {
+            scope.launch(Dispatchers.IO) { teardown.run() }
         }
     }
 
@@ -2065,8 +2843,8 @@ class CoreStateStore(private val appContext: Context) {
         val playlists = runCatching { handle.listPlaylistsFiltered(filter, sort) }.getOrDefault(emptyList())
         val albums = runCatching { handle.listAlbums() }.getOrDefault(emptyList())
         val artists = runCatching { handle.listArtists() }.getOrDefault(emptyList())
-        val current = handle.getCurrentTrack()
-        val upNext = handle.getUpNext(250u)
+        val currentRes = runCatching { handle.getCurrentTrack() }
+        val upNextRes = runCatching { handle.getUpNext(250u) }
         _uiState.update {
             it.copy(
                 tracks = songs,
@@ -2078,8 +2856,8 @@ class CoreStateStore(private val appContext: Context) {
                 playlists = playlists,
                 albums = albums,
                 artists = artists,
-                currentTrack = current ?: it.currentTrack,
-                upNext = upNext,
+                currentTrack = if (currentRes.isSuccess) currentRes.getOrNull() else it.currentTrack,
+                upNext = upNextRes.getOrNull() ?: it.upNext,
             )
         }
         FerricWidgetUpdater.updateAll(appContext, _uiState.value)

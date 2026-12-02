@@ -1,8 +1,12 @@
 package dev.livelydesk.ferric.core
 
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.UnrecoverableEntryException
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -36,6 +40,12 @@ object KeystoreEnvelopeCodec {
     }
 }
 
+internal fun isRecoverableKeystoreKeyError(err: Throwable): Boolean =
+    err is KeyPermanentlyInvalidatedException ||
+        err is UnrecoverableKeyException ||
+        err is UnrecoverableEntryException ||
+        err is InvalidKeyException
+
 /**
  * Hardware-backed Android Keystore AES-256-GCM secret cipher implementing Rust's [FfiSecretCipher].
  * Fails closed by throwing [FfiException.SecretProtection] on any Keystore error.
@@ -45,11 +55,7 @@ class KeystoreVault(
 ) : FfiSecretCipher {
     private val lock = Any()
 
-    private fun getOrCreateMasterKey(): SecretKey {
-        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = ks.getKey(keyAlias, null) as? SecretKey
-        if (existing != null) return existing
-
+    private fun generateFreshMasterKey(): SecretKey {
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
             keyAlias,
@@ -64,10 +70,40 @@ class KeystoreVault(
         return generator.generateKey()
     }
 
+    private fun getOrCreateMasterKey(allowRecreateOnCorruption: Boolean): SecretKey {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (ks.containsAlias(keyAlias)) {
+            val existing = try {
+                ks.getKey(keyAlias, null) as? SecretKey
+            } catch (err: Exception) {
+                if (!allowRecreateOnCorruption || !isRecoverableKeystoreKeyError(err)) {
+                    throw err
+                }
+                null
+            }
+            if (existing != null) return existing
+            if (!allowRecreateOnCorruption) {
+                throw UnrecoverableKeyException("Keystore key unavailable for decrypt")
+            }
+            runCatching { ks.deleteEntry(keyAlias) }
+        } else if (!allowRecreateOnCorruption) {
+            throw UnrecoverableKeyException("Keystore key missing for decrypt")
+        }
+        return generateFreshMasterKey()
+    }
+
     override fun encrypt(plain: ByteArray): ByteArray = synchronized(lock) {
         try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+            val key = getOrCreateMasterKey(allowRecreateOnCorruption = true)
+            try {
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+            } catch (err: Exception) {
+                if (!isRecoverableKeystoreKeyError(err)) throw err
+                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                runCatching { ks.deleteEntry(keyAlias) }
+                cipher.init(Cipher.ENCRYPT_MODE, generateFreshMasterKey())
+            }
             val iv = cipher.iv
             val ct = cipher.doFinal(plain)
             KeystoreEnvelopeCodec.pack(iv, ct)
@@ -82,7 +118,7 @@ class KeystoreVault(
             val engine = Cipher.getInstance(TRANSFORMATION)
             engine.init(
                 Cipher.DECRYPT_MODE,
-                getOrCreateMasterKey(),
+                getOrCreateMasterKey(allowRecreateOnCorruption = false),
                 GCMParameterSpec(KeystoreEnvelopeCodec.GCM_TAG_BITS, iv),
             )
             engine.doFinal(body)

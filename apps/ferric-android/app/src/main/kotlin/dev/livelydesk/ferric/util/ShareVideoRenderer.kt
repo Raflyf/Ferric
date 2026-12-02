@@ -10,6 +10,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
@@ -30,6 +31,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.withSave
 import androidx.core.graphics.withTranslation
+import dev.livelydesk.ferric.core.runCatchingCancelSafe
 import dev.livelydesk.ferric.ui.theme.CoverShadeColors
 import java.io.File
 import java.io.RandomAccessFile
@@ -69,10 +71,11 @@ object ShareVideoRenderer {
         bgOffsetX: Float = 0f,
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
+        cardScale: Float = 1f,
         audioWavFile: File,
         onProgress: (Float) -> Unit = {},
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancelSafe {
             val outFile = renderToCacheMp4(
                 context = context,
                 track = track,
@@ -92,6 +95,7 @@ object ShareVideoRenderer {
                 bgOffsetX = bgOffsetX,
                 bgOffsetY = bgOffsetY,
                 bgScale = bgScale,
+                cardScale = cardScale,
                 audioWavFile = audioWavFile,
                 onProgress = onProgress,
             )
@@ -126,10 +130,11 @@ object ShareVideoRenderer {
         bgOffsetX: Float = 0f,
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
+        cardScale: Float = 1f,
         audioWavFile: File,
         onProgress: (Float) -> Unit = {},
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancelSafe {
             val outFile = renderToCacheMp4(
                 context = context,
                 track = track,
@@ -149,6 +154,7 @@ object ShareVideoRenderer {
                 bgOffsetX = bgOffsetX,
                 bgOffsetY = bgOffsetY,
                 bgScale = bgScale,
+                cardScale = cardScale,
                 audioWavFile = audioWavFile,
                 onProgress = onProgress,
             )
@@ -181,6 +187,7 @@ object ShareVideoRenderer {
         bgOffsetX: Float = 0f,
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
+        cardScale: Float = 1f,
         audioWavFile: File,
         onProgress: (Float) -> Unit,
     ): File {
@@ -259,80 +266,98 @@ object ShareVideoRenderer {
             else -> (h - totalCardH) * 0.5f
         }
         val cardBottom = cardTop + totalCardH
-        val cardRect = RectF(cardLeft, cardTop, cardRight, cardBottom)
-        val corner = if (isLiquid) 48f else 34f
+        val effCardScale = cardScale.coerceIn(0.65f, 1.05f)
+        val rawCenterX = (cardLeft + cardRight) * 0.5f
+        val rawCenterY = (cardTop + cardBottom) * 0.5f
+        val scaledCardRect = RectF(
+            rawCenterX - (cardRight - cardLeft) * 0.5f * effCardScale,
+            rawCenterY - (cardBottom - cardTop) * 0.5f * effCardScale,
+            rawCenterX + (cardRight - cardLeft) * 0.5f * effCardScale,
+            rawCenterY + (cardBottom - cardTop) * 0.5f * effCardScale,
+        )
+        val corner = (if (isLiquid) 48f else 34f) * effCardScale
 
         // Pre-render the entire static stage once per export (eliminates per-frame Gaussian & shader math).
         val staticStage = createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val staticCanvas = Canvas(staticStage)
-        val backdropBmp = if (isLiquid) createBitmap(w, h, Bitmap.Config.ARGB_8888) else null
-        ShareCardRenderer.drawShareBackdrop(
-            canvas = backdropBmp?.let { Canvas(it) } ?: staticCanvas,
-            w = w,
-            h = h,
-            style = style,
-            shade = coverShade,
-            backdropBitmap = customBgBitmap ?: artBitmap,
-            hasCustomBackground = customBgBitmap != null,
-            bgOffsetX = if (customBgBitmap != null) bgOffsetX else 0f,
-            bgOffsetY = if (customBgBitmap != null) bgOffsetY else 0f,
-            bgScale = if (customBgBitmap != null) bgScale else 1f,
-        )
-        if (backdropBmp != null) {
-            staticCanvas.drawBitmap(backdropBmp, 0f, 0f, null)
-        }
-        ShareCardRenderer.drawShareCardShell(
-            canvas = staticCanvas,
-            cardRect = cardRect,
-            corner = corner,
-            style = style,
-            backdropBmp = backdropBmp,
-            shade = coverShade,
-            sharpDiagonals = false,
-        )
-        backdropBmp?.recycle()
-
-        val headerY = cardTop + 38f
-        ShareCardRenderer.drawRoundedArtwork(
-            canvas = staticCanvas,
-            rect = RectF(innerX, headerY, innerX + artSize, headerY + artSize),
-            corner = 16f,
-            artBitmap = artBitmap,
-            fallbackColorArgb = accent,
-        )
-        staticCanvas.withTranslation(textStartX, headerY + 6f) { titleLayout.draw(this) }
-        staticCanvas.withTranslation(textStartX, headerY + 10f + titleLayout.height) { artistLayout.draw(this) }
-
-        if (showWatermark) {
-            val wmCenterY = if (isStory) {
-                (h - 54f).coerceAtLeast(cardBottom + 32f)
-            } else {
-                ((cardBottom + h) * 0.5f).coerceIn(cardBottom + 24f, h - 28f)
-            }
-            ShareCardRenderer.drawOutsideWatermark(
-                context = context,
-                canvas = staticCanvas,
-                w = w,
-                wmCenterY = wmCenterY,
-                scale = 0.72f,
-            )
-        }
-
-        val outDir = File(context.cacheDir, "shared_cards").apply { mkdirs() }
-        val outFile = File(outDir, "ferric_video_card.mp4")
-        if (outFile.exists()) outFile.delete()
-
-        val wavHeader = parseWavHeader(audioWavFile)
-        val totalFrames = (clampedDurSec * VIDEO_FPS).coerceAtLeast(1)
-        val lyricsClipRect = RectF(
-            innerX,
-            headerY + headerHeight + 24f,
-            cardRight - 38f,
-            cardBottom - footerControlsH,
-        )
-        val trackDurMs = track.durationMs.toLong().coerceAtLeast(startTimeMs + durationMs)
-
         try {
+            val staticCanvas = Canvas(staticStage)
+            val backdropBmp = if (isLiquid) createBitmap(w, h, Bitmap.Config.ARGB_8888) else null
+            try {
+                ShareCardRenderer.drawShareBackdrop(
+                    canvas = backdropBmp?.let { Canvas(it) } ?: staticCanvas,
+                    w = w,
+                    h = h,
+                    style = style,
+                    shade = coverShade,
+                    backdropBitmap = customBgBitmap ?: artBitmap,
+                    hasCustomBackground = customBgBitmap != null,
+                    bgOffsetX = if (customBgBitmap != null) bgOffsetX else 0f,
+                    bgOffsetY = if (customBgBitmap != null) bgOffsetY else 0f,
+                    bgScale = if (customBgBitmap != null) bgScale else 1f,
+                )
+                if (backdropBmp != null) {
+                    staticCanvas.drawBitmap(backdropBmp, 0f, 0f, null)
+                }
+                ShareCardRenderer.drawShareCardShell(
+                    canvas = staticCanvas,
+                    cardRect = scaledCardRect,
+                    corner = corner,
+                    style = style,
+                    backdropBmp = backdropBmp,
+                    shade = coverShade,
+                    sharpDiagonals = false,
+                )
+            } finally {
+                backdropBmp?.recycle()
+            }
+
+            staticCanvas.save()
+            if (effCardScale != 1f) {
+                staticCanvas.scale(effCardScale, effCardScale, rawCenterX, rawCenterY)
+            }
+            val headerY = cardTop + 38f
+            ShareCardRenderer.drawRoundedArtwork(
+                canvas = staticCanvas,
+                rect = RectF(innerX, headerY, innerX + artSize, headerY + artSize),
+                corner = 16f,
+                artBitmap = artBitmap,
+                fallbackColorArgb = accent,
+            )
+            staticCanvas.withTranslation(textStartX, headerY + 6f) { titleLayout.draw(this) }
+            staticCanvas.withTranslation(textStartX, headerY + 10f + titleLayout.height) { artistLayout.draw(this) }
+            staticCanvas.restore()
+
+            if (showWatermark) {
+                val scaledBottom = scaledCardRect.bottom
+                val wmCenterY = if (isStory) {
+                    (h - 54f).coerceAtLeast(scaledBottom + 32f)
+                } else {
+                    ((scaledBottom + h) * 0.5f).coerceIn(scaledBottom + 24f, h - 28f)
+                }
+                ShareCardRenderer.drawOutsideWatermark(
+                    context = context,
+                    canvas = staticCanvas,
+                    w = w,
+                    wmCenterY = wmCenterY,
+                    scale = 0.72f,
+                )
+            }
+
+            val outDir = File(context.cacheDir, "shared_cards").apply { mkdirs() }
+            val outFile = File(outDir, "ferric_video_card.mp4")
+            if (outFile.exists()) outFile.delete()
+
+            val wavHeader = parseWavHeader(audioWavFile)
+            val totalFrames = (clampedDurSec * VIDEO_FPS).coerceAtLeast(1)
+            val lyricsClipRect = RectF(
+                innerX,
+                headerY + headerHeight + 24f,
+                cardRight - 38f,
+                cardBottom - footerControlsH,
+            )
+            val trackDurMs = track.durationMs.toLong().coerceAtLeast(startTimeMs + durationMs)
+            val callerCtx = kotlinx.coroutines.currentCoroutineContext()
+
             encodeVideoAndAudioToMp4(
                 outFile = outFile,
                 width = w,
@@ -340,10 +365,15 @@ object ShareVideoRenderer {
                 totalFrames = totalFrames,
                 audioWavFile = audioWavFile,
                 wavHeader = wavHeader,
+                shouldCancel = { !kotlinx.coroutines.Job.let { callerCtx[it]?.isActive ?: true } },
                 drawFrameAtIndex = { frameCanvas, frameIdx ->
                     val elapsedMs = (frameIdx * 1_000L) / VIDEO_FPS
                     val timelinePosMs = startTimeMs + elapsedMs
                     frameCanvas.drawBitmap(staticStage, 0f, 0f, null)
+                    frameCanvas.save()
+                    if (effCardScale != 1f) {
+                        frameCanvas.scale(effCardScale, effCardScale, rawCenterX, rawCenterY)
+                    }
                     drawAnimatedLyricsFrame(
                         canvas = frameCanvas,
                         clipRect = lyricsClipRect,
@@ -366,13 +396,14 @@ object ShareVideoRenderer {
                             isStory = isStory,
                         )
                     }
+                    frameCanvas.restore()
                     onProgress((frameIdx + 1).toFloat() / totalFrames.toFloat())
                 },
             )
+            return outFile
         } finally {
             staticStage.recycle()
         }
-        return outFile
     }
 
     private fun drawAnimatedLyricsFrame(
@@ -576,6 +607,69 @@ object ShareVideoRenderer {
         }
     }
 
+    private fun isSoftwareVideoEncoder(info: MediaCodecInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isSoftwareOnly) {
+            return true
+        }
+        val lower = info.name.lowercase()
+        return lower.startsWith("omx.google.") || lower.startsWith("c2.android.")
+    }
+
+    private fun buildAvcFormat(width: Int, height: Int, bitrate: Int): MediaFormat =
+        MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
+        }
+
+    private fun createConfiguredAvcEncoder(
+        width: Int,
+        height: Int,
+        targetBitrate: Int,
+    ): MediaCodec {
+        val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            .codecInfos
+            .asSequence()
+            .filter { it.isEncoder && it.supportedTypes.any { t -> t.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) } }
+            .mapNotNull { info ->
+                val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull()
+                    ?: return@mapNotNull null
+                if (!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) {
+                    return@mapNotNull null
+                }
+                val videoCaps = caps.videoCapabilities
+                val sizeSupported = videoCaps?.isSizeSupported(width, height) ?: true
+                val isSoft = isSoftwareVideoEncoder(info)
+                val tier = when {
+                    !isSoft && sizeSupported -> 0
+                    !isSoft -> 1
+                    sizeSupported -> 2
+                    else -> 3
+                }
+                val bitrate = videoCaps?.bitrateRange?.clamp(targetBitrate) ?: targetBitrate
+                Triple(tier, info.name, bitrate)
+            }
+            .sortedBy { it.first }
+            .toList()
+
+        for ((_, name, bitrate) in candidates) {
+            val codec = runCatching { MediaCodec.createByCodecName(name) }.getOrNull() ?: continue
+            val fmt = buildAvcFormat(width, height, bitrate)
+            if (runCatching { codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE) }.isSuccess) {
+                return codec
+            }
+            runCatching { codec.release() }
+        }
+
+        val fallback = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        fallback.configure(buildAvcFormat(width, height, targetBitrate), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        return fallback
+    }
+
     private fun encodeVideoAndAudioToMp4(
         outFile: File,
         width: Int,
@@ -583,27 +677,22 @@ object ShareVideoRenderer {
         totalFrames: Int,
         audioWavFile: File,
         wavHeader: WavHeaderInfo,
+        shouldCancel: () -> Boolean,
         drawFrameAtIndex: (Canvas, Int) -> Unit,
     ) {
-        val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 6_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            }
-        }
         val audioFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SAMPLE_RATE, AUDIO_CHANNELS).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
             setInteger(MediaFormat.KEY_BIT_RATE, AUDIO_BITRATE)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32_768)
         }
 
-        val videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var videoEncoder: MediaCodec? = null
+        var audioEncoder: MediaCodec? = null
+        var muxer: MediaMuxer? = null
+        var audioThread: Thread? = null
 
+        var videoStarted = false
+        var audioStarted = false
         var muxerStarted = false
         val muxerLock = Any()
         var videoTrackIdx = -1
@@ -614,21 +703,24 @@ object ShareVideoRenderer {
         var inputSurface: Surface? = null
         var eglSurfaceBlitter: EglSurfaceBitmapBlitter? = null
 
+        fun isAborted(): Boolean = errorRef.get() != null || shouldCancel()
+
         fun onTrackFormatReady(isVideo: Boolean, format: MediaFormat) {
+            val activeMuxer = muxer ?: return
             synchronized(muxerLock) {
                 if (isVideo) {
                     if (videoTrackIdx < 0) {
-                        videoTrackIdx = muxer.addTrack(format)
+                        videoTrackIdx = activeMuxer.addTrack(format)
                         bothTracksReady.countDown()
                     }
                 } else {
                     if (audioTrackIdx < 0) {
-                        audioTrackIdx = muxer.addTrack(format)
+                        audioTrackIdx = activeMuxer.addTrack(format)
                         bothTracksReady.countDown()
                     }
                 }
                 if (videoTrackIdx >= 0 && audioTrackIdx >= 0 && !muxerStarted) {
-                    muxer.start()
+                    activeMuxer.start()
                     muxerStarted = true
                 }
             }
@@ -640,7 +732,7 @@ object ShareVideoRenderer {
             bufferInfo: MediaCodec.BufferInfo,
             onEnd: () -> Unit,
         ) {
-            while (errorRef.get() == null) {
+            while (!isAborted()) {
                 val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                 when {
                     outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> return
@@ -652,14 +744,21 @@ object ShareVideoRenderer {
                         val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                         if (encoded != null && !isConfig && bufferInfo.size > 0) {
                             if (!muxerStarted) {
-                                bothTracksReady.await(6, TimeUnit.SECONDS)
+                                val ready = bothTracksReady.await(15, TimeUnit.SECONDS)
+                                if (!ready && !muxerStarted) {
+                                    errorRef.compareAndSet(
+                                        null,
+                                        IllegalStateException("Timed out waiting for encoder track formats"),
+                                    )
+                                }
                             }
                             synchronized(muxerLock) {
-                                if (muxerStarted) {
+                                val activeMuxer = muxer
+                                if (muxerStarted && activeMuxer != null) {
                                     val idx = if (isVideo) videoTrackIdx else audioTrackIdx
                                     encoded.position(bufferInfo.offset)
                                     encoded.limit(bufferInfo.offset + bufferInfo.size)
-                                    muxer.writeSampleData(idx, encoded, bufferInfo)
+                                    activeMuxer.writeSampleData(idx, encoded, bufferInfo)
                                 }
                             }
                         }
@@ -675,16 +774,23 @@ object ShareVideoRenderer {
         }
 
         try {
-            videoEncoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            inputSurface = videoEncoder.createInputSurface()
-            eglSurfaceBlitter = EglSurfaceBitmapBlitter(inputSurface, width, height)
-            videoEncoder.start()
+            val vEnc = createConfiguredAvcEncoder(width, height, 6_000_000)
+            videoEncoder = vEnc
+            val aEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            audioEncoder = aEnc
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-            audioEncoder.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            audioEncoder.start()
+            inputSurface = vEnc.createInputSurface()
+            eglSurfaceBlitter = EglSurfaceBitmapBlitter(inputSurface, width, height)
+            vEnc.start()
+            videoStarted = true
+
+            aEnc.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            aEnc.start()
+            audioStarted = true
 
             val frameNs = 1_000_000_000L / VIDEO_FPS
-            val audioThread = Thread {
+            val worker = Thread {
                 try {
                     val info = MediaCodec.BufferInfo()
                     val bytesPerSampleFrame = AUDIO_CHANNELS * 2
@@ -698,15 +804,15 @@ object ShareVideoRenderer {
 
                     RandomAccessFile(audioWavFile, "r").use { raf ->
                         raf.seek(wavHeader.dataOffset)
-                        while (!outputDone && errorRef.get() == null) {
+                        while (!outputDone && !isAborted() && !Thread.currentThread().isInterrupted) {
                             if (!inputDone) {
-                                val inIdx = audioEncoder.dequeueInputBuffer(10_000L)
+                                val inIdx = aEnc.dequeueInputBuffer(10_000L)
                                 if (inIdx >= 0) {
-                                    val inBuf = audioEncoder.getInputBuffer(inIdx)
+                                    val inBuf = aEnc.getInputBuffer(inIdx)
                                     val remaining = (maxAudioBytes - bytesReadTotal).coerceAtLeast(0L)
                                     if (inBuf == null || remaining <= 0L) {
                                         val ptsUs = (totalPcmFrames * 1_000_000L) / SAMPLE_RATE
-                                        audioEncoder.queueInputBuffer(
+                                        aEnc.queueInputBuffer(
                                             inIdx,
                                             0,
                                             0,
@@ -720,7 +826,7 @@ object ShareVideoRenderer {
                                         val read = raf.read(tempBuf, 0, toRead)
                                         if (read <= 0) {
                                             val ptsUs = (totalPcmFrames * 1_000_000L) / SAMPLE_RATE
-                                            audioEncoder.queueInputBuffer(
+                                            aEnc.queueInputBuffer(
                                                 inIdx,
                                                 0,
                                                 0,
@@ -731,14 +837,14 @@ object ShareVideoRenderer {
                                         } else {
                                             inBuf.put(tempBuf, 0, read)
                                             val ptsUs = (totalPcmFrames * 1_000_000L) / SAMPLE_RATE
-                                            audioEncoder.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                                            aEnc.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
                                             bytesReadTotal += read
                                             totalPcmFrames += (read / bytesPerSampleFrame)
                                         }
                                     }
                                 }
                             }
-                            drainOutput(audioEncoder, isVideo = false, info) { outputDone = true }
+                            drainOutput(aEnc, isVideo = false, info) { outputDone = true }
                         }
                     }
                 } catch (t: Throwable) {
@@ -746,40 +852,64 @@ object ShareVideoRenderer {
                     bothTracksReady.countDown()
                 }
             }.apply { name = "ferric-mp4-audio" }
-            audioThread.start()
+            audioThread = worker
+            worker.start()
 
             val videoInfo = MediaCodec.BufferInfo()
             val frameBmp = createBitmap(width, height, Bitmap.Config.ARGB_8888)
             val frameCanvas = Canvas(frameBmp)
             try {
                 for (f in 0 until totalFrames) {
-                    if (errorRef.get() != null) break
+                    if (isAborted()) break
                     drawFrameAtIndex(frameCanvas, f)
                     eglSurfaceBlitter.blitBitmap(frameBmp, f * frameNs)
-                    drainOutput(videoEncoder, isVideo = true, videoInfo) {}
+                    drainOutput(vEnc, isVideo = true, videoInfo) {}
                 }
-                videoEncoder.signalEndOfInputStream()
-                var videoDone = false
-                while (!videoDone && errorRef.get() == null) {
-                    drainOutput(videoEncoder, isVideo = true, videoInfo) { videoDone = true }
+                if (!isAborted()) {
+                    vEnc.signalEndOfInputStream()
+                    var videoDone = false
+                    while (!videoDone && !isAborted()) {
+                        drainOutput(vEnc, isVideo = true, videoInfo) { videoDone = true }
+                    }
                 }
             } finally {
                 frameBmp.recycle()
             }
 
-            audioThread.join(15_000)
+            if (shouldCancel()) {
+                worker.interrupt()
+                bothTracksReady.countDown()
+                worker.join(3_000)
+                throw kotlinx.coroutines.CancellationException("Video export cancelled")
+            }
+            worker.join(15_000)
+            if (worker.isAlive) {
+                errorRef.compareAndSet(null, IllegalStateException("Audio encoder thread timed out"))
+                worker.interrupt()
+                bothTracksReady.countDown()
+                worker.join(2_000)
+            }
             errorRef.get()?.let { throw it }
         } finally {
+            audioThread?.let { t ->
+                if (t.isAlive) {
+                    t.interrupt()
+                    bothTracksReady.countDown()
+                    runCatching { t.join(2_000) }
+                }
+            }
             runCatching { eglSurfaceBlitter?.release() }
             runCatching { inputSurface?.release() }
-            runCatching { videoEncoder.stop() }
-            runCatching { videoEncoder.release() }
-            runCatching { audioEncoder.stop() }
-            runCatching { audioEncoder.release() }
-            if (muxerStarted) {
-                runCatching { muxer.stop() }
+            if (videoStarted) runCatching { videoEncoder?.stop() }
+            runCatching { videoEncoder?.release() }
+            if (audioThread?.isAlive != true) {
+                if (audioStarted) runCatching { audioEncoder?.stop() }
+                runCatching { audioEncoder?.release() }
             }
-            runCatching { muxer.release() }
+            if (muxerStarted) {
+                runCatching { muxer?.stop() }
+            }
+            runCatching { muxer?.release() }
         }
     }
 
@@ -815,10 +945,49 @@ object ShareVideoRenderer {
                     position(0)
                 }
 
-            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            val version = IntArray(2)
-            EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
-            val configAttribs = intArrayOf(
+            try {
+                eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+                check(eglDisplay !== EGL14.EGL_NO_DISPLAY) {
+                    "eglGetDisplay failed (0x${EGL14.eglGetError().toString(16)})"
+                }
+                val version = IntArray(2)
+                check(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+                    "eglInitialize failed (0x${EGL14.eglGetError().toString(16)})"
+                }
+                val cfg = chooseEglConfig(eglDisplay)
+
+                val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+                eglContext = EGL14.eglCreateContext(eglDisplay, cfg, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+                check(eglContext !== EGL14.EGL_NO_CONTEXT) {
+                    "eglCreateContext failed (0x${EGL14.eglGetError().toString(16)})"
+                }
+                val surfAttribs = intArrayOf(EGL14.EGL_NONE)
+                eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, surfAttribs, 0)
+                check(eglSurface !== EGL14.EGL_NO_SURFACE) {
+                    "eglCreateWindowSurface failed (0x${EGL14.eglGetError().toString(16)})"
+                }
+                check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                    "eglMakeCurrent failed (0x${EGL14.eglGetError().toString(16)})"
+                }
+
+                programId = createProgram()
+                val tex = IntArray(1)
+                GLES20.glGenTextures(1, tex, 0)
+                textureId = tex[0]
+                check(textureId != 0) { "glGenTextures returned 0" }
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            } catch (t: Throwable) {
+                runCatching { release() }
+                throw t
+            }
+        }
+
+        private fun chooseEglConfig(display: EGLDisplay): EGLConfig {
+            val withRecordable = intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
                 EGL14.EGL_GREEN_SIZE, 8,
                 EGL14.EGL_BLUE_SIZE, 8,
@@ -827,30 +996,30 @@ object ShareVideoRenderer {
                 0x3142, 1, // EGL_RECORDABLE_ANDROID
                 EGL14.EGL_NONE,
             )
-            val configs = arrayOfNulls<EGLConfig>(1)
-            val numConfigs = IntArray(1)
-            EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0)
-            val cfg = configs[0] ?: error("Failed to select EGLConfig for MP4 encoder")
-
-            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-            eglContext = EGL14.eglCreateContext(eglDisplay, cfg, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-            val surfAttribs = intArrayOf(EGL14.EGL_NONE)
-            eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, surfAttribs, 0)
-            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
-
-            programId = createProgram()
-            val tex = IntArray(1)
-            GLES20.glGenTextures(1, tex, 0)
-            textureId = tex[0]
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            val fallback = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_NONE,
+            )
+            for (attribs in listOf(withRecordable, fallback)) {
+                val configs = arrayOfNulls<EGLConfig>(1)
+                val numConfigs = IntArray(1)
+                if (EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, numConfigs, 0) &&
+                    numConfigs[0] > 0 && configs[0] != null
+                ) {
+                    return configs[0]!!
+                }
+            }
+            error("Failed to select EGLConfig for MP4 encoder (0x${EGL14.eglGetError().toString(16)})")
         }
 
         fun blitBitmap(bitmap: Bitmap, ptsNs: Long) {
-            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                "eglMakeCurrent failed in blitBitmap (0x${EGL14.eglGetError().toString(16)})"
+            }
             GLES20.glViewport(0, 0, width, height)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
             if (!texInitialized) {
@@ -876,17 +1045,32 @@ object ShareVideoRenderer {
 
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsNs)
-            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+            check(EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+                "eglSwapBuffers failed (0x${EGL14.eglGetError().toString(16)})"
+            }
         }
 
         fun release() {
-            if (textureId != 0) GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
-            if (programId != 0) GLES20.glDeleteProgram(programId)
+            // Never call eglTerminate(EGL_DEFAULT_DISPLAY): it is shared process-wide with HWUI / Compose RenderThread.
             if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
-                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (eglSurface !== EGL14.EGL_NO_SURFACE &&
+                    eglContext !== EGL14.EGL_NO_CONTEXT &&
+                    EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+                ) {
+                    if (textureId != 0) GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
+                    if (programId != 0) GLES20.glDeleteProgram(programId)
+                }
+                textureId = 0
+                programId = 0
+                EGL14.eglMakeCurrent(
+                    eglDisplay,
+                    EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_CONTEXT,
+                )
                 if (eglSurface !== EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
                 if (eglContext !== EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-                EGL14.eglTerminate(eglDisplay)
+                EGL14.eglReleaseThread()
             }
             eglDisplay = EGL14.EGL_NO_DISPLAY
             eglContext = EGL14.EGL_NO_CONTEXT
@@ -906,30 +1090,55 @@ object ShareVideoRenderer {
                 }
                 """.trimIndent(),
             )
-            val fs = compileShader(
-                GLES20.GL_FRAGMENT_SHADER,
-                """
-                precision mediump float;
-                varying vec2 vTex;
-                uniform sampler2D uTex;
-                void main() {
-                    gl_FragColor = texture2D(uTex, vTex);
-                }
-                """.trimIndent(),
-            )
+            val fs = try {
+                compileShader(
+                    GLES20.GL_FRAGMENT_SHADER,
+                    """
+                    precision mediump float;
+                    varying vec2 vTex;
+                    uniform sampler2D uTex;
+                    void main() {
+                        gl_FragColor = texture2D(uTex, vTex);
+                    }
+                    """.trimIndent(),
+                )
+            } catch (t: Throwable) {
+                GLES20.glDeleteShader(vs)
+                throw t
+            }
             val prog = GLES20.glCreateProgram()
+            if (prog == 0) {
+                GLES20.glDeleteShader(vs)
+                GLES20.glDeleteShader(fs)
+                error("glCreateProgram returned 0")
+            }
             GLES20.glAttachShader(prog, vs)
             GLES20.glAttachShader(prog, fs)
             GLES20.glLinkProgram(prog)
             GLES20.glDeleteShader(vs)
             GLES20.glDeleteShader(fs)
+            val linkStatus = IntArray(1)
+            GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linkStatus, 0)
+            if (linkStatus[0] == 0) {
+                val log = GLES20.glGetProgramInfoLog(prog)
+                GLES20.glDeleteProgram(prog)
+                error("GLES program link failed: $log")
+            }
             return prog
         }
 
         private fun compileShader(type: Int, src: String): Int {
             val id = GLES20.glCreateShader(type)
+            check(id != 0) { "glCreateShader($type) returned 0" }
             GLES20.glShaderSource(id, src)
             GLES20.glCompileShader(id)
+            val status = IntArray(1)
+            GLES20.glGetShaderiv(id, GLES20.GL_COMPILE_STATUS, status, 0)
+            if (status[0] == 0) {
+                val log = GLES20.glGetShaderInfoLog(id)
+                GLES20.glDeleteShader(id)
+                error("GLES shader compile failed ($type): $log")
+            }
             return id
         }
     }

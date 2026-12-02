@@ -94,8 +94,16 @@ pub fn read_track_metadata(path: &Path) -> Option<Track> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let replay_gain_db = tag
-            .and_then(|t| t.get_string(ItemKey::ReplayGainTrackGain))
-            .and_then(parse_replay_gain_db)
+            .and_then(|t| {
+                t.get_string(ItemKey::ReplayGainTrackGain)
+                    .and_then(parse_replay_gain_db)
+                    .or_else(|| {
+                        t.get_string(ItemKey::ReplayGainAlbumGain)
+                            .and_then(parse_replay_gain_db)
+                    })
+                    .or_else(|| parse_r128_tag(t))
+                    .or_else(|| t.get_strings(ItemKey::Comment).find_map(parse_itunnorm_db))
+            })
             .unwrap_or(0);
 
         return Some(Track {
@@ -151,6 +159,40 @@ fn parse_replay_gain_db(raw: &str) -> Option<i32> {
         return None;
     }
     Some(val.round().clamp(-12.0, 6.0) as i32)
+}
+
+fn parse_r128_tag(tag: &lofty::tag::Tag) -> Option<i32> {
+    let raw = tag
+        .get_string(ItemKey::R128TrackGain)
+        .or_else(|| tag.get_string(ItemKey::R128AlbumGain))?;
+    let q78 = raw.trim().parse::<f64>().ok()?;
+    if !q78.is_finite() {
+        return None;
+    }
+    // RFC 7845 / Vorbis R128 gains are Q7.8 fixed-point referenced to -23 LUFS; shift +5 dB
+    // to align with standard -18 LUFS ReplayGain playback reference.
+    let db = (q78 / 256.0) + 5.0;
+    Some(db.round().clamp(-12.0, 6.0) as i32)
+}
+
+fn parse_itunnorm_db(raw: &str) -> Option<i32> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.len() < 8
+        || !tokens
+            .iter()
+            .take(8)
+            .all(|t| t.len() == 8 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let soundcheck = u32::from_str_radix(tokens[0], 16).ok()?;
+    if soundcheck == 0 {
+        return None;
+    }
+    let ratio = 1000.0 / f64::from(soundcheck);
+    let db = 10.0 * ratio.log10();
+    db.is_finite()
+        .then_some(db.round().clamp(-12.0, 6.0) as i32)
 }
 
 const MAX_EMBEDDED_COVER_BYTES: usize = 8 * 1024 * 1024;

@@ -43,10 +43,32 @@ object LoginHostAllowlist {
         "arkoselabs.com",
     )
 
+    private val SPOTIFY_SILENT_ALLOWED_DOMAINS = listOf(
+        "spotify.com",
+        "spotifycdn.com",
+        "scdn.co",
+    )
+
     fun hostMatchesDomain(host: String, domain: String): Boolean {
         val h = host.lowercase()
         val d = domain.lowercase()
         return h == d || (h.length > d.length && h.endsWith(".$d"))
+    }
+
+    fun isExactOrigin(rawUrl: String?, expectedOrigin: String): Boolean {
+        val url = rawUrl?.trim() ?: return false
+        if (url.isEmpty()) return false
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val exp = runCatching { URI(expectedOrigin) }.getOrNull() ?: return false
+        val uriScheme = uri.scheme?.lowercase() ?: return false
+        val expScheme = exp.scheme?.lowercase() ?: return false
+        val uriHost = uri.host?.lowercase()?.trimEnd('.') ?: return false
+        val expHost = exp.host?.lowercase()?.trimEnd('.') ?: return false
+        if (uriScheme != expScheme || uriHost != expHost) return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
+        val uriPort = if (uri.port > 0) uri.port else if (uriScheme == "https") 443 else 80
+        val expPort = if (exp.port > 0) exp.port else if (expScheme == "https") 443 else 80
+        return uriPort == expPort
     }
 
     private fun isRawIpLiteral(host: String): Boolean {
@@ -55,7 +77,7 @@ object LoginHostAllowlist {
         return parts.isNotEmpty() && parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } }
     }
 
-    fun isAllowedNavigationUrl(target: WebLoginTarget, rawUrl: String?): Boolean {
+    private fun isAllowedUrlForDomains(rawUrl: String?, allowedDomains: List<String>): Boolean {
         val url = rawUrl?.trim() ?: return false
         if (url.isEmpty()) return false
         if (url.equals("about:blank", ignoreCase = true)) return true
@@ -68,12 +90,19 @@ object LoginHostAllowlist {
         val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
         if (host.isEmpty() || isRawIpLiteral(host)) return false
 
+        return allowedDomains.any { hostMatchesDomain(host, it) }
+    }
+
+    fun isAllowedNavigationUrl(target: WebLoginTarget, rawUrl: String?): Boolean {
         val allowed = when (target) {
             WebLoginTarget.YOUTUBE_MUSIC -> GOOGLE_ALLOWED_DOMAINS
             WebLoginTarget.SPOTIFY -> SPOTIFY_ALLOWED_DOMAINS
         }
-        return allowed.any { hostMatchesDomain(host, it) }
+        return isAllowedUrlForDomains(rawUrl, allowed)
     }
+
+    fun isAllowedSilentSpotifyUrl(rawUrl: String?): Boolean =
+        isAllowedUrlForDomains(rawUrl, SPOTIFY_SILENT_ALLOWED_DOMAINS)
 
     fun extractCookieValue(cookieHeader: String?, name: String): String? {
         if (cookieHeader.isNullOrBlank()) return null

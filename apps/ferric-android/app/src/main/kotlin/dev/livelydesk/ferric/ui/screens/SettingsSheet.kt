@@ -130,7 +130,9 @@ fun SettingsSheet(
                 SettingsRowCard(
                     icon = Icons.Rounded.Devices,
                     title = "Ferric Connect (Cloud & Wi-Fi)",
-                    subtitle = if (peerCount > 0) {
+                    subtitle = if (!state.connectState.enabled) {
+                        "Off · Local playback active"
+                    } else if (peerCount > 0) {
                         "$peerCount device(s) connected via E2EE Connect"
                     } else if (state.connectState.relayConnected) {
                         "Cloud E2EE online · Works across any Wi-Fi or 4G/5G network"

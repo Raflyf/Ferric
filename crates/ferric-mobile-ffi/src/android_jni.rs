@@ -42,11 +42,14 @@ pub unsafe extern "system" fn Java_dev_livelydesk_ferric_core_NativeBridge_initA
     }
     // SAFETY: `vm_ptr` is the non-null process-lifetime `JavaVM*` from ART, `ctx_ptr` is a newly
     // created JNI `GlobalRef` to Android's process-lifetime `Application` Context, intentionally
-    // leaked via `mem::forget` so `ndk_context` holds a valid non-dangling reference for process
-    // life, and `NDK_CONTEXT_INIT_LOCK` + `NDK_CONTEXT_READY` guarantee single initialization.
-    unsafe {
+    // leaked via `mem::forget` only if `initialize_android_context` succeeds (wrapped in
+    // `catch_unwind` so a pre-initialized `ndk_context` can never unwind across the JNI boundary).
+    let init_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         ndk_context::initialize_android_context(vm_ptr, ctx_ptr);
+    }))
+    .is_ok();
+    if init_ok {
+        std::mem::forget(global_ctx);
     }
-    std::mem::forget(global_ctx);
     NDK_CONTEXT_READY.store(true, Ordering::Release);
 }

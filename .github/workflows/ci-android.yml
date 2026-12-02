@@ -31,11 +31,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  CARGO_NDK_VERSION: "4.1.2"
 
 jobs:
   android-build-and-verify:
     name: Rust Core, 3-ABI NDK, Gradle Tests, Lint & Dual APKs (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -50,6 +52,8 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: cargo-ndk-${{ env.CARGO_NDK_VERSION }}
 
       - name: Configure Java and Android SDK/NDK
         shell: bash
@@ -77,8 +81,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v cargo-ndk >/dev/null 2>&1; then
-            cargo install cargo-ndk --locked
+          if ! command -v cargo-ndk >/dev/null 2>&1 || [ "$(cargo ndk --version 2>/dev/null || true)" != "cargo-ndk ${CARGO_NDK_VERSION}" ]; then
+            cargo install cargo-ndk --version "${CARGO_NDK_VERSION}" --locked --force
           fi
 
       - name: Install Linux audio development libraries
@@ -150,7 +154,17 @@ jobs:
             --out-dir apps/ferric-android/app/build/generated/source/uniffi/kotlin \
             --no-format
 
+      - name: Run Android Gradle unit tests, lint, and debug APK build (Pull Request)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        working-directory: apps/ferric-android
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
+
       - name: Decode Android release keystore from repository secrets
+        if: github.event_name != 'pull_request'
         shell: bash
         env:
           KEYSTORE_B64: ${{ secrets.FERRIC_KEYSTORE_BASE64 }}
@@ -166,6 +180,7 @@ jobs:
           fi
 
       - name: Run Android Gradle unit tests, lint, and dual-APK release build
+        if: github.event_name != 'pull_request'
         shell: bash
         working-directory: apps/ferric-android
         env:
@@ -178,13 +193,14 @@ jobs:
           ./gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon
 
       - name: Remove temporary release keystore from runner
-        if: always()
+        if: always() && github.event_name != 'pull_request'
         shell: bash
         run: |
           rm -f "${RUNNER_TEMP}/ferric-release.jks"
 
       - name: Stage dual release APKs and SHA256SUMS.txt
         id: stage
+        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
@@ -204,6 +220,7 @@ jobs:
           cat dist/android/SHA256SUMS.txt
 
       - name: Upload Android dual APKs and checksums
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Ferric-v${{ steps.stage.outputs.version }}-android-apks

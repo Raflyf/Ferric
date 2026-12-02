@@ -1,9 +1,11 @@
 package dev.livelydesk.ferric.playback
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
+import android.provider.Settings
 import androidx.mediarouter.app.SystemOutputSwitcherDialogController
 import androidx.mediarouter.media.MediaRouter
 
@@ -54,8 +56,22 @@ object OutputRouteHelper {
         if (SystemOutputSwitcherDialogController.showDialog(context)) {
             return true
         }
-        // Fallback: ensure MediaRouter instance is awake for media route discovery.
+        // Fallback for Android 9-10 (API 28-29) and OEMs lacking SystemUI Media Output Switcher.
         MediaRouter.getInstance(context)
+        val fallbackIntents = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(Intent(Settings.Panel.ACTION_VOLUME))
+            }
+            add(Intent(Settings.ACTION_SOUND_SETTINGS))
+        }
+        for (intent in fallbackIntents) {
+            if (context !is android.app.Activity) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(intent) }.isSuccess) {
+                return true
+            }
+        }
         return false
     }
 }

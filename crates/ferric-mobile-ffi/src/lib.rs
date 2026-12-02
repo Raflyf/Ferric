@@ -58,10 +58,10 @@ impl From<ControllerError> for FfiError {
                 Self::SecretProtection { reason }
             }
             ControllerError::Io(e) => Self::Io {
-                reason: e.to_string(),
+                reason: ferric_core::errors::humanize_error(&e.to_string(), None),
             },
             other => Self::Internal {
-                reason: other.to_string(),
+                reason: ferric_core::errors::humanize_error(&other.to_string(), None),
             },
         }
     }
@@ -626,6 +626,7 @@ pub trait FfiEventSink: Send + Sync {
     fn on_video_streams_loaded(&self, video: FfiVideoStreamsState);
     fn on_connect_state_changed(&self, state: FfiConnectState);
     fn on_download_progress(&self, track_id: String, percent: u8);
+    fn on_update_download_progress(&self, tag: String, percent: i32);
     fn on_spotify_auth_expired(&self);
     fn on_toast(&self, message: String);
 }
@@ -737,6 +738,10 @@ impl ControllerEventSink for EventSinkBridge {
 
     fn on_download_progress(&self, track_id: String, percent: u8) {
         self.0.on_download_progress(track_id, percent);
+    }
+
+    fn on_update_download_progress(&self, tag: String, percent: i32) {
+        self.0.on_update_download_progress(tag, percent);
     }
 
     fn on_spotify_auth_expired(&self) {
@@ -972,6 +977,23 @@ impl FerricMobileCore {
             .into_iter()
             .map(Into::into)
             .collect()
+    }
+
+    pub fn get_queue_history(&self, limit: u32) -> Vec<FfiTrack> {
+        self.controller
+            .queue_history(limit as usize)
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    pub fn jump_to_history(&self, index: u32) -> Result<(), FfiError> {
+        self.controller.jump_to_history(index as usize)?;
+        Ok(())
+    }
+
+    pub fn refresh_queue_up_next(&self) -> bool {
+        self.controller.refresh_queue_up_next()
     }
 
     pub fn get_theme(&self) -> FfiThemeConfig {
@@ -1433,6 +1455,14 @@ impl FerricMobileCore {
         self.controller.get_connect_state().into()
     }
 
+    pub fn is_connect_enabled(&self) -> bool {
+        self.controller.is_connect_enabled()
+    }
+
+    pub fn set_connect_enabled(&self, enabled: bool) {
+        self.controller.set_connect_enabled(enabled);
+    }
+
     pub fn notify_mdns_peer(
         &self,
         device_id: String,
@@ -1463,6 +1493,18 @@ impl FerricMobileCore {
 
     pub fn connect_pair_qr(&self, uri: String) {
         self.controller.connect_pair_qr(uri);
+    }
+
+    pub fn connect_approve_peer(&self, device_id: String) {
+        self.controller.connect_approve_peer(device_id);
+    }
+
+    pub fn connect_deny_peer(&self, device_id: String) {
+        self.controller.connect_deny_peer(device_id);
+    }
+
+    pub fn connect_revoke_trusted_device(&self, device_id: String) {
+        self.controller.connect_revoke_trusted_device(device_id);
     }
 
     pub fn set_connect_foreground(&self, foreground: bool) {
@@ -1553,6 +1595,21 @@ impl FerricMobileCore {
                 summary,
             }),
         )
+    }
+
+    pub fn download_android_update(
+        &self,
+        tag: String,
+        current_version: String,
+        preferred_abis: Vec<String>,
+    ) -> Result<String, FfiError> {
+        self.controller
+            .download_android_update_apk(&tag, &current_version, &preferred_abis)
+            .map_err(|reason| FfiError::Internal { reason })
+    }
+
+    pub fn cancel_android_update_download(&self) {
+        self.controller.cancel_update_download();
     }
 
     pub fn shutdown(&self) {

@@ -760,6 +760,8 @@ live_design! {
             uniform accent: #E86A2C
             uniform bg_col: #12131A
             uniform border_col: #232530
+            uniform tint_col: #0B0D14
+            uniform acrylic_on: 0.0
             uniform light_mode: 0.0
 
             fn eval_band_y(self, idx: float) -> float {
@@ -786,12 +788,24 @@ live_design! {
                 return clamp((mix(v0, v1, smooth_t) + self.preamp * 0.5) * self.enabled, -14.0, 14.0);
             }
 
+            fn over_pm(self, dst: vec4, src_rgb: vec3, src_a: float) -> vec4 {
+                let sa = clamp(src_a, 0.0, 1.0);
+                let inv = 1.0 - sa;
+                return vec4(src_rgb * sa + dst.xyz * inv, sa + dst.w * inv);
+            }
+
             fn pixel(self) -> vec4 {
                 let p = self.pos * self.rect_size;
                 let sdf = Sdf2d::viewport(p);
+                let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
+                let acr_tint_rgb = clamp(self.tint_col.xyz * 1.40 + vec3(0.06, 0.06, 0.06), 0.0, 1.0);
+                let acr_bg_rgb = mix(ink * 0.12, acr_tint_rgb, 0.48 * (1.0 - self.light_mode));
+                let eff_bg = mix(self.bg_col, vec4(acr_bg_rgb, 0.14 + 0.06 * self.light_mode), self.acrylic_on);
+                let eff_border = mix(self.border_col, vec4(ink, 0.12 + 0.08 * self.light_mode), self.acrylic_on);
+
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 6.0);
-                sdf.fill_keep(self.bg_col);
-                sdf.stroke(self.border_col, 1.0);
+                sdf.fill_keep(eff_bg);
+                sdf.stroke(eff_border, 1.0);
 
                 let left = 52.0;
                 let right = self.rect_size.x - 22.0;
@@ -801,18 +815,19 @@ live_design! {
                 let w = max(right - left, 10.0);
                 let mid_y = (top + bot) * 0.5;
 
+                let mut col = sdf.result;
+
                 // Horizontal dB gridlines (+12, +6, 0, -6, -12 dB)
-                let grid_zero = mix(vec3(0.20, 0.20, 0.20), vec3(0.68, 0.63, 0.55), self.light_mode);
-                let grid_sub = mix(vec3(0.11, 0.11, 0.11), vec3(0.78, 0.74, 0.67), self.light_mode);
+                let grid_rgb = mix(vec3(0.90, 0.92, 0.98), vec3(0.30, 0.27, 0.23), self.light_mode);
                 for i in 0..5 {
                     let fi = float(i);
                     let gy = top + h * (fi / 4.0);
                     if (p.x >= left && p.x <= right && abs(p.y - gy) < 0.6) {
+                        let mut grid_a = mix(0.11, 0.16, self.acrylic_on);
                         if (fi > 1.5 && fi < 2.5) {
-                            return vec4(grid_zero, 1.0);
-                        } else {
-                            return vec4(grid_sub, 1.0);
+                            grid_a = mix(0.24, 0.34, self.acrylic_on);
                         }
+                        col = self.over_pm(col, grid_rgb, grid_a);
                     }
                 }
 
@@ -822,18 +837,19 @@ live_design! {
                     let cy = mid_y - (db / 14.0) * (h * 0.5);
                     let dist = abs(p.y - cy);
 
-                    // Subtle accent tint fill between curve and 0 dB axis (blends cleanly on both dark & light themes)
-                    let mut rgb = self.bg_col.xyz;
+                    // Subtle accent tint fill between curve and 0 dB axis
                     if (p.y >= min(cy, mid_y) && p.y <= max(cy, mid_y)) {
                         let fade = 1.0 - clamp(abs(p.y - cy) / (h * 0.55), 0.0, 1.0);
-                        let fill_a = (0.14 + 0.05 * self.light_mode) * fade * max(self.enabled, 0.25);
-                        rgb = mix(rgb, self.accent.xyz, fill_a);
+                        let fill_a = (0.18 + 0.05 * self.light_mode) * fade * max(self.enabled, 0.25);
+                        col = self.over_pm(col, self.accent.xyz, fill_a);
                     }
 
-                    // Smooth anti-aliased 2.2px response curve
+                    // Smooth anti-aliased response curve
                     let line_alpha = clamp(1.9 - dist, 0.0, 1.0);
                     let line_col = mix(vec3(0.38, 0.36, 0.34), self.accent.xyz, self.enabled);
-                    rgb = mix(rgb, line_col, line_alpha);
+                    if (line_alpha > 0.001) {
+                        col = self.over_pm(col, line_col, line_alpha);
+                    }
 
                     // 10 glowing band anchor nodes
                     for bi in 0..10 {
@@ -841,18 +857,17 @@ live_design! {
                         let bdb = clamp((self.eval_band_y(float(bi)) + self.preamp * 0.5) * self.enabled, -14.0, 14.0);
                         let by = mid_y - (bdb / 14.0) * (h * 0.5);
                         let nd = length(p - vec2(bx, by));
-                        if nd < 4.5 {
-                            if nd < 2.3 {
-                                rgb = self.bg_col.xyz;
+                        if (nd < 4.5) {
+                            if (nd < 2.3) {
+                                col = self.over_pm(col, eff_bg.xyz, max(eff_bg.w, 0.72));
                             } else {
-                                rgb = line_col;
+                                col = self.over_pm(col, line_col, 1.0);
                             }
                         }
                     }
-                    return vec4(rgb, 1.0);
                 }
 
-                return sdf.result;
+                return col;
             }
         }
     }
@@ -2360,7 +2375,7 @@ impl FerricAmbientStage {
     fn sync_drift_timer(&mut self, cx: &mut Cx) {
         let want = self.active && self.playing;
         if want && self.drift_timer.is_empty() {
-            self.drift_timer = cx.start_interval(0.033);
+            self.drift_timer = cx.start_interval(0.055);
         } else if !want && !self.drift_timer.is_empty() {
             cx.stop_timer(self.drift_timer);
             self.drift_timer = Timer::empty();
@@ -2390,7 +2405,7 @@ impl Widget for FerricAmbientStage {
                 self.sync_drift_timer(cx);
                 return;
             }
-            self.draw_bg.phase = (self.draw_bg.phase + 0.033 * 0.65) % 628.3;
+            self.draw_bg.phase = (self.draw_bg.phase + 0.055 * 0.65) % 628.3;
             self.draw_bg.redraw(cx);
             return;
         }

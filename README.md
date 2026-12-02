@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.3"><img src="https://img.shields.io/badge/desktop-v0.1.3-E86A2C?style=flat-square" alt="Desktop v0.1.3 release"></a>
-  <a href="https://github.com/Raflyf/Ferric/releases/tag/android-v0.1.3"><img src="https://img.shields.io/badge/android-v0.1.3-3DDC84?style=flat-square" alt="Android v0.1.3 release"></a>
+  <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.4"><img src="https://img.shields.io/badge/release-v0.1.4-E86A2C?style=flat-square" alt="Ferric v0.1.4 unified release"></a>
+  <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.4"><img src="https://img.shields.io/badge/desktop%20%2B%20android-v0.1.4-3DDC84?style=flat-square" alt="Desktop and Android v0.1.4"></a>
   <a href="https://github.com/Raflyf/Ferric/actions/workflows/ci-desktop.yml"><img src="https://img.shields.io/github/actions/workflow/status/Raflyf/Ferric/ci-desktop.yml?branch=main&style=flat-square&label=desktop%20CI" alt="Desktop CI"></a>
   <a href="https://github.com/Raflyf/Ferric/actions/workflows/ci-android.yml"><img src="https://img.shields.io/github/actions/workflow/status/Raflyf/Ferric/ci-android.yml?branch=main&style=flat-square&label=android%20CI" alt="Android CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-586575?style=flat-square" alt="MIT license"></a>
@@ -31,7 +31,7 @@
 
 Ferric pairs a native DirectX 11 desktop client (`makepad-widgets`) and a Jetpack Compose Android client (`Oboe` + AGSL shaders) on top of a single shared Rust engine handling audio decoding, studio DSP, library indexing, streaming sync, and encrypted cross-device playback handoff.
 
-## Desktop Workspace (`v0.1.3`)
+## Desktop Workspace (`v0.1.4`)
 
 <p align="center">
   <img src="assets/screenshots/ferric-home-v0.1.1.png" width="1100" alt="Ferric Windows desktop workspace showing synced playlists, Quick Picks, Up Next queue, and adaptive theme chrome">
@@ -91,7 +91,7 @@ Ferric pairs a native DirectX 11 desktop client (`makepad-widgets`) and a Jetpac
       <h3>Share Studio &amp; Ferric Connect</h3>
       <ul>
         <li><strong>Photo, Video &amp; Poster Creation:</strong> Export crystal <code>PNG</code> lyric cards, beat-synced <code>H.264/AAC MP4</code> lyric clips (<code>9:16</code> &amp; <code>1:1</code> with real-time waveform scrubber and verse chips), and multi-card 3D Posters with optional on-device subject depth layering.</li>
-        <li><strong>Ferric Connect (E2EE):</strong> Bidirectional queue, like, and live speaker handoff between Windows and Android via LAN discovery or ChaCha20-Poly1305 encrypted WebSocket relay with QR pairing.</li>
+        <li><strong>Ferric Connect (E2EE):</strong> Bidirectional queue, like, and live speaker handoff between Windows and Android via LAN discovery or ChaCha20-Poly1305 encrypted WebSocket relay with 1-click TOFU Device Approval (X25519 per-device key isolation) and QR pairing / scanning.</li>
       </ul>
     </td>
   </tr>
@@ -122,14 +122,14 @@ Ferric isolates platform rendering from core audio, networking, and persistence 
 
 ## Download
 
-| Platform | Release | Package | Size | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| **Windows Installer** | `v0.1.3` | [ferricsetup-v0.1.3.msi](<https://github.com/Raflyf/Ferric/releases/download/v0.1.3/ferricsetup-v0.1.3.msi>) | `8.14 MB` | Per-user MSI installer (no admin required) |
-| **Windows Portable** | `v0.1.3` | [Ferric-v0.1.3-windows-x86_64.zip](<https://github.com/Raflyf/Ferric/releases/download/v0.1.3/Ferric-v0.1.3-windows-x86_64.zip>) | `10.11 MB` | Standalone portable archive |
-| **Android (`arm64-v8a`)** | `android-v0.1.3` | [ferric-v0.1.3-android-arm64-v8a.apk](<https://github.com/Raflyf/Ferric/releases/download/android-v0.1.3/ferric-v0.1.3-android-arm64-v8a.apk>) | `27.57 MB` | Recommended for modern 64-bit ARM devices |
-| **Android (Universal)** | `android-v0.1.3` | [ferric-v0.1.3-android-universal.apk](<https://github.com/Raflyf/Ferric/releases/download/android-v0.1.3/ferric-v0.1.3-android-universal.apk>) | `75.08 MB` | Bundles `arm64-v8a`, `armeabi-v7a`, and `x86_64` |
+| Platform | Release | Package | Notes |
+| :--- | :--- | :--- | :--- |
+| **Windows Installer** | `v0.1.4` | [ferricsetup-v0.1.4.msi](<https://github.com/Raflyf/Ferric/releases/download/v0.1.4/ferricsetup-v0.1.4.msi>) | Per-user MSI installer (no admin required) |
+| **Windows Portable** | `v0.1.4` | [Ferric-v0.1.4-windows-x86_64.zip](<https://github.com/Raflyf/Ferric/releases/download/v0.1.4/Ferric-v0.1.4-windows-x86_64.zip>) | Standalone portable archive |
+| **Android (`arm64-v8a`)** | `v0.1.4` | [ferric-v0.1.4-android-arm64-v8a.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.4/ferric-v0.1.4-android-arm64-v8a.apk>) | Recommended for modern 64-bit ARM devices |
+| **Android (Universal)** | `v0.1.4` | [ferric-v0.1.4-android-universal.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.4/ferric-v0.1.4-android-universal.apk>) | Bundles `arm64-v8a`, `armeabi-v7a`, and `x86_64` |
 
-Every release includes a signed/CI-generated `SHA256SUMS.txt` manifest: [Desktop v0.1.3](<https://github.com/Raflyf/Ferric/releases/tag/v0.1.3>) &middot; [Android v0.1.3](<https://github.com/Raflyf/Ferric/releases/tag/android-v0.1.3>) &middot; [All Releases](<https://github.com/Raflyf/Ferric/releases>) &middot; [Issue Tracker](<https://github.com/Raflyf/Ferric/issues>).
+Every release includes a unified CI-generated `SHA256SUMS.txt` manifest: [Ferric v0.1.4](<https://github.com/Raflyf/Ferric/releases/tag/v0.1.4>) &middot; [All Releases](<https://github.com/Raflyf/Ferric/releases>) &middot; [Issue Tracker](<https://github.com/Raflyf/Ferric/issues>).
 
 ## Minimum Requirements
 
@@ -146,7 +146,7 @@ Every release includes a signed/CI-generated `SHA256SUMS.txt` manifest: [Desktop
 ## Privacy &amp; Signing Notes
 
 - **Local-First, Zero Analytics:** Ferric sends no telemetry or usage analytics to developer servers. Library databases, caches, and credentials remain strictly on-device (`DPAPI` on Windows, Android `Keystore` on Android).
-- **Reproducible CI Releases &amp; Signing:** Release binaries are built in GitHub Actions ([release.yml](.github/workflows/release.yml) &amp; [release-android.yml](.github/workflows/release-android.yml)) with `SHA256SUMS.txt` manifests. Android release APKs (`android-v0.1.0`+) are release-signed; Windows `v0.1.3` binaries are currently unsigned (SmartScreen may show an unknown-publisher notice on first launch).
+- **Reproducible CI Releases &amp; Signing:** Release binaries for both Windows Desktop and Android are built in parallel under a single unified tag in [release.yml](.github/workflows/release.yml) with merged `SHA256SUMS.txt` manifests. Android release APKs are release-signed; Windows `v0.1.4` binaries are currently unsigned (SmartScreen may show an unknown-publisher notice on first launch).
 
 ## Build from Source
 

@@ -4,6 +4,7 @@ param(
     [switch]$FastDev,
     [switch]$SkipTests,
     [switch]$SkipLint,
+    [switch]$AllowDebugSigning,
     [string]$VersionOverride,
     [string[]]$Abis = @('arm64-v8a', 'armeabi-v7a', 'x86_64')
 )
@@ -232,7 +233,7 @@ try {
 
     foreach ($check in @(
         @{ Path = $arm64Dst; Expected = @('lib/arm64-v8a/libferric_mobile_ffi.so', 'lib/arm64-v8a/libjnidispatch.so') },
-        @{ Path = $univDst; Expected = @('lib/arm64-v8a/libferric_mobile_ffi.so', 'lib/armeabi-v7a/libferric_mobile_ffi.so', 'lib/x86_64/libferric_mobile_ffi.so', 'lib/arm64-v8a/libjnidispatch.so') }
+        @{ Path = $univDst; Expected = @('lib/arm64-v8a/libferric_mobile_ffi.so', 'lib/armeabi-v7a/libferric_mobile_ffi.so', 'lib/x86_64/libferric_mobile_ffi.so', 'lib/arm64-v8a/libjnidispatch.so', 'lib/armeabi-v7a/libjnidispatch.so', 'lib/x86_64/libjnidispatch.so') }
     )) {
         $zip = [System.IO.Compression.ZipFile]::OpenRead($check.Path)
         try {
@@ -244,6 +245,66 @@ try {
             }
         } finally {
             $zip.Dispose()
+        }
+    }
+
+    # Verify 16 KB ELF LOAD alignment on ALL 64-bit native libraries merged into release APKs
+    $mergedNativeRoot = Join-Path $ws 'apps\ferric-android\app\build\intermediates\merged_native_libs\release\mergeReleaseNativeLibs\out\lib'
+    if (Test-Path -LiteralPath $mergedNativeRoot -PathType Container) {
+        foreach ($abi64 in @('arm64-v8a', 'x86_64')) {
+            $abiDir = Join-Path $mergedNativeRoot $abi64
+            if (-not (Test-Path -LiteralPath $abiDir -PathType Container)) { continue }
+            foreach ($so in Get-ChildItem -LiteralPath $abiDir -Filter '*.so' -File) {
+                $readelfOut = & $llvmReadelf -l $so.FullName
+                if ($LASTEXITCODE -ne 0) {
+                    throw "llvm-readelf failed on $($so.FullName) (exit $LASTEXITCODE)."
+                }
+                $loadLines = @($readelfOut | Where-Object { $_ -match '^\s*LOAD\s+' })
+                foreach ($line in $loadLines) {
+                    if ($line -match '0x([0-9a-fA-F]+)\s*$') {
+                        $alignVal = [Convert]::ToInt64($Matches[1], 16)
+                        if ($alignVal -lt 16384) {
+                            throw "Bundled 64-bit .so $($so.FullName) is not 16 KB aligned (align=0x$($Matches[1]))"
+                        }
+                    }
+                }
+            }
+        }
+        Write-Host '  OK All merged 64-bit .so libraries verified 16 KB ELF LOAD aligned'
+    }
+
+    # Verify zipalign 16 KB page alignment and APK signature (reject debug certs unless -AllowDebugSigning)
+    $buildToolsRoot = Join-Path $androidHome 'build-tools'
+    if (Test-Path -LiteralPath $buildToolsRoot -PathType Container) {
+        $btDir = Get-ChildItem -LiteralPath $buildToolsRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+        if ($btDir) {
+            $zipalignExe = Join-Path $btDir.FullName 'zipalign.exe'
+            $apksignerBat = Join-Path $btDir.FullName 'apksigner.bat'
+            foreach ($apkFile in @($arm64Dst, $univDst)) {
+                if (Test-Path -LiteralPath $zipalignExe -PathType Leaf) {
+                    & $zipalignExe -c -P 16 4 $apkFile
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "zipalign 16 KB page alignment check failed for $apkFile (exit $LASTEXITCODE)."
+                    }
+                }
+                if (Test-Path -LiteralPath $apksignerBat -PathType Leaf) {
+                    $prevEap = $ErrorActionPreference
+                    $ErrorActionPreference = 'Continue'
+                    try {
+                        $sigOut = & $apksignerBat verify --print-certs $apkFile 2>&1 | Out-String
+                        $sigExit = $LASTEXITCODE
+                    } finally {
+                        $ErrorActionPreference = $prevEap
+                    }
+                    if ($sigExit -ne 0) {
+                        throw "apksigner verify failed for $apkFile (exit $sigExit): $sigOut"
+                    }
+                    if ($sigOut -match 'CN=Android Debug' -and -not $AllowDebugSigning) {
+                        throw "Refusing to stage debug-signed APK as production release ($apkFile). Configure FERRIC_KEYSTORE_* or pass -AllowDebugSigning for local test installs."
+                    }
+                }
+            }
+            Write-Host '  OK zipalign (-P 16) and apksigner verification passed'
         }
     }
 

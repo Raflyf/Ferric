@@ -7,7 +7,36 @@ use crate::models::{
 use crate::theme::ThemeConfig;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
+/// Persisted trusted Connect peer with its 32-byte per-pair E2EE key (encrypted at rest in SQLite).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairedDeviceRow {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_kind: String,
+    pub pair_key_hex: String,
+    pub trusted_at_utc: i64,
+}
+
+impl std::fmt::Debug for PairedDeviceRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairedDeviceRow")
+            .field("device_id", &self.device_id)
+            .field("device_name", &self.device_name)
+            .field("device_kind", &self.device_kind)
+            .field("has_pair_key", &(!self.pair_key_hex.is_empty()))
+            .field("trusted_at_utc", &self.trusted_at_utc)
+            .finish()
+    }
+}
+
+impl Drop for PairedDeviceRow {
+    fn drop(&mut self) {
+        crate::secrets::zeroize_string(&mut self.pair_key_hex);
+    }
+}
 
 /// Persistent SQLite WAL database for tracks, playlists, settings, theme, EQ, and cached lyrics.
 pub struct LibraryDb {
@@ -87,6 +116,8 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);
             CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
             CREATE INDEX IF NOT EXISTS idx_tracks_isrc ON tracks(isrc);
+            CREATE INDEX IF NOT EXISTS idx_tracks_isrc_nocase
+                ON tracks(isrc COLLATE NOCASE) WHERE isrc IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source);
             CREATE INDEX IF NOT EXISTS idx_tracks_liked ON tracks(liked) WHERE liked = 1;
             CREATE INDEX IF NOT EXISTS idx_tracks_album_nocase ON tracks(album COLLATE NOCASE);
@@ -143,7 +174,10 @@ impl LibraryDb {
             CREATE TABLE IF NOT EXISTS paired_devices (
                 device_id TEXT PRIMARY KEY,
                 device_name TEXT NOT NULL,
-                last_seen_utc INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                last_seen_utc INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                device_kind TEXT NOT NULL DEFAULT 'desktop',
+                pair_key_enc TEXT NOT NULL DEFAULT '',
+                trusted_at_utc INTEGER NOT NULL DEFAULT (strftime('%s','now'))
             );
 
             CREATE TABLE IF NOT EXISTS offline_downloads (
@@ -168,13 +202,45 @@ impl LibraryDb {
                 ON play_history(artist);
             CREATE INDEX IF NOT EXISTS idx_play_history_track_id
                 ON play_history(track_id);
+
+            CREATE TABLE IF NOT EXISTS recent_track_meta (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                file_path TEXT,
+                source TEXT NOT NULL,
+                codec TEXT NOT NULL,
+                sample_rate INTEGER NOT NULL DEFAULT 0,
+                bit_depth INTEGER NOT NULL DEFAULT 0,
+                bitrate_kbps INTEGER NOT NULL DEFAULT 0,
+                isrc TEXT,
+                spotify_id TEXT,
+                youtube_video_id TEXT,
+                thumbnail_url TEXT,
+                replay_gain_db INTEGER NOT NULL DEFAULT 0,
+                liked INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_recent_track_meta_updated
+                ON recent_track_meta(updated_at DESC);
             "#,
         )?;
         // Checked transactional schema upgrades for existing user databases.
         let need_track_thumb = !self.has_column("tracks", "thumbnail_url")?;
         let need_pl_thumb = !self.has_column("playlists", "thumbnail_url")?;
         let need_pl_created = !self.has_column("playlists", "created_at")?;
-        if need_track_thumb || need_pl_thumb || need_pl_created {
+        let need_pd_kind = !self.has_column("paired_devices", "device_kind")?;
+        let need_pd_key = !self.has_column("paired_devices", "pair_key_enc")?;
+        let need_pd_trusted = !self.has_column("paired_devices", "trusted_at_utc")?;
+        if need_track_thumb
+            || need_pl_thumb
+            || need_pl_created
+            || need_pd_kind
+            || need_pd_key
+            || need_pd_trusted
+        {
             let tx = self.conn.transaction()?;
             if need_track_thumb {
                 tx.execute("ALTER TABLE tracks ADD COLUMN thumbnail_url TEXT", [])?;
@@ -189,6 +255,24 @@ impl LibraryDb {
                 )?;
                 tx.execute(
                     "UPDATE playlists SET created_at = (updated_at * 1000) + rowid WHERE created_at = 0",
+                    [],
+                )?;
+            }
+            if need_pd_kind {
+                tx.execute(
+                    "ALTER TABLE paired_devices ADD COLUMN device_kind TEXT NOT NULL DEFAULT 'desktop'",
+                    [],
+                )?;
+            }
+            if need_pd_key {
+                tx.execute(
+                    "ALTER TABLE paired_devices ADD COLUMN pair_key_enc TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if need_pd_trusted {
+                tx.execute(
+                    "ALTER TABLE paired_devices ADD COLUMN trusted_at_utc INTEGER NOT NULL DEFAULT 0",
                     [],
                 )?;
             }
@@ -305,6 +389,73 @@ impl LibraryDb {
         Ok(out)
     }
 
+    /// Bounded multi-token ASCII case-insensitive track search executed in SQLite with `LIMIT`.
+    pub fn search_tracks_bounded(&self, query: &str, limit: usize) -> CoreResult<Vec<Track>> {
+        let cap = i64::try_from(limit.max(1)).unwrap_or(100);
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .take(12)
+            .map(|tok| {
+                let escaped = tok
+                    .replace('\\', r"\\")
+                    .replace('%', r"\%")
+                    .replace('_', r"\_");
+                format!("%{escaped}%")
+            })
+            .collect();
+
+        let mut out = Vec::new();
+        if tokens.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, title, artist, album, duration_ms, file_path, source, codec, \
+                 sample_rate, bit_depth, bitrate_kbps, isrc, spotify_id, youtube_video_id, \
+                 replay_gain_db, liked, thumbnail_url \
+                 FROM tracks \
+                 ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, title COLLATE NOCASE \
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([cap], row_to_track)?;
+            for item in rows {
+                out.push(item?);
+            }
+            return Ok(out);
+        }
+
+        let mut sql = String::from(
+            "SELECT id, title, artist, album, duration_ms, file_path, source, codec, \
+             sample_rate, bit_depth, bitrate_kbps, isrc, spotify_id, youtube_video_id, \
+             replay_gain_db, liked, thumbnail_url FROM tracks WHERE ",
+        );
+        for i in 0..tokens.len() {
+            if i > 0 {
+                sql.push_str(" AND ");
+            }
+            let p = i + 1;
+            let _ = write!(
+                sql,
+                "(title LIKE ?{p} ESCAPE '\\' OR artist LIKE ?{p} ESCAPE '\\' OR album LIKE ?{p} ESCAPE '\\')"
+            );
+        }
+        let limit_param = tokens.len() + 1;
+        let _ = write!(
+            sql,
+            " ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, title COLLATE NOCASE LIMIT ?{limit_param}"
+        );
+
+        let mut param_values: Vec<rusqlite::types::Value> = tokens
+            .into_iter()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        param_values.push(rusqlite::types::Value::Integer(cap));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(param_values), row_to_track)?;
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
     pub fn set_track_liked(&self, track_id: &str, liked: bool) -> CoreResult<()> {
         self.conn.execute(
             "UPDATE tracks SET liked = ?1 WHERE id = ?2",
@@ -351,9 +502,60 @@ impl LibraryDb {
             "DELETE FROM offline_downloads WHERE track_id = ?1",
             [track_id],
         )?;
+        tx.execute(
+            "DELETE FROM track_lyrics_offsets WHERE track_id = ?1",
+            [track_id],
+        )?;
+        tx.execute("DELETE FROM recent_track_meta WHERE id = ?1", [track_id])?;
         tx.execute("DELETE FROM tracks WHERE id = ?1", [track_id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn list_subsonic_offline_paths(&self) -> CoreResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT local_path FROM offline_downloads WHERE track_id LIKE 'subsonic:%'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_subsonic_data(&mut self) -> CoreResult<usize> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id LIKE 'subsonic:playlist:%' OR track_id LIKE 'subsonic:%'",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM playlists WHERE id LIKE 'subsonic:playlist:%' OR source IN ('SUBSONIC', 'Subsonic')",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM offline_downloads WHERE track_id LIKE 'subsonic:%'",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM track_lyrics_offsets WHERE track_id LIKE 'subsonic:%'",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM play_history WHERE track_id LIKE 'subsonic:%'",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM recent_track_meta WHERE id LIKE 'subsonic:%' OR source IN ('SUBSONIC', 'Subsonic')",
+            [],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM tracks WHERE id LIKE 'subsonic:%' OR source IN ('SUBSONIC', 'Subsonic')",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn delete_demo_tracks(&mut self) -> CoreResult<usize> {
@@ -750,7 +952,7 @@ impl LibraryDb {
     }
 
     pub fn get_track_by_id(&self, track_id: &str) -> CoreResult<Option<Track>> {
-        let track = self
+        if let Some(track) = self
             .conn
             .query_row(
                 r#"
@@ -764,8 +966,26 @@ impl LibraryDb {
                 [track_id],
                 row_to_track,
             )
+            .optional()?
+        {
+            return Ok(Some(track));
+        }
+        let recent = self
+            .conn
+            .query_row(
+                r#"
+                SELECT
+                    id, title, artist, album, duration_ms, file_path, source,
+                    codec, sample_rate, bit_depth, bitrate_kbps, isrc,
+                    spotify_id, youtube_video_id, replay_gain_db, liked, thumbnail_url
+                FROM recent_track_meta
+                WHERE id = ?1
+                "#,
+                [track_id],
+                row_to_track,
+            )
             .optional()?;
-        Ok(track)
+        Ok(recent)
     }
 
     pub fn list_liked_tracks(&self) -> CoreResult<Vec<Track>> {
@@ -828,6 +1048,158 @@ impl LibraryDb {
             out.push(item?);
         }
         out.shrink_to_fit();
+        Ok(out)
+    }
+
+    pub fn upsert_recent_track_meta(&self, track: &Track) -> CoreResult<()> {
+        if track.id.trim().is_empty() {
+            return Ok(());
+        }
+        let path_str = track
+            .path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        self.conn.execute(
+            r#"
+            INSERT INTO recent_track_meta (
+                id, title, artist, album, duration_ms, file_path, source,
+                codec, sample_rate, bit_depth, bitrate_kbps, isrc,
+                spotify_id, youtube_video_id, replay_gain_db, liked, thumbnail_url,
+                updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17,
+                strftime('%s','now')
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                artist = excluded.artist,
+                album = excluded.album,
+                duration_ms = CASE
+                    WHEN excluded.duration_ms > 0 THEN excluded.duration_ms
+                    ELSE recent_track_meta.duration_ms
+                END,
+                file_path = COALESCE(excluded.file_path, recent_track_meta.file_path),
+                source = excluded.source,
+                codec = CASE
+                    WHEN excluded.codec != '' THEN excluded.codec
+                    ELSE recent_track_meta.codec
+                END,
+                sample_rate = CASE
+                    WHEN excluded.sample_rate > 0 THEN excluded.sample_rate
+                    ELSE recent_track_meta.sample_rate
+                END,
+                bit_depth = CASE
+                    WHEN excluded.bit_depth > 0 THEN excluded.bit_depth
+                    ELSE recent_track_meta.bit_depth
+                END,
+                bitrate_kbps = CASE
+                    WHEN excluded.bitrate_kbps > 0 THEN excluded.bitrate_kbps
+                    ELSE recent_track_meta.bitrate_kbps
+                END,
+                isrc = COALESCE(excluded.isrc, recent_track_meta.isrc),
+                spotify_id = COALESCE(excluded.spotify_id, recent_track_meta.spotify_id),
+                youtube_video_id = COALESCE(excluded.youtube_video_id, recent_track_meta.youtube_video_id),
+                replay_gain_db = CASE
+                    WHEN excluded.replay_gain_db != 0 THEN excluded.replay_gain_db
+                    ELSE recent_track_meta.replay_gain_db
+                END,
+                liked = MAX(recent_track_meta.liked, excluded.liked),
+                thumbnail_url = COALESCE(excluded.thumbnail_url, recent_track_meta.thumbnail_url),
+                updated_at = strftime('%s','now')
+            "#,
+            params![
+                track.id,
+                track.title,
+                track.artist,
+                track.album,
+                track.duration_ms as i64,
+                path_str,
+                track.source.as_badge(),
+                track.codec,
+                i64::from(track.sample_rate),
+                i64::from(track.bit_depth),
+                i64::from(track.bitrate_kbps),
+                track.isrc,
+                track.spotify_id,
+                track.youtube_video_id,
+                track.replay_gain_db,
+                i64::from(track.liked),
+                track.thumbnail_url,
+            ],
+        )?;
+        self.conn.execute(
+            "DELETE FROM recent_track_meta WHERE id NOT IN (\
+             SELECT id FROM recent_track_meta ORDER BY updated_at DESC LIMIT 100\
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_recent_tracks_by_ids(&self, ids: &[String]) -> CoreResult<Vec<Track>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                unique_ids.push(id.as_str());
+            }
+        }
+        let mut by_id = HashMap::with_capacity(unique_ids.len());
+        for chunk in unique_ids.chunks(200) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id, title, artist, album, duration_ms, file_path, source, \
+                 codec, sample_rate, bit_depth, bitrate_kbps, isrc, \
+                 spotify_id, youtube_video_id, replay_gain_db, liked, thumbnail_url \
+                 FROM tracks WHERE id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().copied()),
+                row_to_track,
+            )?;
+            for item in rows {
+                let track = item?;
+                by_id.insert(track.id.clone(), track);
+            }
+        }
+        let missing_ids: Vec<&str> = unique_ids
+            .into_iter()
+            .filter(|id| !by_id.contains_key(*id))
+            .collect();
+        for chunk in missing_ids.chunks(200) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id, title, artist, album, duration_ms, file_path, source, \
+                 codec, sample_rate, bit_depth, bitrate_kbps, isrc, \
+                 spotify_id, youtube_video_id, replay_gain_db, liked, thumbnail_url \
+                 FROM recent_track_meta WHERE id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().copied()),
+                row_to_track,
+            )?;
+            for item in rows {
+                let track = item?;
+                by_id.insert(track.id.clone(), track);
+            }
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(track) = by_id.get(id) {
+                out.push(track.clone());
+            }
+        }
         Ok(out)
     }
 
@@ -1183,6 +1555,14 @@ impl LibraryDb {
             "DELETE FROM offline_downloads WHERE track_id IN (SELECT id FROM tracks WHERE source = 'LOCAL')",
             [],
         )?;
+        tx.execute(
+            "DELETE FROM track_lyrics_offsets WHERE track_id IN (SELECT id FROM tracks WHERE source = 'LOCAL')",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM recent_track_meta WHERE source = 'LOCAL' OR id IN (SELECT id FROM tracks WHERE source = 'LOCAL')",
+            [],
+        )?;
         let removed = tx.execute("DELETE FROM tracks WHERE source = 'LOCAL'", [])?;
         tx.commit()?;
         Ok(removed)
@@ -1225,7 +1605,17 @@ impl LibraryDb {
     }
 
     pub fn load_playback_dsp(&self) -> CoreResult<PlaybackDspSettings> {
-        let loaded: PlaybackDspSettings = self.get_setting("playback_dsp")?.unwrap_or_default();
+        let mut loaded: PlaybackDspSettings = self.get_setting("playback_dsp")?.unwrap_or_default();
+        let migrated: bool = self
+            .get_setting("migrated_rg_default_off_v014")?
+            .unwrap_or(false);
+        if !migrated {
+            if loaded.replay_gain {
+                loaded.replay_gain = false;
+                let _ = self.set_setting("playback_dsp", &loaded.sanitized());
+            }
+            let _ = self.set_setting("migrated_rg_default_off_v014", &true);
+        }
         Ok(loaded.sanitized())
     }
 
@@ -1319,6 +1709,85 @@ impl LibraryDb {
 
     pub fn load_discord_rpc(&self) -> CoreResult<DiscordRpcSettings> {
         Ok(self.get_setting("discord_rpc")?.unwrap_or_default())
+    }
+
+    pub fn save_connect_enabled(&self, enabled: bool) -> CoreResult<()> {
+        self.set_setting("connect_enabled", &enabled)
+    }
+
+    pub fn load_connect_enabled(&self) -> CoreResult<bool> {
+        Ok(self.get_setting::<bool>("connect_enabled")?.unwrap_or(true))
+    }
+
+    pub fn upsert_paired_device(&self, row: &PairedDeviceRow) -> CoreResult<()> {
+        let protected_key = crate::secrets::protect_secret(&row.pair_key_hex)?;
+        self.conn.execute(
+            r#"
+            INSERT INTO paired_devices (
+                device_id, device_name, last_seen_utc, device_kind, pair_key_enc, trusted_at_utc
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(device_id) DO UPDATE SET
+                device_name = excluded.device_name,
+                last_seen_utc = excluded.last_seen_utc,
+                device_kind = excluded.device_kind,
+                pair_key_enc = excluded.pair_key_enc,
+                trusted_at_utc = excluded.trusted_at_utc
+            "#,
+            params![
+                row.device_id,
+                row.device_name,
+                row.trusted_at_utc,
+                row.device_kind,
+                protected_key,
+                row.trusted_at_utc,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_paired_devices(&self) -> CoreResult<Vec<PairedDeviceRow>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT device_id, device_name, device_kind, pair_key_enc, trusted_at_utc
+            FROM paired_devices
+            WHERE pair_key_enc != ''
+            ORDER BY trusted_at_utc DESC, device_name ASC
+            "#,
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (device_id, device_name, device_kind, enc_key, trusted_at_utc) in rows {
+            let outcome = crate::secrets::unprotect_secret_checked(&enc_key);
+            if outcome.failed || outcome.plaintext.len() != 64 {
+                continue;
+            }
+            out.push(PairedDeviceRow {
+                device_id,
+                device_name,
+                device_kind,
+                pair_key_hex: outcome.plaintext,
+                trusted_at_utc,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn remove_paired_device(&self, device_id: &str) -> CoreResult<()> {
+        self.conn.execute(
+            "DELETE FROM paired_devices WHERE device_id = ?1",
+            [device_id],
+        )?;
+        Ok(())
     }
 
     pub fn get_track_lyrics_offset(&self, track_id: &str) -> CoreResult<i64> {
@@ -1482,13 +1951,36 @@ impl LibraryDb {
         played_at: i64,
         listened_ms: u64,
     ) -> CoreResult<()> {
+        let _ = self.record_play_history_row(track_id, artist, played_at, listened_ms)?;
+        Ok(())
+    }
+
+    pub fn record_play_history_row(
+        &self,
+        track_id: &str,
+        artist: &str,
+        played_at: i64,
+        listened_ms: u64,
+    ) -> CoreResult<Option<i64>> {
         if track_id.trim().is_empty() || listened_ms == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let clamped_ms = i64::try_from(listened_ms).unwrap_or(i64::MAX);
         self.conn.execute(
             "INSERT INTO play_history (track_id, artist, played_at, listened_ms) VALUES (?1, ?2, ?3, ?4)",
             params![track_id, artist.trim(), played_at, clamped_ms],
+        )?;
+        Ok(Some(self.conn.last_insert_rowid()))
+    }
+
+    pub fn update_play_history_listened_ms(&self, row_id: i64, listened_ms: u64) -> CoreResult<()> {
+        if row_id <= 0 || listened_ms == 0 {
+            return Ok(());
+        }
+        let clamped_ms = i64::try_from(listened_ms).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "UPDATE play_history SET listened_ms = MAX(listened_ms, ?1) WHERE id = ?2",
+            params![clamped_ms, row_id],
         )?;
         Ok(())
     }
@@ -1498,6 +1990,7 @@ impl LibraryDb {
         now_unix_secs: i64,
         tz_offset_secs: i64,
     ) -> CoreResult<ListeningStatsSummary> {
+        let tz_offset_secs = tz_offset_secs.clamp(-50_400, 50_400);
         let (total_plays, total_listened_ms): (i64, i64) = self.conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(listened_ms), 0) FROM play_history",
             [],
@@ -2243,5 +2736,320 @@ mod tests {
         let liked = db.list_liked_tracks().expect("liked after");
         assert_eq!(liked.len(), 1);
         assert_eq!(liked[0].id, t2.id);
+    }
+
+    #[test]
+    fn connect_enabled_defaults_true_and_persists_roundtrip() {
+        let db = LibraryDb::open_in_memory().expect("open mem db");
+        assert!(db.load_connect_enabled().expect("default connect enabled"));
+        db.save_connect_enabled(false)
+            .expect("save connect enabled false");
+        assert!(!db.load_connect_enabled().expect("load false"));
+        db.save_connect_enabled(true)
+            .expect("save connect enabled true");
+        assert!(db.load_connect_enabled().expect("load true"));
+    }
+
+    #[test]
+    fn paired_devices_encrypts_pair_key_at_rest_and_roundtrips() {
+        let db = LibraryDb::open_in_memory().expect("open mem db");
+        let key_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let row = PairedDeviceRow {
+            device_id: "phone_test_1".to_string(),
+            device_name: "Pixel 9".to_string(),
+            device_kind: "phone".to_string(),
+            pair_key_hex: key_hex.to_string(),
+            trusted_at_utc: 1_750_000_123,
+        };
+        db.upsert_paired_device(&row).expect("upsert paired");
+
+        let loaded = db.list_paired_devices().expect("list paired");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].device_id, "phone_test_1");
+        assert_eq!(loaded[0].device_name, "Pixel 9");
+        assert_eq!(loaded[0].device_kind, "phone");
+        assert_eq!(loaded[0].pair_key_hex, key_hex);
+        assert_eq!(loaded[0].trusted_at_utc, 1_750_000_123);
+
+        #[cfg(target_os = "windows")]
+        {
+            let raw_stored: String = db
+                .conn
+                .query_row(
+                    "SELECT pair_key_enc FROM paired_devices WHERE device_id = 'phone_test_1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("raw stored");
+            assert!(
+                raw_stored.starts_with(crate::secrets::DPAPI_PREFIX),
+                "Windows DB must store pair_key protected with DPAPI"
+            );
+            assert!(!raw_stored.contains(key_hex));
+        }
+
+        db.remove_paired_device("phone_test_1")
+            .expect("remove paired");
+        assert!(
+            db.list_paired_devices()
+                .expect("empty after remove")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn recent_track_meta_resolves_online_history_without_polluting_tracks_table() {
+        let mut db = LibraryDb::open_in_memory().expect("open mem db");
+        let online = Track {
+            id: "yt:video:rec_only_1".to_string(),
+            title: "Online Recent Song".to_string(),
+            artist: "YTM Artist".to_string(),
+            album: "Single".to_string(),
+            duration_ms: 195_000,
+            path: None,
+            source: TrackSource::YouTubeMusic,
+            codec: "OPUS".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 128,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: Some("rec_only_1".to_string()),
+            thumbnail_url: Some("https://img.example.com/recent.jpg".to_string()),
+            replay_gain_db: 0,
+            liked: false,
+        };
+        db.upsert_recent_track_meta(&online)
+            .expect("upsert recent track meta");
+
+        // All Songs (`tracks` table) must remain untouched.
+        assert!(
+            db.list_tracks("").expect("list_tracks").is_empty(),
+            "online recent metadata must not pollute tracks table"
+        );
+
+        let recent = db
+            .list_recent_tracks_by_ids(std::slice::from_ref(&online.id))
+            .expect("list_recent_tracks_by_ids");
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, online.id);
+        assert_eq!(recent[0].title, "Online Recent Song");
+
+        // Canonical library `tracks` entry takes precedence over `recent_track_meta` if present.
+        let mut lib_copy = online.clone();
+        lib_copy.liked = true;
+        db.upsert_tracks(&[lib_copy]).expect("upsert library track");
+        let merged = db
+            .list_recent_tracks_by_ids(std::slice::from_ref(&online.id))
+            .expect("list_recent_tracks_by_ids merged");
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].liked, "canonical tracks row must take precedence");
+    }
+
+    #[test]
+    fn delete_track_cleans_lyrics_offsets_and_recent_meta_and_subsonic_purge_preserves_other_sources()
+     {
+        let mut db = LibraryDb::open_in_memory().expect("open mem db");
+        let mut sub_track = Track {
+            id: "subsonic:deadbeef:1".to_string(),
+            title: "Sub Song".to_string(),
+            artist: "NAS Artist".to_string(),
+            album: "NAS Album".to_string(),
+            duration_ms: 180_000,
+            path: None,
+            source: TrackSource::Subsonic,
+            codec: "FLAC".to_string(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            bitrate_kbps: 1000,
+            isrc: Some("USABC2500001".to_string()),
+            spotify_id: None,
+            youtube_video_id: None,
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+        let local_track = Track {
+            id: "local:keep".to_string(),
+            title: "Keep Song".to_string(),
+            artist: "Local Artist".to_string(),
+            album: "Local Album".to_string(),
+            duration_ms: 200_000,
+            path: Some(PathBuf::from("/tmp/keep.flac")),
+            source: TrackSource::Local,
+            codec: "FLAC".to_string(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            bitrate_kbps: 900,
+            isrc: Some("USLOCAL00002".to_string()),
+            spotify_id: None,
+            youtube_video_id: None,
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+
+        db.upsert_tracks(&[sub_track.clone(), local_track.clone()])
+            .expect("upsert");
+        db.set_track_lyrics_offset(&local_track.id, 350)
+            .expect("offset");
+        db.upsert_recent_track_meta(&local_track)
+            .expect("recent meta");
+        assert!(
+            db.find_track_by_isrc("uslocal00002")
+                .expect("isrc query")
+                .is_some()
+        );
+
+        db.delete_track(&local_track.id).expect("delete_track");
+        assert_eq!(db.get_track_lyrics_offset(&local_track.id).unwrap(), 0);
+        assert!(
+            db.list_recent_tracks_by_ids(std::slice::from_ref(&local_track.id))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Re-insert local_track alongside subsonic data and verify delete_subsonic_data isolates cleanly.
+        sub_track.id = "subsonic:deadbeef:2".to_string();
+        db.upsert_tracks(&[sub_track.clone(), local_track.clone()])
+            .expect("reinsert");
+        db.set_track_lyrics_offset(&sub_track.id, -200)
+            .expect("sub offset");
+        db.upsert_recent_track_meta(&sub_track).expect("sub recent");
+        let sub_pl = Playlist {
+            id: "subsonic:playlist:deadbeef:pl1".to_string(),
+            name: "Sub Pl".to_string(),
+            source: TrackSource::Subsonic,
+            etag: None,
+            track_count: 1,
+            description: String::new(),
+            thumbnail_url: None,
+        };
+        db.upsert_playlist(&sub_pl, std::slice::from_ref(&sub_track.id))
+            .expect("sub pl");
+
+        // Also insert a legacy source='SUBSONIC' playlist/track without the 'subsonic:' prefix.
+        let mut legacy_sub = sub_track.clone();
+        legacy_sub.id = "legacy:sub1".to_string();
+        db.upsert_tracks(std::slice::from_ref(&legacy_sub))
+            .expect("legacy sub");
+        let legacy_pl = Playlist {
+            id: "legacy:subpl".to_string(),
+            name: "Legacy Sub Pl".to_string(),
+            source: TrackSource::Subsonic,
+            etag: None,
+            track_count: 1,
+            description: String::new(),
+            thumbnail_url: None,
+        };
+        db.upsert_playlist(&legacy_pl, std::slice::from_ref(&legacy_sub.id))
+            .expect("legacy pl");
+
+        let sub_hist_row = db
+            .record_play_history_row(&sub_track.id, "Sub Artist", 1_700_000_000, 30_000)
+            .expect("sub hist")
+            .expect("row id");
+        db.update_play_history_listened_ms(sub_hist_row, 95_000)
+            .expect("update sub hist");
+        let local_hist_row = db
+            .record_play_history_row(&local_track.id, "Local Artist", 1_700_000_100, 30_000)
+            .expect("local hist")
+            .expect("local row id");
+        db.update_play_history_listened_ms(local_hist_row, 120_000)
+            .expect("update local hist");
+
+        assert_eq!(db.search_tracks_bounded("keep song", 10).unwrap().len(), 1);
+        assert_eq!(db.search_tracks_bounded("", 2).unwrap().len(), 2);
+
+        let removed = db.delete_subsonic_data().expect("delete_subsonic_data");
+        assert_eq!(removed, 3);
+        assert_eq!(db.list_tracks("").unwrap().len(), 1);
+        assert_eq!(db.list_tracks("").unwrap()[0].id, local_track.id);
+        assert!(db.list_playlists().unwrap().is_empty());
+        assert_eq!(db.get_track_lyrics_offset(&sub_track.id).unwrap(), 0);
+        assert!(
+            db.list_recent_tracks_by_ids(std::slice::from_ref(&sub_track.id))
+                .unwrap()
+                .is_empty()
+        );
+        let stats = db.get_listening_stats(1_700_000_200, 0).expect("stats");
+        assert_eq!(stats.total_plays, 1);
+        assert_eq!(stats.total_listened_ms, 120_000);
+    }
+
+    #[test]
+    fn load_playback_dsp_resets_legacy_replay_gain_once_then_persists() {
+        let db = LibraryDb::open_in_memory().expect("open mem db");
+        let legacy = PlaybackDspSettings {
+            replay_gain: true,
+            ..PlaybackDspSettings::default()
+        };
+        db.save_playback_dsp(&legacy).expect("save legacy dsp");
+
+        // First load after upgrade must reset inherited default-true ReplayGain to false.
+        let migrated = db.load_playback_dsp().expect("load migrated dsp");
+        assert!(
+            !migrated.replay_gain,
+            "legacy replay_gain=true must migrate to default OFF once"
+        );
+
+        // User explicitly opting back into ReplayGain afterwards must persist cleanly.
+        let opt_in = PlaybackDspSettings {
+            replay_gain: true,
+            ..migrated
+        };
+        db.save_playback_dsp(&opt_in).expect("save opt-in dsp");
+        let reloaded = db.load_playback_dsp().expect("reload opt-in dsp");
+        assert!(
+            reloaded.replay_gain,
+            "explicit user ReplayGain opt-in after migration must persist"
+        );
+    }
+
+    #[test]
+    fn get_track_by_id_falls_back_to_recent_track_meta_while_library_takes_precedence() {
+        let mut db = LibraryDb::open_in_memory().expect("open mem db");
+        let online = Track {
+            id: "yt:video:waveBtest12".to_string(),
+            title: "Wave B Track".to_string(),
+            artist: "Artist".to_string(),
+            album: "Online".to_string(),
+            duration_ms: 210_000,
+            path: None,
+            source: TrackSource::YouTubeMusic,
+            codec: "OPUS".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 160,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: Some("waveBtest12".to_string()),
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+        db.upsert_recent_track_meta(&online)
+            .expect("insert recent_track_meta");
+
+        let found_recent = db
+            .get_track_by_id(&online.id)
+            .expect("query recent fallback")
+            .expect("recent meta track must resolve");
+        assert_eq!(found_recent.id, online.id);
+        assert!(!found_recent.liked);
+
+        let mut canonical = online.clone();
+        canonical.liked = true;
+        db.upsert_tracks(std::slice::from_ref(&canonical))
+            .expect("insert canonical tracks");
+
+        let found_canonical = db
+            .get_track_by_id(&online.id)
+            .expect("query canonical tracks")
+            .expect("canonical track must resolve");
+        assert!(
+            found_canonical.liked,
+            "canonical tracks table must take precedence over recent_track_meta"
+        );
     }
 }

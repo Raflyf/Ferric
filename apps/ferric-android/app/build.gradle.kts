@@ -3,7 +3,6 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
-    alias(libs.plugins.kotlin.serialization)
 }
 
 android {
@@ -14,8 +13,8 @@ android {
         applicationId = "dev.livelydesk.ferric"
         minSdk = 28
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -84,6 +83,12 @@ android {
         }
         jniLibs {
             useLegacyPackaging = false
+            excludes += setOf(
+                "lib/armeabi/**",
+                "lib/mips/**",
+                "lib/mips64/**",
+                "lib/x86/**",
+            )
         }
     }
 
@@ -125,7 +130,7 @@ dependencies {
     implementation(libs.androidx.webkit)
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)
-    implementation(libs.haze)
+    implementation(libs.gms.code.scanner)
     implementation(libs.mlkit.subject.segmentation)
     implementation(libs.mlkit.segmentation.selfie)
     implementation(libs.kotlinx.coroutines.android)

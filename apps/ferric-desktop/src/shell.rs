@@ -284,6 +284,7 @@ mod win_impl {
     static APPLIED_ACRYLIC_HWND: AtomicIsize = AtomicIsize::new(0);
     static APPLIED_ACRYLIC_ON: AtomicBool = AtomicBool::new(false);
     static APPLIED_ACRYLIC_LIGHT: AtomicBool = AtomicBool::new(false);
+    static APPLIED_ACRYLIC_TINT: AtomicU32 = AtomicU32::new(u32::MAX);
     static APPLIED_WCA_FALLBACK: AtomicBool = AtomicBool::new(false);
     static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
     static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(false);
@@ -945,14 +946,23 @@ mod win_impl {
             return;
         };
         let hwnd_raw = hwnd.0 as isize;
-        if !APPLIED_WCA_FALLBACK.load(Ordering::Acquire)
-            && APPLIED_ACRYLIC_HWND.load(Ordering::Acquire) == hwnd_raw
+        let same_base = APPLIED_ACRYLIC_HWND.load(Ordering::Acquire) == hwnd_raw
             && APPLIED_ACRYLIC_ON.load(Ordering::Acquire) == enabled
-            && APPLIED_ACRYLIC_LIGHT.load(Ordering::Acquire) == is_light
-        {
-            // Windows 11 Native Acrylic backdrop is already applied in this state on this HWND;
-            // skip redundant DwmSetWindowAttribute + SWP_FRAMECHANGED calls so adaptive accent
-            // updates or opacity drags never flash the DWM backdrop.
+            && APPLIED_ACRYLIC_LIGHT.load(Ordering::Acquire) == is_light;
+        let wca_fallback = APPLIED_WCA_FALLBACK.load(Ordering::Acquire);
+        if same_base && (!wca_fallback || APPLIED_ACRYLIC_TINT.load(Ordering::Acquire) == packed) {
+            // Native Acrylic backdrop is already applied in this exact state on this HWND;
+            // skip redundant DwmSetWindowAttribute + SWP_FRAMECHANGED + DwmFlush calls so
+            // adaptive accent updates or opacity drags never flash or stall on Win10/Win11.
+            return;
+        }
+        if same_base && wca_fallback && enabled {
+            // Windows 10 WCA tint-only update while Acrylic is already active: avoid SWP_FRAMECHANGED/DwmFlush.
+            // SAFETY: Valid HWND on UI thread.
+            unsafe {
+                apply_wca_acrylic_fallback(hwnd, true);
+            }
+            APPLIED_ACRYLIC_TINT.store(packed, Ordering::Release);
             return;
         }
         // SAFETY: Enables true per-pixel Windows 11 DWM Acrylic directly behind Ferric's
@@ -995,6 +1005,7 @@ mod win_impl {
             }
             APPLIED_ACRYLIC_ON.store(enabled, Ordering::Release);
             APPLIED_ACRYLIC_LIGHT.store(is_light, Ordering::Release);
+            APPLIED_ACRYLIC_TINT.store(packed, Ordering::Release);
             APPLIED_ACRYLIC_HWND.store(hwnd_raw, Ordering::Release);
             if IsWindowVisible(hwnd.0) != 0 {
                 let _ = SetWindowPos(
@@ -1856,19 +1867,29 @@ mod win_impl {
                             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                             ..Default::default()
                         };
+                        let dpi = GetDpiForWindow(hwnd.0).max(96) as i32;
+                        let mut min_w = (960 * dpi) / 96;
+                        let mut min_h = (620 * dpi) / 96;
                         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                            let work_w = mi.rcWork.right - mi.rcWork.left;
+                            let work_h = mi.rcWork.bottom - mi.rcWork.top;
                             (*mmi).ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
                             (*mmi).ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
-                            (*mmi).ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
-                            (*mmi).ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+                            (*mmi).ptMaxSize.x = work_w;
+                            (*mmi).ptMaxSize.y = work_h;
                             (*mmi).ptMaxTrackSize.x =
                                 (mi.rcMonitor.right - mi.rcMonitor.left).max(1920);
                             (*mmi).ptMaxTrackSize.y =
                                 (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1080);
+                            if work_w > 0 {
+                                min_w = min_w.min(work_w.max(640));
+                            }
+                            if work_h > 0 {
+                                min_h = min_h.min(work_h.max(480));
+                            }
                         }
-                        let dpi = GetDpiForWindow(hwnd.0).max(96) as i32;
-                        (*mmi).ptMinTrackSize.x = (960 * dpi) / 96;
-                        (*mmi).ptMinTrackSize.y = (620 * dpi) / 96;
+                        (*mmi).ptMinTrackSize.x = min_w;
+                        (*mmi).ptMinTrackSize.y = min_h;
                         return LRESULT(0);
                     }
                 }
@@ -2337,7 +2358,13 @@ pub fn reveal_file_in_explorer(path: &Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let raw_path = canonical.to_string_lossy();
-        let display_path = raw_path.strip_prefix(r"\\?\").unwrap_or(&raw_path);
+        let display_owned;
+        let display_path: &str = if let Some(unc) = raw_path.strip_prefix(r"\\?\UNC\") {
+            display_owned = format!(r"\\{unc}");
+            &display_owned
+        } else {
+            raw_path.strip_prefix(r"\\?\").unwrap_or(&raw_path)
+        };
         if display_path.chars().any(|c| c.is_control() || c == '"') {
             return Err("Refused unsafe characters in file path".to_string());
         }

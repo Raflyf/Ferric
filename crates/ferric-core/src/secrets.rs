@@ -83,17 +83,17 @@ pub fn zeroize_bytes(buf: &mut [u8]) {
 
 /// Scrub all backing heap bytes (including spare capacity) before clearing.
 pub fn zeroize_string(s: &mut String) {
-    s.clear();
-    let cap = s.capacity();
-    if cap > 0 {
-        let ptr = s.as_mut_ptr();
-        // SAFETY: `s.as_mut_ptr()` points to `s.capacity()` valid bytes owned by `s`.
-        // `s.clear()` already set len to 0, so zeroing all `cap` bytes preserves valid UTF-8.
-        unsafe {
-            let full = std::slice::from_raw_parts_mut(ptr, cap);
-            zeroize_bytes(full);
-        }
+    // SAFETY: We immediately zero the initialized bytes (0u8 is valid UTF-8), scrub spare
+    // capacity via `MaybeUninit<u8>` raw pointers without ever forming `&mut [u8]` over
+    // uninitialized memory, and clear length to 0 before returning.
+    let vec = unsafe { s.as_mut_vec() };
+    zeroize_bytes(vec.as_mut_slice());
+    for slot in vec.spare_capacity_mut() {
+        // SAFETY: `slot.as_mut_ptr()` points to 1 byte of owned spare capacity.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
     }
+    compiler_fence(Ordering::SeqCst);
+    vec.clear();
 }
 
 /// Fill `out` with cryptographically secure random bytes from the OS CSPRNG
@@ -651,5 +651,20 @@ mod tests {
         assert_eq!(legacy.plaintext, "plaintext_before_keystore");
         assert!(legacy.needs_migration);
         assert!(!legacy.failed);
+    }
+
+    #[test]
+    fn zeroize_string_scrubs_initialized_and_spare_capacity_safely() {
+        let mut secret = String::with_capacity(64);
+        secret.push_str("super_secret_oauth_refresh_token_123456");
+        // Leave both initialized bytes (0..10) and leftover initialized tail + uninitialized spare capacity.
+        secret.truncate(10);
+        let cap = secret.capacity();
+        assert!(cap >= 64);
+        zeroize_string(&mut secret);
+        assert!(secret.is_empty());
+        // SAFETY: `zeroize_string` just wrote `0u8` to every byte in `0..cap`, so reading `0..cap` is initialized.
+        let bytes = unsafe { std::slice::from_raw_parts(secret.as_ptr(), cap) };
+        assert!(bytes.iter().all(|&b| b == 0));
     }
 }

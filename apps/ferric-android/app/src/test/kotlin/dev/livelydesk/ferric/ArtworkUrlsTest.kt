@@ -36,4 +36,16 @@ class ArtworkUrlsTest {
         assertEquals("", ArtworkUrls.forTarget("", 800))
         assertNull(ArtworkUrls.forTarget(null, 800))
     }
+
+    @Test
+    fun ytimgUpgradesMqdefaultForLargerTargetsOnly() {
+        val mq = "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg"
+        assertEquals(mq, ArtworkUrls.forTarget(mq, 128))
+        assertEquals(
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+            ArtworkUrls.forTarget(mq, 240),
+        )
+        val maxres = "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
+        assertEquals(maxres, ArtworkUrls.forTarget(maxres, 1080))
+    }
 }

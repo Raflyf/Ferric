@@ -161,6 +161,7 @@ import dev.livelydesk.ferric.util.TimedLyricCue
 import java.io.File
 import java.util.Locale
 import kotlin.math.cos
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
@@ -176,6 +177,20 @@ enum class ShareStudioMode(val label: String) {
     PHOTO("Photo"),
     VIDEO("Video"),
     POSTER("Poster"),
+}
+
+internal fun computeSharePreviewAudioGain(
+    localVolume: Float,
+    eqEnabled: Boolean,
+    eqPreampDb: Float,
+): Float {
+    val base = if (localVolume.isFinite()) localVolume.coerceIn(0f, 1f) else 1f
+    val eqScale = if (eqEnabled && eqPreampDb.isFinite() && eqPreampDb < 0f) {
+        10.0.pow(eqPreampDb.coerceIn(-18f, 0f).toDouble() / 20.0).toFloat()
+    } else {
+        1f
+    }
+    return (base * eqScale).coerceIn(0f, 1f)
 }
 
 @Composable
@@ -264,6 +279,7 @@ fun ShareCardSheet(
     var bgOffsetX by remember { mutableFloatStateOf(0f) }
     var bgOffsetY by remember { mutableFloatStateOf(0f) }
     var bgScale by remember { mutableFloatStateOf(1f) }
+    var cardScale by remember { mutableFloatStateOf(1f) }
     var bgIntrinsicSize by remember { mutableStateOf(Size.Unspecified) }
     var exporting by remember { mutableStateOf(false) }
 
@@ -289,6 +305,18 @@ fun ShareCardSheet(
         File(dir, "ferric_preview_clip.wav")
     }
     val mediaPlayerHolder = remember { arrayOfNulls<MediaPlayer>(1) }
+    val previewFileLock = remember { Any() }
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val latestPauseMainPlayback by rememberUpdatedState(onPauseMainPlayback)
+    val previewAudioGain = remember(state.localVolume, state.eqConfig?.enabled, state.eqConfig?.preampDb) {
+        computeSharePreviewAudioGain(
+            localVolume = state.localVolume,
+            eqEnabled = state.eqConfig?.enabled == true,
+            eqPreampDb = state.eqConfig?.preampDb ?: 0f,
+        )
+    }
+    val previewReplayGainEnabled = state.dspSettings?.replayGain == true
 
     fun releasePreviewPlayer(deleteCacheFile: Boolean = false) {
         val oldMp = mediaPlayerHolder[0]
@@ -297,35 +325,52 @@ fun ShareCardSheet(
         if (oldMp != null || deleteCacheFile) {
             CoroutineScope(Dispatchers.IO).launch {
                 oldMp?.let { mp ->
-                    runCatching {
-                        mp.setOnErrorListener { _, _, _ -> true }
-                        if (mp.isPlaying) mp.stop()
-                        mp.reset()
-                        mp.release()
+                    try {
+                        runCatching { mp.setOnErrorListener { _, _, _ -> true } }
+                        runCatching { if (mp.isPlaying) mp.stop() }
+                        runCatching { mp.reset() }
+                    } finally {
+                        runCatching { mp.release() }
                     }
                 }
                 if (deleteCacheFile) {
-                    runCatching { previewAudioFile.delete() }
+                    synchronized(previewFileLock) {
+                        runCatching { previewAudioFile.delete() }
+                    }
                 }
             }
         }
+    }
+
+    // Pause looping preview audio whenever the Activity stops (Home/lock screen/app switch).
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                videoPreviewPlaying = false
+                mediaPlayerHolder[0]?.let { mp ->
+                    runCatching { if (mp.isPlaying) mp.pause() }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Pause main music playback after transition settles so entering Video never drops slide frames.
     LaunchedEffect(mode) {
         if (mode == ShareStudioMode.VIDEO) {
             delay(250L)
-            onPauseMainPlayback()
+            latestPauseMainPlayback()
         } else {
             releasePreviewPlayer()
         }
     }
 
     // Prepare real clipped preview WAV (debounced past transition + scrubbing) and prepare MediaPlayer on IO.
-    LaunchedEffect(mode, track.id, videoStartMs, videoDurationSec) {
+    LaunchedEffect(mode, track.id, videoStartMs, videoDurationSec, previewReplayGainEnabled) {
         if (mode != ShareStudioMode.VIDEO) return@LaunchedEffect
         releasePreviewPlayer()
-        val targetKey = "${track.id}_${videoStartMs}_${videoDurationSec}"
+        val targetKey = "${track.id}_${videoStartMs}_${videoDurationSec}_$previewReplayGainEnabled"
         previewAudioLoading = true
         delay(270L)
 
@@ -344,20 +389,36 @@ fun ShareCardSheet(
         }
 
         val mp = withContext(Dispatchers.IO) {
-            runCatching {
-                MediaPlayer().apply {
-                    setOnErrorListener { _, _, _ -> true }
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build(),
-                    )
-                    setDataSource(previewAudioFile.absolutePath)
-                    isLooping = true
-                    prepare()
+            var candidate: MediaPlayer? = null
+            try {
+                val created = MediaPlayer()
+                candidate = created
+                created.setOnErrorListener { _, _, _ -> true }
+                created.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                synchronized(previewFileLock) {
+                    created.setDataSource(previewAudioFile.absolutePath)
                 }
-            }.getOrNull()
+                created.isLooping = true
+                created.prepare()
+                created.setVolume(previewAudioGain, previewAudioGain)
+                if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
+                    runCatching { created.release() }
+                    candidate = null
+                    null
+                } else {
+                    candidate = null
+                    created
+                }
+            } catch (t: Throwable) {
+                candidate?.let { c -> runCatching { c.release() } }
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                null
+            }
         }
         if (mp == null) {
             previewAudioLoading = false
@@ -377,8 +438,14 @@ fun ShareCardSheet(
         }
     }
 
+    LaunchedEffect(previewAudioGain, previewAudioReady) {
+        mediaPlayerHolder[0]?.let { mp ->
+            runCatching { mp.setVolume(previewAudioGain, previewAudioGain) }
+        }
+    }
+
     // Sync MediaPlayer start/pause immediately with button toggle & sync lyric timeline to audio hardware clock.
-    LaunchedEffect(mode, videoPreviewPlaying, previewAudioReady) {
+    LaunchedEffect(mode, videoPreviewPlaying, previewAudioReady, videoDurationSec) {
         val mp = mediaPlayerHolder[0]
         if (mode == ShareStudioMode.VIDEO && previewAudioReady && mp != null) {
             runCatching {
@@ -643,14 +710,19 @@ fun ShareCardSheet(
                 val modes = ShareStudioMode.entries
                 val selectedIdx = modes.indexOf(mode).coerceAtLeast(0)
                 val segWidth = (maxWidth - 6.dp) / modes.size.toFloat()
-                val pillOffset by animateDpAsState(
+                val pillOffsetState = animateDpAsState(
                     targetValue = 3.dp + segWidth * selectedIdx,
                     animationSpec = tween(durationMillis = 220, easing = FerricEaseOut),
                     label = "shareModeSegPill",
                 )
                 Box(
                     modifier = Modifier
-                        .offset(x = pillOffset, y = 3.dp)
+                        .offset {
+                            androidx.compose.ui.unit.IntOffset(
+                                pillOffsetState.value.roundToPx(),
+                                3.dp.roundToPx(),
+                            )
+                        }
                         .width(segWidth)
                         .height(36.dp)
                         .clip(RoundedCornerShape(999.dp))
@@ -926,19 +998,35 @@ fun ShareCardSheet(
                                             animationSpec = tween(240, easing = FerricEaseOut),
                                             label = "scCardH",
                                         )
+                                        val effCardScale = cardScale.coerceIn(0.65f, 1.05f)
+                                        val baseCardW = (stageW - cardSidePad * 2).coerceAtLeast(160.dp)
+                                        val scaledCardW by animateDpAsState(
+                                            targetValue = baseCardW * effCardScale,
+                                            animationSpec = tween(180, easing = FerricEaseOut),
+                                            label = "scScaledCardW",
+                                        )
+                                        val scaledCardH by animateDpAsState(
+                                            targetValue = fixedCardH * effCardScale,
+                                            animationSpec = tween(180, easing = FerricEaseOut),
+                                            label = "scScaledCardH",
+                                        )
+                                        val scaledCorner = (cardCorner.value * effCardScale).coerceIn(8f, 24f).dp
+                                        val scaledInnerPad = (14f * effCardScale).coerceIn(8f, 15f).dp
+                                        val scaledArtSize = (38f * effCardScale).coerceIn(24f, 40f).dp
+                                        val scaledItemSpacing = (10f * effCardScale).coerceIn(5f, 11f).dp
                                         val cardModifier = when (style) {
                                             ShareCardStyle.LIQUID_GLASS -> Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = cardSidePad, end = cardSidePad, top = cardTopPad, bottom = cardBottomPad)
-                                                .height(fixedCardH)
+                                                .padding(top = cardTopPad, bottom = cardBottomPad)
+                                                .width(scaledCardW)
+                                                .height(scaledCardH)
                                                 .shadow(
                                                     elevation = 14.dp,
-                                                    shape = RoundedCornerShape(cardCorner),
+                                                    shape = RoundedCornerShape(scaledCorner),
                                                     ambientColor = Color.Black.copy(alpha = 0.42f),
                                                     spotColor = Color.Black.copy(alpha = 0.52f),
                                                 )
                                                 .ferricLiquidGlass(
-                                                    cornerRadius = cardCorner,
+                                                    cornerRadius = scaledCorner,
                                                     blurRadius = 8.dp,
                                                     refractionHeight = 24.dp,
                                                     refractionAmount = 22.dp,
@@ -950,19 +1038,19 @@ fun ShareCardSheet(
                                                     sharpDiagonals = false,
                                                 )
                                             ShareCardStyle.AMOLED -> Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = cardSidePad, end = cardSidePad, top = cardTopPad, bottom = cardBottomPad)
-                                                .height(fixedCardH)
-                                                .clip(RoundedCornerShape(cardCorner))
+                                                .padding(top = cardTopPad, bottom = cardBottomPad)
+                                                .width(scaledCardW)
+                                                .height(scaledCardH)
+                                                .clip(RoundedCornerShape(scaledCorner))
                                                 .background(Color(0xFF0C0C10))
-                                                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(cardCorner))
+                                                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(scaledCorner))
                                             ShareCardStyle.ADAPTIVE_GRADIENT -> Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = cardSidePad, end = cardSidePad, top = cardTopPad, bottom = cardBottomPad)
-                                                .height(fixedCardH)
-                                                .clip(RoundedCornerShape(cardCorner))
+                                                .padding(top = cardTopPad, bottom = cardBottomPad)
+                                                .width(scaledCardW)
+                                                .height(scaledCardH)
+                                                .clip(RoundedCornerShape(scaledCorner))
                                                 .background(Color.Black.copy(alpha = 0.44f))
-                                                .border(1.dp, Color.White.copy(alpha = 0.26f), RoundedCornerShape(cardCorner))
+                                                .border(1.dp, Color.White.copy(alpha = 0.26f), RoundedCornerShape(scaledCorner))
                                         }
 
                                         val glassTextShadow = if (style == ShareCardStyle.LIQUID_GLASS) {
@@ -978,19 +1066,18 @@ fun ShareCardSheet(
                                         Box(modifier = cardModifier) {
                                             Column(
                                                 modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(fixedCardH)
-                                                    .padding(14.dp),
-                                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                                    .fillMaxSize()
+                                                    .padding(scaledInnerPad),
+                                                verticalArrangement = Arrangement.spacedBy(scaledItemSpacing),
                                             ) {
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    ArtworkThumb(url = track.thumbnailUrl, size = 38.dp, cornerRadius = 8.dp)
-                                                    Spacer(Modifier.width(9.dp))
+                                                    ArtworkThumb(url = track.thumbnailUrl, size = scaledArtSize, cornerRadius = (8f * effCardScale).coerceIn(5f, 9f).dp)
+                                                    Spacer(Modifier.width((9f * effCardScale).coerceIn(5f, 10f).dp))
                                                     Column(modifier = Modifier.weight(1f)) {
                                                         Text(
                                                             text = track.title,
                                                             style = MaterialTheme.typography.titleSmall.copy(shadow = glassTextShadow),
-                                                            fontSize = 13.sp,
+                                                            fontSize = (13f * effCardScale).coerceIn(9.5f, 14f).sp,
                                                             fontWeight = FontWeight.Bold,
                                                             color = Color.White,
                                                             maxLines = 1,
@@ -999,7 +1086,7 @@ fun ShareCardSheet(
                                                         Text(
                                                             text = track.artist,
                                                             style = MaterialTheme.typography.labelSmall.copy(shadow = glassTextShadow),
-                                                            fontSize = 11.sp,
+                                                            fontSize = (11f * effCardScale).coerceIn(8f, 12f).sp,
                                                             color = Color(0xFFDCE1EC),
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis,
@@ -1011,24 +1098,25 @@ fun ShareCardSheet(
                                                     Column(modifier = Modifier.fillMaxSize()) {
                                                         val previewLines = if (selectedLines.isEmpty()) listOf("\"${track.title}\"") else selectedLines
                                                         val totalChars = previewLines.sumOf { it.length }
-                                                        val photoFontSize = when {
-                                                            totalChars > 180 -> 11.5.sp
-                                                            totalChars > 110 -> 13.sp
-                                                            else -> 14.5.sp
+                                                        val basePhotoSp = when {
+                                                            totalChars > 180 -> 11.5f
+                                                            totalChars > 110 -> 13f
+                                                            else -> 14.5f
                                                         }
+                                                        val photoFontSize = (basePhotoSp * effCardScale).coerceIn(8.5f, 16f).sp
                                                         Box(
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
                                                                 .weight(1f),
                                                             contentAlignment = Alignment.CenterStart,
                                                         ) {
-                                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                            Column(verticalArrangement = Arrangement.spacedBy((6f * effCardScale).coerceIn(3f, 7f).dp)) {
                                                                 previewLines.forEach { line ->
                                                                     Text(
                                                                         text = line,
                                                                         style = MaterialTheme.typography.titleMedium.copy(shadow = glassTextShadow),
                                                                         fontSize = photoFontSize,
-                                                                        lineHeight = (photoFontSize.value + 3.5f).sp,
+                                                                        lineHeight = (photoFontSize.value + 3.5f * effCardScale).sp,
                                                                         fontWeight = FontWeight.Bold,
                                                                         color = Color.White,
                                                                     )
@@ -1052,6 +1140,7 @@ fun ShareCardSheet(
                                                                 currentPosMs = photoPosMs,
                                                                 totalDurationMs = photoDurMs,
                                                                 isPlaying = state.isPlaying,
+                                                                cardScale = effCardScale,
                                                             )
                                                         }
                                                     }
@@ -1064,6 +1153,7 @@ fun ShareCardSheet(
                                                         showPlayerControls = effectiveVideoLayout == ShareVideoLayout.PLAYER_LYRICS,
                                                         totalTrackDurMs = track.durationMs.toLong().coerceAtLeast((videoStartMs + videoDurationSec * 1_000L).coerceAtLeast(15_000L)),
                                                         videoPreviewPlaying = videoPreviewPlaying,
+                                                        cardScale = effCardScale,
                                                         modifier = Modifier.fillMaxSize(),
                                                     )
                                                 }
@@ -1231,6 +1321,28 @@ fun ShareCardSheet(
                                         value = bgScale,
                                         valueRange = 1f..2.6f,
                                         onValueChange = { bgScale = it },
+                                    )
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (abs(cardScale - 1f) > 0.01f) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End,
+                                        ) {
+                                            SharePillOption(
+                                                label = "Reset Card Size",
+                                                selected = false,
+                                                onClick = { cardScale = 1f },
+                                                modifier = Modifier.width(126.dp),
+                                            )
+                                        }
+                                    }
+                                    BackdropSliderRow(
+                                        label = "Card Size",
+                                        percentText = "${(cardScale * 100f).roundToInt()}%",
+                                        value = cardScale,
+                                        valueRange = 0.65f..1.05f,
+                                        onValueChange = { cardScale = it },
                                     )
                                 }
                             }
@@ -1525,6 +1637,7 @@ fun ShareCardSheet(
                                                 bgOffsetX = bgOffsetX,
                                                 bgOffsetY = bgOffsetY,
                                                 bgScale = bgScale,
+                                                cardScale = cardScale,
                                             )
                                             exporting = false
                                             res.onSuccess { path -> onMessage("Saved card to $path") }
@@ -1582,6 +1695,7 @@ fun ShareCardSheet(
                                                     bgOffsetX = bgOffsetX,
                                                     bgOffsetY = bgOffsetY,
                                                     bgScale = bgScale,
+                                                cardScale = cardScale,
                                                 )
                                                 exporting = false
                                                 res.onFailure { err -> onMessage("Share card failed: ${err.message}") }
@@ -1607,7 +1721,7 @@ fun ShareCardSheet(
                                     exporting = true
                                     videoExportProgress = 0.05f
                                     videoExportStage = "Preparing audio clip..."
-                                    val clipKey = "${track.id}_${videoStartMs}_${videoDurationSec}"
+                                    val clipKey = "${track.id}_${videoStartMs}_${videoDurationSec}_$previewReplayGainEnabled"
                                     val outDir = File(context.cacheDir, "shared_cards").apply { mkdirs() }
                                     val audioTmp = File(outDir, "ferric_clip_audio.wav")
                                     var deleteTmpAfter = false
@@ -1651,7 +1765,11 @@ fun ShareCardSheet(
                                                 bgOffsetX = bgOffsetX,
                                                 bgOffsetY = bgOffsetY,
                                                 bgScale = bgScale,
-                                                onProgress = { p -> videoExportProgress = 0.25f + p * 0.75f },
+                                                cardScale = cardScale,
+                                                onProgress = { p ->
+                                                    val next = 0.25f + p * 0.75f
+                                                    mainHandler.post { if (exporting) videoExportProgress = next }
+                                                },
                                             )
                                             res.onFailure { err -> onMessage("Share video failed: ${err.message}") }
                                         } else {
@@ -1675,7 +1793,11 @@ fun ShareCardSheet(
                                                 bgOffsetX = bgOffsetX,
                                                 bgOffsetY = bgOffsetY,
                                                 bgScale = bgScale,
-                                                onProgress = { p -> videoExportProgress = 0.25f + p * 0.75f },
+                                                cardScale = cardScale,
+                                                onProgress = { p ->
+                                                    val next = 0.25f + p * 0.75f
+                                                    mainHandler.post { if (exporting) videoExportProgress = next }
+                                                },
                                             )
                                             res.onSuccess { path -> onMessage("Saved MP4 to $path") }
                                                 .onFailure { err -> onMessage("Save MP4 failed: ${err.message}") }
@@ -2182,30 +2304,34 @@ private fun ShareVideoLiveLyricBody(
     showPlayerControls: Boolean,
     totalTrackDurMs: Long,
     videoPreviewPlaying: Boolean,
+    cardScale: Float = 1f,
     modifier: Modifier = Modifier,
 ) {
-    val offsetMs = offsetProvider()
-    val videoFrame = remember(cues, videoStartMs, offsetMs) {
-        ShareLyricsChoreographer.evaluateAt(cues, videoStartMs + offsetMs)
+    val effScale = cardScale.coerceIn(0.65f, 1.05f)
+    val videoFrame by remember(cues, videoStartMs, offsetProvider) {
+        androidx.compose.runtime.derivedStateOf {
+            ShareLyricsChoreographer.evaluateAt(cues, videoStartMs + offsetProvider())
+        }
     }
     val activeIdx = videoFrame.activeIdx
     val t = videoFrame.transitionT
     val smoothT = (t * t * (3f - 2f * t)).coerceIn(0f, 1f)
     // Lock ONE font size & Bold layout across the entire clip so wrapping NEVER shifts or jitters mid-slide.
     val longestLen = remember(cues) { cues.maxOfOrNull { it.text.length } ?: 0 }
-    val clipBaseSize = when {
-        longestLen > 105 -> if (showPlayerControls) 14.5.sp else 15.5.sp
-        longestLen > 68 -> if (showPlayerControls) 16.5.sp else 18.sp
-        else -> if (showPlayerControls) 18.5.sp else 20.sp
+    val baseClipSp = when {
+        longestLen > 105 -> if (showPlayerControls) 14.5f else 15.5f
+        longestLen > 68 -> if (showPlayerControls) 16.5f else 18f
+        else -> if (showPlayerControls) 18.5f else 20f
     }
+    val clipBaseSize = (baseClipSp * effScale).coerceIn(9.5f, 22f).sp
     val visibleIndices = (-2..3).map { activeIdx + it }.filter { it in videoFrame.cues.indices }
     val density = LocalDensity.current
-    val gapPx = with(density) { 11.dp.roundToPx() }
+    val gapPx = with(density) { (11f * effScale).coerceIn(5f, 12f).dp.roundToPx() }
     val scalePivotX = if (showPlayerControls) 0.5f else 0f
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy((8f * effScale).coerceIn(4f, 9f).dp),
     ) {
         // Continuous teleprompter viewport: invariantly laid out text with GPU scale+opacity focus transitions
         SubcomposeLayout(
@@ -2231,7 +2357,7 @@ private fun ShareVideoLiveLyricBody(
                         text = cueText,
                         style = MaterialTheme.typography.titleMedium.copy(shadow = glassTextShadow),
                         fontSize = clipBaseSize,
-                        lineHeight = (clipBaseSize.value + 3.5f).sp,
+                        lineHeight = (clipBaseSize.value + 3.5f * effScale).sp,
                         fontWeight = FontWeight.Bold,
                         textAlign = if (showPlayerControls) TextAlign.Center else TextAlign.Start,
                         color = Color.White,
@@ -2274,13 +2400,34 @@ private fun ShareVideoLiveLyricBody(
         }
 
         if (showPlayerControls) {
-            ShareCardPlaybackFooter(
-                currentPosMs = videoStartMs + offsetMs,
+            ShareCardLivePlaybackFooter(
+                videoStartMs = videoStartMs,
+                offsetProvider = offsetProvider,
                 totalDurationMs = totalTrackDurMs,
                 isPlaying = videoPreviewPlaying,
+                cardScale = effScale,
             )
         }
     }
+}
+
+@Composable
+private fun ShareCardLivePlaybackFooter(
+    videoStartMs: Long,
+    offsetProvider: () -> Long,
+    totalDurationMs: Long,
+    isPlaying: Boolean,
+    cardScale: Float,
+) {
+    val quantizedOffsetMs by remember(offsetProvider) {
+        androidx.compose.runtime.derivedStateOf { (offsetProvider() / 100L) * 100L }
+    }
+    ShareCardPlaybackFooter(
+        currentPosMs = videoStartMs + quantizedOffsetMs,
+        totalDurationMs = totalDurationMs,
+        isPlaying = isPlaying,
+        cardScale = cardScale,
+    )
 }
 
 @Composable
@@ -2288,17 +2435,24 @@ private fun ShareCardPlaybackFooter(
     currentPosMs: Long,
     totalDurationMs: Long,
     isPlaying: Boolean,
+    cardScale: Float = 1f,
 ) {
+    val s = cardScale.coerceIn(0.65f, 1.05f)
     val dur = totalDurationMs.coerceAtLeast(1_000L)
     val clamped = currentPosMs.coerceIn(0L, dur)
     val frac = (clamped.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    val barH = (4.5f * s).dp
+    val dotSize = (9f * s).dp
+    val volBarH = (3f * s).dp
+    val volDotSize = (6f * s).dp
+    Column(verticalArrangement = Arrangement.spacedBy((5f * s).coerceIn(2.5f, 6f).dp)) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val dotX = (maxWidth * frac).coerceIn(4.dp, (maxWidth - 4.dp).coerceAtLeast(4.dp))
+            val dotRadius = dotSize * 0.5f
+            val dotX = (maxWidth * frac).coerceIn(dotRadius, (maxWidth - dotRadius).coerceAtLeast(dotRadius))
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(4.5.dp)
+                    .height(barH)
                     .align(Alignment.CenterStart)
                     .clip(CircleShape)
                     .background(Color.White.copy(alpha = 0.28f)),
@@ -2306,15 +2460,15 @@ private fun ShareCardPlaybackFooter(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth(frac)
-                        .height(4.5.dp)
+                        .height(barH)
                         .clip(CircleShape)
                         .background(Color.White),
                 )
             }
             Box(
                 modifier = Modifier
-                    .offset(x = dotX - 4.5.dp)
-                    .size(9.dp)
+                    .offset(x = dotX - dotRadius)
+                    .size(dotSize)
                     .align(Alignment.CenterStart)
                     .clip(CircleShape)
                     .background(Color.White),
@@ -2327,13 +2481,13 @@ private fun ShareCardPlaybackFooter(
             Text(
                 text = formatClipMmSs(clamped),
                 style = MaterialTheme.typography.labelSmall,
-                fontSize = 10.5.sp,
+                fontSize = (10.5f * s).coerceIn(7.5f, 11.5f).sp,
                 color = Color.White.copy(alpha = 0.82f),
             )
             Text(
                 text = "-${formatClipMmSs((dur - clamped).coerceAtLeast(0L))}",
                 style = MaterialTheme.typography.labelSmall,
-                fontSize = 10.5.sp,
+                fontSize = (10.5f * s).coerceIn(7.5f, 11.5f).sp,
                 color = Color.White.copy(alpha = 0.82f),
             )
         }
@@ -2346,41 +2500,42 @@ private fun ShareCardPlaybackFooter(
                 imageVector = Icons.Rounded.FastRewind,
                 contentDescription = null,
                 tint = Color.White.copy(alpha = 0.90f),
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size((22f * s).coerceIn(15f, 24f).dp),
             )
             Icon(
                 imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                 contentDescription = null,
                 tint = Color.White,
-                modifier = Modifier.size(27.dp),
+                modifier = Modifier.size((27f * s).coerceIn(18f, 30f).dp),
             )
             Icon(
                 imageVector = Icons.Rounded.FastForward,
                 contentDescription = null,
                 tint = Color.White.copy(alpha = 0.90f),
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size((22f * s).coerceIn(15f, 24f).dp),
             )
         }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 1.dp),
+                .padding(top = (1f * s).dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy((6f * s).dp),
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.VolumeDown,
                 contentDescription = null,
                 tint = Color.White.copy(alpha = 0.78f),
-                modifier = Modifier.size(13.dp),
+                modifier = Modifier.size((13f * s).coerceIn(9f, 14f).dp),
             )
             BoxWithConstraints(modifier = Modifier.weight(1f)) {
                 val volFrac = 0.72f
-                val vDotX = (maxWidth * volFrac).coerceIn(3.5.dp, (maxWidth - 3.5.dp).coerceAtLeast(3.5.dp))
+                val vRadius = volDotSize * 0.5f
+                val vDotX = (maxWidth * volFrac).coerceIn(vRadius, (maxWidth - vRadius).coerceAtLeast(vRadius))
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(3.dp)
+                        .height(volBarH)
                         .align(Alignment.CenterStart)
                         .clip(CircleShape)
                         .background(Color.White.copy(alpha = 0.25f)),
@@ -2388,15 +2543,15 @@ private fun ShareCardPlaybackFooter(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(volFrac)
-                            .height(3.dp)
+                            .height(volBarH)
                             .clip(CircleShape)
                             .background(Color.White.copy(alpha = 0.92f)),
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .offset(x = vDotX - 3.dp)
-                        .size(6.dp)
+                        .offset(x = vDotX - vRadius)
+                        .size(volDotSize)
                         .align(Alignment.CenterStart)
                         .clip(CircleShape)
                         .background(Color.White),
@@ -2406,7 +2561,7 @@ private fun ShareCardPlaybackFooter(
                 imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
                 contentDescription = null,
                 tint = Color.White.copy(alpha = 0.78f),
-                modifier = Modifier.size(13.dp),
+                modifier = Modifier.size((13f * s).coerceIn(9f, 14f).dp),
             )
         }
     }

@@ -64,13 +64,32 @@ pub struct ControllerConfig {
     pub headless_audio: bool,
 }
 
+pub(crate) const QUEUE_HISTORY_EMIT_LIMIT: usize = 50;
+
 #[derive(Debug, Clone)]
-struct ActivePlayTracker {
-    track_id: String,
-    artist: String,
-    duration_ms: u64,
-    listened_ms: u64,
-    logged: bool,
+pub(crate) struct ActivePlayTracker {
+    pub(crate) track: Track,
+    pub(crate) duration_ms: u64,
+    pub(crate) wall_listened_ms: u64,
+    pub(crate) content_listened_ms: u64,
+    pub(crate) credited_wall_ms: u64,
+    pub(crate) db_history_row_id: Option<i64>,
+    pub(crate) logged: bool,
+}
+
+impl ActivePlayTracker {
+    pub(crate) fn new(track: Track) -> Self {
+        let duration_ms = track.duration_ms;
+        Self {
+            track,
+            duration_ms,
+            wall_listened_ms: 0,
+            content_listened_ms: 0,
+            credited_wall_ms: 0,
+            db_history_row_id: None,
+            logged: false,
+        }
+    }
 }
 
 struct ControllerState {
@@ -83,8 +102,16 @@ struct ControllerState {
     session: SessionResumeState,
     accounts: AccountSettings,
     last_finished_seq: u64,
+    last_load_ok_seq: u64,
+    last_load_error_seq: u64,
+    last_seek_error_seq: u64,
+    awaiting_local_load: bool,
+    was_playing_last_tick: bool,
     play_tracker: Option<ActivePlayTracker>,
     resolve_gen: u64,
+    handoff_gen: u64,
+    connect_enabled: bool,
+    pending_advance_after_extend: bool,
     home_cache: HomeSnapshot,
     stations_cache: Vec<RecommendedStation>,
     home_continuation: Option<String>,
@@ -105,6 +132,9 @@ struct ControllerState {
     prefetch_gen: u64,
     extend_queue_gen: u64,
     is_extending_queue: bool,
+    spotify_auth_gen: u64,
+    ytm_auth_gen: u64,
+    subsonic_auth_gen: u64,
     lyrics_gen: u64,
     video_gen: u64,
     lyrics_offset_ms: i64,
@@ -139,10 +169,20 @@ pub struct FerricController {
     sink: Arc<dyn ControllerEventSink>,
     state: Mutex<ControllerState>,
     audio: Mutex<Option<AudioEngine>>,
+    audio_init_lock: Mutex<()>,
     connect: Mutex<Option<Arc<ferric_sync::ConnectEngine>>>,
     monitor_sync: Arc<MonitorSync>,
     monitor_handle: Mutex<Option<thread::JoinHandle<()>>>,
+    update_download_cancel: Mutex<Option<Arc<AtomicBool>>>,
     spectrum_enabled: AtomicBool,
+}
+
+struct MonitorTrackChange {
+    next_track: Option<Track>,
+    display_track: Option<Track>,
+    up_next: Vec<Track>,
+    auto_transitioned: bool,
+    gen_id: u64,
 }
 
 pub(crate) fn sample_library_pool_bounded(
@@ -157,7 +197,7 @@ pub(crate) fn sample_library_pool_bounded(
     for t in &lib {
         seen_lib.insert(t.id.clone());
     }
-    for t in db.list_tracks_by_ids(recent_ids).unwrap_or_default() {
+    for t in db.list_recent_tracks_by_ids(recent_ids).unwrap_or_default() {
         if seen_lib.insert(t.id.clone()) {
             lib.push(t);
         }
@@ -230,6 +270,7 @@ impl FerricController {
         let dsp = db.load_playback_dsp()?;
         let session = db.load_session_state()?;
         let accounts = db.load_accounts()?;
+        let connect_enabled = db.load_connect_enabled().unwrap_or(true);
 
         let mut queue = PlayQueue::new();
         queue.shuffle = session.shuffle;
@@ -248,8 +289,16 @@ impl FerricController {
                 session,
                 accounts,
                 last_finished_seq: 0,
+                last_load_ok_seq: 0,
+                last_load_error_seq: 0,
+                last_seek_error_seq: 0,
+                awaiting_local_load: false,
+                was_playing_last_tick: false,
                 play_tracker: None,
                 resolve_gen: 0,
+                handoff_gen: 0,
+                connect_enabled,
+                pending_advance_after_extend: false,
                 home_cache: HomeSnapshot::default(),
                 stations_cache: Vec::new(),
                 home_continuation: None,
@@ -270,6 +319,9 @@ impl FerricController {
                 prefetch_gen: 0,
                 extend_queue_gen: 0,
                 is_extending_queue: false,
+                spotify_auth_gen: 0,
+                ytm_auth_gen: 0,
+                subsonic_auth_gen: 0,
                 lyrics_gen: 0,
                 video_gen: 0,
                 lyrics_offset_ms: 0,
@@ -282,6 +334,7 @@ impl FerricController {
                 connect_sync_ticks: 0,
             }),
             audio: Mutex::new(None),
+            audio_init_lock: Mutex::new(()),
             connect: Mutex::new(None),
             monitor_sync: Arc::new(MonitorSync {
                 wake_lock: Mutex::new(false),
@@ -289,6 +342,7 @@ impl FerricController {
                 shutdown_flag: AtomicBool::new(false),
             }),
             monitor_handle: Mutex::new(None),
+            update_download_cancel: Mutex::new(None),
             spectrum_enabled: AtomicBool::new(true),
         });
 
@@ -359,6 +413,22 @@ impl FerricController {
 
     /// Lazily start `AudioEngine` (called inside `FerricPlaybackService` or on first play request).
     pub fn ensure_audio_started(&self) -> ControllerResult<()> {
+        if self.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+            return Err(ControllerError::State("Controller shut down".to_string()));
+        }
+        {
+            let guard = self.audio.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let _init_guard = self
+            .audio_init_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+            return Err(ControllerError::State("Controller shut down".to_string()));
+        }
         {
             let guard = self.audio.lock().unwrap_or_else(|p| p.into_inner());
             if guard.is_some() {
@@ -374,15 +444,34 @@ impl FerricController {
         } else {
             AudioEngine::start_supervised(eq, dsp.output_device.clone())?
         };
+        if self.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+            engine.send(EngineCommand::Shutdown);
+            drop(engine);
+            return Err(ControllerError::State("Controller shut down".to_string()));
+        }
         engine.set_spectrum_enabled(self.spectrum_enabled.load(Ordering::Relaxed));
         engine.send(EngineCommand::SetDspSettings(dsp));
         engine.send(EngineCommand::SetVolume(volume));
 
         let mut guard = self.audio.lock().unwrap_or_else(|p| p.into_inner());
+        if self.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+            drop(guard);
+            engine.send(EngineCommand::Shutdown);
+            drop(engine);
+            return Err(ControllerError::State("Controller shut down".to_string()));
+        }
         if guard.is_none() {
             *guard = Some(engine);
         }
         Ok(())
+    }
+
+    fn last_audio_error(&self) -> Option<String> {
+        self.audio
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(AudioEngine::last_error)
     }
 
     /// Enable or disable real-time 8-band spectrum computation in the audio engine.
@@ -435,13 +524,22 @@ impl FerricController {
     }
 
     pub fn play_track(self: &Arc<Self>, track_id: &str) -> ControllerResult<()> {
-        let songs = self.list_songs("")?;
-        let Some(idx) = songs.iter().position(|t| t.id == track_id) else {
-            return Err(ControllerError::State(format!(
-                "track not found: {track_id}"
-            )));
+        let (target, mut window) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let target = st
+                .db
+                .get_track_by_id(track_id)?
+                .ok_or_else(|| ControllerError::State(format!("track not found: {track_id}")))?;
+            let window = st.db.search_tracks_bounded("", 80)?;
+            (target, window)
         };
-        self.play_queue(songs, idx, "Library".to_string())
+        let idx = if let Some(pos) = window.iter().position(|t| t.id == target.id) {
+            pos
+        } else {
+            window.insert(0, target);
+            0
+        };
+        self.play_queue(window, idx, "Library".to_string())
     }
 
     pub fn play_queue(
@@ -456,12 +554,8 @@ impl FerricController {
             ));
         }
         if self.is_controlling_remote() {
-            let entries: Vec<ferric_sync::QueueEntry> = tracks
-                .iter()
-                .take(200)
-                .map(ferric_sync::QueueEntry::from_track)
-                .collect();
-            let clamped = start_index.min(entries.len().saturating_sub(1));
+            let (entries, clamped) =
+                ferric_sync::slice_queue_window_around(&tracks, start_index, 200);
             self.forward_remote_action(ferric_sync::RemoteAction::PlayQueue {
                 tracks: entries,
                 start_index: clamped,
@@ -491,6 +585,76 @@ impl FerricController {
         self.play_queue_local_with_handoff(tracks, start_index, context, start_paused, None)
     }
 
+    pub(crate) fn is_track_locally_available(db: &LibraryDb, track: &Track) -> bool {
+        track
+            .path
+            .as_ref()
+            .is_some_and(|p| is_playable_local_path(p))
+            || db
+                .get_offline_download(&track.id)
+                .ok()
+                .flatten()
+                .is_some_and(|dl| is_playable_local_path(&PathBuf::from(dl.local_path)))
+    }
+
+    pub(crate) fn remember_current_track_locked(st: &mut ControllerState, track: &Track) {
+        if track.id.trim().is_empty() {
+            return;
+        }
+        let _ = st.db.upsert_recent_track_meta(track);
+        if st.session.last_track_id.as_deref() != Some(track.id.as_str()) {
+            st.session.last_track_id = Some(track.id.clone());
+            let _ = st.db.save_session_state(&st.session);
+        }
+    }
+
+    pub(crate) fn flush_play_tracker_locked(st: &mut ControllerState, _is_eof: bool) -> bool {
+        let Some(mut tracker) = st.play_tracker.take() else {
+            return false;
+        };
+        let dur = if tracker.duration_ms > 0 {
+            tracker.duration_ms
+        } else {
+            tracker.track.duration_ms
+        };
+        let mut newly_logged = false;
+        if !tracker.logged && qualifies_as_play(tracker.content_listened_ms, dur) {
+            tracker.logged = true;
+            let credited = tracker.wall_listened_ms.max(1_000);
+            tracker.credited_wall_ms = credited;
+            let _ = st.db.upsert_recent_track_meta(&tracker.track);
+            tracker.db_history_row_id = st
+                .db
+                .record_play_history_row(
+                    &tracker.track.id,
+                    &tracker.track.artist,
+                    unix_now_secs(),
+                    credited,
+                )
+                .ok()
+                .flatten();
+            st.session
+                .record_play_with_artist(&tracker.track.id, &tracker.track.artist, credited);
+            let _ = st.db.save_session_state(&st.session);
+            newly_logged = true;
+        } else if tracker.logged {
+            let total_wall = tracker.wall_listened_ms.max(1_000);
+            if let Some(row_id) = tracker.db_history_row_id {
+                let _ = st.db.update_play_history_listened_ms(row_id, total_wall);
+            }
+            let extra_ms = tracker
+                .wall_listened_ms
+                .saturating_sub(tracker.credited_wall_ms);
+            let extra_secs = (extra_ms / 1_000).min(900);
+            if extra_secs > 0 {
+                st.session.total_listened_secs =
+                    st.session.total_listened_secs.saturating_add(extra_secs);
+                let _ = st.db.save_session_state(&st.session);
+            }
+        }
+        newly_logged
+    }
+
     pub(crate) fn play_queue_local_with_handoff(
         self: &Arc<Self>,
         tracks: Vec<Track>,
@@ -507,13 +671,17 @@ impl FerricController {
         self.ensure_audio_started()?;
         let clamped_idx = start_index.min(tracks.len() - 1);
         let current_seq = self.telemetry().track_finished_seq;
-        let (current, up_next, gen_id, should_auto_extend) = {
+        let (current, up_next, gen_id, should_auto_extend, library_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
             st.queue.set_tracks(tracks, Some(clamped_idx));
             st.queue_context = context;
             st.last_finished_seq = current_seq;
+            st.awaiting_local_load = true;
+            st.pending_advance_after_extend = false;
             st.paused_while_resolving = start_paused;
             st.pending_handoff_seek_ms = handoff_seek_ms;
+            st.was_playing_last_tick = false;
             st.resolve_gen = st.resolve_gen.wrapping_add(1);
             st.extend_queue_gen = st.extend_queue_gen.wrapping_add(1);
             st.is_extending_queue = false;
@@ -532,28 +700,35 @@ impl FerricController {
                 8,
                 cur.as_ref(),
             );
-            if let Some(t) = &cur {
-                st.play_tracker = Some(ActivePlayTracker {
-                    track_id: t.id.clone(),
-                    artist: t.artist.clone(),
-                    duration_ms: t.duration_ms,
-                    listened_ms: 0,
-                    logged: false,
-                });
+            st.play_tracker = cur.as_ref().cloned().map(ActivePlayTracker::new);
+            if let Some(ref cur_track) = cur {
+                Self::remember_current_track_locked(&mut st, cur_track);
             }
-            (cur, next_list, st.resolve_gen, auto_ext)
+            (cur, next_list, st.resolve_gen, auto_ext, flushed_lib)
         };
 
+        if library_changed {
+            self.sink.on_library_changed();
+        }
         self.sink.on_now_playing(current.clone());
         self.sink.on_queue_changed(up_next);
 
-        if let Some(track) = current {
-            self.dispatch_track_playback(&track, gen_id)?;
-        }
+        let immediate_local = if let Some(track) = current {
+            self.dispatch_track_playback(&track, gen_id)?
+        } else {
+            false
+        };
         if should_auto_extend {
             let _ = self.extend_queue_up_next();
         }
-        self.push_connect_playback_snapshot_override(Some(!start_paused), handoff_seek_ms);
+        // Only advertise Playing immediately when a local file was dispatched; online tracks
+        // stay buffering (`is_playing = false`) until stream resolution succeeds.
+        let advertised_playing = if immediate_local {
+            !start_paused
+        } else {
+            false
+        };
+        self.push_connect_playback_snapshot_override(Some(advertised_playing), handoff_seek_ms);
         self.wake_monitor();
         Ok(())
     }
@@ -562,7 +737,7 @@ impl FerricController {
         self: &Arc<Self>,
         track: &Track,
         gen_id: u64,
-    ) -> ControllerResult<()> {
+    ) -> ControllerResult<bool> {
         let local_path = self.resolve_immediate_path(track);
         if let Some(path) = local_path {
             let (immediate_seek, start_paused) = {
@@ -583,14 +758,14 @@ impl FerricController {
                     fallback_duration_ms: track.duration_ms,
                 });
                 if let Some(ms) = immediate_seek
-                    && ms > 1_000
+                    && ms > 0
                 {
                     self.send_audio(EngineCommand::SeekMs(ms));
                 }
             }
             self.queue_upcoming_deck_b();
             self.prefetch_upcoming_online_track();
-            return Ok(());
+            return Ok(true);
         }
 
         // Online streaming track: pause stale Deck A and clear Deck B before resolving off-thread
@@ -604,7 +779,7 @@ impl FerricController {
             .spawn(move || {
                 this.resolve_online_track_worker(track_clone, gen_id);
             });
-        Ok(())
+        Ok(false)
     }
 
     fn resolve_immediate_path(&self, track: &Track) -> Option<PathBuf> {
@@ -701,6 +876,10 @@ impl FerricController {
         duration_ms: u64,
         out_path: &std::path::Path,
     ) -> ControllerResult<u64> {
+        let apply_replay_gain = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.dsp.replay_gain
+        };
         let (path, fallback_dur, replay_gain_db) =
             if let Some(p) = self.resolve_immediate_path(track) {
                 (p, track.duration_ms, track.replay_gain_db)
@@ -728,13 +907,14 @@ impl FerricController {
             duration_ms,
             48_000,
             fallback_dur,
-            replay_gain_db,
+            replay_gain_db.clamp(-12, 0),
+            apply_replay_gain,
             out_path,
         )?;
         Ok(exported_ms)
     }
 
-    fn persist_resolved_metadata(
+    pub(crate) fn persist_resolved_metadata(
         db: &mut LibraryDb,
         track: &Track,
         vid: Option<&str>,
@@ -765,6 +945,9 @@ impl FerricController {
     }
 
     fn resolve_online_track_worker(self: &Arc<Self>, track: Track, gen_id: u64) {
+        if self.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+            return;
+        }
         match self.resolve_stream_path_blocking(&track) {
             Ok(resolved) => {
                 let path = resolved.path;
@@ -793,7 +976,8 @@ impl FerricController {
                             replay_gain_db: effective_rg,
                         },
                     );
-                    let current = st.resolve_gen == gen_id;
+                    let current = st.resolve_gen == gen_id
+                        && !self.monitor_sync.shutdown_flag.load(Ordering::Acquire);
                     let seek = if current {
                         st.pending_handoff_seek_ms.take()
                     } else {
@@ -807,7 +991,7 @@ impl FerricController {
                     };
                     (current, seek, paused, cur_updated)
                 };
-                if is_still_current {
+                if is_still_current && !self.is_controlling_remote() {
                     if let Some(cur) = updated_cur {
                         self.sink.on_now_playing(Some(cur));
                     }
@@ -830,7 +1014,7 @@ impl FerricController {
                             fallback_duration_ms: fallback_dur,
                         });
                         if let Some(ms) = pending_seek
-                            && ms > 1_000
+                            && ms > 0
                         {
                             self.send_audio(EngineCommand::SeekMs(ms));
                         }
@@ -842,11 +1026,19 @@ impl FerricController {
                 }
             }
             Err(err) => {
+                if self.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let finished_seq = self.telemetry().track_finished_seq;
                 let is_still_current = {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     if st.resolve_gen == gen_id {
                         st.pending_handoff_seek_ms = None;
                         st.paused_while_resolving = false;
+                        st.awaiting_local_load = false;
+                        st.was_playing_last_tick = false;
+                        st.play_tracker = None;
+                        st.last_finished_seq = finished_seq;
                         true
                     } else {
                         false
@@ -855,13 +1047,18 @@ impl FerricController {
                 if !is_still_current {
                     return;
                 }
+                self.push_connect_playback_snapshot_override(Some(false), None);
+                self.wake_monitor();
                 if track.source == TrackSource::Local && track.path.is_none() {
                     self.sink.on_toast(format!(
                         "Track '{}' is stored locally on the other device",
                         track.title
                     ));
                 } else {
-                    self.sink.on_toast(format!("Stream failed: {err}"));
+                    self.sink.on_toast(ferric_core::errors::humanize_error(
+                        &err,
+                        Some("play this song"),
+                    ));
                 }
             }
         }
@@ -896,9 +1093,15 @@ impl FerricController {
         let _ = thread::Builder::new()
             .name("ferric-deckb-pre".to_string())
             .spawn(move || {
+                if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
                 if let Ok(resolved) = this.resolve_stream_path_blocking(&candidate) {
                     let still_relevant = {
                         let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                            return;
+                        }
                         Self::persist_resolved_metadata(
                             &mut st.db,
                             &candidate,
@@ -919,7 +1122,7 @@ impl FerricController {
                         );
                         st.prefetch_gen == gen_id
                     };
-                    if still_relevant {
+                    if still_relevant && !this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
                         this.queue_upcoming_deck_b();
                     }
                 }
@@ -1055,6 +1258,7 @@ impl FerricController {
         {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.paused_while_resolving = true;
+            st.was_playing_last_tick = false;
         }
         self.send_audio(EngineCommand::Pause);
         self.push_connect_playback_snapshot_override(Some(false), None);
@@ -1072,70 +1276,110 @@ impl FerricController {
     pub(crate) fn next_local_only(self: &Arc<Self>) -> ControllerResult<()> {
         self.ensure_audio_started()?;
         let current_seq = self.telemetry().track_finished_seq;
-        let (next_track, up_next, gen_id, should_extend) = {
+        let (next_track, up_next, gen_id, should_extend, end_of_queue_refresh, library_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let next_t = st.queue.next_track_manual().cloned();
-            st.last_finished_seq = current_seq;
-            st.paused_while_resolving = false;
-            st.pending_handoff_seek_ms = None;
-            st.resolve_gen = st.resolve_gen.wrapping_add(1);
-            let upcoming: Vec<Track> = st
-                .queue
-                .peek_upcoming(UP_NEXT_EMIT_LIMIT)
-                .into_iter()
-                .cloned()
-                .collect();
-            let auto_ext = should_auto_extend_queue(
-                st.queue.len(),
-                &st.queue_context,
-                st.queue.repeat,
-                upcoming.len(),
-                6,
-                next_t.as_ref(),
-            );
-            if let Some(t) = &next_t {
-                st.play_tracker = Some(ActivePlayTracker {
-                    track_id: t.id.clone(),
-                    artist: t.artist.clone(),
-                    duration_ms: t.duration_ms,
-                    listened_ms: 0,
-                    logged: false,
-                });
+            if next_t.is_none() {
+                // Repeat Off at last track: keep current track & playback intact and refresh
+                // Up Next with fresh songs so the user seamlessly advances to a new track.
+                let has_cur = st.queue.current().is_some();
+                if has_cur {
+                    st.pending_advance_after_extend = true;
+                }
+                (None, Vec::new(), st.resolve_gen, false, has_cur, false)
+            } else {
+                let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
+                st.last_finished_seq = current_seq;
+                st.awaiting_local_load = true;
+                st.pending_advance_after_extend = false;
+                st.paused_while_resolving = false;
+                st.pending_handoff_seek_ms = None;
+                st.was_playing_last_tick = false;
+                st.resolve_gen = st.resolve_gen.wrapping_add(1);
+                let upcoming: Vec<Track> = st
+                    .queue
+                    .peek_upcoming(UP_NEXT_EMIT_LIMIT)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                let auto_ext = should_auto_extend_queue(
+                    st.queue.len(),
+                    &st.queue_context,
+                    st.queue.repeat,
+                    upcoming.len(),
+                    6,
+                    next_t.as_ref(),
+                );
+                st.play_tracker = next_t.as_ref().cloned().map(ActivePlayTracker::new);
+                if let Some(ref next_track) = next_t {
+                    Self::remember_current_track_locked(&mut st, next_track);
+                }
+                (
+                    next_t,
+                    upcoming,
+                    st.resolve_gen,
+                    auto_ext,
+                    false,
+                    flushed_lib,
+                )
             }
-            (next_t, upcoming, st.resolve_gen, auto_ext)
         };
-        self.sink.on_now_playing(next_track.clone());
-        self.sink.on_queue_changed(up_next);
-        if let Some(t) = next_track {
-            self.dispatch_track_playback(&t, gen_id)?;
+        if library_changed {
+            self.sink.on_library_changed();
         }
+        if end_of_queue_refresh {
+            if !self.extend_queue_up_next() {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if !st.is_extending_queue {
+                    st.pending_advance_after_extend = false;
+                }
+            }
+            return Ok(());
+        }
+        let Some(t) = next_track else {
+            return Ok(());
+        };
+        self.sink.on_now_playing(Some(t.clone()));
+        self.sink.on_queue_changed(up_next);
+        let immediate_local = self.dispatch_track_playback(&t, gen_id)?;
         if should_extend {
             let _ = self.extend_queue_up_next();
         }
-        self.push_connect_playback_snapshot();
+        if immediate_local {
+            self.push_connect_playback_snapshot();
+        } else {
+            self.push_connect_playback_snapshot_override(Some(false), Some(0));
+        }
         self.wake_monitor();
         Ok(())
     }
 
     /// Halt playback, clear the active queue & session tracker, and dismiss Now Playing UI.
     pub fn stop_playback(&self) {
-        self.send_audio(EngineCommand::Pause);
+        self.send_audio(EngineCommand::Stop);
         self.send_audio(EngineCommand::QueueNext(None));
-        {
+        let library_changed = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
             st.resolve_gen = st.resolve_gen.wrapping_add(1);
             st.prefetch_gen = st.prefetch_gen.wrapping_add(1);
             st.extend_queue_gen = st.extend_queue_gen.wrapping_add(1);
             st.is_extending_queue = false;
+            st.awaiting_local_load = false;
+            st.pending_advance_after_extend = false;
             st.paused_while_resolving = true;
             st.pending_handoff_seek_ms = None;
-            st.play_tracker = None;
+            st.was_playing_last_tick = false;
             st.queue.set_tracks(Vec::new(), None);
             st.queue_context.clear();
+            flushed_lib
+        };
+        if library_changed {
+            self.sink.on_library_changed();
         }
         self.sink.on_now_playing(None);
         self.sink.on_queue_changed(Vec::new());
-        self.push_connect_playback_snapshot();
+        self.push_connect_playback_snapshot_override(Some(false), Some(0));
         self.wake_monitor();
     }
 
@@ -1290,11 +1534,17 @@ impl FerricController {
         let spawn_res = thread::Builder::new()
             .name("ferric-queue-extend".to_string())
             .spawn(move || {
+                if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
                 let mut radio_pools: Vec<Vec<Track>> = Vec::with_capacity(2);
                 for (pool_idx, seed_opt) in [Some(anchor_seed.clone()), horizon_seed]
                     .into_iter()
                     .enumerate()
                 {
+                    if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                        return;
+                    }
                     let Some(candidate) = seed_opt else {
                         continue;
                     };
@@ -1332,6 +1582,9 @@ impl FerricController {
                         radio_pools.push(batch);
                     }
                 }
+                if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
 
                 let profile = UpNextProfile {
                     seed_locale,
@@ -1347,32 +1600,59 @@ impl FerricController {
                 };
                 let sequenced = sequence_spotify_up_next(&radio_pools, library_pool, &profile);
 
-                let appended_upcoming = {
+                let (emit_upcoming, added_tracks, should_advance) = {
                     let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let valid_gen = st.extend_queue_gen == req_gen;
-                    st.is_extending_queue = false;
-                    if !valid_gen || st.queue.is_empty() || sequenced.is_empty() {
-                        None
+                    let valid_gen = !this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
+                        && st.extend_queue_gen == req_gen;
+                    if st.extend_queue_gen == req_gen {
+                        st.is_extending_queue = false;
+                    }
+                    let want_advance = valid_gen && st.pending_advance_after_extend;
+                    if st.extend_queue_gen == req_gen {
+                        st.pending_advance_after_extend = false;
+                    }
+                    if !valid_gen {
+                        (None, false, false)
+                    } else if st.queue.is_empty() || sequenced.is_empty() {
+                        let current_upcoming: Vec<Track> = st
+                            .queue
+                            .peek_upcoming(UP_NEXT_EMIT_LIMIT)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                        (Some(current_upcoming), false, want_advance)
                     } else {
                         let added = st.queue.append_tracks(sequenced);
-                        if added > 0 {
-                            Some(
-                                st.queue
-                                    .peek_upcoming(UP_NEXT_EMIT_LIMIT)
-                                    .into_iter()
-                                    .cloned()
-                                    .collect::<Vec<Track>>(),
-                            )
-                        } else {
-                            None
-                        }
+                        let current_upcoming: Vec<Track> = st
+                            .queue
+                            .peek_upcoming(UP_NEXT_EMIT_LIMIT)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                        (Some(current_upcoming), added > 0, want_advance)
                     }
                 };
 
-                if let Some(upcoming) = appended_upcoming {
-                    this.queue_upcoming_deck_b();
+                if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(upcoming) = emit_upcoming {
+                    if added_tracks {
+                        this.queue_upcoming_deck_b();
+                    }
                     this.sink.on_queue_changed(upcoming);
                     this.push_connect_playback_snapshot();
+                    if added_tracks {
+                        if should_advance {
+                            let _ = this.next_local_only();
+                        }
+                    } else if should_advance {
+                        this.sink
+                            .on_toast("End of queue — no more tracks found".to_string());
+                    }
+                } else if should_advance {
+                    this.sink
+                        .on_toast("End of queue — no more tracks found".to_string());
                 }
             });
 
@@ -1401,12 +1681,18 @@ impl FerricController {
             return Ok(());
         }
         let current_seq = self.telemetry().track_finished_seq;
-        let (prev_track, up_next, gen_id) = {
+        let (prev_track, up_next, gen_id, library_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let prev_t = st.queue.prev_track().cloned();
+            let Some(prev_t) = st.queue.prev_track().cloned() else {
+                return Ok(());
+            };
+            let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
             st.last_finished_seq = current_seq;
+            st.awaiting_local_load = true;
+            st.pending_advance_after_extend = false;
             st.paused_while_resolving = false;
             st.pending_handoff_seek_ms = None;
+            st.was_playing_last_tick = false;
             st.resolve_gen = st.resolve_gen.wrapping_add(1);
             let upcoming: Vec<Track> = st
                 .queue
@@ -1414,23 +1700,21 @@ impl FerricController {
                 .into_iter()
                 .cloned()
                 .collect();
-            if let Some(t) = &prev_t {
-                st.play_tracker = Some(ActivePlayTracker {
-                    track_id: t.id.clone(),
-                    artist: t.artist.clone(),
-                    duration_ms: t.duration_ms,
-                    listened_ms: 0,
-                    logged: false,
-                });
-            }
-            (prev_t, upcoming, st.resolve_gen)
+            st.play_tracker = Some(ActivePlayTracker::new(prev_t.clone()));
+            Self::remember_current_track_locked(&mut st, &prev_t);
+            (prev_t, upcoming, st.resolve_gen, flushed_lib)
         };
-        self.sink.on_now_playing(prev_track.clone());
-        self.sink.on_queue_changed(up_next);
-        if let Some(t) = prev_track {
-            self.dispatch_track_playback(&t, gen_id)?;
+        if library_changed {
+            self.sink.on_library_changed();
         }
-        self.push_connect_playback_snapshot();
+        self.sink.on_now_playing(Some(prev_track.clone()));
+        self.sink.on_queue_changed(up_next);
+        let immediate_local = self.dispatch_track_playback(&prev_track, gen_id)?;
+        if immediate_local {
+            self.push_connect_playback_snapshot();
+        } else {
+            self.push_connect_playback_snapshot_override(Some(false), Some(0));
+        }
         self.wake_monitor();
         Ok(())
     }
@@ -1442,9 +1726,25 @@ impl FerricController {
             });
             return;
         }
-        {
+        let has_track = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.pending_handoff_seek_ms = None;
+            let cur = st.queue.current().cloned();
+            if let Some(t) = cur {
+                let is_pending_online =
+                    st.awaiting_local_load && !Self::is_track_locally_available(&st.db, &t);
+                st.pending_handoff_seek_ms = if is_pending_online {
+                    Some(pos_ms)
+                } else {
+                    None
+                };
+                true
+            } else {
+                st.pending_handoff_seek_ms = None;
+                false
+            }
+        };
+        if !has_track {
+            return;
         }
         self.send_audio(EngineCommand::SeekMs(pos_ms));
         self.push_connect_playback_snapshot_override(None, Some(pos_ms));
@@ -1555,6 +1855,55 @@ impl FerricController {
         } else {
             st.queue.tracks().iter().take(limit).cloned().collect()
         }
+    }
+
+    #[must_use]
+    pub fn queue_history(&self, limit: usize) -> Vec<Track> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.queue
+            .peek_history(limit.min(QUEUE_HISTORY_EMIT_LIMIT))
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn refresh_queue_up_next(self: &Arc<Self>) -> bool {
+        if self.is_controlling_remote() {
+            self.forward_remote_action(ferric_sync::RemoteAction::RefreshQueue);
+            self.sink.on_toast("Refreshing remote queue...".to_string());
+            return true;
+        }
+        self.refresh_queue_up_next_local_only()
+    }
+
+    pub(crate) fn refresh_queue_up_next_local_only(self: &Arc<Self>) -> bool {
+        let upcoming_after_clear = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.queue.current().is_none() {
+                return false;
+            }
+            st.extend_queue_gen = st.extend_queue_gen.wrapping_add(1);
+            st.is_extending_queue = false;
+            st.pending_advance_after_extend = false;
+            st.queue.clear_auto_up_next_preserving_history_and_manual();
+            st.queue
+                .peek_upcoming(UP_NEXT_EMIT_LIMIT)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<Track>>()
+        };
+        self.queue_upcoming_deck_b();
+        let started = self.extend_queue_up_next();
+        if !started {
+            self.sink.on_queue_changed(upcoming_after_clear);
+            self.push_connect_playback_snapshot();
+        }
+        self.sink.on_toast(if started {
+            "Refreshing Up Next queue...".to_string()
+        } else {
+            "Unable to refresh queue right now".to_string()
+        });
+        started
     }
 
     #[must_use]
@@ -1669,33 +2018,113 @@ impl FerricController {
         Ok(found.map(|r| (r.tag, r.version, r.release_url, r.summary)))
     }
 
+    /// Download and SHA-256 verify the matching Android `.apk` into `cache_dir/updates`.
+    pub fn download_android_update_apk(
+        &self,
+        tag: &str,
+        current_version: &str,
+        preferred_abis: &[String],
+    ) -> Result<String, String> {
+        if self.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+            return Err("Controller shut down".to_string());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut slot = self
+                .update_download_cancel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = slot.replace(Arc::clone(&cancel)) {
+                prev.store(true, Ordering::Release);
+            }
+        }
+        let updates_dir = self.cfg.cache_dir.join("updates");
+        let tag_owned = tag.to_string();
+        let res = ferric_providers::updater::download_verified_android_apk(
+            tag,
+            current_version,
+            preferred_abis,
+            &updates_dir,
+            &cancel,
+            |pct| {
+                self.sink
+                    .on_update_download_progress(tag_owned.clone(), pct.map_or(-1, i32::from));
+            },
+        );
+        {
+            let mut slot = self
+                .update_download_cancel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                *slot = None;
+            }
+        }
+        res.map(|(path, _)| path.to_string_lossy().into_owned())
+    }
+
+    /// Abort any active in-app Android APK update download.
+    pub fn cancel_update_download(&self) {
+        let slot = self
+            .update_download_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(flag) = slot {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
     /// Flush session resume state, stop background monitor thread, and tear down audio cleanly.
     pub fn shutdown(&self) {
+        self.cancel_update_download();
         self.monitor_sync
             .shutdown_flag
             .store(true, Ordering::Release);
         self.wake_monitor();
-        if let Some(handle) = self
+        let monitor_handle = self
             .monitor_handle
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .take()
+            .take();
+        if let Some(handle) = monitor_handle
             && handle.thread().id() != thread::current().id()
         {
             let _ = handle.join();
         }
-        if let Some(conn) = self
+        let conn = self
             .connect
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(conn) = conn {
             conn.shutdown();
         }
-        let dropped_audio = self.audio.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let dropped_audio = {
+            let _init_guard = self
+                .audio_init_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.audio.lock().unwrap_or_else(|p| p.into_inner()).take()
+        };
         drop(dropped_audio);
         {
-            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.resolve_gen = st.resolve_gen.wrapping_add(1);
+            st.prefetch_gen = st.prefetch_gen.wrapping_add(1);
+            st.extend_queue_gen = st.extend_queue_gen.wrapping_add(1);
+            st.handoff_gen = st.handoff_gen.wrapping_add(1);
+            st.spotify_auth_gen = st.spotify_auth_gen.wrapping_add(1);
+            st.ytm_auth_gen = st.ytm_auth_gen.wrapping_add(1);
+            st.subsonic_auth_gen = st.subsonic_auth_gen.wrapping_add(1);
+            st.lyrics_gen = st.lyrics_gen.wrapping_add(1);
+            st.video_gen = st.video_gen.wrapping_add(1);
+            st.home_gen = st.home_gen.wrapping_add(1);
+            st.search_gen = st.search_gen.wrapping_add(1);
+            st.detail_gen = st.detail_gen.wrapping_add(1);
+            st.pending_advance_after_extend = false;
+            st.is_extending_queue = false;
+            let _ = Self::flush_play_tracker_locked(&mut st, false);
             let _ = st.db.save_session_state(&st.session);
             st.db.shrink_memory_aggressive();
         }
@@ -1703,21 +2132,50 @@ impl FerricController {
 
     fn monitor_tick(self: &Arc<Self>) -> bool {
         let snap = self.telemetry();
-        let mut track_changed: Option<(Option<Track>, Vec<Track>, bool, u64)> = None;
+        let mut track_changed: Option<MonitorTrackChange> = None;
         let mut backfilled_now_playing: Option<Track> = None;
         let mut sleep_expired = false;
+        let mut load_error_fired = false;
+        let mut seek_error_fired = false;
+        let mut load_ok_cleared_buffering = false;
+        let mut library_changed = false;
         let emit_telemetry;
+        let awaiting_load;
 
         {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if snap.load_ok_seq != st.last_load_ok_seq {
+                st.last_load_ok_seq = snap.load_ok_seq;
+                if st.awaiting_local_load {
+                    st.awaiting_local_load = false;
+                    st.pending_handoff_seek_ms = None;
+                    // Discard any stale EOF seq from the previous track that arrived before the new load opened.
+                    st.last_finished_seq = snap.track_finished_seq;
+                    load_ok_cleared_buffering = true;
+                }
+            }
+            if snap.load_error_seq != st.last_load_error_seq {
+                st.last_load_error_seq = snap.load_error_seq;
+                st.awaiting_local_load = false;
+                st.was_playing_last_tick = false;
+                st.play_tracker = None;
+                st.last_finished_seq = snap.track_finished_seq;
+                load_error_fired = true;
+            }
+            if snap.seek_error_seq != st.last_seek_error_seq {
+                st.last_seek_error_seq = snap.seek_error_seq;
+                seek_error_fired = true;
+            }
             if snap.duration_ms > 0
                 && let Some(cur) = st.queue.backfill_current_duration(snap.duration_ms)
             {
                 if let Some(tracker) = &mut st.play_tracker
-                    && tracker.track_id == cur.id
-                    && tracker.duration_ms == 0
+                    && tracker.track.id == cur.id
                 {
-                    tracker.duration_ms = snap.duration_ms;
+                    if tracker.duration_ms == 0 {
+                        tracker.duration_ms = snap.duration_ms;
+                    }
+                    tracker.track.duration_ms = snap.duration_ms;
                 }
                 backfilled_now_playing = Some(cur);
             }
@@ -1739,59 +2197,86 @@ impl FerricController {
                 sleep_expired = true;
             }
 
-            if snap.is_playing
+            let actively_playing = snap.is_playing && !snap.device_lost && !st.awaiting_local_load;
+            if st.was_playing_last_tick
+                && actively_playing
                 && let Some(mut tracker) = st.play_tracker.take()
             {
-                tracker.listened_ms = tracker.listened_ms.saturating_add(elapsed_ms);
+                let speed = f64::from(st.dsp.playback_speed.clamp(0.5, 2.0));
+                let content_delta = ((elapsed_ms as f64) * speed).round().max(1.0) as u64;
+                tracker.wall_listened_ms = tracker.wall_listened_ms.saturating_add(elapsed_ms);
+                tracker.content_listened_ms =
+                    tracker.content_listened_ms.saturating_add(content_delta);
                 let dur = if tracker.duration_ms > 0 {
                     tracker.duration_ms
                 } else {
                     snap.duration_ms
                 };
-                if !tracker.logged && qualifies_as_play(tracker.listened_ms, dur) {
+                if !tracker.logged && qualifies_as_play(tracker.content_listened_ms, dur) {
                     tracker.logged = true;
-                    let _ = st.db.record_play_history(
-                        &tracker.track_id,
-                        &tracker.artist,
-                        unix_now_secs(),
-                        tracker.listened_ms,
-                    );
+                    let credited = tracker.wall_listened_ms;
+                    tracker.credited_wall_ms = credited;
+                    let _ = st.db.upsert_recent_track_meta(&tracker.track);
+                    tracker.db_history_row_id = st
+                        .db
+                        .record_play_history_row(
+                            &tracker.track.id,
+                            &tracker.track.artist,
+                            unix_now_secs(),
+                            credited,
+                        )
+                        .ok()
+                        .flatten();
                     st.session.record_play_with_artist(
-                        &tracker.track_id,
-                        &tracker.artist,
-                        dur.max(tracker.listened_ms),
+                        &tracker.track.id,
+                        &tracker.track.artist,
+                        credited,
                     );
                     let _ = st.db.save_session_state(&st.session);
+                    library_changed = true;
                 }
                 st.play_tracker = Some(tracker);
             }
 
-            if snap.track_finished_seq != st.last_finished_seq {
+            if !st.awaiting_local_load && snap.track_finished_seq != st.last_finished_seq {
                 st.last_finished_seq = snap.track_finished_seq;
+                if Self::flush_play_tracker_locked(&mut st, true) {
+                    library_changed = true;
+                }
                 let next_t = st.queue.next_track().cloned();
+                let display_t = next_t.clone().or_else(|| st.queue.current().cloned());
                 st.resolve_gen = st.resolve_gen.wrapping_add(1);
+                if next_t.is_some() && !snap.auto_transitioned {
+                    st.awaiting_local_load = true;
+                }
                 let upcoming: Vec<Track> = st
                     .queue
                     .peek_upcoming(UP_NEXT_EMIT_LIMIT)
                     .into_iter()
                     .cloned()
                     .collect();
-                if let Some(t) = &next_t {
-                    st.play_tracker = Some(ActivePlayTracker {
-                        track_id: t.id.clone(),
-                        artist: t.artist.clone(),
-                        duration_ms: t.duration_ms,
-                        listened_ms: 0,
-                        logged: false,
-                    });
-                } else {
-                    st.play_tracker = None;
+                st.play_tracker = next_t.as_ref().cloned().map(ActivePlayTracker::new);
+                if let Some(ref next_track) = next_t {
+                    Self::remember_current_track_locked(&mut st, next_track);
                 }
-                track_changed = Some((next_t, upcoming, snap.auto_transitioned, st.resolve_gen));
+                track_changed = Some(MonitorTrackChange {
+                    next_track: next_t,
+                    display_track: display_t,
+                    up_next: upcoming,
+                    auto_transitioned: snap.auto_transitioned,
+                    gen_id: st.resolve_gen,
+                });
             }
+            st.was_playing_last_tick = actively_playing;
 
             // Avoid redundant JNI callbacks every 5s while playback is idle/paused.
-            if snap.is_playing || track_changed.is_some() || sleep_expired {
+            if snap.is_playing
+                || track_changed.is_some()
+                || sleep_expired
+                || load_error_fired
+                || seek_error_fired
+                || load_ok_cleared_buffering
+            {
                 st.last_emitted_idle = false;
                 emit_telemetry = true;
             } else if !st.last_emitted_idle {
@@ -1800,6 +2285,22 @@ impl FerricController {
             } else {
                 emit_telemetry = false;
             }
+            awaiting_load = st.awaiting_local_load;
+        }
+
+        if library_changed {
+            self.sink.on_library_changed();
+        }
+
+        if load_error_fired {
+            let reason = self
+                .last_audio_error()
+                .unwrap_or_else(|| "Unable to decode audio track".to_string());
+            let friendly = ferric_core::errors::humanize_error(&reason, Some("play audio"));
+            self.sink.on_toast(format!("Playback failed: {friendly}"));
+            self.push_connect_playback_snapshot_override(Some(false), Some(0));
+        } else if seek_error_fired || (load_ok_cleared_buffering && track_changed.is_none()) {
+            self.push_connect_playback_snapshot();
         }
 
         if sleep_expired {
@@ -1816,7 +2317,14 @@ impl FerricController {
             self.sink.on_telemetry(snap);
         }
 
-        if let Some((next_track, up_next, auto_transitioned, gen_id)) = track_changed {
+        if let Some(MonitorTrackChange {
+            next_track,
+            display_track,
+            up_next,
+            auto_transitioned,
+            gen_id,
+        }) = track_changed
+        {
             let should_extend = {
                 let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 should_auto_extend_queue(
@@ -1828,18 +2336,23 @@ impl FerricController {
                     next_track.as_ref(),
                 )
             };
-            self.sink.on_now_playing(next_track.clone());
+            self.sink.on_now_playing(display_track);
             self.sink.on_queue_changed(up_next);
+            let mut immediate_local = auto_transitioned;
             if auto_transitioned {
                 self.queue_upcoming_deck_b();
                 self.prefetch_upcoming_online_track();
             } else if let Some(t) = next_track {
-                let _ = self.dispatch_track_playback(&t, gen_id);
+                immediate_local = self.dispatch_track_playback(&t, gen_id).unwrap_or(false);
             }
             if should_extend {
                 let _ = self.extend_queue_up_next();
             }
-            self.push_connect_playback_snapshot();
+            if immediate_local {
+                self.push_connect_playback_snapshot();
+            } else {
+                self.push_connect_playback_snapshot_override(Some(false), Some(0));
+            }
         } else if snap.is_playing {
             let should_sync = {
                 let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1851,7 +2364,7 @@ impl FerricController {
             }
         }
 
-        snap.is_playing || self.sleep_timer_remaining_secs() > 0
+        snap.is_playing || awaiting_load || self.sleep_timer_remaining_secs() > 0
     }
 }
 
@@ -1860,6 +2373,12 @@ fn monitor_loop(weak: Weak<FerricController>, mon_sync: Arc<MonitorSync>) {
     loop {
         if mon_sync.shutdown_flag.load(Ordering::Acquire) {
             return;
+        }
+        // Clear any pending wake BEFORE sampling controller state so a concurrent `wake_monitor()`
+        // firing between `monitor_tick()` and re-acquiring `wake_lock` is never lost.
+        {
+            let mut guard = mon_sync.wake_lock.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = false;
         }
         let active = {
             let Some(ctrl) = weak.upgrade() else {
@@ -1875,8 +2394,11 @@ fn monitor_loop(weak: Weak<FerricController>, mon_sync: Arc<MonitorSync>) {
             thread::sleep(Duration::from_millis(200));
         } else {
             let mut guard = mon_sync.wake_lock.lock().unwrap_or_else(|p| p.into_inner());
+            if *guard {
+                idle_settled = false;
+                continue;
+            }
             if !idle_settled {
-                *guard = false;
                 let (next_g, _) = mon_sync
                     .wake_cv
                     .wait_timeout(guard, Duration::from_secs(2))
@@ -1884,7 +2406,6 @@ fn monitor_loop(weak: Weak<FerricController>, mon_sync: Arc<MonitorSync>) {
                 guard = next_g;
                 idle_settled = !*guard;
             } else {
-                *guard = false;
                 while !*guard && !mon_sync.shutdown_flag.load(Ordering::Acquire) {
                     guard = mon_sync
                         .wake_cv
@@ -1899,27 +2420,7 @@ fn monitor_loop(weak: Weak<FerricController>, mon_sync: Arc<MonitorSync>) {
 
 impl Drop for FerricController {
     fn drop(&mut self) {
-        self.monitor_sync
-            .shutdown_flag
-            .store(true, Ordering::Release);
-        self.wake_monitor();
-        if let Some(conn) = self
-            .connect
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            conn.shutdown();
-        }
-        if let Some(handle) = self
-            .monitor_handle
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            && handle.thread().id() != thread::current().id()
-        {
-            let _ = handle.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -2335,6 +2836,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         now_playing: Mutex<Vec<Option<String>>>,
+        toasts: Mutex<Vec<String>>,
         telemetry_count: std::sync::atomic::AtomicUsize,
         library_updates: std::sync::atomic::AtomicUsize,
     }
@@ -2352,6 +2854,10 @@ mod tests {
         fn on_library_changed(&self) {
             self.library_updates
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn on_toast(&self, message: String) {
+            self.toasts.lock().unwrap().push(message);
         }
     }
 
@@ -2698,5 +3204,389 @@ mod tests {
             &as_map,
         );
         assert_eq!(bridge.as_ref().map(|t| t.id.as_str()), Some("fav_en"));
+    }
+
+    #[test]
+    fn shutdown_releases_connect_mutex_before_joining_connect_worker() {
+        let (root, mut cfg) = temp_cfg("shutdown");
+        cfg.enable_connect = true;
+        let sink = Arc::new(RecordingSink::default());
+        let controller = FerricController::new(cfg, sink).expect("create controller");
+
+        let reader_ctrl = Arc::clone(&controller);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+        let reader = thread::spawn(move || {
+            while !done_reader.load(Ordering::Acquire) {
+                let _ = reader_ctrl.connect_get_qr_uri();
+                thread::yield_now();
+            }
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shut_ctrl = Arc::clone(&controller);
+        let shutter = thread::spawn(move || {
+            shut_ctrl.shutdown();
+            let _ = tx.send(());
+        });
+
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("FerricController::shutdown() deadlocked on connect mutex");
+        done.store(true, Ordering::Release);
+        let _ = shutter.join();
+        let _ = reader.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_local_file_emits_playback_failed_toast_and_clears_playing() {
+        let (root, cfg) = temp_cfg("bad_local_file");
+        std::fs::create_dir_all(&root).expect("create test root");
+        let bad_wav = root.join("broken.wav");
+        std::fs::write(&bad_wav, b"not-a-valid-wav-file").expect("write broken wav");
+
+        let sink = Arc::new(RecordingSink::default());
+        let sink_dyn: Arc<dyn ControllerEventSink> =
+            Arc::clone(&sink) as Arc<dyn ControllerEventSink>;
+        let controller = FerricController::new(cfg, sink_dyn).expect("create controller");
+        let bad_track = Track {
+            id: "local:broken".to_string(),
+            title: "Broken File".to_string(),
+            artist: "Tester".to_string(),
+            album: "Album".to_string(),
+            duration_ms: 10_000,
+            path: Some(bad_wav),
+            source: TrackSource::Local,
+            codec: "WAV".to_string(),
+            sample_rate: 44_100,
+            bit_depth: 16,
+            bitrate_kbps: 1411,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: None,
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+        controller
+            .play_queue(vec![bad_track], 0, "Test".to_string())
+            .expect("play broken track");
+
+        let mut saw_error_toast = false;
+        for _ in 0..50 {
+            if sink
+                .toasts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.starts_with("Playback failed:"))
+            {
+                saw_error_toast = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            saw_error_toast,
+            "corrupt local file must emit 'Playback failed:' toast, got: {:?}",
+            sink.toasts.lock().unwrap()
+        );
+        assert!(
+            !controller.telemetry().is_playing,
+            "corrupt file must leave engine paused"
+        );
+
+        controller.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn next_at_end_of_queue_repeat_off_never_clears_now_playing() {
+        let (root, cfg) = temp_cfg("end_of_queue_next");
+        let demo_dir = root.join("demo");
+        let demos = ferric_audio::demo_synth::ensure_demo_tracks(&demo_dir).expect("demo wav");
+        let single_track = demos[0].clone();
+
+        let sink = Arc::new(RecordingSink::default());
+        let sink_dyn: Arc<dyn ControllerEventSink> =
+            Arc::clone(&sink) as Arc<dyn ControllerEventSink>;
+        let controller = FerricController::new(cfg, sink_dyn).expect("create controller");
+        controller
+            .play_queue(vec![single_track.clone()], 0, "Test".to_string())
+            .expect("play single track");
+        sink.now_playing.lock().unwrap().clear();
+
+        controller.next().expect("next at end of queue");
+        thread::sleep(Duration::from_millis(200));
+
+        let emitted = sink.now_playing.lock().unwrap().clone();
+        assert!(
+            !emitted.iter().any(|opt| opt.is_none()),
+            "next() at end of queue must never emit on_now_playing(None), got: {emitted:?}"
+        );
+        assert_eq!(
+            controller.current_track().map(|t| t.id),
+            Some(single_track.id)
+        );
+
+        controller.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_connect_enabled_persists_false_without_disturbing_accounts() {
+        let (root, mut cfg) = temp_cfg("connect_toggle");
+        cfg.enable_connect = true;
+        let sink = Arc::new(RecordingSink::default());
+        let sink_dyn: Arc<dyn ControllerEventSink> =
+            Arc::clone(&sink) as Arc<dyn ControllerEventSink>;
+        let controller = FerricController::new(cfg.clone(), sink_dyn).expect("controller");
+
+        assert!(controller.is_connect_enabled());
+        assert!(controller.get_connect_state().enabled);
+
+        controller.set_connect_enabled(false);
+        assert!(!controller.is_connect_enabled());
+        assert!(!controller.get_connect_state().enabled);
+        assert!(controller.get_connect_state().is_local_active_speaker);
+        controller.shutdown();
+
+        // Reloading controller from same data_dir must preserve Connect disabled state.
+        let reloaded = FerricController::new(cfg, sink).expect("reload controller");
+        assert!(!reloaded.is_connect_enabled());
+        assert!(!reloaded.get_connect_state().enabled);
+        reloaded.set_connect_enabled(true);
+        assert!(reloaded.is_connect_enabled());
+        assert!(reloaded.get_connect_state().enabled);
+        reloaded.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn online_play_tracker_flush_updates_recent_songs_without_polluting_all_songs() {
+        let (root, cfg) = temp_cfg("recent_online_meta");
+        let sink = Arc::new(RecordingSink::default());
+        let controller = FerricController::new(cfg, sink).expect("controller");
+
+        let online_track = Track {
+            id: "yt:video:wave4_recent".to_string(),
+            title: "Wave 4 Song".to_string(),
+            artist: "Wave Artist".to_string(),
+            album: "Wave Single".to_string(),
+            duration_ms: 61_000,
+            path: None,
+            source: TrackSource::YouTubeMusic,
+            codec: "OPUS".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 128,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: Some("wave4_recent".to_string()),
+            thumbnail_url: Some("https://img.example.com/w4.jpg".to_string()),
+            replay_gain_db: 0,
+            liked: false,
+        };
+
+        {
+            let mut st = controller.state.lock().unwrap();
+            let mut tracker = ActivePlayTracker::new(online_track.clone());
+            // 20s wall time at 2x speed = 40s content >= 30s threshold -> must qualify and credit 20s wall time.
+            tracker.wall_listened_ms = 20_000;
+            tracker.content_listened_ms = 40_000;
+            st.play_tracker = Some(tracker);
+            assert!(FerricController::flush_play_tracker_locked(&mut st, true));
+            assert_eq!(st.session.total_listened_secs, 20);
+        }
+
+        assert!(
+            controller
+                .list_songs("")
+                .expect("list_songs")
+                .into_iter()
+                .all(|t| t.id != online_track.id),
+            "online recent track must not pollute tracks / All Songs"
+        );
+        let recent = controller.list_recent_songs().expect("list_recent_songs");
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, online_track.id);
+
+        controller.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn logout_subsonic_bumps_generation_and_purges_subsonic_library_data() {
+        let (root, cfg) = temp_cfg("subsonic_logout_purge");
+        let sink = Arc::new(RecordingSink::default());
+        let controller = FerricController::new(cfg, sink).expect("controller");
+
+        let sub_track = Track {
+            id: "subsonic:cafe1234:10".to_string(),
+            title: "Server FLAC".to_string(),
+            artist: "Self Host".to_string(),
+            album: "NAS".to_string(),
+            duration_ms: 210_000,
+            path: None,
+            source: TrackSource::Subsonic,
+            codec: "FLAC".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 24,
+            bitrate_kbps: 1411,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: None,
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+        let initial_gen = {
+            let mut st = controller.state.lock().unwrap();
+            st.accounts.subsonic_connected = true;
+            st.accounts.subsonic_url = "http://192.168.1.10:4533".to_string();
+            st.accounts.subsonic_username = "rafly".to_string();
+            st.accounts.subsonic_password = "pw".to_string();
+            st.db
+                .upsert_tracks(std::slice::from_ref(&sub_track))
+                .expect("upsert sub track");
+            st.subsonic_auth_gen
+        };
+        assert_eq!(controller.list_songs("").unwrap().len(), 1);
+
+        controller.logout_subsonic().expect("logout_subsonic");
+        let status = controller.get_account_status();
+        assert!(!status.subsonic_connected);
+        assert!(status.subsonic_url.is_empty());
+        assert!(controller.list_songs("").unwrap().is_empty());
+        let final_gen = controller.state.lock().unwrap().subsonic_auth_gen;
+        assert_eq!(final_gen, initial_gen.wrapping_add(1));
+
+        controller.shutdown();
+        assert!(
+            controller.ensure_audio_started().is_err(),
+            "ensure_audio_started must refuse to start AudioEngine after shutdown"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn play_tracker_updates_sqlite_listened_ms_on_flush_after_early_threshold() {
+        let (root, cfg) = temp_cfg("tracker_update_ms");
+        let sink = Arc::new(RecordingSink::default());
+        let controller = FerricController::new(cfg, sink).expect("controller");
+
+        let song = Track {
+            id: "yt:video:wave6_hist".to_string(),
+            title: "Wave 6 Track".to_string(),
+            artist: "Wave Artist".to_string(),
+            album: "Single".to_string(),
+            duration_ms: 180_000,
+            path: None,
+            source: TrackSource::YouTubeMusic,
+            codec: "OPUS".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 128,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: Some("wave6_hist".to_string()),
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+
+        {
+            let mut st = controller.state.lock().unwrap();
+            let mut tracker = ActivePlayTracker::new(song.clone());
+            tracker.wall_listened_ms = 30_000;
+            tracker.content_listened_ms = 30_000;
+            tracker.logged = true;
+            tracker.credited_wall_ms = 30_000;
+            tracker.db_history_row_id = st
+                .db
+                .record_play_history_row(&song.id, &song.artist, unix_now_secs(), 30_000)
+                .unwrap();
+
+            tracker.wall_listened_ms = 145_000;
+            tracker.content_listened_ms = 145_000;
+            st.play_tracker = Some(tracker);
+            assert!(!FerricController::flush_play_tracker_locked(&mut st, true));
+        }
+
+        let stats = controller.get_listening_stats(0).expect("stats");
+        assert_eq!(stats.total_plays, 1);
+        assert_eq!(stats.total_listened_ms, 145_000);
+
+        controller.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn playing_online_track_immediately_persists_recent_meta_for_widget_resume_before_30s() {
+        let (root, cfg) = temp_cfg("widget_resume_meta");
+        let sink = Arc::new(RecordingSink::default());
+        let controller = FerricController::new(
+            cfg.clone(),
+            Arc::clone(&sink) as Arc<dyn ControllerEventSink>,
+        )
+        .expect("ctrl");
+
+        let online_track = Track {
+            id: "yt:video:2NyIupIueAY".to_string(),
+            title: "Nobody Gets Me".to_string(),
+            artist: "SZA".to_string(),
+            album: "SOS".to_string(),
+            duration_ms: 181_000,
+            path: None,
+            source: TrackSource::YouTubeMusic,
+            codec: "OPUS".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 160,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: Some("2NyIupIueAY".to_string()),
+            thumbnail_url: Some("https://example.com/sza.jpg".to_string()),
+            replay_gain_db: 0,
+            liked: false,
+        };
+
+        controller
+            .play_queue(vec![online_track.clone()], 0, "Home".to_string())
+            .expect("play_queue succeeds");
+
+        {
+            let st = controller.state.lock().unwrap();
+            let stored = st
+                .db
+                .get_track_by_id(&online_track.id)
+                .expect("db lookup")
+                .expect("track metadata persisted immediately before 30s");
+            assert_eq!(stored.title, "Nobody Gets Me");
+            assert_eq!(stored.artist, "SZA");
+            assert_eq!(
+                st.session.last_track_id.as_deref(),
+                Some("yt:video:2NyIupIueAY")
+            );
+        }
+        assert_eq!(
+            controller
+                .get_listening_stats(0)
+                .expect("stats")
+                .total_plays,
+            0,
+            "short playback under 30s must not inflate play_history counts"
+        );
+
+        controller.shutdown();
+
+        // Simulate cold restart and verify play_track(id) resolves the track directly from recent_track_meta.
+        let controller2 = FerricController::new(cfg, sink).expect("reopen ctrl");
+        assert!(
+            controller2.play_track(&online_track.id).is_ok(),
+            "widget resume by track_id after cold restart must find online track in recent_track_meta"
+        );
+        controller2.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -344,29 +344,12 @@ impl FerricController {
         Ok(())
     }
 
-    /// Instant zero-allocation local search over SQLite library using `ferric_core::text`.
+    /// Instant zero-allocation local search over SQLite library using bounded SQL query.
     pub fn instant_search_local(&self, query: &str) -> ControllerResult<Vec<Track>> {
         let q = query.trim();
+        let cap = if q.is_empty() { 60 } else { 80 };
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let all = st.db.list_tracks("")?;
-        if q.is_empty() {
-            return Ok(all.into_iter().take(60).collect());
-        }
-        let tokens: Vec<&str> = q.split_whitespace().collect();
-        let mut hits: Vec<Track> = Vec::with_capacity(80);
-        for t in all {
-            if tokens.iter().all(|tok| {
-                contains_ascii_icase(&t.title, tok)
-                    || contains_ascii_icase(&t.artist, tok)
-                    || contains_ascii_icase(&t.album, tok)
-            }) {
-                hits.push(t);
-                if hits.len() >= 80 {
-                    break;
-                }
-            }
-        }
-        Ok(hits)
+        Ok(st.db.search_tracks_bounded(q, cap)?)
     }
 
     /// Load or weighted-refresh the Home screen asynchronously (Mood Chips, Quick Picks,
@@ -593,8 +576,12 @@ impl FerricController {
                             st.home_cache.clone()
                         };
                         this.sink.on_home_updated(fallback_snap);
+                        let clean = ferric_core::errors::humanize_error(
+                            &err.to_string(),
+                            Some("refresh Home"),
+                        );
                         this.sink
-                            .on_toast(format!("Showing offline Home (online refresh: {err})"));
+                            .on_toast(format!("Showing offline Home · {clean}"));
                     }
                 }
             });
@@ -897,14 +884,28 @@ impl FerricController {
                             }
                             Err(SpotifyWebSyncError::AuthExpired) => {
                                 this.sink.on_spotify_auth_expired();
-                                this.sink.on_toast(
-                                    "Spotify session expired; refreshing token...".to_string(),
-                                );
+                                let still_active = {
+                                    let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.detail_gen == gen_id
+                                };
+                                if still_active {
+                                    this.sink.on_toast(
+                                        "Spotify session expired; refreshing token...".to_string(),
+                                    );
+                                }
                                 return;
                             }
                             Err(SpotifyWebSyncError::FallbackToRest(err)) => {
-                                this.sink
-                                    .on_toast(format!("Failed to load Spotify station: {err}"));
+                                let still_active = {
+                                    let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.detail_gen == gen_id
+                                };
+                                if still_active {
+                                    this.sink.on_toast(ferric_core::errors::humanize_error(
+                                        &err,
+                                        Some("load Spotify station"),
+                                    ));
+                                }
                                 return;
                             }
                         }
@@ -917,8 +918,16 @@ impl FerricController {
                                 }
                             }
                             Err(err) => {
-                                this.sink
-                                    .on_toast(format!("Failed to expand station: {err}"));
+                                let still_active = {
+                                    let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.detail_gen == gen_id
+                                };
+                                if still_active {
+                                    this.sink.on_toast(ferric_core::errors::humanize_error(
+                                        &err.to_string(),
+                                        Some("load station"),
+                                    ));
+                                }
                                 return;
                             }
                         }
@@ -1010,8 +1019,16 @@ impl FerricController {
                     }
                 }
                 Err(err) => {
-                    this.sink
-                        .on_toast(format!("Failed to load collection: {err}"));
+                    let still_active = {
+                        let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                        st.detail_gen == gen_id
+                    };
+                    if still_active {
+                        this.sink.on_toast(ferric_core::errors::humanize_error(
+                            &err.to_string(),
+                            Some("load this collection"),
+                        ));
+                    }
                 }
             });
         Ok(())
@@ -1023,6 +1040,10 @@ impl FerricController {
         let q = query.trim().to_string();
         let local_tracks = self.instant_search_local(&q)?;
         if q.is_empty() {
+            {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.search_gen = st.search_gen.wrapping_add(1);
+            }
             self.sink.on_search_results(SearchSnapshot {
                 query: String::new(),
                 local_tracks,
@@ -1066,7 +1087,16 @@ impl FerricController {
                     {
                         Ok(tracks) => (tracks, Vec::new()),
                         Err(err) => {
-                            this.sink.on_toast(format!("Online search failed: {err}"));
+                            let still_active = {
+                                let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.search_gen == gen_id
+                            };
+                            if still_active {
+                                this.sink.on_toast(ferric_core::errors::humanize_error(
+                                    &err.to_string(),
+                                    Some("search online"),
+                                ));
+                            }
                             (Vec::new(), Vec::new())
                         }
                     },
@@ -1175,7 +1205,16 @@ impl FerricController {
                                     .collect(),
                             ),
                             Err(err) => {
-                                this.sink.on_toast(format!("Genre browse failed: {err}"));
+                                let still_active = {
+                                    let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.search_gen == gen_id
+                                };
+                                if still_active {
+                                    this.sink.on_toast(ferric_core::errors::humanize_error(
+                                        &err.to_string(),
+                                        Some("load this genre"),
+                                    ));
+                                }
                                 (Vec::new(), Vec::new())
                             }
                         },
@@ -1264,7 +1303,10 @@ impl FerricController {
                             .on_toast(format!("Imported \"{name}\" ({count} tracks)"));
                     }
                     Err(err) => {
-                        this.sink.on_toast(format!("URL import failed: {err}"));
+                        this.sink.on_toast(ferric_core::errors::humanize_error(
+                            &err.to_string(),
+                            Some("import link"),
+                        ));
                     }
                 }
             });
@@ -1346,5 +1388,38 @@ mod tests {
         let refreshed = merge_stations_rotated(&sp, algo, &excluded, 1, true);
         assert_ne!(init[0].seed_artist, refreshed[0].seed_artist);
         assert_eq!(refreshed[0].seed_artist, "Algo 1");
+    }
+
+    #[test]
+    fn empty_search_online_increments_search_gen_to_cancel_inflight_results() {
+        let root = std::env::temp_dir().join(format!(
+            "ferric_home_search_gen_{}_{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let cfg = crate::ControllerConfig {
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+            device_id: "home_test".to_string(),
+            device_name: "Home Test".to_string(),
+            device_kind: ferric_sync::DeviceKind::Phone,
+            enable_connect: false,
+            headless_audio: true,
+        };
+        let ctrl =
+            crate::FerricController::new(cfg, std::sync::Arc::new(crate::events::NoopEventSink))
+                .expect("ctrl");
+
+        let before = ctrl.state.lock().unwrap().search_gen;
+        ctrl.search_online("   ".to_string()).expect("clear search");
+        let after = ctrl.state.lock().unwrap().search_gen;
+        assert_eq!(
+            after,
+            before.wrapping_add(1),
+            "empty query must bump search_gen so stale async results/errors are discarded"
+        );
+
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

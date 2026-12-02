@@ -203,7 +203,9 @@ impl FerricController {
 
     pub fn list_recent_songs(&self) -> ControllerResult<Vec<Track>> {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let rows = st.db.list_tracks_by_ids(&st.session.recent_track_ids)?;
+        let rows = st
+            .db
+            .list_recent_tracks_by_ids(&st.session.recent_track_ids)?;
         Ok(rows)
     }
 
@@ -1166,12 +1168,48 @@ impl FerricController {
                 .active_queue_index
                 .saturating_add(1)
                 .saturating_add(offset);
-            self.forward_remote_action(ferric_sync::RemoteAction::JumpToQueueIndex {
-                index: target_idx,
-            });
+            if let Some(entry) = snap.active_queue.get(target_idx) {
+                self.forward_remote_action(ferric_sync::RemoteAction::JumpToQueueTrack {
+                    track_id: entry.track_id.clone(),
+                    index: target_idx,
+                });
+            } else {
+                self.forward_remote_action(ferric_sync::RemoteAction::JumpToQueueIndex {
+                    index: target_idx,
+                });
+            }
             return Ok(());
         }
         self.jump_queue_with(|queue| queue.jump_to_upcoming(offset).cloned())
+    }
+
+    /// Jumps directly to a previously played item in `queue_history(QUEUE_HISTORY_EMIT_LIMIT)`.
+    pub fn jump_to_history(self: &Arc<Self>, history_index: usize) -> ControllerResult<()> {
+        if self.is_controlling_remote() {
+            let snap = self.get_connect_state();
+            let hist_start = snap
+                .active_queue_index
+                .saturating_sub(crate::QUEUE_HISTORY_EMIT_LIMIT);
+            let target_idx = hist_start.saturating_add(history_index);
+            if target_idx < snap.active_queue_index {
+                if let Some(entry) = snap.active_queue.get(target_idx) {
+                    self.forward_remote_action(ferric_sync::RemoteAction::JumpToQueueTrack {
+                        track_id: entry.track_id.clone(),
+                        index: target_idx,
+                    });
+                } else {
+                    self.forward_remote_action(ferric_sync::RemoteAction::JumpToQueueIndex {
+                        index: target_idx,
+                    });
+                }
+            }
+            return Ok(());
+        }
+        self.jump_queue_with(|queue| {
+            queue
+                .jump_to_history(history_index, crate::QUEUE_HISTORY_EMIT_LIMIT)
+                .cloned()
+        })
     }
 
     pub(crate) fn jump_to_connect_window_local_only(
@@ -1181,37 +1219,53 @@ impl FerricController {
         self.jump_queue_with(|queue| queue.jump_to_connect_window_index(window_idx, 200).cloned())
     }
 
+    pub(crate) fn jump_to_connect_track_local_only(
+        self: &Arc<Self>,
+        track_id: &str,
+        window_idx: usize,
+    ) -> ControllerResult<()> {
+        self.jump_queue_with(|queue| {
+            queue
+                .jump_to_track_id_or_window_index(track_id, window_idx, 200)
+                .cloned()
+        })
+    }
+
     fn jump_queue_with<F>(self: &Arc<Self>, pick: F) -> ControllerResult<()>
     where
         F: FnOnce(&mut ferric_core::queue::PlayQueue) -> Option<Track>,
     {
         self.ensure_audio_started()?;
         let current_seq = self.telemetry().track_finished_seq;
-        let (target, up_next, gen_id) = {
+        let (target, up_next, gen_id, library_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let next_t = pick(&mut st.queue);
+            let Some(next_t) = pick(&mut st.queue) else {
+                return Ok(());
+            };
+            let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
             st.last_finished_seq = current_seq;
+            st.awaiting_local_load = true;
+            st.pending_advance_after_extend = false;
             st.paused_while_resolving = false;
             st.pending_handoff_seek_ms = None;
+            st.was_playing_last_tick = false;
             st.resolve_gen = st.resolve_gen.wrapping_add(1);
             let upcoming: Vec<Track> = st.queue.peek_upcoming(250).into_iter().cloned().collect();
-            if let Some(t) = &next_t {
-                st.play_tracker = Some(crate::ActivePlayTracker {
-                    track_id: t.id.clone(),
-                    artist: t.artist.clone(),
-                    duration_ms: t.duration_ms,
-                    listened_ms: 0,
-                    logged: false,
-                });
-            }
-            (next_t, upcoming, st.resolve_gen)
+            st.play_tracker = Some(crate::ActivePlayTracker::new(next_t.clone()));
+            crate::FerricController::remember_current_track_locked(&mut st, &next_t);
+            (next_t, upcoming, st.resolve_gen, flushed_lib)
         };
-        self.sink.on_now_playing(target.clone());
-        self.sink.on_queue_changed(up_next);
-        if let Some(t) = target {
-            self.dispatch_track_playback(&t, gen_id)?;
+        if library_changed {
+            self.sink.on_library_changed();
         }
-        self.push_connect_playback_snapshot();
+        self.sink.on_now_playing(Some(target.clone()));
+        self.sink.on_queue_changed(up_next);
+        let immediate_local = self.dispatch_track_playback(&target, gen_id)?;
+        if immediate_local {
+            self.push_connect_playback_snapshot();
+        } else {
+            self.push_connect_playback_snapshot_override(Some(false), Some(0));
+        }
         self.wake_monitor();
         Ok(())
     }
@@ -1268,11 +1322,7 @@ impl FerricController {
     pub(crate) fn clear_up_next_local_only(&self) {
         {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(cur) = st.queue.current().cloned() {
-                st.queue.set_tracks(vec![cur], Some(0));
-            } else {
-                st.queue.set_tracks(Vec::new(), None);
-            }
+            st.queue.clear_up_next_preserving_history();
         }
         self.queue_upcoming_deck_b();
         self.sink.on_queue_changed(Vec::new());

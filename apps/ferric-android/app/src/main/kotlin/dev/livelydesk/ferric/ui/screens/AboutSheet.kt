@@ -42,11 +42,13 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +69,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.livelydesk.ferric.BuildConfig
 import dev.livelydesk.ferric.R
+import dev.livelydesk.ferric.core.ApkInstallStatus
+import dev.livelydesk.ferric.core.InAppApkInstaller
 import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.core.UpdateCheckOutcome
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
@@ -86,6 +90,9 @@ private const val SUPPORT_SAWERIA_URL = "https://saweria.co/BuyMatcha"
 fun AboutSheet(
     state: PlaybackUiState,
     onCheckForUpdates: ((UpdateCheckOutcome) -> Unit) -> Unit,
+    onStartInAppUpdate: (String) -> Unit,
+    onInstallReadyUpdate: (String, String) -> Unit,
+    onCancelInAppUpdate: () -> Unit,
     onToggleAutoCheckUpdates: (Boolean) -> Unit,
     onMessage: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -96,6 +103,7 @@ fun AboutSheet(
     var updateOutcome by remember { mutableStateOf<UpdateCheckOutcome?>(null) }
     var checkingUpdate by remember { mutableStateOf(false) }
     val shownOutcome = updateOutcome ?: state.availableUpdate
+    val displayVersion = remember { InAppApkInstaller.normalizeAppVersion(BuildConfig.VERSION_NAME) }
 
     fun openUrl(url: String) {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
@@ -193,18 +201,36 @@ fun AboutSheet(
                     ),
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
+                    val installState = state.updateInstallState
+                    val availableTag = shownOutcome?.tag?.takeIf { it.isNotBlank() }
+                    val isDownloading = installState is ApkInstallStatus.Downloading
+                    val readyPath = when (installState) {
+                        is ApkInstallStatus.ReadyToInstall -> installState.apkPath
+                        is ApkInstallStatus.NeedsInstallPermission -> installState.apkPath
+                        is ApkInstallStatus.Installing -> installState.apkPath
+                        else -> null
+                    }
+                    val readyTag = when (installState) {
+                        is ApkInstallStatus.ReadyToInstall -> installState.tag
+                        is ApkInstallStatus.NeedsInstallPermission -> installState.tag
+                        is ApkInstallStatus.Installing -> installState.tag
+                        else -> availableTag
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = !checkingUpdate) {
-                                val availableUrl = shownOutcome?.releaseUrl
-                                if (availableUrl != null && shownOutcome.hasUpdate) {
-                                    openUrl(availableUrl)
-                                } else {
-                                    checkingUpdate = true
-                                    onCheckForUpdates { res ->
-                                        checkingUpdate = false
-                                        updateOutcome = res
+                            .clickable(enabled = !checkingUpdate && !isDownloading) {
+                                when {
+                                    readyPath != null && !readyTag.isNullOrBlank() ->
+                                        onInstallReadyUpdate(readyTag, readyPath)
+                                    shownOutcome?.hasUpdate == true && !availableTag.isNullOrBlank() ->
+                                        onStartInAppUpdate(availableTag)
+                                    else -> {
+                                        checkingUpdate = true
+                                        onCheckForUpdates { res ->
+                                            checkingUpdate = false
+                                            updateOutcome = res
+                                        }
                                     }
                                 }
                             }
@@ -222,9 +248,28 @@ fun AboutSheet(
                             Text(
                                 text = when {
                                     checkingUpdate -> "Checking for updates..."
-                                    shownOutcome?.hasUpdate == true -> "Update available: ${shownOutcome.tag}"
-                                    shownOutcome?.upToDate == true -> "Up to date (v${BuildConfig.VERSION_NAME})"
-                                    shownOutcome?.error != null -> "Update check failed · Tap to retry"
+                                    installState is ApkInstallStatus.Downloading -> {
+                                        val p = installState.percent
+                                        when {
+                                            p == null -> "Connecting (${installState.tag})..."
+                                            p >= 100 -> "Verifying ${installState.tag}..."
+                                            else -> "Downloading ${installState.tag} · $p%"
+                                        }
+                                    }
+                                    readyPath != null && !readyTag.isNullOrBlank() ->
+                                        if (installState is ApkInstallStatus.NeedsInstallPermission) {
+                                            "Allow install permission · Tap to install $readyTag"
+                                        } else {
+                                            "Install $readyTag now"
+                                        }
+                                    installState is ApkInstallStatus.Failed ->
+                                        "Update failed · Tap to retry"
+                                    shownOutcome?.hasUpdate == true ->
+                                        "Update available: ${shownOutcome.tag} · Tap to install"
+                                    shownOutcome?.upToDate == true ->
+                                        "Up to date (v$displayVersion)"
+                                    shownOutcome?.error != null ->
+                                        "Update check failed · Tap to retry"
                                     else -> "Check for updates"
                                 },
                                 style = MaterialTheme.typography.titleMedium,
@@ -232,13 +277,21 @@ fun AboutSheet(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            val detail = shownOutcome?.error ?: shownOutcome?.summary
+                            val detail = when (installState) {
+                                is ApkInstallStatus.Failed -> installState.message
+                                is ApkInstallStatus.Downloading -> "Downloading verified APK inside Ferric"
+                                else -> shownOutcome?.error ?: shownOutcome?.summary
+                            }
                             if (!detail.isNullOrBlank()) {
                                 Spacer(Modifier.height(2.dp))
                                 Text(
                                     text = detail,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = palette.textSecondary,
+                                    color = if (installState is ApkInstallStatus.Failed) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        palette.textSecondary
+                                    },
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -250,11 +303,56 @@ fun AboutSheet(
                                 strokeWidth = 2.dp,
                                 modifier = Modifier.size(18.dp),
                             )
+                        } else if (installState is ApkInstallStatus.Downloading) {
+                            TextButton(
+                                onClick = onCancelInAppUpdate,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text("Cancel", color = palette.accent)
+                            }
                         } else {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                                 contentDescription = null,
                                 tint = palette.textSecondary,
+                            )
+                        }
+                    }
+                    if (installState is ApkInstallStatus.Downloading) {
+                        val pct = installState.percent
+                        Box(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
+                            if (pct == null || pct >= 100) {
+                                LinearProgressIndicator(
+                                    color = palette.accent,
+                                    trackColor = dividerColor,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(999.dp)),
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    progress = { pct / 100f },
+                                    color = palette.accent,
+                                    trackColor = dividerColor,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(999.dp)),
+                                )
+                            }
+                        }
+                    } else if (installState is ApkInstallStatus.Failed) {
+                        val fallbackUrl = shownOutcome?.releaseUrl?.takeIf { it.isNotBlank() }
+                            ?: FERRIC_RELEASES_URL
+                        TextButton(
+                            onClick = { openUrl(fallbackUrl) },
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = "Open GitHub release page",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.accent,
                             )
                         }
                     }

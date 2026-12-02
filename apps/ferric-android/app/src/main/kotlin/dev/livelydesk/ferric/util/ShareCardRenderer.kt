@@ -19,6 +19,7 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -33,6 +34,7 @@ import androidx.core.content.res.ResourcesCompat
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.drawable.DrawableCompat
 import androidx.core.graphics.withSave
+import dev.livelydesk.ferric.core.runCatchingCancelSafe
 import androidx.core.graphics.withTranslation
 import coil3.SingletonImageLoader
 import coil3.request.CachePolicy
@@ -86,6 +88,11 @@ enum class PosterParticleEffect(val label: String) {
     HEARTS("Hearts"),
     EMBERS("Embers"),
     AURORA_BOKEH("Bokeh"),
+    LIGHT_LEAKS("Leaks"),
+    PRISM_SHARDS("Prism"),
+    FILM_GRAIN("Grain"),
+    NEON_BEAMS("Beams"),
+    CONFETTI("Confetti"),
 }
 
 data class ShareCollageItem(
@@ -185,8 +192,9 @@ object ShareCardRenderer {
         bgOffsetX: Float = 0f,
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
+        cardScale: Float = 1f,
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancelSafe {
             val outFile = renderToCachePng(
                 context = context,
                 track = track,
@@ -203,6 +211,7 @@ object ShareCardRenderer {
                 bgOffsetX = bgOffsetX,
                 bgOffsetY = bgOffsetY,
                 bgScale = bgScale,
+                cardScale = cardScale,
             )
             launchShareFileIntent(
                 context = context,
@@ -232,8 +241,9 @@ object ShareCardRenderer {
         bgOffsetX: Float = 0f,
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
+        cardScale: Float = 1f,
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancelSafe {
             val cacheFile = renderToCachePng(
                 context = context,
                 track = track,
@@ -250,6 +260,7 @@ object ShareCardRenderer {
                 bgOffsetX = bgOffsetX,
                 bgOffsetY = bgOffsetY,
                 bgScale = bgScale,
+                cardScale = cardScale,
             )
             saveFileToGallery(
                 context = context,
@@ -276,11 +287,12 @@ object ShareCardRenderer {
         bgDarken: Float = 0.22f,
         bgBlurFraction: Float = 0f,
         subjectCutoutEnabled: Boolean = false,
+        subjectCutoutEffect: SubjectCutoutEffect = SubjectCutoutEffect.NONE,
         bgOffsetX: Float = 0f,
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancelSafe {
             val outFile = renderCollageToCachePng(
                 context = context,
                 items = items,
@@ -296,6 +308,7 @@ object ShareCardRenderer {
                 bgDarken = bgDarken,
                 bgBlurFraction = bgBlurFraction,
                 subjectCutoutEnabled = subjectCutoutEnabled,
+                subjectCutoutEffect = subjectCutoutEffect,
                 bgOffsetX = bgOffsetX,
                 bgOffsetY = bgOffsetY,
                 bgScale = bgScale,
@@ -328,11 +341,12 @@ object ShareCardRenderer {
         bgDarken: Float = 0.22f,
         bgBlurFraction: Float = 0f,
         subjectCutoutEnabled: Boolean = false,
+        subjectCutoutEffect: SubjectCutoutEffect = SubjectCutoutEffect.NONE,
         bgOffsetX: Float = 0f,
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingCancelSafe {
             val cacheFile = renderCollageToCachePng(
                 context = context,
                 items = items,
@@ -348,6 +362,7 @@ object ShareCardRenderer {
                 bgDarken = bgDarken,
                 bgBlurFraction = bgBlurFraction,
                 subjectCutoutEnabled = subjectCutoutEnabled,
+                subjectCutoutEffect = subjectCutoutEffect,
                 bgOffsetX = bgOffsetX,
                 bgOffsetY = bgOffsetY,
                 bgScale = bgScale,
@@ -424,12 +439,17 @@ object ShareCardRenderer {
             val resolver = context.contentResolver
             val uri = resolver.insert(collection, values)
                 ?: error("Failed to create gallery entry")
-            resolver.openOutputStream(uri)?.use { out ->
-                sourceFile.inputStream().use { input -> input.copyTo(out) }
-            } ?: error("Failed to write gallery file")
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    sourceFile.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("Failed to write gallery file")
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw t
+            }
             return "$displayFolder/$fileName"
         }
         val targetDir = File(
@@ -438,6 +458,14 @@ object ShareCardRenderer {
         ).apply { mkdirs() }
         val dest = File(targetDir, fileName)
         sourceFile.copyTo(dest, overwrite = true)
+        runCatching {
+            MediaScannerConnection.scanFile(
+                context.applicationContext,
+                arrayOf(dest.absolutePath),
+                arrayOf(mimeType),
+                null,
+            )
+        }
         return dest.absolutePath
     }
 
@@ -457,6 +485,7 @@ object ShareCardRenderer {
         bgOffsetX: Float = 0f,
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
+        cardScale: Float = 1f,
     ): File {
         val artBitmap = fetchBitmap(context, track.thumbnailUrl, maxSize = 512)
         val customBgBitmap = if (customBackgroundUri != null) {
@@ -489,6 +518,7 @@ object ShareCardRenderer {
                 bgOffsetX = if (customBgBitmap != null) bgOffsetX else 0f,
                 bgOffsetY = if (customBgBitmap != null) bgOffsetY else 0f,
                 bgScale = if (customBgBitmap != null) bgScale else 1f,
+                cardScale = cardScale,
             )
             FileOutputStream(outFile).use { fos ->
                 bitmap.compress(Bitmap.CompressFormat.PNG, 96, fos)
@@ -514,6 +544,7 @@ object ShareCardRenderer {
         bgDarken: Float,
         bgBlurFraction: Float,
         subjectCutoutEnabled: Boolean,
+        subjectCutoutEffect: SubjectCutoutEffect = SubjectCutoutEffect.NONE,
         bgOffsetX: Float = 0f,
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
@@ -527,7 +558,7 @@ object ShareCardRenderer {
         val effOy = if (customBackgroundUri != null) bgOffsetY else 0f
         val effScale = if (customBackgroundUri != null) bgScale.coerceIn(1f, 2.8f) else 1f
         val clampedBlur = bgBlurFraction.coerceIn(0f, 1f)
-        val cutoutBmp = if (subjectCutoutEnabled && rawBgPhoto != null && !rawBgPhoto.isRecycled && items.any { it.behindSubject }) {
+        val cutoutBmp = if (subjectCutoutEnabled && rawBgPhoto != null && !rawBgPhoto.isRecycled && (items.any { it.behindSubject } || subjectCutoutEffect != SubjectCutoutEffect.NONE)) {
             val croppedForSeg = SubjectCutoutHelper.cropCenterToTarget(
                 src = rawBgPhoto,
                 targetW = w,
@@ -536,7 +567,7 @@ object ShareCardRenderer {
                 offsetY = effOy,
                 bgScale = effScale,
             )
-            try {
+            val rawCutout = try {
                 SubjectCutoutHelper.extractSubjectCutout(
                     context = context,
                     croppedBackdrop = croppedForSeg,
@@ -544,6 +575,17 @@ object ShareCardRenderer {
                 )
             } finally {
                 croppedForSeg.recycle()
+            }
+            if (rawCutout != null && subjectCutoutEffect != SubjectCutoutEffect.NONE) {
+                val styled = SubjectCutoutHelper.applyCutoutEffect(
+                    cutoutBmp = rawCutout,
+                    effect = subjectCutoutEffect,
+                    accentArgb = coverShade.accent.toArgb(),
+                )
+                if (styled !== rawCutout) rawCutout.recycle()
+                styled
+            } else {
+                rawCutout
             }
         } else {
             null
@@ -980,7 +1022,7 @@ object ShareCardRenderer {
 
     internal suspend fun fetchBitmap(context: Context, source: Any?, maxSize: Int): Bitmap? {
         if (source == null || (source is String && source.isBlank())) return null
-        return runCatching {
+        return runCatchingCancelSafe {
             val loader = SingletonImageLoader.get(context.applicationContext)
             val req = ImageRequest.Builder(context.applicationContext)
                 .data(if (source is String) ArtworkUrls.forTarget(source, maxSize) else source)
@@ -1193,28 +1235,28 @@ object ShareCardRenderer {
             PosterParticleEffect.NONE -> Unit
             PosterParticleEffect.STARDUST -> {
                 cardRimCorners.forEachIndexed { idx, (sx, sy) ->
-                    val r = (if (idx % 2 == 0) 34f else 26f) * s
-                    drawSparkleStar(canvas, sx, sy, r, Color.argb(238, 255, 255, 255))
+                    val r = (if (idx % 2 == 0) 36f else 28f) * s
+                    drawSparkleStar(canvas, sx, sy, r, Color.argb(242, 255, 255, 255))
                 }
                 val starSpecs = listOf(
-                    floatArrayOf(0.11f, 0.14f, 18f, 0.85f),
-                    floatArrayOf(0.87f, 0.12f, 22f, 0.90f),
-                    floatArrayOf(0.18f, 0.42f, 12f, 0.70f),
-                    floatArrayOf(0.84f, 0.46f, 15f, 0.78f),
-                    floatArrayOf(0.09f, 0.76f, 20f, 0.86f),
-                    floatArrayOf(0.90f, 0.72f, 17f, 0.82f),
-                    floatArrayOf(0.50f, 0.08f, 14f, 0.72f),
-                    floatArrayOf(0.34f, 0.88f, 15f, 0.74f),
-                    floatArrayOf(0.71f, 0.86f, 13f, 0.72f),
-                    floatArrayOf(0.24f, 0.09f, 9f, 0.68f),
-                    floatArrayOf(0.78f, 0.28f, 10f, 0.65f),
-                    floatArrayOf(0.15f, 0.61f, 10f, 0.64f),
+                    floatArrayOf(0.11f, 0.14f, 19f, 0.88f),
+                    floatArrayOf(0.87f, 0.12f, 23f, 0.92f),
+                    floatArrayOf(0.18f, 0.42f, 13f, 0.72f),
+                    floatArrayOf(0.84f, 0.46f, 16f, 0.80f),
+                    floatArrayOf(0.09f, 0.76f, 21f, 0.88f),
+                    floatArrayOf(0.90f, 0.72f, 18f, 0.84f),
+                    floatArrayOf(0.50f, 0.08f, 15f, 0.74f),
+                    floatArrayOf(0.34f, 0.88f, 16f, 0.76f),
+                    floatArrayOf(0.71f, 0.86f, 14f, 0.74f),
+                    floatArrayOf(0.24f, 0.09f, 10f, 0.70f),
+                    floatArrayOf(0.78f, 0.28f, 11f, 0.68f),
+                    floatArrayOf(0.15f, 0.61f, 11f, 0.66f),
                 )
                 starSpecs.forEachIndexed { idx, spec ->
                     val px = spec[0] * w
                     val py = spec[1] * h
                     val r = spec[2] * s
-                    val a = (spec[3] * 255f).roundToInt().coerceIn(80, 245)
+                    val a = (spec[3] * 255f).roundToInt().coerceIn(85, 248)
                     val col = if (idx % 3 == 0) {
                         Color.argb(a, (accR + 255) / 2, (accG + 255) / 2, (accB + 255) / 2)
                     } else {
@@ -1225,11 +1267,25 @@ object ShareCardRenderer {
                 val microDots = listOf(
                     0.07f to 0.26f, 0.93f to 0.34f, 0.06f to 0.55f, 0.91f to 0.59f,
                     0.42f to 0.14f, 0.61f to 0.18f, 0.27f to 0.79f, 0.79f to 0.81f,
+                    0.37f to 0.06f, 0.66f to 0.93f,
                 )
                 val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
                 microDots.forEachIndexed { i, (nx, ny) ->
-                    dotPaint.color = Color.argb(if (i % 2 == 0) 205 else 155, 255, 255, 255)
-                    canvas.drawCircle(nx * w, ny * h, (3.2f + (i % 3) * 1.4f) * s, dotPaint)
+                    val rDot = (3.4f + (i % 3) * 1.4f) * s
+                    val cx = nx * w
+                    val cy = ny * h
+                    dotPaint.shader = RadialGradient(
+                        cx,
+                        cy,
+                        (rDot * 2.4f).coerceAtLeast(2f),
+                        intArrayOf(
+                            Color.argb(if (i % 2 == 0) 215 else 165, 255, 255, 255),
+                            Color.TRANSPARENT,
+                        ),
+                        floatArrayOf(0f, 1f),
+                        Shader.TileMode.CLAMP,
+                    )
+                    canvas.drawCircle(cx, cy, rDot * 2.4f, dotPaint)
                 }
             }
             PosterParticleEffect.HEARTS -> {
@@ -1263,23 +1319,22 @@ object ShareCardRenderer {
                 }
             }
             PosterParticleEffect.EMBERS -> {
-                // Soft lower warm atmospheric amber glow wash
                 val glowWash = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     shader = LinearGradient(
                         0f,
-                        h * 0.62f,
+                        h * 0.60f,
                         0f,
                         h,
                         intArrayOf(
                             Color.TRANSPARENT,
-                            Color.argb(46, 255, 108, 30),
-                            Color.argb(82, 255, 74, 18),
+                            Color.argb(44, 255, 112, 32),
+                            Color.argb(88, 255, 70, 18),
                         ),
-                        floatArrayOf(0f, 0.58f, 1f),
+                        floatArrayOf(0f, 0.56f, 1f),
                         Shader.TileMode.CLAMP,
                     )
                 }
-                canvas.drawRect(0f, h * 0.62f, w, h, glowWash)
+                canvas.drawRect(0f, h * 0.60f, w, h, glowWash)
 
                 val emberSpecs = listOf(
                     floatArrayOf(0.08f, 0.88f, 24f, 8f, 0.92f),
@@ -1307,21 +1362,50 @@ object ShareCardRenderer {
                         tiltDeg = spec[3],
                         alpha = spec[4],
                         hotCore = idx % 2 == 0,
+                        scale = s,
                     )
                 }
             }
             PosterParticleEffect.AURORA_BOKEH -> {
+                val largePools = listOf(
+                    floatArrayOf(0.16f, 0.20f, 128f, 0.14f),
+                    floatArrayOf(0.85f, 0.34f, 142f, 0.12f),
+                    floatArrayOf(0.22f, 0.78f, 136f, 0.13f),
+                )
+                largePools.forEachIndexed { idx, spec ->
+                    val cx = spec[0] * w
+                    val cy = spec[1] * h
+                    val r = spec[2] * s
+                    val cr = if (idx == 0) (accR + 220) / 2 else if (idx == 1) 140 else accR
+                    val cg = if (idx == 0) (accG + 235) / 2 else if (idx == 1) 225 else (accG + 180) / 2
+                    val cb = if (idx == 0) (accB + 255) / 2 else if (idx == 1) 255 else 255
+                    val poolPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        shader = RadialGradient(
+                            cx,
+                            cy,
+                            r.coerceAtLeast(3f),
+                            intArrayOf(
+                                Color.argb((spec[3] * 255f).roundToInt(), cr, cg, cb),
+                                Color.TRANSPARENT,
+                            ),
+                            floatArrayOf(0f, 1f),
+                            Shader.TileMode.CLAMP,
+                        )
+                    }
+                    canvas.drawCircle(cx, cy, r, poolPaint)
+                }
+
                 val orbs = listOf(
-                    floatArrayOf(0.12f, 0.14f, 44f, 0.32f),
-                    floatArrayOf(0.88f, 0.18f, 54f, 0.28f),
-                    floatArrayOf(0.07f, 0.50f, 38f, 0.26f),
-                    floatArrayOf(0.92f, 0.56f, 48f, 0.30f),
-                    floatArrayOf(0.17f, 0.82f, 52f, 0.32f),
-                    floatArrayOf(0.83f, 0.81f, 42f, 0.30f),
-                    floatArrayOf(0.48f, 0.09f, 32f, 0.24f),
-                    floatArrayOf(0.51f, 0.89f, 36f, 0.26f),
-                    floatArrayOf(0.25f, 0.32f, 22f, 0.35f),
-                    floatArrayOf(0.75f, 0.37f, 24f, 0.32f),
+                    floatArrayOf(0.12f, 0.14f, 44f, 0.34f),
+                    floatArrayOf(0.88f, 0.18f, 54f, 0.30f),
+                    floatArrayOf(0.07f, 0.50f, 38f, 0.28f),
+                    floatArrayOf(0.92f, 0.56f, 48f, 0.32f),
+                    floatArrayOf(0.17f, 0.82f, 52f, 0.34f),
+                    floatArrayOf(0.83f, 0.81f, 42f, 0.32f),
+                    floatArrayOf(0.48f, 0.09f, 32f, 0.26f),
+                    floatArrayOf(0.51f, 0.89f, 36f, 0.28f),
+                    floatArrayOf(0.25f, 0.32f, 22f, 0.36f),
+                    floatArrayOf(0.75f, 0.37f, 24f, 0.34f),
                 )
                 orbs.forEachIndexed { idx, spec ->
                     val cx = spec[0] * w
@@ -1338,7 +1422,7 @@ object ShareCardRenderer {
                             r.coerceAtLeast(2f),
                             intArrayOf(
                                 Color.argb((a * 255f).roundToInt(), cr, cg, cb),
-                                Color.argb((a * 110f).roundToInt(), cr, cg, cb),
+                                Color.argb((a * 120f).roundToInt(), cr, cg, cb),
                                 Color.TRANSPARENT,
                             ),
                             floatArrayOf(0f, 0.72f, 1f),
@@ -1348,12 +1432,21 @@ object ShareCardRenderer {
                     canvas.drawCircle(cx, cy, r, corePaint)
                     val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                         style = Paint.Style.STROKE
-                        strokeWidth = 2f * s
-                        color = Color.argb((a * 210f).roundToInt().coerceIn(30, 140), 255, 255, 255)
+                        strokeWidth = 2.1f * s
+                        color = Color.argb((a * 220f).roundToInt().coerceIn(36, 150), 255, 255, 255)
                     }
                     canvas.drawCircle(cx, cy, r * 0.86f, rimPaint)
+                    val glintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.argb((a * 195f).roundToInt().coerceIn(30, 125), 255, 255, 255)
+                    }
+                    canvas.drawCircle(cx - r * 0.28f, cy - r * 0.28f, r * 0.16f, glintPaint)
                 }
             }
+            PosterParticleEffect.LIGHT_LEAKS -> drawLightLeaks(canvas, w, h, s, accR, accG, accB)
+            PosterParticleEffect.PRISM_SHARDS -> drawPrismShards(canvas, w, h, s, accR, accG, accB)
+            PosterParticleEffect.FILM_GRAIN -> drawFilmGrain(canvas, w, h, s)
+            PosterParticleEffect.NEON_BEAMS -> drawNeonBeams(canvas, w, h, s, accR, accG, accB)
+            PosterParticleEffect.CONFETTI -> drawConfetti(canvas, w, h, s, accR, accG, accB)
         }
     }
 
@@ -1372,21 +1465,20 @@ object ShareCardRenderer {
         val baseR = if (useAccentTint) ((accR + 255 * 2) / 3).coerceIn(190, 255) else 255
         val baseG = if (useAccentTint) ((accG + 175 * 2) / 3).coerceIn(130, 240) else 210
         val baseB = if (useAccentTint) ((accB + 205 * 2) / 3).coerceIn(160, 255) else 232
-        val aGlow = (alpha * 115f).roundToInt().coerceIn(24, 150)
-        val aFill = (alpha * 78f).roundToInt().coerceIn(22, 110)
-        val aStroke = (alpha * 235f).roundToInt().coerceIn(90, 245)
+        val aGlow = (alpha * 120f).roundToInt().coerceIn(24, 155)
+        val aStroke = (alpha * 238f).roundToInt().coerceIn(92, 248)
 
         val halo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
                 cx,
                 cy,
-                (radius * 1.45f).coerceAtLeast(3f),
+                (radius * 1.52f).coerceAtLeast(3f),
                 intArrayOf(Color.argb(aGlow, baseR, baseG, baseB), Color.TRANSPARENT),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP,
             )
         }
-        canvas.drawCircle(cx, cy, radius * 1.45f, halo)
+        canvas.drawCircle(cx, cy, radius * 1.52f, halo)
 
         canvas.withSave {
             translate(cx, cy)
@@ -1402,7 +1494,19 @@ object ShareCardRenderer {
             }
             val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
-                color = Color.argb(aFill, baseR, baseG, baseB)
+                shader = LinearGradient(
+                    -r,
+                    -r,
+                    r,
+                    r,
+                    intArrayOf(
+                        Color.argb((alpha * 136f).roundToInt().coerceIn(32, 160), 255, 255, 255),
+                        Color.argb((alpha * 86f).roundToInt().coerceIn(24, 120), baseR, baseG, baseB),
+                        Color.argb((alpha * 54f).roundToInt().coerceIn(18, 86), baseR, (baseG * 0.85f).roundToInt(), baseB),
+                    ),
+                    floatArrayOf(0f, 0.45f, 1f),
+                    Shader.TileMode.CLAMP,
+                )
             }
             val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
@@ -1412,6 +1516,10 @@ object ShareCardRenderer {
             }
             drawPath(path, fillPaint)
             drawPath(path, strokePaint)
+            val specularPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb((alpha * 210f).roundToInt().coerceIn(45, 220), 255, 255, 255)
+            }
+            drawCircle(-r * 0.46f, -r * 0.44f, (r * 0.12f).coerceAtLeast(1.2f), specularPaint)
         }
     }
 
@@ -1423,19 +1531,21 @@ object ShareCardRenderer {
         tiltDeg: Float,
         alpha: Float,
         hotCore: Boolean,
+        scale: Float,
     ) {
-        val haloR = (radius * 2.1f).coerceAtLeast(4f)
-        val aHalo = (alpha * 135f).roundToInt().coerceIn(30, 165)
+        val haloR = (radius * 2.25f).coerceAtLeast(4f)
+        val aHalo = (alpha * 140f).roundToInt().coerceIn(32, 172)
         val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
                 cx,
                 cy,
                 haloR,
                 intArrayOf(
+                    Color.argb((alpha * 110f).roundToInt().coerceIn(28, 130), 255, 212, 120),
                     Color.argb(aHalo, 255, if (hotCore) 152 else 96, 26),
                     Color.TRANSPARENT,
                 ),
-                floatArrayOf(0f, 1f),
+                floatArrayOf(0f, 0.45f, 1f),
                 Shader.TileMode.CLAMP,
             )
         }
@@ -1469,16 +1579,44 @@ object ShareCardRenderer {
                 )
             }
             drawPath(path, sparkPaint)
+
+            if (radius >= 16f * scale) {
+                val tailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb((alpha * 165f).roundToInt().coerceIn(30, 185), 255, 178, 72)
+                }
+                drawCircle(wispW * 0.25f, wispH * 1.05f, (radius * 0.13f).coerceAtLeast(1.4f), tailPaint)
+                drawCircle(-wispW * 0.18f, wispH * 1.42f, (radius * 0.09f).coerceAtLeast(1.1f), tailPaint)
+            }
         }
     }
 
     internal fun drawSparkleStar(canvas: Canvas, cx: Float, cy: Float, radius: Float, colorArgb: Int) {
+        val alpha = Color.alpha(colorArgb).coerceAtLeast(90)
+        val r = Color.red(colorArgb)
+        val g = Color.green(colorArgb)
+        val b = Color.blue(colorArgb)
+
+        val outerBloom = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                cx,
+                cy,
+                (radius * 1.42f).coerceAtLeast(2.5f),
+                intArrayOf(
+                    Color.argb((alpha * 0.48f).roundToInt(), 255, 255, 255),
+                    Color.argb((alpha * 0.24f).roundToInt(), r, g, b),
+                    Color.TRANSPARENT,
+                ),
+                floatArrayOf(0f, 0.45f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawCircle(cx, cy, radius * 1.42f, outerBloom)
+
         val starPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = colorArgb
             style = Paint.Style.FILL
-            setShadowLayer(radius * 0.45f, 0f, 0f, Color.argb(200, 255, 255, 255))
         }
-        val inner = radius * 0.16f
+        val inner = radius * 0.14f
         val starPath = Path().apply {
             moveTo(cx, cy - radius)
             quadTo(cx, cy, cx + inner, cy - inner)
@@ -1491,11 +1629,333 @@ object ShareCardRenderer {
             close()
         }
         canvas.drawPath(starPath, starPaint)
-        val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(190, 255, 255, 255)
-            maskFilter = BlurMaskFilter(radius * 0.35f, BlurMaskFilter.Blur.NORMAL)
+
+        if (radius >= 9f) {
+            val diag = radius * 0.36f
+            val crossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb((alpha * 0.56f).roundToInt(), 255, 255, 255)
+                strokeWidth = (radius * 0.07f).coerceIn(0.9f, 2.2f)
+                strokeCap = Paint.Cap.ROUND
+            }
+            canvas.drawLine(cx - diag, cy - diag, cx + diag, cy + diag, crossPaint)
+            canvas.drawLine(cx - diag, cy + diag, cx + diag, cy - diag, crossPaint)
         }
-        canvas.drawCircle(cx, cy, radius * 0.22f, corePaint)
+
+        val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                cx,
+                cy,
+                (radius * 0.40f).coerceAtLeast(1.5f),
+                intArrayOf(
+                    Color.argb(245, 255, 255, 255),
+                    Color.argb((alpha * 0.55f).roundToInt(), r, g, b),
+                    Color.TRANSPARENT,
+                ),
+                floatArrayOf(0f, 0.48f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawCircle(cx, cy, radius * 0.40f, corePaint)
+    }
+
+    private fun drawLightLeaks(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        s: Float,
+        accR: Int,
+        accG: Int,
+        accB: Int,
+    ) {
+        val warmLeak = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                w * 0.04f,
+                h * 0.06f,
+                (w * 0.78f).coerceAtLeast(20f),
+                intArrayOf(
+                    Color.argb(122, 255, 118, 46),
+                    Color.argb(72, 255, 178, 92),
+                    Color.TRANSPARENT,
+                ),
+                floatArrayOf(0f, 0.42f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(0f, 0f, w, h, warmLeak)
+
+        val sideBand = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                w,
+                h * 0.14f,
+                w * 0.45f,
+                h * 0.82f,
+                intArrayOf(
+                    Color.argb(104, 255, 58, 122),
+                    Color.argb(56, (accR + 255) / 2, (accG + 140) / 2, (accB + 210) / 2),
+                    Color.TRANSPARENT,
+                ),
+                floatArrayOf(0f, 0.48f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(w * 0.40f, h * 0.10f, w, h * 0.90f, sideBand)
+
+        val bottomSpot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                w * 0.88f,
+                h * 0.88f,
+                (w * 0.56f).coerceAtLeast(20f),
+                intArrayOf(
+                    Color.argb(96, 255, 184, 108),
+                    Color.argb(40, 255, 96, 64),
+                    Color.TRANSPARENT,
+                ),
+                floatArrayOf(0f, 0.52f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(0f, h * 0.4f, w, h, bottomSpot)
+
+        val streakY = h * 0.18f
+        val streakH = 16f * s
+        val streakPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f,
+                streakY,
+                w,
+                streakY,
+                intArrayOf(
+                    Color.TRANSPARENT,
+                    Color.argb(92, 255, 224, 178),
+                    Color.argb(46, 255, 150, 110),
+                    Color.TRANSPARENT,
+                ),
+                floatArrayOf(0f, 0.25f, 0.65f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(0f, streakY - streakH, w, streakY + streakH, streakPaint)
+    }
+
+    private fun drawPrismShards(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        s: Float,
+        accR: Int,
+        accG: Int,
+        accB: Int,
+    ) {
+        val shardSpecs = listOf(
+            floatArrayOf(0.08f, 0.14f, 118f, 24f),
+            floatArrayOf(0.89f, 0.17f, 134f, -32f),
+            floatArrayOf(0.06f, 0.52f, 92f, 48f),
+            floatArrayOf(0.93f, 0.56f, 104f, -54f),
+            floatArrayOf(0.14f, 0.86f, 128f, -18f),
+            floatArrayOf(0.84f, 0.87f, 112f, 28f),
+            floatArrayOf(0.52f, 0.07f, 84f, 12f),
+        )
+        shardSpecs.forEachIndexed { idx, spec ->
+            val cx = spec[0] * w
+            val cy = spec[1] * h
+            val size = spec[2] * s
+            val angle = spec[3]
+            canvas.withSave {
+                translate(cx, cy)
+                rotate(angle)
+                val path = Path().apply {
+                    moveTo(0f, -size)
+                    lineTo(size * 0.52f, size * 0.36f)
+                    lineTo(-size * 0.38f, size * 0.72f)
+                    close()
+                }
+                val colA = if (idx % 2 == 0) Color.argb(72, 0, 229, 255) else Color.argb(70, 255, 88, 210)
+                val colB = Color.argb(66, (accR + 255) / 2, (accG + 230) / 2, (accB + 255) / 2)
+                val colC = if (idx % 2 == 0) Color.argb(56, 255, 214, 102) else Color.argb(58, 94, 242, 200)
+                val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.FILL
+                    shader = LinearGradient(
+                        -size * 0.4f,
+                        -size,
+                        size * 0.52f,
+                        size * 0.72f,
+                        intArrayOf(colA, colB, colC),
+                        floatArrayOf(0f, 0.5f, 1f),
+                        Shader.TileMode.CLAMP,
+                    )
+                }
+                val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = (2.0f * s).coerceAtLeast(0.8f)
+                    color = Color.argb(148, 255, 255, 255)
+                }
+                drawPath(path, fill)
+                drawLine(0f, -size, size * 0.52f, size * 0.36f, rim)
+                drawLine(0f, -size, -size * 0.38f, size * 0.72f, Paint(rim).apply { color = Color.argb(82, 255, 255, 255) })
+            }
+        }
+    }
+
+    private fun drawFilmGrain(canvas: Canvas, w: Float, h: Float, s: Float) {
+        val vigPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                w * 0.5f,
+                h * 0.5f,
+                (maxOf(w, h) * 0.72f).coerceAtLeast(20f),
+                intArrayOf(Color.TRANSPARENT, Color.argb(24, 18, 14, 10), Color.argb(82, 8, 6, 4)),
+                floatArrayOf(0.45f, 0.78f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(0f, 0f, w, h, vigPaint)
+
+        val grainPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        var seed = 0x5F3759DF
+        for (i in 0 until 340) {
+            seed = seed * 1664525 + 1013904223
+            val rx = ((seed ushr 16) and 0x7FFF) / 32767f
+            seed = seed * 1664525 + 1013904223
+            val ry = ((seed ushr 16) and 0x7FFF) / 32767f
+            seed = seed * 1664525 + 1013904223
+            val variant = (seed ushr 16) and 0xFF
+            val gx = rx * w
+            val gy = ry * h
+            val gr = (1.05f + (variant % 5) * 0.28f) * s
+            grainPaint.color = if (variant % 2 == 0) {
+                Color.argb(26 + (variant % 28), 246, 238, 224)
+            } else {
+                Color.argb(28 + (variant % 30), 12, 10, 8)
+            }
+            canvas.drawCircle(gx, gy, gr, grainPaint)
+        }
+
+        val scratchPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(26, 255, 248, 235)
+            strokeWidth = (1.1f * s).coerceAtLeast(0.7f)
+        }
+        canvas.drawLine(w * 0.09f, h * 0.04f, w * 0.092f, h * 0.56f, scratchPaint)
+        canvas.drawLine(w * 0.91f, h * 0.28f, w * 0.908f, h * 0.92f, scratchPaint)
+        canvas.drawLine(w * 0.14f, h * 0.64f, w * 0.141f, h * 0.95f, scratchPaint)
+    }
+
+    private fun drawNeonBeams(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        s: Float,
+        accR: Int,
+        accG: Int,
+        accB: Int,
+    ) {
+        data class BeamSpec(
+            val x1Frac: Float,
+            val y1Frac: Float,
+            val angleDeg: Float,
+            val beamWidth: Float,
+            val r: Int,
+            val g: Int,
+            val b: Int,
+        )
+
+        val beams = listOf(
+            BeamSpec(0.18f, -0.05f, 28f, 118f, accR, accG, accB),
+            BeamSpec(0.86f, -0.05f, -34f, 104f, 0, 229, 255),
+            BeamSpec(-0.05f, 0.72f, -22f, 92f, 255, 58, 178),
+            BeamSpec(0.72f, 1.05f, 152f, 110f, (accR + 255) / 2, (accG + 220) / 2, 255),
+        )
+        val diagLen = maxOf(w, h) * 1.55f
+        beams.forEach { b ->
+            val ox = b.x1Frac * w
+            val oy = b.y1Frac * h
+            val bw = b.beamWidth * s
+            canvas.withSave {
+                translate(ox, oy)
+                rotate(b.angleDeg)
+                val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    shader = LinearGradient(
+                        -bw,
+                        0f,
+                        bw,
+                        0f,
+                        intArrayOf(
+                            Color.TRANSPARENT,
+                            Color.argb(58, b.r, b.g, b.b),
+                            Color.argb(115, minOf(255, b.r + 80), minOf(255, b.g + 80), minOf(255, b.b + 80)),
+                            Color.argb(58, b.r, b.g, b.b),
+                            Color.TRANSPARENT,
+                        ),
+                        floatArrayOf(0f, 0.34f, 0.5f, 0.66f, 1f),
+                        Shader.TileMode.CLAMP,
+                    )
+                }
+                drawRect(-bw, 0f, bw, diagLen, fill)
+                val core = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(148, 255, 255, 255)
+                    strokeWidth = (2.4f * s).coerceAtLeast(0.8f)
+                }
+                drawLine(0f, 0f, 0f, diagLen, core)
+            }
+        }
+    }
+
+    private fun drawConfetti(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        s: Float,
+        accR: Int,
+        accG: Int,
+        accB: Int,
+    ) {
+        val palette = intArrayOf(
+            Color.rgb(accR, accG, accB),
+            Color.rgb(255, 209, 102),
+            Color.rgb(255, 94, 126),
+            Color.rgb(94, 242, 200),
+            Color.rgb(245, 247, 252),
+        )
+        val pieces = listOf(
+            floatArrayOf(0.08f, 0.11f, 22f, 28f, 0f),
+            floatArrayOf(0.20f, 0.08f, 16f, -36f, 1f),
+            floatArrayOf(0.86f, 0.12f, 24f, -24f, 2f),
+            floatArrayOf(0.93f, 0.24f, 15f, 44f, 3f),
+            floatArrayOf(0.06f, 0.36f, 18f, -48f, 4f),
+            floatArrayOf(0.14f, 0.54f, 20f, 19f, 1f),
+            floatArrayOf(0.90f, 0.49f, 22f, -32f, 0f),
+            floatArrayOf(0.88f, 0.69f, 17f, 52f, 3f),
+            floatArrayOf(0.11f, 0.77f, 24f, -15f, 2f),
+            floatArrayOf(0.24f, 0.89f, 19f, 38f, 0f),
+            floatArrayOf(0.49f, 0.07f, 18f, -18f, 3f),
+            floatArrayOf(0.68f, 0.90f, 22f, 27f, 1f),
+            floatArrayOf(0.82f, 0.86f, 16f, -42f, 4f),
+            floatArrayOf(0.36f, 0.93f, 15f, 64f, 2f),
+        )
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1.4f * s).coerceAtLeast(0.7f)
+            color = Color.argb(128, 255, 255, 255)
+        }
+        pieces.forEachIndexed { idx, spec ->
+            val cx = spec[0] * w
+            val cy = spec[1] * h
+            val sz = spec[2] * s
+            val angle = spec[3]
+            val col = palette[idx % palette.size]
+            fillPaint.color = Color.argb(218, Color.red(col), Color.green(col), Color.blue(col))
+            canvas.withSave {
+                translate(cx, cy)
+                rotate(angle)
+                if (idx % 3 == 0) {
+                    drawCircle(0f, 0f, sz * 0.36f, fillPaint)
+                    drawCircle(0f, 0f, sz * 0.36f, rimPaint)
+                } else {
+                    val rect = RectF(-sz * 0.56f, -sz * 0.25f, sz * 0.56f, sz * 0.25f)
+                    drawRoundRect(rect, sz * 0.14f, sz * 0.14f, fillPaint)
+                    drawRoundRect(rect, sz * 0.14f, sz * 0.14f, rimPaint)
+                }
+            }
+        }
     }
 
     internal fun drawShareBackdrop(
@@ -2032,6 +2492,7 @@ object ShareCardRenderer {
         bgOffsetX: Float = 0f,
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
+        cardScale: Float = 1f,
     ) {
         val accent = shade.accent.toArgb()
         val isLiquid = style == ShareCardStyle.LIQUID_GLASS
@@ -2127,12 +2588,22 @@ object ShareCardRenderer {
             else -> (h - cardH) * 0.5f
         }
         val cardBottom = cardTop + cardH
-        val cardRect = RectF(cardLeft, cardTop, cardRight, cardBottom)
-        val corner = if (isLiquid) 72f else 48f
+        val effCardScale = cardScale.coerceIn(0.65f, 1.05f)
+        val rawCenterX = (cardLeft + cardRight) * 0.5f
+        val rawCenterY = (cardTop + cardBottom) * 0.5f
+        val halfScaledW = (cardRight - cardLeft) * 0.5f * effCardScale
+        val halfScaledH = (cardBottom - cardTop) * 0.5f * effCardScale
+        val scaledCardRect = RectF(
+            rawCenterX - halfScaledW,
+            rawCenterY - halfScaledH,
+            rawCenterX + halfScaledW,
+            rawCenterY + halfScaledH,
+        )
+        val corner = (if (isLiquid) 72f else 48f) * effCardScale
 
         drawShareCardShell(
             canvas = canvas,
-            cardRect = cardRect,
+            cardRect = scaledCardRect,
             corner = corner,
             style = style,
             backdropBmp = backdropBmp,
@@ -2141,82 +2612,88 @@ object ShareCardRenderer {
         )
         backdropBmp?.recycle()
 
-        val headerY = cardRect.top + 54f
-        val artRect = RectF(innerX, headerY, innerX + artSize, headerY + artSize)
-        drawRoundedArtwork(canvas, artRect, 24f, artBitmap, accent)
-
-        canvas.withTranslation(textStartX, headerY + 8f) {
-            titleLayout.draw(this)
-        }
-        canvas.withTranslation(textStartX, headerY + 14f + titleLayout.height) {
-            artistLayout.draw(this)
-        }
-
-        val lyricsTopBound = headerY + headerHeight + 38f
-        val lyricsBotBound = cardBottom - footerReservedH - 12f
-        val availLyricsH = (lyricsBotBound - lyricsTopBound).coerceAtLeast(lyricsLayout.height.toFloat())
-        val lyricsDrawY = lyricsTopBound + ((availLyricsH - lyricsLayout.height) * 0.45f).coerceAtLeast(0f)
-        canvas.withTranslation(innerX, lyricsDrawY) {
-            lyricsLayout.draw(this)
-        }
-
-        if (showPlayback) {
-            val durMs = track.durationMs.toLong().coerceAtLeast(positionMs).coerceAtLeast(180_000L)
-            val effPos = if (positionMs > 0L) positionMs.coerceIn(0L, durMs) else (durMs * 0.38f).toLong()
-            val frac = (effPos.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
-            val rightX = cardRight - if (isStory) 56f else 48f
-            val barY = cardBottom - if (isStory) 196f else 166f
-            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(75, 255, 255, 255)
-                strokeWidth = if (isStory) 9f else 7.5f
-                strokeCap = Paint.Cap.ROUND
+        canvas.withSave {
+            if (effCardScale != 1f) {
+                scale(effCardScale, effCardScale, rawCenterX, rawCenterY)
             }
-            val fgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(245, 255, 255, 255)
-                strokeWidth = if (isStory) 9f else 7.5f
-                strokeCap = Paint.Cap.ROUND
-            }
-            canvas.drawLine(innerX, barY, rightX, barY, bgPaint)
-            val fillX = innerX + (rightX - innerX) * frac
-            canvas.drawLine(innerX, barY, fillX, barY, fgPaint)
-            canvas.drawCircle(fillX, barY, if (isStory) 10.5f else 9f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE })
+            val headerY = cardTop + 54f
+            val artRect = RectF(innerX, headerY, innerX + artSize, headerY + artSize)
+            drawRoundedArtwork(this, artRect, 24f, artBitmap, accent)
 
-            val tsPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(205, 232, 236, 245)
-                textSize = if (isStory) 27f else 23f
-                this.typeface = Typeface.create(typeface, Typeface.NORMAL)
+            withTranslation(textStartX, headerY + 8f) {
+                titleLayout.draw(this)
             }
-            fun fmtMmSs(ms: Long): String {
-                val sec = (ms / 1_000L).coerceAtLeast(0L)
-                return String.format(java.util.Locale.US, "%d:%02d", sec / 60L, sec % 60L)
+            withTranslation(textStartX, headerY + 14f + titleLayout.height) {
+                artistLayout.draw(this)
             }
-            canvas.drawText(fmtMmSs(effPos), innerX, barY + (if (isStory) 36f else 30f), tsPaint)
-            tsPaint.textAlign = Paint.Align.RIGHT
-            canvas.drawText("-${fmtMmSs((durMs - effPos).coerceAtLeast(0L))}", rightX, barY + (if (isStory) 36f else 30f), tsPaint)
 
-            drawTransportGlyphs(
-                canvas = canvas,
-                centerX = (cardLeft + cardRight) * 0.5f,
-                centerY = cardBottom - (if (isStory) 114f else 96f),
-                spacing = if (isStory) 148f else 124f,
-                buttonScale = if (isStory) 1.48f else 1.24f,
-            )
+            val lyricsTopBound = headerY + headerHeight + 38f
+            val lyricsBotBound = cardBottom - footerReservedH - 12f
+            val availLyricsH = (lyricsBotBound - lyricsTopBound).coerceAtLeast(lyricsLayout.height.toFloat())
+            val lyricsDrawY = lyricsTopBound + ((availLyricsH - lyricsLayout.height) * 0.45f).coerceAtLeast(0f)
+            withTranslation(innerX, lyricsDrawY) {
+                lyricsLayout.draw(this)
+            }
 
-            drawVolumeBar(
-                canvas = canvas,
-                leftX = innerX,
-                rightX = rightX,
-                centerY = cardBottom - (if (isStory) 44f else 36f),
-                fillFraction = 0.72f,
-                barScale = if (isStory) 1.38f else 1.15f,
-            )
+            if (showPlayback) {
+                val durMs = track.durationMs.toLong().coerceAtLeast(positionMs).coerceAtLeast(180_000L)
+                val effPos = if (positionMs > 0L) positionMs.coerceIn(0L, durMs) else (durMs * 0.38f).toLong()
+                val frac = (effPos.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
+                val rightX = cardRight - if (isStory) 56f else 48f
+                val barY = cardBottom - if (isStory) 196f else 166f
+                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(75, 255, 255, 255)
+                    strokeWidth = if (isStory) 9f else 7.5f
+                    strokeCap = Paint.Cap.ROUND
+                }
+                val fgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(245, 255, 255, 255)
+                    strokeWidth = if (isStory) 9f else 7.5f
+                    strokeCap = Paint.Cap.ROUND
+                }
+                drawLine(innerX, barY, rightX, barY, bgPaint)
+                val fillX = innerX + (rightX - innerX) * frac
+                drawLine(innerX, barY, fillX, barY, fgPaint)
+                drawCircle(fillX, barY, if (isStory) 10.5f else 9f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE })
+
+                val tsPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(205, 232, 236, 245)
+                    textSize = if (isStory) 27f else 23f
+                    this.typeface = Typeface.create(typeface, Typeface.NORMAL)
+                }
+                fun fmtMmSs(ms: Long): String {
+                    val sec = (ms / 1_000L).coerceAtLeast(0L)
+                    return String.format(java.util.Locale.US, "%d:%02d", sec / 60L, sec % 60L)
+                }
+                drawText(fmtMmSs(effPos), innerX, barY + (if (isStory) 36f else 30f), tsPaint)
+                tsPaint.textAlign = Paint.Align.RIGHT
+                drawText("-${fmtMmSs((durMs - effPos).coerceAtLeast(0L))}", rightX, barY + (if (isStory) 36f else 30f), tsPaint)
+
+                drawTransportGlyphs(
+                    canvas = this,
+                    centerX = (cardLeft + cardRight) * 0.5f,
+                    centerY = cardBottom - (if (isStory) 114f else 96f),
+                    spacing = if (isStory) 148f else 124f,
+                    buttonScale = if (isStory) 1.48f else 1.24f,
+                )
+
+                drawVolumeBar(
+                    canvas = this,
+                    leftX = innerX,
+                    rightX = rightX,
+                    centerY = cardBottom - (if (isStory) 44f else 36f),
+                    fillFraction = 0.72f,
+                    barScale = if (isStory) 1.38f else 1.15f,
+                )
+            }
         }
 
         if (showWatermark) {
+            val scaledBottom = scaledCardRect.bottom
             val wmCenterY = if (isStory) {
-                (h - 78f).coerceAtLeast(cardBottom + 44f)
+                (h - 78f).coerceAtLeast(scaledBottom + 44f)
             } else {
-                ((cardBottom + h) * 0.5f).coerceIn(cardBottom + 36f, h - 42f)
+                ((scaledBottom + h) * 0.5f).coerceIn(scaledBottom + 36f, h - 42f)
             }
             drawOutsideWatermark(context = context, canvas = canvas, w = w, wmCenterY = wmCenterY)
         }

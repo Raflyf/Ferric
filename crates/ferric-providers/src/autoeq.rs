@@ -22,7 +22,10 @@ impl AutoEqProfile {
             .map(|(idx, &freq_hz)| EqBand {
                 freq_hz,
                 gain_db: self.gains_10band[idx],
-                q: 1.41,
+                q: match idx {
+                    0 | 9 => std::f32::consts::FRAC_1_SQRT_2,
+                    _ => 1.41,
+                },
                 kind: match idx {
                     0 => EqFilterKind::LowShelf,
                     9 => EqFilterKind::HighShelf,

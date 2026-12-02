@@ -124,6 +124,8 @@ fun HomeScreen(
     onAddToPlaylist: (FfiTrack) -> Unit,
     onCopyTrackLink: (FfiTrack) -> Unit,
     onOpenArtist: (String) -> Unit,
+    onDownloadOffline: (FfiTrack) -> Unit = {},
+    onDeleteOffline: (String) -> Unit = {},
 ) {
     val palette = LocalFerricPalette.current
     val greeting = remember { timeGreeting() }
@@ -260,7 +262,8 @@ fun HomeScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    if (activePeer != null) {
+                    val pendingApprovalCount = state.connectState.pendingApprovals.size
+                    if (activePeer != null || pendingApprovalCount > 0) {
                         Box(
                             modifier = Modifier
                                 .ferricGlassSurface(
@@ -278,12 +281,20 @@ fun HomeScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Devices,
-                                    contentDescription = "Connected device",
+                                    contentDescription = if (pendingApprovalCount > 0) {
+                                        "Approve device"
+                                    } else {
+                                        "Connected device"
+                                    },
                                     tint = palette.accent,
                                     modifier = Modifier.size(15.dp),
                                 )
                                 Text(
-                                    text = activePeer.deviceName,
+                                    text = if (pendingApprovalCount > 0) {
+                                        "Approve ($pendingApprovalCount)"
+                                    } else {
+                                        activePeer?.deviceName.orEmpty()
+                                    },
                                     style = MaterialTheme.typography.labelMedium,
                                     color = palette.accent,
                                     maxLines = 1,
@@ -594,6 +605,8 @@ fun HomeScreen(
                                         onAddToPlaylist = { onAddToPlaylist(track) },
                                         onCopyLink = { onCopyTrackLink(track) },
                                         onOpenArtist = { onOpenArtist(track.artist) },
+                                        onDownloadOffline = { onDownloadOffline(track) },
+                                        onDeleteOffline = { onDeleteOffline(track.id) },
                                     )
                                 }
                             }

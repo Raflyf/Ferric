@@ -1,5 +1,6 @@
 package dev.livelydesk.ferric.ui.screens
 
+import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,15 +34,19 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import dev.livelydesk.ferric.BuildConfig
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 import dev.livelydesk.ferric.ui.theme.FerricChoicePill
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
@@ -90,17 +95,37 @@ fun ThemeStudioSheet(
 ) {
     val palette = LocalFerricPalette.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var draftOpacity by remember(themeConfig?.acrylicOpacity) {
+    var draftOpacity by remember(themeConfig?.name) {
         mutableFloatStateOf((themeConfig?.acrylicOpacity ?: 0.62f).coerceIn(0.15f, 0.95f))
     }
-    var draftRadius by remember(themeConfig?.cornerRadiusPx) {
+    var draftRadius by remember(themeConfig?.name) {
         mutableFloatStateOf((themeConfig?.cornerRadiusPx ?: 20f).coerceIn(0f, 28f))
     }
+    var draggingOpacity by remember { mutableStateOf(false) }
+    var draggingRadius by remember { mutableStateOf(false) }
+    var lastPreviewEmitMs by remember { mutableLongStateOf(0L) }
     LaunchedEffect(themeConfig?.acrylicOpacity) {
-        if (themeConfig != null) draftOpacity = themeConfig.acrylicOpacity.coerceIn(0.15f, 0.95f)
+        if (themeConfig != null && !draggingOpacity) {
+            draftOpacity = themeConfig.acrylicOpacity.coerceIn(0.15f, 0.95f)
+        }
     }
     LaunchedEffect(themeConfig?.cornerRadiusPx) {
-        if (themeConfig != null) draftRadius = themeConfig.cornerRadiusPx.coerceIn(0f, 28f)
+        if (themeConfig != null && !draggingRadius) {
+            draftRadius = themeConfig.cornerRadiusPx.coerceIn(0f, 28f)
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            val base = themeConfig
+            if (base != null && (draggingOpacity || draggingRadius)) {
+                onUpdateTheme(
+                    base.copy(
+                        acrylicOpacity = draftOpacity.coerceIn(0.15f, 0.95f),
+                        cornerRadiusPx = draftRadius.coerceIn(0f, 28f),
+                    ),
+                )
+            }
+        }
     }
 
     FerricModalBottomSheet(
@@ -116,7 +141,7 @@ fun ThemeStudioSheet(
         ) {
             Text("Theme & Visual Studio", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
             Text(
-                "100% compatible with Ferric Desktop v0.1.3 .ferric-theme.json files.",
+                "100% compatible with Ferric Desktop v${BuildConfig.VERSION_NAME} .ferric-theme.json files.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.textSecondary,
             )
@@ -206,10 +231,16 @@ fun ThemeStudioSheet(
                 FerricSlimSlider(
                     value = draftOpacity,
                     onValueChange = { next ->
+                        draggingOpacity = true
                         draftOpacity = next
-                        onPreviewTheme(themeConfig.copy(acrylicOpacity = next))
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastPreviewEmitMs >= 120L) {
+                            lastPreviewEmitMs = now
+                            onPreviewTheme(themeConfig.copy(acrylicOpacity = next))
+                        }
                     },
                     onValueChangeFinished = {
+                        draggingOpacity = false
                         onUpdateTheme(themeConfig.copy(acrylicOpacity = draftOpacity))
                     },
                     valueRange = 0.15f..0.95f,
@@ -225,10 +256,16 @@ fun ThemeStudioSheet(
                 FerricSlimSlider(
                     value = draftRadius,
                     onValueChange = { next ->
+                        draggingRadius = true
                         draftRadius = next
-                        onPreviewTheme(themeConfig.copy(cornerRadiusPx = next))
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastPreviewEmitMs >= 120L) {
+                            lastPreviewEmitMs = now
+                            onPreviewTheme(themeConfig.copy(cornerRadiusPx = next))
+                        }
                     },
                     onValueChangeFinished = {
+                        draggingRadius = false
                         onUpdateTheme(themeConfig.copy(cornerRadiusPx = draftRadius))
                     },
                     valueRange = 0f..28f,
@@ -266,10 +303,11 @@ fun ThemeStudioSheet(
                             shape = RoundedCornerShape((draftRadius * 0.7f).coerceIn(0f, 18f).dp),
                             color = palette.accent,
                         ) {
+                            val chipInk = if (palette.accent.luminance() > 0.45f) Color.Black else Color.White
                             Text(
                                 text = if (themeConfig.editorialMode) "Serif" else "Sans",
                                 style = MaterialTheme.typography.labelLarge,
-                                color = Color.Black,
+                                color = chipInk,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                             )
                         }

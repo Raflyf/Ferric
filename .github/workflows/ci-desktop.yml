@@ -54,6 +54,7 @@ jobs:
   check-and-test:
     name: Check, Clippy & Unit Tests (Windows)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -64,6 +65,12 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
+
+      - name: Configure neutral CARGO_HOME (align cache layout across jobs)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\c | Out-Null
+          "CARGO_HOME=C:\c" >> $env:GITHUB_ENV
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -91,6 +98,7 @@ jobs:
     name: Build Windows MSI Setup & Portable ZIP
     needs: check-and-test
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

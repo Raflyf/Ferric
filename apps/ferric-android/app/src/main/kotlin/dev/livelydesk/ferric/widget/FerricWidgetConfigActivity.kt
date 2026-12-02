@@ -80,6 +80,9 @@ import dev.livelydesk.ferric.ui.theme.FerricTheme
 import dev.livelydesk.ferric.ui.theme.FerricVisualPalette
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 private enum class WidgetVariant { LIQUID_GLASS, COMPACT_STRIP, SQUARE_COVER }
 
@@ -143,10 +146,18 @@ class FerricWidgetConfigActivity : ComponentActivity() {
             AppWidgetManager.INVALID_APPWIDGET_ID,
         ) ?: AppWidgetManager.INVALID_APPWIDGET_ID
 
-        val providerClassName = if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-            AppWidgetManager.getInstance(this).getAppWidgetInfo(appWidgetId)?.provider?.className.orEmpty()
+        val widgetInfo = if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            AppWidgetManager.getInstance(this).getAppWidgetInfo(appWidgetId)
         } else {
-            ""
+            null
+        }
+        val providerClassName = widgetInfo?.provider?.className.orEmpty()
+        if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID ||
+            widgetInfo == null ||
+            widgetInfo.provider.packageName != packageName
+        ) {
+            finish()
+            return
         }
         val widgetVariant = when {
             providerClassName.endsWith("CompactStripWidgetProvider") -> WidgetVariant.COMPACT_STRIP
@@ -234,7 +245,7 @@ private fun WidgetSettingsScreen(
             if (diskBmp == null) coverBmp = null
             return@LaunchedEffect
         }
-        val fetched = runCatching {
+        val fetched = dev.livelydesk.ferric.core.runCatchingCancelSafe {
             val loader = SingletonImageLoader.get(context.applicationContext)
             val req = ImageRequest.Builder(context.applicationContext)
                 .data(artUrl)
@@ -494,7 +505,8 @@ private fun LiveWidgetPreviewBox(
 ) {
     val context = LocalContext.current
     val wpTint = remember { FerricWidgetRenderer.sampleWallpaperTint(context) }
-    val bgBitmap = remember(
+    var bgBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(
         config.style,
         config.accentSwatchIndex,
         config.glassShine,
@@ -505,7 +517,18 @@ private fun LiveWidgetPreviewBox(
         coverShade,
         wpTint,
     ) {
-        FerricWidgetRenderer.renderGlassBackgroundBitmap(528, 256, config, artBitmap, coverShade, pxPerDp = 1.6f, wallpaperTintArgb = wpTint)
+        delay(16L)
+        bgBitmap = withContext(Dispatchers.Default) {
+            FerricWidgetRenderer.renderGlassBackgroundBitmap(
+                widthPx = 528,
+                heightPx = 256,
+                config = config,
+                artBitmap = artBitmap,
+                coverShade = coverShade,
+                pxPerDp = 1.6f,
+                wallpaperTintArgb = wpTint,
+            )
+        }
     }
     val isLight = config.style == FerricWidgetStyle.LIGHT
     val accentColor = remember(config.accentSwatchIndex, coverShade, artBitmap, cachedAccentArgb, isLight) {
@@ -570,12 +593,14 @@ private fun LiveWidgetPreviewBox(
                 .fillMaxWidth()
                 .height(198.dp),
         ) {
-            Image(
-                bitmap = bgBitmap.asImageBitmap(),
-                contentDescription = null,
-                contentScale = ContentScale.FillBounds,
-                modifier = Modifier.fillMaxSize(),
-            )
+            bgBitmap?.let { bmp ->
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.FillBounds,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
 
             Column(
                 modifier = Modifier

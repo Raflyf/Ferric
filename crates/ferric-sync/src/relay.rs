@@ -7,26 +7,27 @@
 //! Privacy & Security:
 //! - Topic names are `ferric/v1/<hmac16>`, computed locally from the account's HKDF `room_key`.
 //! - Every payload is encrypted with `ChaCha20-Poly1305` under a per-boot `epoch_salt` + monotonic
-//!   counter (`FCR1`), with sender authentication and a bounded anti-replay sliding window.
+//!   counter (`FCR2`), with sender authentication and a bounded anti-replay sliding window.
 //! - MQTT brokers only ever route ciphertext between opaque topic hashes using random ephemeral
 //!   client IDs.
 
 use crate::crypto::{
-    MatchedRoomSlot, RoomKey, derive_relay_topic, hex_encode, open_relay_packet, seal_relay_packet,
+    MAX_RELAY_CLOCK_SKEW_MS, MatchedRoomSlot, RoomKey, derive_relay_topic, hex_encode,
+    open_relay_packet_at, seal_relay_packet, seal_relay_packet_at,
 };
 use crate::lan::sanitize_device_name;
-use crate::{DeviceKind, MAX_FRAME_BYTES, SyncError, SyncFrame, SyncResult};
+use crate::{DeviceKind, MAX_FRAME_BYTES, SyncError, SyncFrame, SyncResult, validate_frame};
 use ferric_core::secrets::csprng_fill;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::Message;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::client::Response;
@@ -64,7 +65,7 @@ const MQTT_PINGREQ: u8 = 0xC0;
 const MQTT_PINGRESP: u8 = 0xD0;
 const MQTT_DISCONNECT: u8 = 0xE0;
 
-/// Authenticated inner envelope transported encrypted inside `FCR1` relay packets.
+/// Authenticated inner envelope transported encrypted inside `FCR2` relay packets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelayEnvelope {
     pub sender_id: String,
@@ -77,6 +78,8 @@ pub struct RelayEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayRoomSpec {
     pub slot: MatchedRoomSlot,
+    /// When `Some(id)`, this room is a private per-pair topic bound exclusively to trusted peer `id`.
+    pub peer_id: Option<String>,
     pub key: RoomKey,
     pub topic: String,
 }
@@ -85,7 +88,23 @@ impl RelayRoomSpec {
     #[must_use]
     pub fn from_key(slot: MatchedRoomSlot, key: RoomKey) -> Self {
         let topic = derive_relay_topic(key.as_bytes());
-        Self { slot, key, topic }
+        Self {
+            slot,
+            peer_id: None,
+            key,
+            topic,
+        }
+    }
+
+    #[must_use]
+    pub fn for_trusted_peer(peer_id: String, key: RoomKey) -> Self {
+        let topic = derive_relay_topic(key.as_bytes());
+        Self {
+            slot: MatchedRoomSlot::TrustedPair,
+            peer_id: Some(peer_id),
+            key,
+            topic,
+        }
     }
 }
 
@@ -97,6 +116,7 @@ pub enum RelayEvent {
     },
     Inbound {
         slot: MatchedRoomSlot,
+        peer_id: Option<String>,
         envelope: Box<RelayEnvelope>,
     },
 }
@@ -230,6 +250,14 @@ struct BrokerEndpoint {
     label: String,
 }
 
+fn is_loopback_broker_host(host: &str) -> bool {
+    let norm = host.trim();
+    if norm.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    norm.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn parse_broker_url(raw: &str) -> Option<BrokerEndpoint> {
     let trimmed = raw.trim();
     let (tls, default_port, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
@@ -259,6 +287,9 @@ fn parse_broker_url(raw: &str) -> Option<BrokerEndpoint> {
         (host_port.to_string(), default_port)
     };
     if host.is_empty() {
+        return None;
+    }
+    if !tls && !is_loopback_broker_host(&host) {
         return None;
     }
     Some(BrokerEndpoint {
@@ -299,7 +330,20 @@ pub struct RelayClient {
     connected: Arc<AtomicBool>,
     broker_label: Arc<Mutex<String>>,
     shutdown: Arc<AtomicBool>,
+    active_socket: Arc<Mutex<Option<TcpStream>>>,
+    finished: Arc<(Mutex<bool>, Condvar)>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+struct RelayExitSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for RelayExitSignal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *done = true;
+        cvar.notify_all();
+    }
 }
 
 impl RelayClient {
@@ -313,15 +357,20 @@ impl RelayClient {
         let connected = Arc::new(AtomicBool::new(false));
         let broker_label = Arc::new(Mutex::new(String::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let active_socket = Arc::new(Mutex::new(None));
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
 
         let conn_flag = Arc::clone(&connected);
         let label_arc = Arc::clone(&broker_label);
         let shut_flag = Arc::clone(&shutdown);
+        let sock_arc = Arc::clone(&active_socket);
+        let finished_sig = Arc::clone(&finished);
         let endpoints = resolve_broker_list(override_urls);
 
         let handle = thread::Builder::new()
             .name("ferric-connect-relay".to_string())
             .spawn(move || {
+                let _exit_signal = RelayExitSignal(finished_sig);
                 relay_worker_loop(
                     local_device_id,
                     endpoints,
@@ -329,6 +378,7 @@ impl RelayClient {
                     conn_flag,
                     label_arc,
                     shut_flag,
+                    sock_arc,
                     on_event,
                 );
             })
@@ -339,6 +389,8 @@ impl RelayClient {
             connected,
             broker_label,
             shutdown,
+            active_socket,
+            finished,
             worker: Mutex::new(handle),
         }
     }
@@ -375,10 +427,27 @@ impl RelayClient {
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(RelayCmd::Shutdown);
-        if let Some(h) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take()
+        if let Some(sock) = self
+            .active_socket
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+        let worker = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(h) = worker
             && h.thread().id() != thread::current().id()
         {
-            let _ = h.join();
+            let (lock, cvar) = &*self.finished;
+            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let (done_guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_millis(450), |&mut done| !done)
+                .unwrap_or_else(|p| p.into_inner());
+            if *done_guard {
+                drop(done_guard);
+                let _ = h.join();
+            }
         }
     }
 }
@@ -401,11 +470,32 @@ fn make_tls_config() -> SyncResult<Arc<ClientConfig>> {
     Ok(Arc::new(cfg))
 }
 
-fn connect_tcp_with_timeout(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+fn connect_tcp_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    shutdown: &AtomicBool,
+) -> io::Result<TcpStream> {
+    if shutdown.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            ErrorKind::Interrupted,
+            "relay shutdown requested",
+        ));
+    }
+    let deadline = Instant::now() + timeout;
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     let mut last_err = io::Error::new(ErrorKind::AddrNotAvailable, "no DNS records for relay host");
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "relay shutdown requested",
+            ));
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match TcpStream::connect_timeout(&addr, rem) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_err = err,
         }
@@ -427,7 +517,7 @@ fn build_lwt_will(local_device_id: &str, rooms: &[RelayRoomSpec]) -> Option<(Str
     let plain = postcard::to_stdvec(&env).ok()?;
     let mut lwt_salt = [0u8; 16];
     csprng_fill(&mut lwt_salt);
-    let sealed = seal_relay_packet(primary.key.as_bytes(), &lwt_salt, 1, &plain).ok()?;
+    let sealed = seal_relay_packet_at(primary.key.as_bytes(), &lwt_salt, 1, 0, &plain).ok()?;
     if sealed.len() > u16::MAX as usize {
         return None;
     }
@@ -438,11 +528,16 @@ fn dial_mqtt_websocket(
     endpoint: &BrokerEndpoint,
     tls_cfg: &Arc<ClientConfig>,
     lwt_will: Option<&(String, Vec<u8>)>,
+    shutdown: &AtomicBool,
+    active_socket: &Arc<Mutex<Option<TcpStream>>>,
 ) -> SyncResult<WebSocket<RelayTransportStream>> {
-    let tcp = connect_tcp_with_timeout(&endpoint.host, endpoint.port, CONNECT_TIMEOUT)?;
+    let tcp = connect_tcp_with_timeout(&endpoint.host, endpoint.port, CONNECT_TIMEOUT, shutdown)?;
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(CONNECT_TIMEOUT));
     let _ = tcp.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
+    if let Ok(cloned) = tcp.try_clone() {
+        *active_socket.lock().unwrap_or_else(|p| p.into_inner()) = Some(cloned);
+    }
 
     let transport = if endpoint.tls {
         let server_name =
@@ -450,8 +545,21 @@ fn dial_mqtt_websocket(
         let conn = ClientConnection::new(Arc::clone(tls_cfg), server_name)
             .map_err(|_| SyncError::Crypto("tls client connection failed"))?;
         let mut tls_stream = Box::new(StreamOwned::new(conn, tcp));
-        // Complete TLS handshake before handing off to tungstenite.
+        // Complete TLS handshake with an overall deadline before handing off to tungstenite.
+        let tls_deadline = Instant::now() + CONNECT_TIMEOUT;
         while tls_stream.conn.is_handshaking() {
+            if shutdown.load(Ordering::Acquire) {
+                return Err(SyncError::Io(io::Error::new(
+                    ErrorKind::Interrupted,
+                    "relay shutdown during TLS handshake",
+                )));
+            }
+            if Instant::now() >= tls_deadline {
+                return Err(SyncError::Io(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "relay TLS handshake timeout",
+                )));
+            }
             if tls_stream.conn.complete_io(&mut tls_stream.sock).is_err() {
                 return Err(SyncError::Io(io::Error::new(
                     ErrorKind::ConnectionRefused,
@@ -496,6 +604,13 @@ fn dial_mqtt_websocket(
     // Wait for MQTT CONNACK.
     let ack_deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "relay shutdown waiting for connack",
+            )
+            .into());
+        }
         if Instant::now() >= ack_deadline {
             return Err(io::Error::new(ErrorKind::TimedOut, "mqtt connack timeout").into());
         }
@@ -540,6 +655,17 @@ fn apply_ws_read_timeout(
     }
 }
 
+fn apply_ws_write_timeout(
+    ws: &mut WebSocket<RelayTransportStream>,
+    timeout: Duration,
+) -> io::Result<()> {
+    match ws.get_ref() {
+        RelayTransportStream::Plain(s) => s.set_write_timeout(Some(timeout)),
+        RelayTransportStream::Tls(s) => s.get_ref().set_write_timeout(Some(timeout)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn relay_worker_loop(
     local_device_id: String,
     endpoints: Vec<BrokerEndpoint>,
@@ -547,6 +673,7 @@ fn relay_worker_loop(
     connected_flag: Arc<AtomicBool>,
     broker_label_arc: Arc<Mutex<String>>,
     shutdown: Arc<AtomicBool>,
+    active_socket: Arc<Mutex<Option<TcpStream>>>,
     on_event: Arc<dyn Fn(RelayEvent) + Send + Sync>,
 ) {
     let Ok(tls_cfg) = make_tls_config() else {
@@ -568,10 +695,12 @@ fn relay_worker_loop(
             let mut slot = broker_label_arc.lock().unwrap_or_else(|p| p.into_inner());
             *slot = label.to_string();
         }
-        on_event(RelayEvent::StatusChanged {
-            connected: is_conn,
-            broker_label: label.to_string(),
-        });
+        if !shutdown.load(Ordering::Acquire) {
+            on_event(RelayEvent::StatusChanged {
+                connected: is_conn,
+                broker_label: label.to_string(),
+            });
+        }
     };
 
     'outer: while !shutdown.load(Ordering::Acquire) {
@@ -604,7 +733,11 @@ fn relay_worker_loop(
         tx_seq = 1;
         let ep = &endpoints[broker_idx % endpoints.len()];
         let lwt_will = build_lwt_will(&local_device_id, &rooms);
-        let Ok(mut ws) = dial_mqtt_websocket(ep, &tls_cfg, lwt_will.as_ref()) else {
+        let lwt_topic = lwt_will.as_ref().map(|(topic, _)| topic.clone());
+        let Ok(mut ws) =
+            dial_mqtt_websocket(ep, &tls_cfg, lwt_will.as_ref(), &shutdown, &active_socket)
+        else {
+            *active_socket.lock().unwrap_or_else(|p| p.into_inner()) = None;
             fail_streak = fail_streak.saturating_add(1);
             if fail_streak >= 2 {
                 broker_idx = broker_idx.wrapping_add(1);
@@ -629,6 +762,12 @@ fn relay_worker_loop(
                     }
                     Ok(RelayCmd::SetForeground(fg)) => {
                         foreground = fg;
+                        if fg {
+                            backoff = RECONNECT_MIN_BACKOFF;
+                            broker_idx = 0;
+                            fail_streak = 0;
+                            break;
+                        }
                     }
                     Ok(RelayCmd::Publish { .. }) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => break,
@@ -682,6 +821,16 @@ fn relay_worker_loop(
                                 },
                             );
                         }
+                        if fg && awaiting_pingresp_since.is_none() {
+                            if ws
+                                .send(Message::Binary(vec![MQTT_PINGREQ, 0].into()))
+                                .is_err()
+                            {
+                                break 'session;
+                            }
+                            last_ping_sent_at = Instant::now();
+                            awaiting_pingresp_since = Some(last_ping_sent_at);
+                        }
                     }
                     RelayCmd::UpdateRooms(next_rooms) => {
                         let next_topics: Vec<String> =
@@ -711,8 +860,10 @@ fn relay_worker_loop(
                             }
                         }
                         subscribed_topics = next_topics;
+                        let primary_changed =
+                            next_rooms.first().map(|r| &r.topic) != lwt_topic.as_ref();
                         rooms = next_rooms;
-                        if rooms.is_empty() {
+                        if rooms.is_empty() || primary_changed {
                             break 'session;
                         }
                     }
@@ -746,8 +897,10 @@ fn relay_worker_loop(
             }
 
             if graceful_shutdown || shutdown.load(Ordering::Acquire) {
+                let _ = apply_ws_write_timeout(&mut ws, Duration::from_millis(150));
                 let _ = ws.send(Message::Binary(vec![MQTT_DISCONNECT, 0].into()));
                 let _ = ws.close(None);
+                *active_socket.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 break 'outer;
             }
 
@@ -770,26 +923,36 @@ fn relay_worker_loop(
 
             match ws.read() {
                 Ok(Message::Binary(data)) => {
+                    if rx_buf.len().saturating_add(data.len()) > MAX_FRAME_BYTES * 2 + 8192 {
+                        rx_buf.clear();
+                        break 'session;
+                    }
                     rx_buf.extend_from_slice(&data);
-                    while let Some((pkt_type, body)) = try_pop_mqtt_packet(&mut rx_buf) {
-                        match pkt_type & 0xF0 {
-                            MQTT_PUBLISH => {
-                                if let Some((topic, payload)) = parse_mqtt_publish_body(&body) {
-                                    handle_inbound_publish(
-                                        &local_device_id,
-                                        &rooms,
-                                        &mut replay_guard,
-                                        &topic,
-                                        &payload,
-                                        &on_event,
-                                    );
+                    loop {
+                        match try_pop_mqtt_packet(&mut rx_buf) {
+                            MqttPopResult::Packet(pkt_type, body) => match pkt_type & 0xF0 {
+                                MQTT_PUBLISH => {
+                                    if let Some((topic, payload)) =
+                                        parse_mqtt_publish_body(pkt_type, &body)
+                                    {
+                                        handle_inbound_publish(
+                                            &local_device_id,
+                                            &rooms,
+                                            &mut replay_guard,
+                                            &topic,
+                                            &payload,
+                                            &on_event,
+                                        );
+                                    }
                                 }
-                            }
-                            MQTT_PINGRESP => {
-                                awaiting_pingresp_since = None;
-                            }
-                            MQTT_SUBACK | MQTT_UNSUBACK | MQTT_CONNACK => {}
-                            _ => {}
+                                MQTT_PINGRESP => {
+                                    awaiting_pingresp_since = None;
+                                }
+                                MQTT_SUBACK | MQTT_UNSUBACK | MQTT_CONNACK => {}
+                                _ => {}
+                            },
+                            MqttPopResult::Incomplete => break,
+                            MqttPopResult::Malformed => break 'session,
                         }
                     }
                 }
@@ -806,8 +969,10 @@ fn relay_worker_loop(
             }
         }
 
+        let _ = apply_ws_write_timeout(&mut ws, Duration::from_millis(150));
         let _ = ws.send(Message::Binary(vec![MQTT_DISCONNECT, 0].into()));
         let _ = ws.close(None);
+        *active_socket.lock().unwrap_or_else(|p| p.into_inner()) = None;
         // Prefer reconverging onto primary broker so peers never split permanently across different public brokers.
         if !broker_idx.is_multiple_of(endpoints.len()) {
             broker_idx = 0;
@@ -815,7 +980,15 @@ fn relay_worker_loop(
         set_status(false, "");
     }
 
+    *active_socket.lock().unwrap_or_else(|p| p.into_inner()) = None;
     set_status(false, "");
+}
+
+fn relay_unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1))
+        .unwrap_or(1)
 }
 
 fn handle_inbound_publish(
@@ -829,14 +1002,32 @@ fn handle_inbound_publish(
     let Some(room) = rooms.iter().find(|r| r.topic == topic) else {
         return;
     };
-    let Ok((epoch_salt, seq, pt)) = open_relay_packet(room.key.as_bytes(), payload) else {
+    let Ok((epoch_salt, seq, sent_unix_ms, pt)) = open_relay_packet_at(
+        room.key.as_bytes(),
+        payload,
+        relay_unix_now_ms(),
+        MAX_RELAY_CLOCK_SKEW_MS,
+        true,
+    ) else {
         return;
     };
     let Ok(mut env) = postcard::from_bytes::<RelayEnvelope>(&pt) else {
         return;
     };
+    // Only MQTT Last Will `Goodbye` packets (seq == 1) are allowed to omit a live UTC timestamp.
+    if sent_unix_ms == 0 && !(seq == 1 && matches!(env.frame, SyncFrame::Goodbye { .. })) {
+        return;
+    }
+    if validate_frame(&env.frame).is_err() {
+        return;
+    }
     let sender_id = env.sender_id.trim();
     if sender_id.is_empty() || sender_id.len() > 64 || sender_id == local_device_id {
+        return;
+    }
+    if let Some(ref expected_peer) = room.peer_id
+        && sender_id != expected_peer
+    {
         return;
     }
     if let Some(ref tgt) = env.target_id
@@ -851,6 +1042,7 @@ fn handle_inbound_publish(
     env.sender_name = sanitize_device_name(&env.sender_name);
     on_event(RelayEvent::Inbound {
         slot: room.slot,
+        peer_id: room.peer_id.clone(),
         envelope: Box::new(env),
     });
 }
@@ -933,52 +1125,65 @@ fn encode_mqtt_publish(topic: &str, payload: &[u8]) -> Vec<u8> {
     encode_mqtt_packet(MQTT_PUBLISH, &body)
 }
 
-fn try_pop_mqtt_packet(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+#[derive(Debug, PartialEq, Eq)]
+enum MqttPopResult {
+    Packet(u8, Vec<u8>),
+    Incomplete,
+    Malformed,
+}
+
+fn try_pop_mqtt_packet(buf: &mut Vec<u8>) -> MqttPopResult {
     if buf.len() < 2 {
-        return None;
+        return MqttPopResult::Incomplete;
     }
     let pkt_type = buf[0];
     let mut mul = 1usize;
     let mut rem_len = 0usize;
     let mut idx = 1usize;
     loop {
-        if idx >= buf.len() || idx > 4 {
-            return None;
+        if idx > 4 {
+            buf.clear();
+            return MqttPopResult::Malformed;
+        }
+        if idx >= buf.len() {
+            return MqttPopResult::Incomplete;
         }
         let b = buf[idx];
         idx += 1;
         rem_len += usize::from(b & 0x7F) * mul;
         if rem_len > MAX_FRAME_BYTES + 4096 {
             buf.clear();
-            return None;
+            return MqttPopResult::Malformed;
         }
         if (b & 0x80) == 0 {
             break;
         }
         let Some(next_mul) = mul.checked_mul(128) else {
             buf.clear();
-            return None;
+            return MqttPopResult::Malformed;
         };
         mul = next_mul;
     }
     if buf.len() < idx + rem_len {
-        return None;
+        return MqttPopResult::Incomplete;
     }
     let body = buf[idx..idx + rem_len].to_vec();
     buf.drain(..idx + rem_len);
-    Some((pkt_type, body))
+    MqttPopResult::Packet(pkt_type, body)
 }
 
-fn parse_mqtt_publish_body(body: &[u8]) -> Option<(String, Vec<u8>)> {
+fn parse_mqtt_publish_body(pkt_type: u8, body: &[u8]) -> Option<(String, Vec<u8>)> {
     if body.len() < 2 {
         return None;
     }
     let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
-    if body.len() < 2 + topic_len {
+    let qos = (pkt_type >> 1) & 0x03;
+    let packet_id_len = if qos > 0 { 2 } else { 0 };
+    if body.len() < 2 + topic_len + packet_id_len {
         return None;
     }
     let topic = String::from_utf8(body[2..2 + topic_len].to_vec()).ok()?;
-    let payload = body[2 + topic_len..].to_vec();
+    let payload = body[2 + topic_len + packet_id_len..].to_vec();
     Some((topic, payload))
 }
 
@@ -1039,7 +1244,9 @@ pub(crate) mod tests {
                     match client.ws.read() {
                         Ok(Message::Binary(data)) => {
                             bufs[i].extend_from_slice(&data);
-                            while let Some((ptype, body)) = try_pop_mqtt_packet(&mut bufs[i]) {
+                            while let MqttPopResult::Packet(ptype, body) =
+                                try_pop_mqtt_packet(&mut bufs[i])
+                            {
                                 match ptype & 0xF0 {
                                     MQTT_CONNECT => {
                                         let _ = client.ws.send(Message::Binary(
@@ -1084,7 +1291,7 @@ pub(crate) mod tests {
                                     }
                                     MQTT_PUBLISH => {
                                         if let Some((topic, payload)) =
-                                            parse_mqtt_publish_body(&body)
+                                            parse_mqtt_publish_body(ptype, &body)
                                         {
                                             pending_publishes.push((i, topic, payload));
                                         }
@@ -1190,6 +1397,7 @@ pub(crate) mod tests {
                     ev,
                     RelayEvent::Inbound {
                         slot: MatchedRoomSlot::Spotify,
+                        peer_id: None,
                         envelope,
                     } if envelope.sender_id == "pc_01"
                 )
@@ -1209,5 +1417,202 @@ pub(crate) mod tests {
         client_b.shutdown();
         stop.store(true, Ordering::Release);
         let _ = broker_handle.join();
+    }
+
+    #[test]
+    fn parse_broker_url_enforces_tls_outside_loopback() {
+        assert!(parse_broker_url("wss://broker.emqx.io:8084/mqtt").is_some());
+        assert!(parse_broker_url("ws://127.0.0.1:9000/mqtt").is_some());
+        assert!(parse_broker_url("ws://localhost:9000/mqtt").is_some());
+        assert!(parse_broker_url("ws://[::1]:9000/mqtt").is_some());
+        assert!(parse_broker_url("ws://broker.emqx.io:8083/mqtt").is_none());
+        assert!(parse_broker_url("ws://192.168.1.50:8080/mqtt").is_none());
+    }
+
+    #[test]
+    fn try_pop_mqtt_packet_clears_buffer_on_malformed_varint_and_parses_qos1() {
+        let mut malformed = vec![MQTT_PUBLISH, 0x80, 0x80, 0x80, 0x80, 0x01];
+        assert_eq!(
+            try_pop_mqtt_packet(&mut malformed),
+            MqttPopResult::Malformed
+        );
+        assert!(malformed.is_empty());
+
+        let mut incomplete = vec![MQTT_PUBLISH, 0x80];
+        assert_eq!(
+            try_pop_mqtt_packet(&mut incomplete),
+            MqttPopResult::Incomplete
+        );
+        assert_eq!(incomplete.len(), 2);
+
+        // QoS 1 PUBLISH includes a 2-byte Packet Identifier between topic and payload.
+        let mut body = Vec::new();
+        push_mqtt_utf8(&mut body, "ferric/v1/abc");
+        body.extend_from_slice(&42u16.to_be_bytes());
+        body.extend_from_slice(b"cipher");
+        let (topic, payload) =
+            parse_mqtt_publish_body(MQTT_PUBLISH | 0x02, &body).expect("qos1 publish");
+        assert_eq!(topic, "ferric/v1/abc");
+        assert_eq!(payload, b"cipher");
+    }
+
+    #[test]
+    fn handle_inbound_publish_rejects_invalid_frames_and_stale_replays() {
+        let room = derive_spotify_room("RaflyValidate").expect("room");
+        let spec = RelayRoomSpec::from_key(MatchedRoomSlot::Spotify, room.room_key());
+        let rooms = vec![spec.clone()];
+        let events: Arc<Mutex<Vec<RelayEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_cb: Arc<dyn Fn(RelayEvent) + Send + Sync> = {
+            let events = Arc::clone(&events);
+            Arc::new(move |ev| events.lock().expect("lock").push(ev))
+        };
+        let mut replay = ReplayGuard::new();
+        let salt = [0x33u8; 16];
+
+        // 1. Out-of-range NaN volume must be rejected by validate_frame().
+        let bad_vol_env = RelayEnvelope {
+            sender_id: "peer_a".to_string(),
+            sender_name: "Peer A".to_string(),
+            sender_kind: DeviceKind::Phone,
+            target_id: None,
+            frame: SyncFrame::Command {
+                cmd_id: 1,
+                action: crate::RemoteAction::SetVolume {
+                    target_device: "local".to_string(),
+                    volume_norm: f32::NAN,
+                },
+            },
+        };
+        let bad_plain = postcard::to_stdvec(&bad_vol_env).expect("enc");
+        let bad_pkt =
+            seal_relay_packet(room.room_key().as_bytes(), &salt, 1, &bad_plain).expect("seal");
+        handle_inbound_publish("local", &rooms, &mut replay, &spec.topic, &bad_pkt, &ev_cb);
+        assert!(events.lock().expect("lock").is_empty());
+
+        // 2. Zero-timestamp Command (spoofing LWT sentinel) must be rejected.
+        let spoof_cmd_env = RelayEnvelope {
+            sender_id: "peer_a".to_string(),
+            sender_name: "Peer A".to_string(),
+            sender_kind: DeviceKind::Phone,
+            target_id: None,
+            frame: SyncFrame::Command {
+                cmd_id: 2,
+                action: crate::RemoteAction::Pause,
+            },
+        };
+        let spoof_plain = postcard::to_stdvec(&spoof_cmd_env).expect("enc");
+        let spoof_pkt = seal_relay_packet_at(room.room_key().as_bytes(), &salt, 1, 0, &spoof_plain)
+            .expect("seal");
+        handle_inbound_publish(
+            "local",
+            &rooms,
+            &mut replay,
+            &spec.topic,
+            &spoof_pkt,
+            &ev_cb,
+        );
+        assert!(events.lock().expect("lock").is_empty());
+
+        // 3. Stale timestamp (> 2 minutes old) must be rejected.
+        let stale_ts = relay_unix_now_ms().saturating_sub(MAX_RELAY_CLOCK_SKEW_MS + 60_000);
+        let stale_pkt =
+            seal_relay_packet_at(room.room_key().as_bytes(), &salt, 2, stale_ts, &spoof_plain)
+                .expect("seal");
+        handle_inbound_publish(
+            "local",
+            &rooms,
+            &mut replay,
+            &spec.topic,
+            &stale_pkt,
+            &ev_cb,
+        );
+        assert!(events.lock().expect("lock").is_empty());
+
+        // 4. Legitimate LWT Goodbye (seq == 1, sent_unix_ms == 0) is accepted once and blocked on replay.
+        let lwt_env = RelayEnvelope {
+            sender_id: "peer_a".to_string(),
+            sender_name: "Peer A".to_string(),
+            sender_kind: DeviceKind::Phone,
+            target_id: None,
+            frame: SyncFrame::Goodbye {
+                device_id: "peer_a".to_string(),
+            },
+        };
+        let lwt_plain = postcard::to_stdvec(&lwt_env).expect("enc");
+        let lwt_pkt = seal_relay_packet_at(room.room_key().as_bytes(), &salt, 1, 0, &lwt_plain)
+            .expect("seal");
+        handle_inbound_publish("local", &rooms, &mut replay, &spec.topic, &lwt_pkt, &ev_cb);
+        assert_eq!(events.lock().expect("lock").len(), 1);
+        handle_inbound_publish("local", &rooms, &mut replay, &spec.topic, &lwt_pkt, &ev_cb);
+        assert_eq!(events.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn relay_client_set_foreground_wakes_reconnect_backoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("local addr").port();
+        let url = format!("ws://127.0.0.1:{port}/mqtt");
+
+        let dial_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let dial_srv = Arc::clone(&dial_attempts);
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        dial_srv.fetch_add(1, Ordering::Relaxed);
+                        drop(stream);
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let room = derive_spotify_room("RaflyBackoffWake").expect("room");
+        let client = RelayClient::start("wake_dev".to_string(), Some(vec![url]), Arc::new(|_| {}));
+        client.update_rooms(vec![RelayRoomSpec::from_key(
+            MatchedRoomSlot::Spotify,
+            room.room_key(),
+        )]);
+
+        let mut entered_backoff = false;
+        for _ in 0..40 {
+            if dial_attempts.load(Ordering::Relaxed) >= 1 {
+                entered_backoff = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(entered_backoff, "initial failed dial should enter backoff");
+
+        let before = dial_attempts.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            dial_attempts.load(Ordering::Relaxed),
+            before,
+            "client should still be sleeping inside 2s backoff before wake"
+        );
+
+        client.set_foreground(true);
+        let mut woke_early = false;
+        for _ in 0..30 {
+            if dial_attempts.load(Ordering::Relaxed) > before {
+                woke_early = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        stop.store(true, Ordering::Release);
+        drop(client);
+        let _ = srv.join();
+        assert!(
+            woke_early,
+            "SetForeground(true) must wake backoff immediately instead of waiting 2s"
+        );
     }
 }

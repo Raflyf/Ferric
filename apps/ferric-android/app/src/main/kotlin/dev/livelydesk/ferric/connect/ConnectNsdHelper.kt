@@ -135,6 +135,16 @@ class ConnectNsdHelper(
     }
 
     @Synchronized
+    fun restartDiscoveryOnNetworkChange() {
+        val mgr = nsdManager ?: return
+        if (isForeground && lastRegisteredKey != null) {
+            acceptingCallbacks.set(true)
+            stopDiscoveryLocked(mgr)
+            ensureDiscoveryStarted()
+        }
+    }
+
+    @Synchronized
     fun setSheetDiscoveryBoost(open: Boolean) {
         boostPinned = open
         if (open) {
@@ -344,9 +354,11 @@ private object NsdApi34Bridge {
             }
 
             override fun onServiceUpdated(resolved: NsdServiceInfo) {
-                onResolved(resolved)
-                activeCallbacks.remove(this)
-                runCatching { mgr.unregisterServiceInfoCallback(this) }
+                if (resolved.hostAddresses.isNotEmpty()) {
+                    onResolved(resolved)
+                    activeCallbacks.remove(this)
+                    runCatching { mgr.unregisterServiceInfoCallback(this) }
+                }
             }
 
             override fun onServiceLost() {

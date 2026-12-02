@@ -7,6 +7,7 @@ package dev.livelydesk.ferric.util
 object ArtworkUrls {
     private val BUCKETS = intArrayOf(120, 226, 360, 544, 800, 1200)
     private val GOOGLE_HOSTS = listOf("lh3.googleusercontent.com", "yt3.googleusercontent.com", "yt3.ggpht.com")
+    private val YTIMG_HOSTS = listOf("i.ytimg.com", "i9.ytimg.com")
 
     fun forTarget(url: String?, targetPx: Int): String? {
         if (url.isNullOrBlank()) return url
@@ -15,6 +16,15 @@ object ArtworkUrls {
         val hostStart = schemeEnd + 3
         val hostEnd = url.indexOf('/', hostStart).let { if (it < 0) url.length else it }
         val host = url.substring(hostStart, hostEnd).lowercase()
+        if (YTIMG_HOSTS.any { host == it }) {
+            if (targetPx >= 240) {
+                val noQuery = url.substringBefore('?')
+                if (noQuery.endsWith("/mqdefault.jpg")) {
+                    return noQuery.removeSuffix("mqdefault.jpg") + "hqdefault.jpg"
+                }
+            }
+            return url
+        }
         if (GOOGLE_HOSTS.none { host == it } && !host.endsWith(".googleusercontent.com") && !host.endsWith(".ggpht.com")) {
             return url
         }

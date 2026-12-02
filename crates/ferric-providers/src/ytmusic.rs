@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const YTM_ORIGIN: &str = "https://music.youtube.com";
@@ -34,11 +34,14 @@ use std::sync::{Mutex, OnceLock};
 
 static CACHE_PRUNE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static GUEST_VISITOR_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
-static VISIONOS_AUTH_REJECTED: AtomicBool = AtomicBool::new(false);
+static VISIONOS_AUTH_REJECTED_TS: AtomicU64 = AtomicU64::new(0);
+const VISIONOS_AUTH_COOLDOWN_SECS: u64 = 600;
 static HOME_REFRESH_EPOCH: AtomicUsize = AtomicUsize::new(0);
 static HOME_MORE_EPOCH: AtomicUsize = AtomicUsize::new(0);
 type ExploreShelfCache = Option<(Instant, Vec<YtmHomeShelf>)>;
 static CACHED_EXPLORE_SHELVES: OnceLock<Mutex<ExploreShelfCache>> = OnceLock::new();
+type MoodGenreCache = Option<(Instant, Vec<YtmGenreCategory>)>;
+static CACHED_MOODS_AND_GENRES: OnceLock<Mutex<MoodGenreCache>> = OnceLock::new();
 
 fn extract_strict_https_host(raw: &str) -> Option<String> {
     if raw
@@ -133,7 +136,7 @@ fn prune_cache_dir_lru(cache_dir: &Path, max_bytes: u64, protect_path: Option<&P
             }
             let len = meta.len();
             total = total.saturating_add(len);
-            if protect_path.is_some_and(|p| p == path.as_path()) {
+            if protect_path.is_some_and(|p| p == path.as_path() || rg_sidecar_path(p) == path) {
                 continue;
             }
             files.push((path, len, modified));
@@ -149,6 +152,10 @@ fn prune_cache_dir_lru(cache_dir: &Path, max_bytes: u64, protect_path: Option<&P
         }
         if fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(len);
+            let sidecar = rg_sidecar_path(&path);
+            if sidecar != path {
+                let _ = fs::remove_file(sidecar);
+            }
         }
     }
 }
@@ -269,6 +276,12 @@ pub struct YtmMoodChip {
     pub params: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YtmGenreCategory {
+    pub title: String,
+    pub params: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YtmCardKind {
     Song,
@@ -346,24 +359,38 @@ pub fn normalize_ytm_thumbnail_url(raw: &str) -> String {
             && let Some(eq_rel) = no_query[slash_idx..].find('=')
         {
             let base = &no_query[..slash_idx + eq_rel];
-            return format!("{base}=w300-h300-l90-rj");
+            return format!("{base}=w600-h600-l90-rj");
         }
-        return format!("{no_query}=w300-h300-l90-rj");
+        return format!("{no_query}=w600-h600-l90-rj");
     }
 
     if host == "i.ytimg.com" || host == "i9.ytimg.com" {
-        let no_query = full.split('?').next().unwrap_or(&full);
-        // Clamp 1280x720 maxresdefault/sddefault/hqdefault to compact 320x180 mqdefault.jpg
-        // so artwork decodes 12x faster and consumes minimal RAM.
-        for heavy in ["maxresdefault.jpg", "sddefault.jpg", "hqdefault.jpg"] {
-            if let Some(prefix) = no_query.strip_suffix(heavy) {
-                return format!("{prefix}mqdefault.jpg");
-            }
+        let clean = full.split('?').next().unwrap_or(&full);
+        if let Some(stem) = clean.strip_suffix("/mqdefault.jpg") {
+            return format!("{stem}/hqdefault.jpg");
         }
-        return no_query.to_string();
+        if let Some(stem) = clean.strip_suffix("/default.jpg") {
+            return format!("{stem}/hqdefault.jpg");
+        }
+        return clean.to_string();
     }
 
     full
+}
+
+fn ytimg_maxres_candidate(normalized: &str) -> Option<String> {
+    let rest = normalized
+        .strip_prefix("https://i.ytimg.com/vi/")
+        .or_else(|| normalized.strip_prefix("https://i9.ytimg.com/vi/"))?;
+    let (vid, file) = rest.split_once('/')?;
+    if !is_valid_video_id(vid) {
+        return None;
+    }
+    if matches!(file, "mqdefault.jpg" | "hqdefault.jpg" | "sddefault.jpg") {
+        Some(format!("https://i.ytimg.com/vi/{vid}/maxresdefault.jpg"))
+    } else {
+        None
+    }
 }
 
 fn extract_best_thumbnail(val: &Value, fallback_video_id: Option<&str>) -> Option<String> {
@@ -393,7 +420,7 @@ fn extract_best_thumbnail(val: &Value, fallback_video_id: Option<&str>) -> Optio
 
     fallback_video_id
         .filter(|vid| is_valid_video_id(vid))
-        .map(|vid| format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"))
+        .map(|vid| format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"))
 }
 
 fn is_supported_image_bytes(bytes: &[u8]) -> bool {
@@ -439,6 +466,33 @@ pub fn download_artwork_bytes(url: &str, cache_dir: &Path) -> ProviderResult<Vec
     }
 
     let agent = crate::shared_http_agent();
+    if let Some(maxres_url) = ytimg_maxres_candidate(&normalized)
+        && let Ok(resp) = agent
+            .get(&maxres_url)
+            .header("User-Agent", WEB_REMIX_UA)
+            .header("Accept", "image/jpeg, image/png, */*;q=0.5")
+            .call()
+        && (200..300).contains(&resp.status().as_u16())
+        && let Ok(bytes) = resp
+            .into_body()
+            .into_with_config()
+            .limit(4 * 1024 * 1024)
+            .read_to_vec()
+        && bytes.len() > 2048
+        && is_supported_image_bytes(&bytes)
+    {
+        let nonce = ferric_core::secrets::csprng_hex(6);
+        let part = cache_dir.join(format!("{key}.{}.{nonce}.part", std::process::id()));
+        if fs::write(&part, &bytes).is_ok() {
+            if fs::rename(&part, &dest).is_err() {
+                let _ = fs::remove_file(&part);
+            } else {
+                prune_cache_dir_lru(cache_dir, MAX_ARTWORK_CACHE_BYTES, Some(&dest));
+            }
+        }
+        return Ok(bytes);
+    }
+
     let resp = agent
         .get(&normalized)
         .header("User-Agent", WEB_REMIX_UA)
@@ -577,6 +631,25 @@ pub fn extract_sapisid_from_cookie(cookie_header: &str) -> Option<String> {
     fallback
 }
 
+pub(crate) fn should_retry_ytm_http_status(status: u16) -> bool {
+    status == 408 || (500..=599).contains(&status)
+}
+
+pub(crate) fn parse_bounded_retry_after_secs(val: Option<&str>) -> Option<u64> {
+    let raw = val?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let secs = raw.parse::<u64>().ok()?;
+    (1..=5).contains(&secs).then_some(secs)
+}
+
+enum YtmAttemptFailure {
+    RetryAfter(ProviderError, Duration),
+    Retryable(ProviderError),
+    Terminal(ProviderError),
+}
+
 fn post_ytm_json_with_opts(
     endpoint: &str,
     body: &Value,
@@ -590,14 +663,19 @@ fn post_ytm_json_with_opts(
 
     let mut last_err = None;
     let total_attempts = attempts.max(1);
+    let timeout_s = timeout_secs.clamp(4, 60);
+    let recv_timeout_s = timeout_s.min(20);
     for attempt in 0..total_attempts {
         // Attempt 0 uses the system default stack; retries force IPv4 + fresh Connection: close
         // to immediately escape Windows ISP IPv6 blackholes and stalled chunked keep-alive sockets.
         let ipv4_only = attempt >= 1;
-        let _ = timeout_secs;
         let agent = shared_http_agent(ipv4_only);
         let mut req = agent
             .post(&url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(timeout_s)))
+            .timeout_recv_response(Some(Duration::from_secs(recv_timeout_s)))
+            .build()
             .header("Content-Type", "application/json")
             .header("User-Agent", WEB_REMIX_UA)
             .header("Origin", YTM_ORIGIN)
@@ -622,30 +700,62 @@ fn post_ytm_json_with_opts(
                 .header("X-Goog-AuthUser", "0");
         }
 
-        let res: ProviderResult<Value> = (|| {
+        let res: Result<Value, YtmAttemptFailure> = (|| {
             let resp = req.send(&payload).map_err(|e| {
-                ProviderError::Http(format!("YouTube Music {endpoint} failed: {e}"))
+                YtmAttemptFailure::Retryable(ProviderError::Http(format!(
+                    "YouTube Music {endpoint} failed: {e}"
+                )))
             })?;
             let status = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            if !(200..300).contains(&status) {
+                let err =
+                    ProviderError::Http(format!("YouTube Music {endpoint} returned HTTP {status}"));
+                if status == 429 {
+                    if let Some(wait_s) = parse_bounded_retry_after_secs(retry_after.as_deref()) {
+                        return Err(YtmAttemptFailure::RetryAfter(
+                            err,
+                            Duration::from_secs(wait_s),
+                        ));
+                    }
+                    return Err(YtmAttemptFailure::Terminal(err));
+                }
+                if should_retry_ytm_http_status(status) {
+                    return Err(YtmAttemptFailure::Retryable(err));
+                }
+                return Err(YtmAttemptFailure::Terminal(err));
+            }
             let text = resp
                 .into_body()
                 .into_with_config()
                 .limit(12 * 1024 * 1024)
                 .read_to_string()
-                .map_err(|e| ProviderError::Http(format!("YouTube Music read failed: {e}")))?;
-            if !(200..300).contains(&status) {
-                return Err(ProviderError::Http(format!(
-                    "YouTube Music {endpoint} returned HTTP {status}"
-                )));
-            }
+                .map_err(|e| {
+                    YtmAttemptFailure::Retryable(ProviderError::Http(format!(
+                        "YouTube Music read failed: {e}"
+                    )))
+                })?;
             serde_json::from_str(&text).map_err(|e| {
-                ProviderError::Metadata(format!("YouTube Music JSON parse failed: {e}"))
+                YtmAttemptFailure::Terminal(ProviderError::Metadata(format!(
+                    "YouTube Music JSON parse failed: {e}"
+                )))
             })
         })();
 
         match res {
             Ok(val) => return Ok(val),
-            Err(err) => {
+            Err(YtmAttemptFailure::Terminal(err)) => return Err(err),
+            Err(YtmAttemptFailure::RetryAfter(err, wait)) => {
+                last_err = Some(err);
+                if attempt + 1 < total_attempts {
+                    std::thread::sleep(wait);
+                }
+            }
+            Err(YtmAttemptFailure::Retryable(err)) => {
                 last_err = Some(err);
                 if attempt + 1 < total_attempts {
                     std::thread::sleep(Duration::from_millis(280 + (attempt as u64) * 320));
@@ -674,6 +784,111 @@ pub enum MusicLocale {
     Korean,
 }
 
+fn is_known_kpop_artist_or_tag(title: &str, artist: &str, album: &str) -> bool {
+    const KPOP_ACTS: &[&str] = &[
+        "blackpink",
+        "aespa",
+        "newjeans",
+        "bts",
+        "twice",
+        "ive",
+        "le sserafim",
+        "stray kids",
+        "seventeen",
+        "exo",
+        "red velvet",
+        "nct",
+        "nct 127",
+        "nct dream",
+        "nct u",
+        "nct wish",
+        "wayv",
+        "itzy",
+        "illit",
+        "babymonster",
+        "enhypen",
+        "tomorrow x together",
+        "txt",
+        "(g)i-dle",
+        "gidle",
+        "i-dle",
+        "mamamoo",
+        "shinee",
+        "day6",
+        "bigbang",
+        "2ne1",
+        "iu",
+        "jung kook",
+        "jungkook",
+        "jimin",
+        "suga",
+        "agust d",
+        "j-hope",
+        "jennie",
+        "jisoo",
+        "ros\u{00e9}",
+        "taeyeon",
+        "baekhyun",
+        "nmixx",
+        "ateez",
+        "zerobaseone",
+        "zb1",
+        "boynextdoor",
+        "riize",
+        "tws",
+        "kiss of life",
+        "fifty fifty",
+        "treasure",
+        "got7",
+        "monsta x",
+        "oh my girl",
+        "stayc",
+        "fromis_9",
+        "viviz",
+        "xg",
+        "g-dragon",
+        "psy",
+        "akmu",
+        "heize",
+        "crush",
+        "zico",
+        "bibi",
+        "seulgi",
+        "kai",
+        "taemin",
+        "chaewon",
+        "yujin",
+        "wonyoung",
+        "hwasa",
+        "sunmi",
+        "chungha",
+        "hyuna",
+        "somi",
+        "jeon somi",
+        "triples",
+        "triple s",
+        "meovv",
+        "hearts2hearts",
+        "katseye",
+    ];
+    let normalized_artist = artist
+        .to_lowercase()
+        .replace(" feat. ", ",")
+        .replace(" ft. ", ",")
+        .replace(" featuring ", ",")
+        .replace(" x ", ",");
+    for seg in normalized_artist.split([',', '&', '/', '+', ';']) {
+        let trimmed = seg.trim();
+        if !trimmed.is_empty() && KPOP_ACTS.contains(&trimmed) {
+            return true;
+        }
+    }
+    contains_ascii_icase(title, b"k-pop")
+        || contains_ascii_icase(title, b"kpop")
+        || contains_ascii_icase(album, b"k-pop")
+        || contains_ascii_icase(album, b"kpop")
+}
+
 /// Detect the musical language/locale of a track from its title, artist, and album
 /// so Radio recommendations stay language- and vibe-coherent instead of injecting random regional charts.
 pub fn detect_track_locale(title: &str, artist: &str, album: &str) -> MusicLocale {
@@ -692,6 +907,9 @@ pub fn detect_track_locale(title: &str, artist: &str, album: &str) -> MusicLocal
     }
     if has_jp {
         return MusicLocale::Japanese;
+    }
+    if is_known_kpop_artist_or_tag(title, artist, album) {
+        return MusicLocale::Korean;
     }
 
     // Allocation-free ASCII token scan over title + album using stack lowercasing (`mem-avoid-format`).
@@ -865,7 +1083,7 @@ fn tracks_to_song_cards(tracks: &[Track]) -> Vec<YtmShelfCard> {
             let thumb = t
                 .thumbnail_url
                 .clone()
-                .or_else(|| Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg")));
+                .or_else(|| Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")));
             Some(YtmShelfCard {
                 id: format!("yt:video:{vid}"),
                 title: t.title.clone(),
@@ -1249,13 +1467,22 @@ fn fetch_home_discovery_search(
     query: &str,
     limit: usize,
 ) -> Option<YtmRichSearch> {
+    fetch_home_discovery_search_for_locale(session, query, limit, MusicLocale::GlobalEn)
+}
+
+fn fetch_home_discovery_search_for_locale(
+    session: &YtmSession,
+    query: &str,
+    limit: usize,
+    locale: MusicLocale,
+) -> Option<YtmRichSearch> {
     let q = query.trim();
     if q.is_empty() {
         return None;
     }
     let body = json!({
         "query": q,
-        "context": web_remix_context(session),
+        "context": web_remix_context_for_locale(session, locale),
     });
     let root = post_ytm_json_fast("search", &body, session).ok()?;
     let mut tracks = Vec::new();
@@ -2850,23 +3077,29 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
-pub fn is_low_quality_radio_candidate(
-    title: &str,
-    artist: &str,
-    seed_title: &str,
-    duration_ms: u64,
-) -> bool {
-    if duration_ms > 0 && !(75_000..=540_000).contains(&duration_ms) {
-        return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenreFilterProfile {
+    Standard,
+    Acoustic,
+    AmbientFocusSleep,
+    Jazz,
+    Chill,
+}
+
+pub fn genre_filter_profile(genre: &str) -> GenreFilterProfile {
+    match genre.trim().to_ascii_lowercase().as_str() {
+        "focus" | "sleep" | "ambient" => GenreFilterProfile::AmbientFocusSleep,
+        "acoustic" => GenreFilterProfile::Acoustic,
+        "jazz" => GenreFilterProfile::Jazz,
+        "chill" => GenreFilterProfile::Chill,
+        _ => GenreFilterProfile::Standard,
     }
-    let seed_is_remix = contains_ascii_icase(seed_title, b"remix");
-    if !seed_is_remix
-        && (contains_ascii_icase(title, b"remix") || contains_ascii_icase(artist, b"remix"))
-    {
-        return true;
-    }
-    static BAD_MATCHER: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
-    let matcher = BAD_MATCHER.get_or_init(|| {
+}
+
+fn common_low_quality_matcher() -> &'static aho_corasick::AhoCorasick {
+    static CORE_BAD_MATCHER: std::sync::OnceLock<aho_corasick::AhoCorasick> =
+        std::sync::OnceLock::new();
+    CORE_BAD_MATCHER.get_or_init(|| {
         aho_corasick::AhoCorasick::builder()
             .ascii_case_insensitive(true)
             .build([
@@ -2907,19 +3140,13 @@ pub fn is_low_quality_radio_candidate(
                 "kidz bop",
                 "metal version",
                 "metal cover",
-                "piano cover",
-                "guitar cover",
-                "acoustic cover",
                 "violin cover",
                 "drum cover",
                 "vocal cover",
                 "cover by",
                 "(cover)",
                 "[cover]",
-                "instrumental",
                 "backing track",
-                "lullaby",
-                "music box",
                 "8-bit",
                 "8 bit",
                 "minecraft",
@@ -2995,7 +3222,68 @@ pub fn is_low_quality_radio_candidate(
                 "lagu best ",
             ])
             .expect("static radio filter patterns must compile")
-    });
+    })
+}
+
+fn check_low_quality_candidate_for_profile(
+    title: &str,
+    artist: &str,
+    seed_title: &str,
+    duration_ms: u64,
+    profile: GenreFilterProfile,
+) -> bool {
+    let (
+        min_ms,
+        max_ms,
+        allow_instrumental,
+        allow_lullaby,
+        allow_acoustic_cover,
+        allow_piano_cover,
+    ) = match profile {
+        GenreFilterProfile::Standard => (75_000, 540_000, false, false, false, false),
+        GenreFilterProfile::AmbientFocusSleep => (60_000, 1_200_000, true, true, false, true),
+        GenreFilterProfile::Acoustic => (75_000, 540_000, true, false, true, true),
+        GenreFilterProfile::Jazz | GenreFilterProfile::Chill => {
+            (75_000, 720_000, true, false, false, false)
+        }
+    };
+    if duration_ms > 0 && !(min_ms..=max_ms).contains(&duration_ms) {
+        return true;
+    }
+    let seed_is_remix = contains_ascii_icase(seed_title, b"remix");
+    if !seed_is_remix
+        && (contains_ascii_icase(title, b"remix") || contains_ascii_icase(artist, b"remix"))
+    {
+        return true;
+    }
+    if !allow_instrumental
+        && (contains_ascii_icase(title, b"instrumental")
+            || contains_ascii_icase(artist, b"instrumental"))
+    {
+        return true;
+    }
+    if !allow_lullaby
+        && (contains_ascii_icase(title, b"lullaby")
+            || contains_ascii_icase(artist, b"lullaby")
+            || contains_ascii_icase(title, b"music box")
+            || contains_ascii_icase(artist, b"music box"))
+    {
+        return true;
+    }
+    if !allow_acoustic_cover
+        && (contains_ascii_icase(title, b"acoustic cover")
+            || contains_ascii_icase(artist, b"acoustic cover")
+            || contains_ascii_icase(title, b"guitar cover")
+            || contains_ascii_icase(artist, b"guitar cover"))
+    {
+        return true;
+    }
+    if !allow_piano_cover
+        && (contains_ascii_icase(title, b"piano cover")
+            || contains_ascii_icase(artist, b"piano cover"))
+    {
+        return true;
+    }
     if title.contains("?!")
         || (title.matches('|').count() >= 2 && contains_ascii_icase(title, b"songs"))
         || (title.contains('|') && title.chars().count() >= 68)
@@ -3003,19 +3291,49 @@ pub fn is_low_quality_radio_candidate(
         return true;
     }
     if is_noisy_track_artist(artist) && !artist.eq_ignore_ascii_case("YouTube Music") {
-        // Keep exact "YouTube Music" distinction handled at display/home ranking layers while
-        // immediately filtering anime cast strings and "untitled"/"various artists" channels.
         return true;
     }
+    let matcher = common_low_quality_matcher();
     matcher.is_match(title) || matcher.is_match(artist)
 }
 
-fn filter_coherent_radio_tracks(
+pub fn is_low_quality_radio_candidate(
+    title: &str,
+    artist: &str,
+    seed_title: &str,
+    duration_ms: u64,
+) -> bool {
+    check_low_quality_candidate_for_profile(
+        title,
+        artist,
+        seed_title,
+        duration_ms,
+        GenreFilterProfile::Standard,
+    )
+}
+
+pub fn is_low_quality_genre_candidate(
+    title: &str,
+    artist: &str,
+    duration_ms: u64,
+    genre: &str,
+) -> bool {
+    check_low_quality_candidate_for_profile(
+        title,
+        artist,
+        "",
+        duration_ms,
+        genre_filter_profile(genre),
+    )
+}
+
+fn filter_coherent_radio_tracks_with_profile(
     seed_locale: MusicLocale,
     seed_title: &str,
     seed_artist: &str,
     candidates: Vec<Track>,
     limit: usize,
+    profile: GenreFilterProfile,
 ) -> Vec<Track> {
     let seed_core = normalize_core_title(seed_title);
     let seed_tokens = extract_artist_tokens(seed_artist);
@@ -3025,7 +3343,13 @@ fn filter_coherent_radio_tracks(
     let mut seed_artist_pick: Option<Track> = None;
 
     for t in candidates {
-        if is_low_quality_radio_candidate(&t.title, &t.artist, seed_title, t.duration_ms) {
+        if check_low_quality_candidate_for_profile(
+            &t.title,
+            &t.artist,
+            seed_title,
+            t.duration_ms,
+            profile,
+        ) {
             continue;
         }
         let cand_core = normalize_core_title(&t.title);
@@ -3086,6 +3410,24 @@ fn filter_coherent_radio_tracks(
     out
 }
 
+#[cfg(test)]
+fn filter_coherent_radio_tracks(
+    seed_locale: MusicLocale,
+    seed_title: &str,
+    seed_artist: &str,
+    candidates: Vec<Track>,
+    limit: usize,
+) -> Vec<Track> {
+    filter_coherent_radio_tracks_with_profile(
+        seed_locale,
+        seed_title,
+        seed_artist,
+        candidates,
+        limit,
+        GenreFilterProfile::Standard,
+    )
+}
+
 /// Fetch locale- and vibe-coherent, multi-artist Radio / Up Next recommendations for a playing
 /// YouTube Music song via `youtubei/v1/next` with second-hop artist expansion and strict
 /// single-track-per-artist diversity enforcement.
@@ -3120,6 +3462,31 @@ fn fetch_radio_up_next_inner(
     limit: usize,
     force_fresh: bool,
     allow_extra_hops: bool,
+) -> ProviderResult<Vec<Track>> {
+    fetch_radio_up_next_for_profile(
+        session,
+        video_id,
+        seed_title,
+        seed_artist,
+        seed_album,
+        limit,
+        force_fresh,
+        allow_extra_hops,
+        GenreFilterProfile::Standard,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_radio_up_next_for_profile(
+    session: &YtmSession,
+    video_id: &str,
+    seed_title: &str,
+    seed_artist: &str,
+    seed_album: &str,
+    limit: usize,
+    force_fresh: bool,
+    allow_extra_hops: bool,
+    profile: GenreFilterProfile,
 ) -> ProviderResult<Vec<Track>> {
     if !is_valid_video_id(video_id) {
         return Err(ProviderError::Metadata(
@@ -3169,10 +3536,15 @@ fn fetch_radio_up_next_inner(
     let hop_candidates: Vec<String> = raw_tracks
         .iter()
         .filter(|t| {
-            !is_low_quality_radio_candidate(&t.title, &t.artist, seed_title, t.duration_ms)
-                && !extract_artist_tokens(&t.artist)
-                    .iter()
-                    .any(|ct| seed_tokens.iter().any(|st| ct == st))
+            !check_low_quality_candidate_for_profile(
+                &t.title,
+                &t.artist,
+                seed_title,
+                t.duration_ms,
+                profile,
+            ) && !extract_artist_tokens(&t.artist)
+                .iter()
+                .any(|ct| seed_tokens.iter().any(|st| ct == st))
         })
         .filter_map(|t| t.youtube_video_id.clone())
         .collect();
@@ -3196,12 +3568,13 @@ fn fetch_radio_up_next_inner(
         }
     }
 
-    let mut coherent = filter_coherent_radio_tracks(
+    let mut coherent = filter_coherent_radio_tracks_with_profile(
         seed_locale,
         seed_title,
         seed_artist,
         raw_tracks,
         target_limit,
+        profile,
     );
 
     // Locale-matched multi-artist fallback (NEVER raw `seed_artist` search, which spams same-artist covers)
@@ -3241,12 +3614,13 @@ fn fetch_radio_up_next_inner(
                 .iter()
                 .map(|c| primary_artist_key(&c.artist))
                 .collect();
-            let mut filtered_extra = filter_coherent_radio_tracks(
+            let mut filtered_extra = filter_coherent_radio_tracks_with_profile(
                 seed_locale,
                 seed_title,
                 seed_artist,
                 extra,
                 target_limit,
+                profile,
             );
             if force_fresh && filtered_extra.len() > 2 {
                 fastrand::shuffle(&mut filtered_extra);
@@ -4021,19 +4395,29 @@ pub fn fetch_rich_search(
     query: &str,
     limit: usize,
 ) -> ProviderResult<YtmRichSearch> {
+    fetch_rich_search_for_locale(session, query, limit, MusicLocale::GlobalEn)
+}
+
+fn fetch_rich_search_for_locale(
+    session: &YtmSession,
+    query: &str,
+    limit: usize,
+    locale: MusicLocale,
+) -> ProviderResult<YtmRichSearch> {
     let q = query.trim();
     if q.is_empty() {
         return Ok(YtmRichSearch::default());
     }
 
+    let ctx = web_remix_context_for_locale(session, locale);
     let songs_body = json!({
         "query": q,
         "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV",
-        "context": web_remix_context(session),
+        "context": &ctx,
     });
     let general_body = json!({
         "query": q,
-        "context": web_remix_context(session),
+        "context": ctx,
     });
 
     let (songs_res, general_res) = std::thread::scope(|s| {
@@ -4083,170 +4467,330 @@ pub fn fetch_rich_search(
 fn genre_browse_query_pool(genre: &str) -> &'static [&'static str] {
     match genre.trim().to_ascii_lowercase().as_str() {
         "pop" => &[
-            "pop hits playlist",
-            "top pop songs 2025",
+            "pop hits",
             "synth pop essentials",
-            "best upbeat pop songs",
-            "dream pop modern hits",
+            "dream pop",
+            "modern pop",
+            "dance pop",
         ],
         "indie" => &[
-            "indie chill playlist",
-            "indie pop essentials",
-            "bedroom pop indie favorites",
-            "modern indie alternative mix",
-            "dreamy indie late night",
+            "indie chill",
+            "indie pop",
+            "bedroom pop",
+            "indie alternative",
+            "dreamy indie",
         ],
         "rock" => &[
-            "alternative rock hits",
-            "modern rock essentials",
-            "indie rock favorites playlist",
+            "alternative rock",
+            "modern rock",
+            "indie rock",
             "classic rock anthems",
-            "post punk revival mix",
+            "post punk revival",
         ],
         "hip hop" => &[
-            "hip hop beats playlist",
-            "melodic rap hits",
-            "modern hip hop essentials",
-            "chill rap vibes",
-            "rap caviar essentials",
+            "hip hop beats",
+            "melodic rap",
+            "modern hip hop",
+            "chill rap",
+            "boom bap hip hop",
         ],
         "acoustic" => &[
-            "acoustic coffeehouse playlist",
+            "acoustic coffeehouse",
             "acoustic indie stripped",
             "singer songwriter acoustic",
             "warm acoustic guitar vocals",
-            "unplugged acoustic hits",
+            "unplugged acoustic",
         ],
         "jazz" => &[
-            "late night jazz playlist",
-            "modern nu jazz essentials",
+            "late night jazz",
+            "modern nu jazz",
             "tokyo jazz cafe",
             "smooth chill jazz",
             "acoustic jazz quartet",
         ],
         "k-pop" => &[
-            "k-pop hits playlist",
-            "k-pop essentials 2025",
-            "k-pop chill r&b",
-            "k-pop dance hits",
-            "korean indie & k-pop mix",
+            "k-pop",
+            "korean pop",
+            "k-pop dance",
+            "k-pop r&b",
+            "k-pop ballad",
         ],
         "chill" => &[
             "chill lofi beats",
-            "late night chill vibes",
+            "late night chill",
             "ambient chill electronic",
-            "downtempo chillout mix",
+            "downtempo chillout",
             "sunset chill indie",
         ],
         "focus" => &[
             "deep focus instrumental",
             "ambient study music",
-            "piano focus flow",
-            "minimal electronic coding music",
-            "calm instrumental concentration",
+            "minimal piano focus",
+            "calm concentration instrumental",
+            "electronic focus",
         ],
         "workout" => &[
-            "workout energy hits",
+            "workout energy",
             "gym hype phonk electronic",
-            "running upbeat cardio mix",
+            "running upbeat cardio",
             "high energy pop rock workout",
-            "beast mode training playlist",
+            "beast mode training",
         ],
         "r&b" => &[
-            "r&b soul hits playlist",
+            "r&b soul",
             "modern alternative r&b",
             "late night r&b slow jams",
             "neo soul essentials",
-            "smooth r&b vibes",
+            "smooth r&b",
         ],
         "sleep" => &[
             "ambient sleep soundscapes",
             "peaceful piano sleep",
-            "soft atmospheric night music",
+            "soft atmospheric sleep",
             "deep rain ambient sleep",
             "calm dreamscape instrumental",
         ],
-        _ => &["top hits playlist", "essentials mix"],
+        _ => &["top hits", "essentials"],
     }
 }
 
+pub fn match_genre_category_title(genre: &str, category_title: &str) -> bool {
+    let g = genre.trim().to_ascii_lowercase();
+    let c = category_title.trim().to_ascii_lowercase();
+    if g.is_empty() || c.is_empty() {
+        return false;
+    }
+    if g == c {
+        return true;
+    }
+    match g.as_str() {
+        "indie" => c == "indie & alternative" || c == "indie",
+        "hip hop" => c == "hip-hop" || c == "hip hop" || c == "rap & hip-hop",
+        "acoustic" => c == "folk & acoustic" || c == "acoustic",
+        "k-pop" => c == "k-pop" || c == "kpop" || c == "korean pop",
+        "r&b" => c == "r&b & soul" || c == "r&b",
+        "chill" => c == "chill" || c == "feel good",
+        _ => false,
+    }
+}
+
+fn cached_mood_genre_categories(session: &YtmSession) -> Option<Vec<YtmGenreCategory>> {
+    {
+        let cell = CACHED_MOODS_AND_GENRES.get_or_init(|| Mutex::new(None));
+        let guard = cell.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((ts, cats)) = guard.as_ref()
+            && ts.elapsed() < Duration::from_secs(1800)
+            && !cats.is_empty()
+        {
+            return Some(cats.clone());
+        }
+    }
+    let body = json!({
+        "browseId": "FEmusic_moods_and_genres",
+        "context": web_remix_context(session),
+    });
+    let root = post_ytm_json_fast("browse", &body, session).ok()?;
+    let mut cats = Vec::new();
+    collect_mood_genre_categories(&root, &mut cats);
+    if !cats.is_empty() {
+        let cell = CACHED_MOODS_AND_GENRES.get_or_init(|| Mutex::new(None));
+        let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some((Instant::now(), cats.clone()));
+    }
+    Some(cats).filter(|v| !v.is_empty())
+}
+
+fn fetch_genre_category_browse(
+    session: &YtmSession,
+    genre: &str,
+    epoch: usize,
+) -> Option<YtmRichSearch> {
+    let cats = cached_mood_genre_categories(session)?;
+    let cat = cats
+        .into_iter()
+        .find(|c| match_genre_category_title(genre, &c.title))?;
+    let locale = if genre.trim().eq_ignore_ascii_case("k-pop") {
+        MusicLocale::Korean
+    } else {
+        MusicLocale::GlobalEn
+    };
+    let cat_body = json!({
+        "browseId": "FEmusic_moods_and_genres_category",
+        "params": cat.params,
+        "context": web_remix_context_for_locale(session, locale),
+    });
+    let cat_root = post_ytm_json_fast("browse", &cat_body, session).ok()?;
+    let mut cards = Vec::new();
+    let mut seen_cards = HashSet::new();
+    collect_search_cards(&cat_root, 24, &mut seen_cards, &mut cards);
+
+    let mut tracks = Vec::new();
+    let mut seen_vids = HashSet::new();
+    collect_music_items(&cat_root, genre, 32, &mut seen_vids, &mut tracks);
+
+    let container_bids: Vec<String> = cards
+        .iter()
+        .filter(|c| matches!(c.kind, YtmCardKind::Playlist | YtmCardKind::Album))
+        .map(|c| c.browse_id.clone().unwrap_or_else(|| c.id.clone()))
+        .collect();
+    if !container_bids.is_empty() {
+        let len = container_bids.len();
+        let b0 = &container_bids[epoch % len];
+        let b1 = (len > 1).then(|| &container_bids[(epoch + 1) % len]);
+        let (d0, d1) = std::thread::scope(|s| {
+            let h0 = s.spawn(|| fetch_browse_detail(session, b0).ok());
+            let h1 = s.spawn(|| b1.and_then(|bid| fetch_browse_detail(session, bid).ok()));
+            (h0.join().ok().flatten(), h1.join().ok().flatten())
+        });
+        for det in [d0, d1].into_iter().flatten() {
+            for mut t in det.tracks {
+                let vid_ok = t
+                    .youtube_video_id
+                    .as_deref()
+                    .is_none_or(|vid| seen_vids.insert(vid.to_string()));
+                if vid_ok {
+                    if t.thumbnail_url.is_none() {
+                        t.thumbnail_url = det.thumbnail_url.clone();
+                    }
+                    tracks.push(t);
+                }
+            }
+        }
+    }
+
+    if tracks.is_empty() && cards.is_empty() {
+        None
+    } else {
+        Some(YtmRichSearch { tracks, cards })
+    }
+}
+
+pub fn is_genre_track_acceptable(track: &Track, genre: &str, from_official_category: bool) -> bool {
+    if is_low_quality_genre_candidate(&track.title, &track.artist, track.duration_ms, genre) {
+        return false;
+    }
+    let g = genre.trim();
+    if !from_official_category
+        && (g.eq_ignore_ascii_case("k-pop") || g.eq_ignore_ascii_case("korean pop"))
+    {
+        return detect_track_locale(&track.title, &track.artist, &track.album)
+            == MusicLocale::Korean
+            || contains_ascii_icase(&track.title, b"k-pop")
+            || contains_ascii_icase(&track.title, b"kpop")
+            || contains_ascii_icase(&track.album, b"k-pop")
+            || contains_ascii_icase(&track.album, b"kpop");
+    }
+    true
+}
+
 /// Curated multi-source genre browser for Search "Browse all" tiles:
-/// fans out across rotating genre queries + 1 RDAMVM radio hop, filters compilations, softly
-/// boosts overlapping taste artists, and demotes previously shown tracks per genre so repeated
-/// taps deal 35-48 fresh songs and 16-24 clickable albums/playlists/artists.
+/// uses InnerTube `FEmusic_moods_and_genres` -> `FEmusic_moods_and_genres_category` playlists first,
+/// supplements with clean genre queries + 1 RDAMVM radio hop only when needed, applies genre-aware
+/// filters + locale coherence, and keeps official curated category playlists in top ranking tier.
 pub fn fetch_rich_genre_browse(
     session: &YtmSession,
     genre: &str,
     epoch: usize,
-    taste: &YtmHomeTasteProfile,
+    _taste: &YtmHomeTasteProfile,
     excluded_track_ids: &HashSet<String>,
 ) -> ProviderResult<YtmRichSearch> {
     let trimmed = genre.trim();
     if trimmed.is_empty() {
         return Ok(YtmRichSearch::default());
     }
-    let pool = genre_browse_query_pool(trimmed);
-    let q_primary = if pool.is_empty() {
-        trimmed.to_string()
-    } else {
-        pool[epoch % pool.len()].to_string()
-    };
-    let q_secondary = if pool.len() > 1 {
-        let mut s_idx = (epoch.saturating_mul(2) + 1) % pool.len();
-        if s_idx == epoch % pool.len() {
-            s_idx = (s_idx + 1) % pool.len();
-        }
-        pool[s_idx].to_string()
-    } else {
-        format!("{trimmed} essentials")
-    };
-
-    // Include a taste-bridge query on alternating epochs if user has top artists
-    let q_tertiary = taste
-        .top_artists
-        .get(epoch % taste.top_artists.len().max(1))
-        .map(|a| format!("{a} {trimmed}"));
-
-    let (primary_res, secondary_opt, tertiary_opt) = std::thread::scope(|s| {
-        let h_pri = s.spawn(|| fetch_rich_search(session, &q_primary, 28));
-        let h_sec = s.spawn(|| fetch_home_discovery_search(session, &q_secondary, 24));
-        let h_ter = s.spawn(|| {
-            q_tertiary
-                .as_deref()
-                .and_then(|q| fetch_home_discovery_search(session, q, 14))
-        });
-        (
-            h_pri.join().unwrap_or_else(|_| {
-                Err(ProviderError::Http(
-                    "YouTube Music genre primary worker panicked".to_string(),
-                ))
-            }),
-            h_sec.join().ok().flatten(),
-            h_ter.join().ok().flatten(),
-        )
-    });
-
-    let primary = primary_res?;
-
-    // Expand one unseen clean song from the genre batch into RDAMVM radio so tracklists are deep
-    let mut radio_candidates: Vec<&Track> = primary
-        .tracks
+    let profile = genre_filter_profile(trimmed);
+    let genre_locale =
+        if trimmed.eq_ignore_ascii_case("k-pop") || trimmed.eq_ignore_ascii_case("korean pop") {
+            MusicLocale::Korean
+        } else {
+            MusicLocale::GlobalEn
+        };
+    let category_opt = fetch_genre_category_browse(session, trimmed, epoch);
+    let cat_clean_count = category_opt
         .iter()
-        .chain(secondary_opt.iter().flat_map(|s| s.tracks.iter()))
+        .flat_map(|c| c.tracks.iter())
+        .filter(|t| is_genre_track_acceptable(t, trimmed, true))
+        .count();
+
+    let (primary, secondary_opt) = if cat_clean_count >= 32 {
+        (YtmRichSearch::default(), None)
+    } else {
+        let pool = genre_browse_query_pool(trimmed);
+        let q_primary = if pool.is_empty() {
+            trimmed.to_string()
+        } else {
+            pool[epoch % pool.len()].to_string()
+        };
+        let q_secondary = if pool.len() > 1 {
+            let mut s_idx = (epoch.saturating_mul(2) + 1) % pool.len();
+            if s_idx == epoch % pool.len() {
+                s_idx = (s_idx + 1) % pool.len();
+            }
+            pool[s_idx].to_string()
+        } else {
+            format!("{trimmed} essentials")
+        };
+
+        let (primary_res, sec_opt) = std::thread::scope(|s| {
+            let h_pri =
+                s.spawn(|| fetch_rich_search_for_locale(session, &q_primary, 28, genre_locale));
+            let h_sec = s.spawn(|| {
+                fetch_home_discovery_search_for_locale(session, &q_secondary, 24, genre_locale)
+            });
+            (
+                h_pri.join().unwrap_or_else(|_| {
+                    Err(ProviderError::Http(
+                        "YouTube Music genre primary worker panicked".to_string(),
+                    ))
+                }),
+                h_sec.join().ok().flatten(),
+            )
+        });
+
+        let pri = match (category_opt.as_ref(), primary_res) {
+            (_, Ok(pri)) => pri,
+            (Some(_), Err(_)) => YtmRichSearch::default(),
+            (None, Err(err)) => return Err(err),
+        };
+        (pri, sec_opt)
+    };
+
+    // Expand one unseen clean song into RDAMVM radio only when curated + search tracks are thin.
+    let pre_radio_clean_count = cat_clean_count
+        + primary
+            .tracks
+            .iter()
+            .chain(secondary_opt.iter().flat_map(|s| s.tracks.iter()))
+            .filter(|t| is_genre_track_acceptable(t, trimmed, false))
+            .count();
+
+    let mut radio_candidates: Vec<&Track> = category_opt
+        .iter()
+        .flat_map(|c| c.tracks.iter())
         .filter(|t| {
             t.youtube_video_id.as_deref().is_some_and(is_valid_video_id)
-                && !is_low_quality_radio_candidate(&t.title, &t.artist, "", t.duration_ms)
+                && is_genre_track_acceptable(t, trimmed, true)
         })
+        .chain(
+            primary
+                .tracks
+                .iter()
+                .chain(secondary_opt.iter().flat_map(|s| s.tracks.iter()))
+                .filter(|t| {
+                    t.youtube_video_id.as_deref().is_some_and(is_valid_video_id)
+                        && is_genre_track_acceptable(t, trimmed, false)
+                }),
+        )
         .collect();
     radio_candidates.sort_by_key(|t| is_track_excluded(t, excluded_track_ids));
 
-    let radio_tracks = if !radio_candidates.is_empty() {
+    let radio_tracks = if pre_radio_clean_count < 32 && !radio_candidates.is_empty() {
         let seed_pool_len = radio_candidates.len().min(6);
         let seed = radio_candidates[epoch % seed_pool_len];
         seed.youtube_video_id
             .as_deref()
             .and_then(|vid| {
-                fetch_radio_up_next_inner(
+                fetch_radio_up_next_for_profile(
                     session,
                     vid,
                     &seed.title,
@@ -4255,6 +4799,7 @@ pub fn fetch_rich_genre_browse(
                     26,
                     true,
                     false,
+                    profile,
                 )
                 .ok()
             })
@@ -4263,34 +4808,21 @@ pub fn fetch_rich_genre_browse(
         Vec::new()
     };
 
-    let top_artist_norms: HashSet<String> = taste
-        .top_artists
-        .iter()
-        .map(|a| primary_artist_norm(a))
-        .filter(|a| !a.is_empty())
-        .collect();
-
     struct RankedGenreTrack {
         track: Track,
         score: i32,
         excluded: bool,
     }
     let mut by_key: HashMap<String, RankedGenreTrack> = HashMap::with_capacity(64);
-    let mut ingest = |tracks: &[Track], source_bonus: i32| {
+    let mut ingest = |tracks: &[Track], source_bonus: i32, from_official: bool| {
         for (idx, t) in tracks.iter().enumerate() {
-            if is_low_quality_radio_candidate(&t.title, &t.artist, "", t.duration_ms) {
+            if !is_genre_track_acceptable(t, trimmed, from_official) {
                 continue;
             }
             let key = t.youtube_video_id.clone().unwrap_or_else(|| t.id.clone());
             let excluded = is_track_excluded(t, excluded_track_ids);
-            let artist_n = primary_artist_norm(&t.artist);
-            let taste_bonus = if top_artist_norms.contains(&artist_n) {
-                14
-            } else {
-                0
-            };
             let pos = 28_i32.saturating_sub((idx as i32) * 2).max(2);
-            let item_score = pos + source_bonus + taste_bonus + fastrand::i32(-6..=8);
+            let item_score = pos + source_bonus + fastrand::i32(-4..=6);
             by_key
                 .entry(key)
                 .and_modify(|e| e.score += 10)
@@ -4302,14 +4834,14 @@ pub fn fetch_rich_genre_browse(
         }
     };
 
-    ingest(&primary.tracks, 12);
+    if let Some(cat) = &category_opt {
+        ingest(&cat.tracks, 36, true);
+    }
+    ingest(&primary.tracks, 10, false);
     if let Some(sec) = &secondary_opt {
-        ingest(&sec.tracks, 10);
+        ingest(&sec.tracks, 8, false);
     }
-    ingest(&radio_tracks, 8);
-    if let Some(ter) = &tertiary_opt {
-        ingest(&ter.tracks, 6);
-    }
+    ingest(&radio_tracks, 6, false);
 
     let mut ranked: Vec<RankedGenreTrack> = by_key.into_values().collect();
     ranked.sort_by(|a, b| {
@@ -4335,11 +4867,11 @@ pub fn fetch_rich_genre_browse(
 
     let mut cards: Vec<YtmShelfCard> = Vec::with_capacity(24);
     let mut seen_cards: HashSet<String> = HashSet::new();
-    for c in secondary_opt
+    for c in category_opt
         .iter()
-        .flat_map(|s| s.cards.iter())
+        .flat_map(|cat| cat.cards.iter())
+        .chain(secondary_opt.iter().flat_map(|s| s.cards.iter()))
         .chain(primary.cards.iter())
-        .chain(tertiary_opt.iter().flat_map(|s| s.cards.iter()))
     {
         if seen_cards.insert(c.id.clone()) {
             cards.push(c.clone());
@@ -4527,20 +5059,36 @@ fn fetch_player_root_as_clean_guest(video_id: &str) -> ProviderResult<Value> {
     }
 }
 
-/// Reset the sticky VisionOS auth-rejection flag when the user signs in again or signs out.
+/// Reset the VisionOS auth-rejection cooldown when the user signs in again or signs out.
 pub fn reset_visionos_auth_flag() {
-    VISIONOS_AUTH_REJECTED.store(false, Ordering::Relaxed);
+    VISIONOS_AUTH_REJECTED_TS.store(0, Ordering::Relaxed);
+}
+
+#[inline]
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Resolve the player response. A stale/mismatched stored `visitorData` or account cookie makes
 /// InnerTube answer HTTP 400 / `LOGIN_REQUIRED`; in that case retry once as a clean guest session
-/// with freshly primed `visitorData` (stream URLs from guest VISIONOS are fully playable).
+/// with freshly primed `visitorData` and apply a bounded 10-minute cooldown before retrying auth.
 fn fetch_player_root(video_id: &str, session: &YtmSession) -> ProviderResult<Value> {
-    if session.is_signed_in() && VISIONOS_AUTH_REJECTED.load(Ordering::Relaxed) {
+    let rejected_ts = VISIONOS_AUTH_REJECTED_TS.load(Ordering::Relaxed);
+    if session.is_signed_in()
+        && rejected_ts != 0
+        && now_epoch_secs().saturating_sub(rejected_ts) < VISIONOS_AUTH_COOLDOWN_SECS
+    {
         return fetch_player_root_as_clean_guest(video_id);
     }
     match fetch_player_root_once(video_id, session, false) {
-        Ok(root) => Ok(root),
+        Ok(root) => {
+            if rejected_ts != 0 {
+                VISIONOS_AUTH_REJECTED_TS.store(0, Ordering::Relaxed);
+            }
+            Ok(root)
+        }
         Err(first_err) => {
             let retryable = match &first_err {
                 ProviderError::Http(msg) => {
@@ -4558,7 +5106,7 @@ fn fetch_player_root(video_id: &str, session: &YtmSession) -> ProviderResult<Val
                 return Err(first_err);
             }
             if session.is_signed_in() {
-                VISIONOS_AUTH_REJECTED.store(true, Ordering::Relaxed);
+                VISIONOS_AUTH_REJECTED_TS.store(now_epoch_secs(), Ordering::Relaxed);
             }
             fetch_player_root_as_clean_guest(video_id).map_err(|_| first_err)
         }
@@ -4664,6 +5212,26 @@ fn fetch_player_root_once(
     Ok(root)
 }
 
+fn rg_sidecar_path(audio_path: &Path) -> PathBuf {
+    let mut os = audio_path.as_os_str().to_os_string();
+    os.push(".rg");
+    PathBuf::from(os)
+}
+
+fn read_rg_sidecar(audio_path: &Path) -> i32 {
+    fs::read_to_string(rg_sidecar_path(audio_path))
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .map(|db| db.clamp(-12, 0))
+        .unwrap_or(0)
+}
+
+fn write_rg_sidecar(audio_path: &Path, rg_db: i32) {
+    if rg_db != 0 {
+        let _ = fs::write(rg_sidecar_path(audio_path), rg_db.to_string());
+    }
+}
+
 /// Resolve direct YouTube audio stream via `VISIONOS 1.02` at the requested `AudioQuality` tier
 /// and download in parallel Range chunks into `cache_dir`.
 pub fn resolve_and_cache_audio_stream_with_quality(
@@ -4680,24 +5248,33 @@ pub fn resolve_and_cache_audio_stream_with_quality(
     fs::create_dir_all(cache_dir)?;
 
     let suffix = quality.cache_suffix();
-    for (ext, codec, fallback_br) in [("webm", "OPUS", 150u32), ("m4a", "AAC", 128u32)] {
+    let cache_order = if quality == AudioQuality::Normal {
+        [("m4a", "AAC", 128u32), ("webm", "OPUS", 150u32)]
+    } else {
+        [("webm", "OPUS", 150u32), ("m4a", "AAC", 128u32)]
+    };
+    for (ext, codec, fallback_br) in cache_order {
         let candidate = cache_dir.join(format!("{video_id}_{suffix}.{ext}"));
         if let Ok(meta) = fs::metadata(&candidate)
             && meta.len() > 16_384
         {
             if is_valid_audio_container_header(&candidate, ext) {
                 touch_cache_mtime(&candidate);
+                let sidecar = rg_sidecar_path(&candidate);
+                if sidecar.is_file() {
+                    touch_cache_mtime(&sidecar);
+                }
                 let br = match quality {
                     AudioQuality::Low => 64,
                     AudioQuality::Normal => 128,
                     AudioQuality::High | AudioQuality::Best => fallback_br,
                 };
                 return Ok(CachedAudioStream {
+                    replay_gain_db: read_rg_sidecar(&candidate),
                     path: candidate,
                     codec: codec.to_string(),
                     bitrate_kbps: br,
                     duration_ms: 0,
-                    replay_gain_db: 0,
                 });
             }
             let _ = fs::remove_file(&candidate);
@@ -4706,19 +5283,23 @@ pub fn resolve_and_cache_audio_stream_with_quality(
 
     // Legacy cache compatibility for Normal/High if already downloaded
     if matches!(quality, AudioQuality::Normal | AudioQuality::High) {
-        for (ext, codec, br) in [("m4a", "AAC", 128), ("webm", "OPUS", 150)] {
+        for (ext, codec, br) in cache_order {
             let legacy = cache_dir.join(format!("{video_id}.{ext}"));
             if let Ok(meta) = fs::metadata(&legacy)
                 && meta.len() > 16_384
             {
                 if is_valid_audio_container_header(&legacy, ext) {
                     touch_cache_mtime(&legacy);
+                    let sidecar = rg_sidecar_path(&legacy);
+                    if sidecar.is_file() {
+                        touch_cache_mtime(&sidecar);
+                    }
                     return Ok(CachedAudioStream {
+                        replay_gain_db: read_rg_sidecar(&legacy),
                         path: legacy,
                         codec: codec.to_string(),
                         bitrate_kbps: br,
                         duration_ms: 0,
-                        replay_gain_db: 0,
                     });
                 }
                 let _ = fs::remove_file(&legacy);
@@ -4757,6 +5338,7 @@ pub fn resolve_and_cache_audio_stream_with_quality(
             return Err(err.into());
         }
     }
+    write_rg_sidecar(&dest_path, replay_gain_db);
     prune_cache_dir_lru(cache_dir, MAX_STREAM_CACHE_BYTES, Some(&dest_path));
 
     Ok(CachedAudioStream {
@@ -5251,22 +5833,55 @@ struct SelectedStreamFormat {
     duration_ms: u64,
 }
 
-fn extract_player_replay_gain_db(root: &Value) -> i32 {
-    let raw = root
-        .pointer("/playerConfig/audioConfig/loudnessDb")
-        .or_else(|| root.pointer("/playerConfig/audioConfig/perceptualLoudnessDb"))
+fn parse_audio_config_f64(root: &Value, pointer: &str) -> Option<f64> {
+    root.pointer(pointer)
         .and_then(|v| {
             v.as_f64()
                 .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
-        });
-    match raw {
-        Some(loudness_db) if loudness_db.is_finite() => {
-            // YouTube loudnessDb indicates how much hotter (> 0) or quieter (< 0) the stream
-            // is than YouTube's target loudness. Attenuate hot masters without boosting peaks
-            // above 0 dBFS so normalized tracks never clip into soft-limiter distortion.
-            (-loudness_db).round().clamp(-12.0, 0.0) as i32
+        })
+        .filter(|v| v.is_finite())
+}
+
+fn extract_player_replay_gain_db(root: &Value) -> i32 {
+    // `loudnessDb` is relative to YouTube's target loudness (> 0 means hotter than target, so
+    // attenuate by `-loudnessDb`), while `perceptualLoudnessDb` is absolute LUFS (e.g. -8.2 LUFS;
+    // hot tracks sit above -14.0 LUFS and attenuate by `(-14.0 - lufs)`). Down-normalize only so
+    // quiet masters never clip when hardware ReplayGain or Share export runs.
+    if let Some(loudness_db) = parse_audio_config_f64(root, "/playerConfig/audioConfig/loudnessDb")
+    {
+        return (-loudness_db).round().clamp(-12.0, 0.0) as i32;
+    }
+    if let Some(perceptual_lufs) =
+        parse_audio_config_f64(root, "/playerConfig/audioConfig/perceptualLoudnessDb")
+    {
+        return (-14.0 - perceptual_lufs).round().clamp(-12.0, 0.0) as i32;
+    }
+    0
+}
+
+fn mime_has_playable_codec(mime: &str) -> Option<(&'static str, &'static str)> {
+    let lower = mime.to_ascii_lowercase();
+    let codecs = lower
+        .split("codecs=")
+        .nth(1)
+        .map(|s| s.trim_matches(|c| c == '"' || c == '\'' || c == ' '));
+    if lower.starts_with("audio/mp4") {
+        // Reject multichannel Dolby Digital / E-AC-3 / FLAC-in-MP4 that Symphonia AAC decoder cannot decode.
+        if let Some(c) = codecs
+            && !c.contains("mp4a")
+        {
+            return None;
         }
-        _ => 0,
+        Some(("m4a", "AAC"))
+    } else if lower.starts_with("audio/webm") {
+        if let Some(c) = codecs
+            && !c.contains("opus")
+        {
+            return None;
+        }
+        Some(("webm", "OPUS"))
+    } else {
+        None
     }
 }
 
@@ -5300,6 +5915,26 @@ fn select_audio_format_for_quality(
         if !mime.starts_with("audio/") {
             continue;
         }
+        let Some((ext, codec)) = mime_has_playable_codec(mime) else {
+            continue;
+        };
+        if fmt
+            .get("audioChannels")
+            .and_then(Value::as_u64)
+            .is_some_and(|ch| ch > 2)
+        {
+            continue;
+        }
+        let is_auto_dubbed = fmt
+            .pointer("/audioTrack/audioIsDefault")
+            .and_then(Value::as_bool)
+            == Some(false)
+            || fmt
+                .pointer("/audioTrack/displayName")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.to_ascii_lowercase().contains("auto-dubbed"));
+        let track_bonus: u32 = if is_auto_dubbed { 0 } else { 1_000_000 };
+
         let itag = fmt.get("itag").and_then(Value::as_u64).unwrap_or(0);
         let bitrate = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
         let kbps = (bitrate / 1_000) as u32;
@@ -5315,15 +5950,7 @@ fn select_audio_format_for_quality(
             .filter(|&d| d > 0)
             .unwrap_or(video_details_dur_ms);
 
-        let (ext, codec) = if mime.starts_with("audio/mp4") {
-            ("m4a", "AAC")
-        } else if mime.starts_with("audio/webm") {
-            ("webm", "OPUS")
-        } else {
-            continue;
-        };
-
-        let score: u32 = match quality {
+        let tier_score: u32 = match quality {
             AudioQuality::Low => {
                 // Prefer compact 48-72 kbps AAC/Opus streams for low bandwidth
                 if itag == 139 {
@@ -5347,20 +5974,29 @@ fn select_audio_format_for_quality(
                 }
             }
             AudioQuality::High => {
-                // High transparency Opus (itag 251) or top AAC
-                if itag == 251 {
-                    990_000u32.saturating_add(kbps)
+                // Transparent fidelity tier: 256k Opus (774) -> 256k AAC (141) -> 160k Opus (251) -> 128k AAC (140).
+                // Never let low-bitrate (e.g. 50 kbps) Opus outrank a full >=120 kbps stream.
+                if itag == 774 {
+                    995_000u32.saturating_add(kbps)
+                } else if itag == 141 {
+                    985_000u32.saturating_add(kbps)
+                } else if itag == 251 {
+                    970_000u32.saturating_add(kbps)
                 } else if itag == 140 {
-                    920_000u32.saturating_add(kbps)
-                } else if codec == "OPUS" {
-                    880_000u32.saturating_add(kbps)
+                    940_000u32.saturating_add(kbps)
+                } else if kbps >= 120 {
+                    900_000u32
+                        .saturating_add(kbps)
+                        .saturating_add(if codec == "OPUS" { 10 } else { 0 })
                 } else {
-                    800_000u32.saturating_add(kbps)
+                    500_000u32.saturating_add(kbps)
                 }
             }
             AudioQuality::Best => {
-                // Absolute highest bitrate available (256k AAC/Opus -> 160k Opus -> 128k AAC)
-                let bonus = if itag == 141 || itag == 774 {
+                // Absolute highest bitrate available (256k Opus/AAC -> 160k Opus -> 128k AAC)
+                let bonus = if itag == 774 {
+                    210_000
+                } else if itag == 141 {
                     200_000
                 } else if itag == 251 {
                     80_000
@@ -5372,6 +6008,7 @@ fn select_audio_format_for_quality(
                 bonus + (bitrate.min(999_999) as u32)
             }
         };
+        let score = track_bonus.saturating_add(tier_score);
 
         let candidate = SelectedStreamFormat {
             url: url.to_string(),
@@ -5391,17 +6028,23 @@ fn select_audio_format_for_quality(
 fn open_verified_stream_get(
     initial_url: &str,
     range_hdr: Option<&str>,
-    _timeout_secs: u64,
+    timeout_secs: u64,
 ) -> ProviderResult<(u16, ureq::Body)> {
     let mut current_url = initial_url.to_string();
     let agent = shared_stream_agent();
+    let timeout_s = timeout_secs.clamp(8, 120);
     for _ in 0..=3 {
         if !is_allowed_stream_url(&current_url) {
             return Err(ProviderError::Http(
                 "Refused untrusted media stream host".to_string(),
             ));
         }
-        let mut req = agent.get(&current_url).header("User-Agent", VISIONOS_UA);
+        let mut req = agent
+            .get(&current_url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(timeout_s)))
+            .build()
+            .header("User-Agent", VISIONOS_UA);
         if let Some(range) = range_hdr {
             req = req.header("Range", range);
         }
@@ -5946,6 +6589,45 @@ fn collect_mood_chips(val: &Value, out: &mut Vec<YtmMoodChip>) {
                     break;
                 }
                 collect_mood_chips(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_mood_genre_categories(val: &Value, out: &mut Vec<YtmGenreCategory>) {
+    if out.len() >= 80 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(btn) = map.get("musicNavigationButtonRenderer")
+                && let Some(title) = extract_runs_text(btn.get("buttonText"))
+                && let Some(browse) = btn.pointer("/clickCommand/browseEndpoint")
+                && browse.get("browseId").and_then(Value::as_str)
+                    == Some("FEmusic_moods_and_genres_category")
+                && let Some(params) = browse.get("params").and_then(Value::as_str)
+                && !params.is_empty()
+                && !out.iter().any(|c| c.params == params)
+            {
+                out.push(YtmGenreCategory {
+                    title,
+                    params: params.to_string(),
+                });
+            }
+            for child in map.values() {
+                if out.len() >= 80 {
+                    break;
+                }
+                collect_mood_genre_categories(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if out.len() >= 80 {
+                    break;
+                }
+                collect_mood_genre_categories(child, out);
             }
         }
         _ => {}
@@ -6746,7 +7428,7 @@ mod tests {
         assert_eq!(tracks[0].youtube_video_id.as_deref(), Some("E7kHvjvU6JY"));
         assert_eq!(
             tracks[0].thumbnail_url.as_deref(),
-            Some("https://i.ytimg.com/vi/E7kHvjvU6JY/mqdefault.jpg")
+            Some("https://i.ytimg.com/vi/E7kHvjvU6JY/hqdefault.jpg")
         );
     }
 
@@ -6757,11 +7439,19 @@ mod tests {
         );
         assert_eq!(
             norm,
-            "https://lh3.googleusercontent.com/abc123XYZ=w300-h300-l90-rj"
+            "https://lh3.googleusercontent.com/abc123XYZ=w600-h600-l90-rj"
         );
         assert_eq!(
             normalize_ytm_thumbnail_url("https://i.ytimg.com/vi/abc12345678/maxresdefault.jpg"),
-            "https://i.ytimg.com/vi/abc12345678/mqdefault.jpg"
+            "https://i.ytimg.com/vi/abc12345678/maxresdefault.jpg"
+        );
+        assert_eq!(
+            normalize_ytm_thumbnail_url("https://i.ytimg.com/vi/abc12345678/mqdefault.jpg?sqp=xyz"),
+            "https://i.ytimg.com/vi/abc12345678/hqdefault.jpg"
+        );
+        assert_eq!(
+            normalize_ytm_thumbnail_url("https://i9.ytimg.com/vi/abc12345678/default.jpg"),
+            "https://i9.ytimg.com/vi/abc12345678/hqdefault.jpg"
         );
 
         let radio_sample = json!({
@@ -6784,7 +7474,7 @@ mod tests {
         assert_eq!(tracks[0].duration_ms, 215_000);
         assert_eq!(
             tracks[0].thumbnail_url.as_deref(),
-            Some("https://lh3.googleusercontent.com/cover99=w300-h300-l90-rj")
+            Some("https://lh3.googleusercontent.com/cover99=w600-h600-l90-rj")
         );
     }
 
@@ -7297,16 +7987,27 @@ mod tests {
     }
 
     #[test]
-    fn extract_player_replay_gain_db_attenuates_hot_without_boosting_quiet_streams() {
+    fn extract_player_replay_gain_db_normalizes_hot_and_quiet_within_bounds() {
         let hot = serde_json::json!({ "playerConfig": { "audioConfig": { "loudnessDb": 6.4 } } });
         assert_eq!(extract_player_replay_gain_db(&hot), -6);
 
-        let quiet = serde_json::json!({ "playerConfig": { "audioConfig": { "perceptualLoudnessDb": -3.6 } } });
-        assert_eq!(extract_player_replay_gain_db(&quiet), 0);
+        let very_quiet =
+            serde_json::json!({ "playerConfig": { "audioConfig": { "loudnessDb": -15.0 } } });
+        assert_eq!(extract_player_replay_gain_db(&very_quiet), 0);
 
         let extreme =
             serde_json::json!({ "playerConfig": { "audioConfig": { "loudnessDb": 25.0 } } });
         assert_eq!(extract_player_replay_gain_db(&extreme), -12);
+
+        let hot_lufs = serde_json::json!({
+            "playerConfig": { "audioConfig": { "perceptualLoudnessDb": -8.2 } }
+        });
+        assert_eq!(extract_player_replay_gain_db(&hot_lufs), -6);
+
+        let quiet_lufs = serde_json::json!({
+            "playerConfig": { "audioConfig": { "perceptualLoudnessDb": -20.5 } }
+        });
+        assert_eq!(extract_player_replay_gain_db(&quiet_lufs), 0);
 
         let nan_case =
             serde_json::json!({ "playerConfig": { "audioConfig": { "loudnessDb": "bad" } } });
@@ -7348,6 +8049,298 @@ mod tests {
             );
             let unique: HashSet<&str> = pool.iter().copied().collect();
             assert_eq!(unique.len(), pool.len(), "Genre {g} has duplicate queries");
+            for q in pool {
+                assert!(
+                    !q.to_ascii_lowercase().contains("playlist"),
+                    "Genre query '{q}' must not contain compilation-bait 'playlist'"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn ascii_kpop_acts_detect_korean_locale_without_false_positives() {
+        assert_eq!(
+            detect_track_locale("How You Like That", "BLACKPINK", "THE ALBUM"),
+            MusicLocale::Korean
+        );
+        assert_eq!(
+            detect_track_locale("Supernova", "aespa", "Armageddon"),
+            MusicLocale::Korean
+        );
+        assert_eq!(
+            detect_track_locale("Hype Boy", "NewJeans", "NewJeans"),
+            MusicLocale::Korean
+        );
+        assert_eq!(
+            detect_track_locale("ANTIFRAGILE", "LE SSERAFIM", "ANTIFRAGILE"),
+            MusicLocale::Korean
+        );
+        // Must not misclassify Western artists whose first names resemble stage names.
+        assert_eq!(
+            detect_track_locale("All Around the World", "Lisa Stansfield", "Affection"),
+            MusicLocale::GlobalEn
+        );
+        assert_eq!(
+            detect_track_locale("That's Amore", "Dean Martin", "Swingin' Down Yonder"),
+            MusicLocale::GlobalEn
+        );
+    }
+
+    #[test]
+    fn genre_filter_exempts_ambient_acoustic_and_jazz_while_blocking_spam() {
+        assert!(!is_low_quality_genre_candidate(
+            "Deep Focus Instrumental",
+            "Study Flow",
+            840_000,
+            "Focus"
+        ));
+        assert!(!is_low_quality_genre_candidate(
+            "Soft Rain Lullaby",
+            "Calm Piano",
+            360_000,
+            "Sleep"
+        ));
+        assert!(!is_low_quality_genre_candidate(
+            "Slow Dancing (Acoustic Cover)",
+            "Acoustic Sessions",
+            220_000,
+            "Acoustic"
+        ));
+        assert!(!is_low_quality_genre_candidate(
+            "Midnight Jazz Quartet",
+            "Tokyo Jazz Trio",
+            660_000,
+            "Jazz"
+        ));
+        // Still rejects obvious spam across all genres.
+        for genre in ["Focus", "Sleep", "Acoustic", "Jazz", "Pop"] {
+            assert!(is_low_quality_genre_candidate(
+                "1 Hour Nightcore Study Mix",
+                "Spam Channel",
+                3_600_000,
+                genre
+            ));
+            assert!(is_low_quality_genre_candidate(
+                "DJ TikTok Full Bass",
+                "Uploader",
+                200_000,
+                genre
+            ));
+        }
+    }
+
+    #[test]
+    fn ytm_http_retry_and_retry_after_bounds() {
+        assert!(!should_retry_ytm_http_status(400));
+        assert!(!should_retry_ytm_http_status(401));
+        assert!(!should_retry_ytm_http_status(403));
+        assert!(!should_retry_ytm_http_status(404));
+        assert!(!should_retry_ytm_http_status(429));
+        assert!(should_retry_ytm_http_status(408));
+        assert!(should_retry_ytm_http_status(500));
+        assert!(should_retry_ytm_http_status(502));
+        assert!(should_retry_ytm_http_status(503));
+
+        assert_eq!(parse_bounded_retry_after_secs(Some("2")), Some(2));
+        assert_eq!(parse_bounded_retry_after_secs(Some("5")), Some(5));
+        assert_eq!(parse_bounded_retry_after_secs(Some("0")), None);
+        assert_eq!(parse_bounded_retry_after_secs(Some("6")), None);
+        assert_eq!(parse_bounded_retry_after_secs(None), None);
+    }
+
+    #[test]
+    fn collects_moods_and_genres_categories_and_matches_tiles() {
+        let root = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "gridRenderer": {
+                                            "items": [
+                                                {
+                                                    "musicNavigationButtonRenderer": {
+                                                        "buttonText": { "runs": [{ "text": "K-Pop" }] },
+                                                        "clickCommand": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "FEmusic_moods_and_genres_category",
+                                                                "params": "ggMPOg1uX1pK"
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "musicNavigationButtonRenderer": {
+                                                        "buttonText": { "runs": [{ "text": "Folk & Acoustic" }] },
+                                                        "clickCommand": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "FEmusic_moods_and_genres_category",
+                                                                "params": "ggMPOg1uX0FD"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let mut cats = Vec::new();
+        collect_mood_genre_categories(&root, &mut cats);
+        assert_eq!(cats.len(), 2);
+        assert!(
+            cats.iter()
+                .any(|c| match_genre_category_title("K-Pop", &c.title))
+        );
+        assert!(
+            cats.iter()
+                .any(|c| match_genre_category_title("Acoustic", &c.title))
+        );
+        assert!(!match_genre_category_title("Jazz", "K-Pop"));
+    }
+
+    #[test]
+    fn kpop_search_and_radio_genre_profiles_enforce_coherence() {
+        let mk = |id: &str, title: &str, artist: &str, dur_ms: u64| Track {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: "Single".to_string(),
+            duration_ms: dur_ms,
+            path: None,
+            source: TrackSource::YouTubeMusic,
+            codec: "OPUS".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 128,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: Some(id.to_string()),
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+        let off_genre = mk("x1", "Random Indie Anthem", "Western Band", 200_000);
+        let kpop_ok = mk("k1", "Supernova", "aespa", 180_000);
+        assert!(!is_genre_track_acceptable(&off_genre, "K-Pop", false));
+        assert!(is_genre_track_acceptable(&off_genre, "K-Pop", true));
+        assert!(is_genre_track_acceptable(&kpop_ok, "K-Pop", false));
+
+        let focus_track = mk("f1", "Deep Focus Instrumental", "Calm Study", 720_000);
+        assert_eq!(
+            filter_coherent_radio_tracks_with_profile(
+                MusicLocale::GlobalEn,
+                "Ambient Seed",
+                "Other Artist",
+                vec![focus_track],
+                5,
+                GenreFilterProfile::AmbientFocusSleep,
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn select_audio_format_filters_surround_and_autodub_and_ranks_high_fidelity() {
+        let root = json!({
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 328,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=ec3",
+                        "mimeType": "audio/mp4; codecs=\"ec-3\"",
+                        "bitrate": 384000,
+                        "audioChannels": 6,
+                        "contentLength": "9600000"
+                    },
+                    {
+                        "itag": 251,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=dubbed",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000,
+                        "audioChannels": 2,
+                        "audioTrack": { "audioIsDefault": false, "displayName": "English (auto-dubbed)" },
+                        "contentLength": "4000000"
+                    },
+                    {
+                        "itag": 249,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=low_opus",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 50000,
+                        "audioChannels": 2,
+                        "contentLength": "1250000"
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=aac128",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000,
+                        "audioChannels": 2,
+                        "audioTrack": { "audioIsDefault": true, "displayName": "Original" },
+                        "contentLength": "3200000"
+                    },
+                    {
+                        "itag": 251,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=opus160",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000,
+                        "audioChannels": 2,
+                        "audioTrack": { "audioIsDefault": true, "displayName": "Original" },
+                        "contentLength": "4000000"
+                    },
+                    {
+                        "itag": 774,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=opus256",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 256000,
+                        "audioChannels": 2,
+                        "audioTrack": { "audioIsDefault": true, "displayName": "Original" },
+                        "contentLength": "6400000"
+                    }
+                ]
+            }
+        });
+
+        let high = select_audio_format_for_quality(&root, AudioQuality::High)
+            .expect("High must select playable stereo original");
+        assert!(high.url.contains("id=opus256"), "got {}", high.url);
+        assert_eq!(high.codec, "OPUS");
+        assert_eq!(high.bitrate_kbps, 256);
+
+        // When only 50k Opus and 128k AAC exist, High must choose 128k AAC over 50k Opus.
+        let no_high_opus = json!({
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 249,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=low_opus",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 50000,
+                        "audioChannels": 2
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=aac128",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000,
+                        "audioChannels": 2
+                    }
+                ]
+            }
+        });
+        let high_fallback = select_audio_format_for_quality(&no_high_opus, AudioQuality::High)
+            .expect("High fallback must select 128k AAC");
+        assert!(high_fallback.url.contains("id=aac128"));
     }
 }

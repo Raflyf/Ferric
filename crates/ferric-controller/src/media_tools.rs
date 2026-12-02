@@ -323,7 +323,10 @@ impl FerricController {
                                 options: Vec::new(),
                                 is_loading: false,
                             });
-                            this.sink.on_toast(format!("Video clip unavailable: {err}"));
+                            this.sink.on_toast(ferric_core::errors::humanize_error(
+                                &err.to_string(),
+                                Some("load video clip"),
+                            ));
                         }
                     }
                 }

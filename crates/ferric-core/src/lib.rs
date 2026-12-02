@@ -1,6 +1,7 @@
 pub mod collections;
 pub mod db;
 pub mod eq;
+pub mod errors;
 pub mod models;
 pub mod queue;
 pub mod secrets;

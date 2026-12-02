@@ -31,7 +31,7 @@ use crate::{startup_load_demo, startup_page_override, startup_play_first};
 use ferric_audio::demo_synth::ensure_demo_tracks;
 use ferric_audio::engine::{AudioEngine, EngineCommand, list_output_devices};
 use ferric_core::app_data_dir;
-use ferric_core::db::LibraryDb;
+use ferric_core::db::{LibraryDb, PairedDeviceRow};
 use ferric_core::eq::EqConfig;
 use ferric_core::models::{
     AccountSettings, AudioQuality, DiscordRpcSettings, DiscordStatusFormat, FadeCurve,
@@ -60,7 +60,9 @@ use ferric_providers::spotify_web::{
     rename_spotify_playlist, replace_spotify_playlist_tracks, search_spotify_track_uri,
     set_spotify_track_liked, unfollow_spotify_playlist,
 };
-use ferric_providers::subsonic::{SubsonicCredentials, sync_subsonic_catalog};
+use ferric_providers::subsonic::{
+    SubsonicCredentials, download_and_cache_subsonic_stream, sync_subsonic_catalog,
+};
 use ferric_providers::updater::{
     DownloadEvent, ReleaseInfo, check_latest_release, download_verified_installer,
     format_check_status, release_page_url,
@@ -77,7 +79,8 @@ use ferric_providers::ytmusic::{
 };
 use ferric_sync::{
     ConnectConfig, ConnectEngine, ConnectEvent, ConnectSnapshot, DeviceKind, LocalPlaybackSnapshot,
-    QrMatrix, QueueEntry, RemoteAction, detect_local_lan_ip,
+    QrMatrix, QueueEntry, RemoteAction, TrustedDeviceRecord, detect_local_lan_ip, hex_decode_32,
+    hex_encode, slice_queue_window_around,
 };
 use makepad_widgets::*;
 use std::cell::RefCell;
@@ -2681,6 +2684,7 @@ live_design! {
                                                 sub_user_input = <FerricInput> { width: 130, empty_text: "Username" }
                                                 sub_pass_input = <FerricInput> { width: 130, is_password: true, empty_text: "Password" }
                                                 sub_sync_btn = <FerricBtn> { height: 30, text: "Connect" }
+                                                sub_logout_btn = <FerricBtn> { height: 30, text: "Disconnect" }
                                             }
                                         }
                                     }
@@ -3188,6 +3192,7 @@ live_design! {
                                                 connect_peers_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_REGULAR> { font_size: 8.6 } }, text: "Searching Cloud E2EE Relay and local Wi-Fi for your Ferric devices..." }
                                                 <View> {
                                                     width: Fill, height: Fit, flow: Right, spacing: 6,
+                                                    connect_toggle_btn = <FerricBtn> { text: "Turn Off Connect" }
                                                     connect_gen_pair_btn = <FerricBtn> { text: "Regenerate QR" }
                                                     connect_copy_pair_btn = <FerricBtn> { text: "Copy Pairing URI" }
                                                 }
@@ -3212,7 +3217,7 @@ live_design! {
                                                 <View> {
                                                     width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 10,
                                                     lbl_t_ab_name = <Label> { draw_text: { color: #F4F4F7, text_style: <THEME_FONT_DISPLAY> { font_size: 14.5 } }, text: "Ferric" }
-                                                    about_version_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 9.2 } }, text: "v0.1.3 · Windows x64" }
+                                                    about_version_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 9.2 } }, text: "v0.1.4 · Windows x64" }
                                                 }
                                                 lbl_m_ab_tagline = <Label> {
                                                     width: Fill,
@@ -3295,13 +3300,18 @@ live_design! {
                                 spacing: 6,
                                 draw_bg: { base_col: #09090D }
 
-                                // Right Sidebar Header Tabs: [Queue] [Lyrics] [Connect] + [Radio] [Save] [Copy] [Refresh] [Clear]
+                                // Right Sidebar Header Row 1 (Tabs): [Queue] [Lyrics] [Connect]
                                 <View> {
-                                    width: Fill, height: 26, flow: Right, align: { y: 0.5 }, spacing: 3,
-                                    rs_tab_queue = <FerricChipBtn> { height: 24, padding: { left: 7, right: 7 }, text: "Queue", draw_bg: { active: 1.0 }, draw_text: { active: 1.0 } }
-                                    rs_tab_lyrics = <FerricChipBtn> { height: 24, padding: { left: 7, right: 7 }, text: "Lyrics" }
-                                    rs_tab_connect = <FerricChipBtn> { height: 24, padding: { left: 7, right: 7 }, text: "Connect" }
-                                    <View> { width: Fill, height: 1 }
+                                    width: Fill, height: 26, flow: Right, align: { y: 0.5 }, spacing: 4,
+                                    rs_tab_queue = <FerricChipBtn> { height: 24, padding: { left: 8, right: 8 }, text: "Queue", draw_bg: { active: 1.0 }, draw_text: { active: 1.0 } }
+                                    rs_tab_lyrics = <FerricChipBtn> { height: 24, padding: { left: 8, right: 8 }, text: "Lyrics" }
+                                    rs_tab_connect = <FerricChipBtn> { height: 24, padding: { left: 8, right: 8 }, text: "Connect" }
+                                }
+
+                                // Right Sidebar Header Row 2 (Queue Toolbar): [Radio] <-> [Refresh] [Save] [Copy] [Clear]
+                                rs_queue_toolbar = <View> {
+                                    visible: true,
+                                    width: Fill, height: 26, flow: Right, align: { y: 0.5 }, spacing: 4,
                                     rs_radio_btn = <FerricIconBtn> {
                                         width: 24, height: 24,
                                         draw_bg: { active: 1.0 }
@@ -3310,6 +3320,11 @@ live_design! {
                                             color: #E86A2C
                                         }
                                     }
+                                    <View> { width: Fill, height: 1 }
+                                    rs_refresh_queue_btn = <FerricIconBtn> {
+                                        width: 24, height: 24,
+                                        draw_icon: { svg_path: "M17.65 6.35C16.2 4.9 14.21 4 12 4C7.58 4 4.01 7.58 4.01 12C4.01 16.42 7.58 20 12 20C15.73 20 18.84 17.45 19.73 14H17.65C16.83 16.33 14.61 18 12 18C8.69 18 6 15.31 6 12C6 8.69 8.69 6 12 6C13.66 6 15.14 6.69 16.22 7.78L13 11H20V4L17.65 6.35Z" }
+                                    }
                                     rs_save_queue_btn = <FerricIconBtn> {
                                         width: 24, height: 24,
                                         draw_icon: { svg_path: "M14 10H3V12H14V10ZM14 6H3V8H14V6ZM18 14V10H16V14H12V16H16V20H18V16H22V14H18ZM3 16H10V14H3V16Z" }
@@ -3317,10 +3332,6 @@ live_design! {
                                     rs_copy_queue_btn = <FerricIconBtn> {
                                         width: 24, height: 24,
                                         draw_icon: { svg_path: "M16 1H4C2.9 1 2 1.9 2 3V17H4V3H16V1ZM19 5H8C6.9 5 6 5.9 6 7V21C6 22.1 6.9 23 8 23H19C20.1 23 21 22.1 21 21V7C21 5.9 20.1 5 19 5ZM19 21H8V7H19V21Z" }
-                                    }
-                                    rs_refresh_queue_btn = <FerricIconBtn> {
-                                        width: 24, height: 24,
-                                        draw_icon: { svg_path: "M17.65 6.35C16.2 4.9 14.21 4 12 4C7.58 4 4.01 7.58 4.01 12C4.01 16.42 7.58 20 12 20C15.73 20 18.84 17.45 19.73 14H17.65C16.83 16.33 14.61 18 12 18C8.69 18 6 15.31 6 12C6 8.69 8.69 6 12 6C13.66 6 15.14 6.69 16.22 7.78L13 11H20V4L17.65 6.35Z" }
                                     }
                                     rs_clear_btn = <FerricIconBtn> {
                                         width: 24, height: 24,
@@ -3459,6 +3470,27 @@ live_design! {
                                         }
                                     }
 
+                                    card_rs_conn_pending = <FerricCard> {
+                                        visible: false,
+                                        flow: Down,
+                                        spacing: 6,
+                                        rs_conn_pending_title_lbl = <Label> {
+                                            width: Fill,
+                                            draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 9.2 } }
+                                            text: "Approval Needed"
+                                        }
+                                        rs_conn_pending_body_lbl = <Label> {
+                                            width: Fill,
+                                            draw_text: { color: #C2C5D2, text_style: <THEME_FONT_REGULAR> { font_size: 8.2 } }
+                                            text: "New device wants to connect"
+                                        }
+                                        <View> {
+                                            width: Fill, height: Fit, flow: Right, spacing: 6,
+                                            rs_conn_approve_btn = <FerricBtn> { width: Fill, height: 28, text: "Allow" }
+                                            rs_conn_deny_btn = <FerricBtn> { width: Fill, height: 28, text: "Deny" }
+                                        }
+                                    }
+
                                     lbl_m_rs_switch = <Label> {
                                         margin: { left: 4, top: 2 }
                                         draw_text: { color: #8A8EA2, text_style: <THEME_FONT_MEDIUM> { font_size: 7.8 } }
@@ -3471,6 +3503,17 @@ live_design! {
                                     rs_conn_peer_2 = <FerricBtn> { visible: false, width: Fill, height: 30, text: "Device 3" }
                                     rs_conn_peer_3 = <FerricBtn> { visible: false, width: Fill, height: 30, text: "Device 4" }
 
+                                    lbl_m_rs_trusted = <Label> {
+                                        visible: false,
+                                        margin: { left: 4, top: 4 }
+                                        draw_text: { color: #8A8EA2, text_style: <THEME_FONT_MEDIUM> { font_size: 7.8 } }
+                                        text: "TRUSTED DEVICES (CLICK TO REVOKE)"
+                                    }
+                                    rs_conn_trusted_0 = <FerricBtn> { visible: false, width: Fill, height: 28, text: "Trusted 1" }
+                                    rs_conn_trusted_1 = <FerricBtn> { visible: false, width: Fill, height: 28, text: "Trusted 2" }
+                                    rs_conn_trusted_2 = <FerricBtn> { visible: false, width: Fill, height: 28, text: "Trusted 3" }
+                                    rs_conn_trusted_3 = <FerricBtn> { visible: false, width: Fill, height: 28, text: "Trusted 4" }
+
                                     rs_conn_status_lbl = <Label> {
                                         width: Fill,
                                         margin: { left: 4, top: 4 }
@@ -3478,6 +3521,7 @@ live_design! {
                                         text: "Sign in to Spotify or YouTube Music on Desktop & Android to auto-link across any network."
                                     }
 
+                                    rs_conn_toggle_btn = <FerricBtn> { width: Fill, height: 28, text: "Turn Off Ferric Connect" }
                                     rs_conn_qr_btn = <FerricBtn> { width: Fill, height: 28, text: "QR Pairing & Network Info" }
                                 }
                             }
@@ -3860,7 +3904,8 @@ live_design! {
                                                     svg_path: "M12 21.35L10.55 20.03C5.4 15.36 2 12.28 2 8.5C2 5.42 4.42 3 7.5 3C9.24 3 10.91 3.81 12 5.09C13.09 3.81 14.76 3 16.5 3C19.58 3 22 5.42 22 8.5C22 12.28 18.6 15.36 13.45 20.04L12 21.35Z"
                                                     color: #FFFFFFB8,
                                                     color_hover: #FFFFFF,
-                                                    color_focus: #FFFFFF
+                                                    color_focus: #FFFFFF,
+                                                    color_down: #F43F5E
                                                 }
                                             }
                                         }
@@ -4267,31 +4312,13 @@ fn read_text_file_capped(path: &std::path::Path, max_bytes: u64) -> Result<Strin
 }
 
 fn friendly_error_message(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .strip_prefix("network request failed: ")
-        .unwrap_or(raw.trim());
-    let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
-    if first_line.is_empty() {
-        return "Operation failed. Please try again.".to_string();
-    }
-    // Redact accidental local drive paths before displaying user-facing error text.
-    let redacted = if first_line.contains(":\\") {
-        first_line
-            .split_whitespace()
-            .map(|tok| {
-                if tok.contains(":\\") {
-                    "[local path]"
-                } else {
-                    tok
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        first_line.to_string()
-    };
-    clip_text(&clean_display_text(&redacted), 140)
+    let clean = ferric_core::errors::humanize_error(raw, None);
+    clean_display_text(&clean)
+}
+
+fn friendly_error_context(raw: &str, context: &str) -> String {
+    let clean = ferric_core::errors::humanize_error(raw, Some(context));
+    clean_display_text(&clean)
 }
 
 #[derive(Live, LiveHook)]
@@ -4449,15 +4476,23 @@ pub struct App {
     #[rust]
     displayed_acrylic_tint: Vec4,
     #[rust]
+    accent_live_sync_pending: bool,
+    #[rust]
     started_at: Option<Instant>,
     #[rust]
     startup_trim_stage: u8,
+    #[rust]
+    connect_enabled: bool,
     #[rust]
     connect_engine: Option<Arc<ConnectEngine>>,
     #[rust]
     connect_snap: Option<ConnectSnapshot>,
     #[rust]
     connect_peer_ids: [String; 4],
+    #[rust]
+    connect_pending_id: String,
+    #[rust]
+    connect_trusted_ids: [String; 4],
     #[rust]
     connect_sync_ticks: u8,
     #[rust]
@@ -4482,6 +4517,14 @@ pub struct App {
     lyrics_offset_ms: i64,
     #[rust]
     last_finished_seq: u64,
+    #[rust]
+    last_load_ok_seq: u64,
+    #[rust]
+    last_load_error_seq: u64,
+    #[rust]
+    last_seek_error_seq: u64,
+    #[rust]
+    awaiting_local_load: bool,
     #[rust]
     active_filter: LibraryFilter,
     #[rust]
@@ -4535,6 +4578,8 @@ pub struct App {
     #[rust]
     artwork_cleared_for_tray: bool,
     #[rust]
+    last_spectrum_enabled: Option<bool>,
+    #[rust]
     home_shown_track_ids: VecDeque<String>,
     #[rust]
     home_shown_card_ids: VecDeque<String>,
@@ -4562,6 +4607,18 @@ pub struct App {
     fs_video_bounds_sync_pending: bool,
     #[rust]
     cmdk_reveal_t: f32,
+    #[rust]
+    cmdk_reveal_target: f32,
+    #[rust]
+    track_menu_reveal_t: f32,
+    #[rust]
+    track_menu_reveal_target: f32,
+    #[rust]
+    update_popup_reveal_t: f32,
+    #[rust]
+    update_popup_reveal_target: f32,
+    #[rust]
+    subsonic_sync_gen: u64,
     #[rust]
     toast_reveal_t: f32,
     #[rust]
@@ -4783,16 +4840,66 @@ impl App {
             self.sync_video_bounds(cx);
         }
 
-        if self.cmdk_open && self.cmdk_reveal_t < 0.999 {
-            self.cmdk_reveal_t = (self.cmdk_reveal_t + (dt as f32) / 0.20_f32).min(1.0);
-            if self.cmdk_reveal_t < 0.999 {
+        if (self.cmdk_reveal_target - self.cmdk_reveal_t).abs() > 0.004 {
+            let rate = if self.cmdk_reveal_target > self.cmdk_reveal_t {
+                1.0 / 0.18_f32
+            } else {
+                -1.0 / 0.13_f32
+            };
+            self.cmdk_reveal_t = (self.cmdk_reveal_t + (dt as f32) * rate).clamp(0.0, 1.0);
+            if (self.cmdk_reveal_target - self.cmdk_reveal_t).abs() <= 0.006 {
+                self.cmdk_reveal_t = self.cmdk_reveal_target;
+                self.apply_modal_reveal(cx, id!(cmdk_modal), 0.20, self.cmdk_reveal_t);
+                if self.cmdk_reveal_target <= 0.001 {
+                    self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+                    self.sync_video_bounds(cx);
+                }
+            } else {
+                self.apply_modal_reveal(cx, id!(cmdk_modal), 0.20, self.cmdk_reveal_t);
                 active = true;
             }
-            let ease = 1.0 - (1.0 - f64::from(self.cmdk_reveal_t)).powi(3);
-            let y_align = 0.20 + 0.012 * (1.0 - ease);
-            self.ui
-                .view(id!(cmdk_modal))
-                .apply_over(cx, live! { align: { x: 0.5, y: (y_align) } });
+        }
+
+        if (self.track_menu_reveal_target - self.track_menu_reveal_t).abs() > 0.004 {
+            let rate = if self.track_menu_reveal_target > self.track_menu_reveal_t {
+                1.0 / 0.18_f32
+            } else {
+                -1.0 / 0.13_f32
+            };
+            self.track_menu_reveal_t =
+                (self.track_menu_reveal_t + (dt as f32) * rate).clamp(0.0, 1.0);
+            if (self.track_menu_reveal_target - self.track_menu_reveal_t).abs() <= 0.006 {
+                self.track_menu_reveal_t = self.track_menu_reveal_target;
+                self.apply_modal_reveal(cx, id!(track_menu_modal), 0.45, self.track_menu_reveal_t);
+                if self.track_menu_reveal_target <= 0.001 {
+                    self.ui.view(id!(track_menu_modal)).set_visible(cx, false);
+                    self.sync_video_bounds(cx);
+                }
+            } else {
+                self.apply_modal_reveal(cx, id!(track_menu_modal), 0.45, self.track_menu_reveal_t);
+                active = true;
+            }
+        }
+
+        if (self.update_popup_reveal_target - self.update_popup_reveal_t).abs() > 0.004 {
+            let rate = if self.update_popup_reveal_target > self.update_popup_reveal_t {
+                1.0 / 0.18_f32
+            } else {
+                -1.0 / 0.13_f32
+            };
+            self.update_popup_reveal_t =
+                (self.update_popup_reveal_t + (dt as f32) * rate).clamp(0.0, 1.0);
+            if (self.update_popup_reveal_target - self.update_popup_reveal_t).abs() <= 0.006 {
+                self.update_popup_reveal_t = self.update_popup_reveal_target;
+                self.apply_modal_reveal(cx, id!(update_popup), 0.30, self.update_popup_reveal_t);
+                if self.update_popup_reveal_target <= 0.001 {
+                    self.ui.view(id!(update_popup)).set_visible(cx, false);
+                    self.sync_video_bounds(cx);
+                }
+            } else {
+                self.apply_modal_reveal(cx, id!(update_popup), 0.30, self.update_popup_reveal_t);
+                active = true;
+            }
         }
 
         if self.toast_until.is_some() && self.toast_reveal_t < 0.999 {
@@ -4945,11 +5052,15 @@ impl App {
 
     fn target_accent(&self) -> Vec4 {
         if self.theme.adaptive_album_art
-            && let Some(cur) = self.queue.current()
+            && let Some(cur) = self.effective_display_track()
             && let Some(art_cache) = &self.artwork
-            && let Some(cached) = art_cache.get_for_track(cur)
         {
-            return cached.accent;
+            if let Some(cached) = art_cache.get_for_track(&cur) {
+                return cached.accent;
+            }
+            if art_cache.is_in_flight_for_track(&cur) && self.displayed_accent.w > 0.5 {
+                return self.displayed_accent;
+            }
         }
         rgba_vec4(&self.theme.accent_hex)
     }
@@ -4965,15 +5076,19 @@ impl App {
     fn target_acrylic_tint(&self) -> Vec4 {
         if self.theme.acrylic_enabled
             && self.theme.adaptive_acrylic_tint
-            && let Some(cur) = self.queue.current()
+            && let Some(cur) = self.effective_display_track()
             && let Some(art_cache) = &self.artwork
-            && let Some(cached) = art_cache.get_for_track(cur)
         {
-            let rgb = derive_acrylic_tint_from_accent(
-                [cached.accent.x, cached.accent.y, cached.accent.z],
-                self.theme.is_light_surface(),
-            );
-            return vec4(rgb[0], rgb[1], rgb[2], 1.0);
+            if let Some(cached) = art_cache.get_for_track(&cur) {
+                let rgb = derive_acrylic_tint_from_accent(
+                    [cached.accent.x, cached.accent.y, cached.accent.z],
+                    self.theme.is_light_surface(),
+                );
+                return vec4(rgb[0], rgb[1], rgb[2], 1.0);
+            }
+            if art_cache.is_in_flight_for_track(&cur) && self.displayed_acrylic_tint.w > 0.5 {
+                return self.displayed_acrylic_tint;
+            }
         }
         rgba_vec4(&self.theme.acrylic_tint_hex)
     }
@@ -5766,7 +5881,13 @@ impl App {
         self.fs_video_morph_t = 0.0;
         self.fs_video_morph_target = 0.0;
         self.fs_video_bounds_sync_pending = false;
-        self.cmdk_reveal_t = 1.0;
+        self.cmdk_reveal_t = 0.0;
+        self.cmdk_reveal_target = 0.0;
+        self.track_menu_reveal_t = 0.0;
+        self.track_menu_reveal_target = 0.0;
+        self.update_popup_reveal_t = 0.0;
+        self.update_popup_reveal_target = 0.0;
+        self.subsonic_sync_gen = 0;
         self.toast_reveal_t = 1.0;
         self.missing_art_queue = Rc::new(RefCell::new(Vec::new()));
         self.pre_mute_volume = 0.85;
@@ -5875,32 +5996,16 @@ impl App {
         self.lan_ip = detect_local_lan_ip();
 
         let (tx, rx) = mpsc::channel();
-        self.bg_tx = Some(tx.clone());
+        self.bg_tx = Some(tx);
         self.bg_rx = Some(rx);
 
-        let dev_id = persistent_connect_device_id();
-        let pc_name = std::env::var("COMPUTERNAME")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Desktop-PC".to_string());
-        let conn_tx = tx;
-        if let Ok(engine) = ConnectEngine::start(
-            ConnectConfig {
-                device_id: dev_id,
-                device_name: pc_name,
-                device_kind: DeviceKind::Desktop,
-                bind_ephemeral_udp: false,
-            },
-            Arc::new(move |ev| {
-                let _ = conn_tx.send(BgMessage::Connect(Box::new(ev)));
-                SignalToUI::set_ui_signal();
-            }),
-        ) {
-            let engine = Arc::new(engine);
-            self.connect_snap = Some(engine.snapshot());
-            self.connect_engine = Some(engine);
-            self.sync_connect_accounts();
+        self.connect_enabled = self
+            .db
+            .as_ref()
+            .and_then(|db| db.load_connect_enabled().ok())
+            .unwrap_or(true);
+        if self.connect_enabled {
+            self.start_connect_engine();
         }
 
         if let Some(brand_buf) = decode_and_downscale_image(BRAND_ICON_PNG, 128) {
@@ -5929,7 +6034,7 @@ impl App {
             .label(id!(lbl_t_st_update))
             .set_text(cx, &format!("Software Updates (Ferric v{APP_VERSION})"));
 
-        self.regenerate_pairing_qr(cx);
+        self.refresh_connect_panel(cx);
         self.rebuild_library_views(cx);
         self.refresh_spotify_account_ui(cx);
         // Sync persisted connected status labels on cold start so Settings > Accounts never displays stale defaults.
@@ -6092,11 +6197,7 @@ impl App {
                 self.apply_theme_live(cx);
             }
             "cmdk" => {
-                self.cmdk_open = true;
-                self.cmdk_reveal_t = 0.0;
-                self.ui.view(id!(cmdk_modal)).set_visible(cx, true);
-                self.start_motion(cx);
-                self.ui.redraw(cx);
+                self.open_cmdk(cx);
             }
             _ => {}
         }
@@ -6258,8 +6359,22 @@ impl App {
                 self.request_artwork_for_tracks(&visible);
                 self.refresh_search_ui(cx);
             }
+            MainPage::Detail => {
+                if let Some(url) = self.detail_state.thumbnail_url.as_deref()
+                    && let Some(cache) = &mut self.artwork
+                {
+                    let _ = cache.request_url(url);
+                } else if let Some(first) = self.detail_state.tracks.first().cloned()
+                    && let Some(cache) = &mut self.artwork
+                {
+                    let _ = cache.request_for_track(&first);
+                }
+                let visible: Vec<Track> =
+                    self.detail_state.tracks.iter().take(24).cloned().collect();
+                self.request_artwork_for_tracks(&visible);
+                self.refresh_detail_hero(cx);
+            }
             MainPage::Settings => self.refresh_storage_stats(cx),
-            _ => {}
         }
         self.refresh_sidebar_library(cx);
         self.page_reveal_t = 0.0;
@@ -6305,6 +6420,9 @@ impl App {
         } else if tab == SettingsTab::Integrations {
             self.refresh_discord_preview(cx);
         } else if tab == SettingsTab::Connect {
+            if self.connect_enabled && self.pairing_uri.is_empty() {
+                self.regenerate_pairing_qr(cx);
+            }
             self.refresh_connect_panel(cx);
         }
         self.ui.redraw(cx);
@@ -6352,6 +6470,9 @@ impl App {
             self.ui.view(id!(right_divider)).set_visible(cx, true);
         }
         self.ui.view(id!(rs_queue_view)).set_visible(cx, queue_tab);
+        self.ui
+            .view(id!(rs_queue_toolbar))
+            .set_visible(cx, queue_tab);
         self.ui
             .view(id!(rs_lyrics_view))
             .set_visible(cx, self.right_lyrics_tab);
@@ -6442,6 +6563,239 @@ impl App {
         }
     }
 
+    #[inline]
+    fn is_window_hidden_now(&self) -> bool {
+        self.window_hidden_or_minimized || win32_is_window_hidden_or_minimized()
+    }
+
+    #[inline]
+    fn fs_backdrop_active(&self) -> bool {
+        self.fullscreen_open && !self.is_window_hidden_now()
+    }
+
+    fn apply_modal_reveal(&self, cx: &mut Cx, modal_id: &'static [LiveId], base_y: f64, t: f32) {
+        let clamped = f64::from(t.clamp(0.0, 1.0));
+        let ease = 1.0 - (1.0 - clamped).powi(3);
+        let y_align = base_y + 0.022 * (1.0 - ease);
+        let scrim_alpha = if self.theme.is_light_surface() {
+            0.42
+        } else {
+            0.66
+        };
+        let scrim = vec4(0.0, 0.0, 0.0, (scrim_alpha * ease) as f32);
+        self.ui.view(modal_id).apply_over(
+            cx,
+            live! {
+                align: { x: 0.5, y: (y_align) }
+                draw_bg: { color: (scrim) }
+            },
+        );
+    }
+
+    fn open_cmdk(&mut self, cx: &mut Cx) {
+        self.apply_modal_theme_live(cx);
+        self.cmdk_open = true;
+        self.cmdk_reveal_t = 0.0;
+        self.cmdk_reveal_target = 1.0;
+        self.ui.view(id!(cmdk_modal)).set_visible(cx, true);
+        self.apply_modal_reveal(cx, id!(cmdk_modal), 0.20, 0.0);
+        self.ui.widget(id!(cmdk_input)).set_key_focus(cx);
+        self.sync_video_bounds(cx);
+        self.start_motion(cx);
+        self.ui.redraw(cx);
+    }
+
+    fn close_cmdk(&mut self, cx: &mut Cx) {
+        self.cmdk_open = false;
+        self.cmdk_reveal_target = 0.0;
+        cx.set_key_focus(Area::Empty);
+        if self.cmdk_reveal_t <= 0.01 || self.is_window_hidden_now() {
+            self.cmdk_reveal_t = 0.0;
+            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+        } else {
+            self.start_motion(cx);
+        }
+        self.sync_video_bounds(cx);
+        self.ui.redraw(cx);
+    }
+
+    fn finish_hidden_closing_modals(&mut self, cx: &mut Cx) {
+        if !self.cmdk_open && self.cmdk_reveal_t > 0.0 {
+            self.cmdk_reveal_t = 0.0;
+            self.cmdk_reveal_target = 0.0;
+            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+        }
+        if !self.track_menu_open && self.track_menu_reveal_t > 0.0 {
+            self.track_menu_reveal_t = 0.0;
+            self.track_menu_reveal_target = 0.0;
+            self.ui.view(id!(track_menu_modal)).set_visible(cx, false);
+        }
+        if !self.update_popup_visible && self.update_popup_reveal_t > 0.0 {
+            self.update_popup_reveal_t = 0.0;
+            self.update_popup_reveal_target = 0.0;
+            self.ui.view(id!(update_popup)).set_visible(cx, false);
+        }
+    }
+
+    fn apply_modal_theme_live(&self, cx: &mut Cx) {
+        let pal = self.adaptive_palette();
+        let accent = rgba_to_vec4(pal.accent);
+        let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
+        let (card_col, btn_col, card_border, acrylic_tint) = self.theme_surface_tokens();
+        let is_amoled = self.theme.canvas_hex.eq_ignore_ascii_case("#000000");
+        let modal_card_col = if pal.is_light {
+            card_col
+        } else if self.theme.acrylic_enabled {
+            let tint_lift = vec4(
+                (acrylic_tint.x * 0.45 + 0.055).min(0.95),
+                (acrylic_tint.y * 0.45 + 0.058).min(0.95),
+                (acrylic_tint.z * 0.45 + 0.072).min(0.95),
+                0.96,
+            );
+            vec4(
+                card_col.x * 0.45 + tint_lift.x * 0.55,
+                card_col.y * 0.45 + tint_lift.y * 0.55,
+                card_col.z * 0.45 + tint_lift.z * 0.55,
+                0.96,
+            )
+        } else if is_amoled {
+            vec4(0.072, 0.076, 0.098, 1.0)
+        } else {
+            vec4(
+                (card_col.x + 0.025).min(0.96),
+                (card_col.y + 0.026).min(0.96),
+                (card_col.z + 0.032).min(0.96),
+                1.0,
+            )
+        };
+        let modal_border = if pal.is_light {
+            card_border
+        } else {
+            vec4(
+                (card_border.x + 0.06).min(0.92),
+                (card_border.y + 0.06).min(0.92),
+                (card_border.z + 0.08).min(0.92),
+                1.0,
+            )
+        };
+        for modal_card_id in [id!(card_cmdk), id!(card_update_popup), id!(card_track_menu)] {
+            self.ui.view(modal_card_id).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        acrylic_on: 0.0,
+                        accent_col: (accent),
+                        card_col: (modal_card_col),
+                        border_col: (modal_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                },
+            );
+        }
+        let text_primary = rgba_to_vec4(pal.text_primary);
+        let text_secondary = rgba_to_vec4(pal.text_secondary);
+        let icon_hover = rgba_to_vec4(pal.icon_hover);
+        let danger_col = if pal.is_light {
+            vec4(0.74, 0.14, 0.19, 1.0)
+        } else {
+            vec4(1.0, 0.47, 0.52, 1.0)
+        };
+        let modal_btn_col = if pal.is_light {
+            btn_col
+        } else {
+            vec4(
+                (modal_card_col.x + 0.036).min(0.96),
+                (modal_card_col.y + 0.038).min(0.96),
+                (modal_card_col.z + 0.045).min(0.96),
+                1.0,
+            )
+        };
+        for btn_id in [
+            id!(cmdk_close_btn),
+            id!(cmdk_home_btn),
+            id!(cmdk_search_btn),
+            id!(cmdk_songs_btn),
+            id!(cmdk_albums_btn),
+            id!(cmdk_artists_btn),
+            id!(cmdk_playlists_btn),
+            id!(cmdk_eq_btn),
+            id!(cmdk_fade_btn),
+            id!(cmdk_google_btn),
+            id!(cmdk_fs_btn),
+            id!(cmdk_demo_btn),
+            id!(cmdk_copy_link_btn),
+            id!(cmdk_copy_pl_btn),
+            id!(cmdk_save_q_btn),
+            id!(cmdk_about_btn),
+            id!(tm_close_btn),
+            id!(tm_play_next_btn),
+            id!(tm_add_queue_btn),
+            id!(tm_radio_btn),
+            id!(tm_like_btn),
+            id!(tm_artist_btn),
+            id!(tm_album_btn),
+            id!(tm_lyrics_btn),
+            id!(tm_copy_link_btn),
+            id!(tm_copy_btn),
+            id!(tm_copy_alt_link_btn),
+            id!(tm_open_source_btn),
+            id!(update_whats_new_btn),
+            id!(update_popup_close_btn),
+        ] {
+            self.ui.button(btn_id).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        acrylic_on: 0.0,
+                        accent_col: (accent),
+                        surface_col: (modal_btn_col),
+                        border_col: (modal_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                    draw_text: { color: (text_primary), color_hover: (icon_hover), color_focus: (icon_hover), color_down: (icon_hover) }
+                },
+            );
+        }
+        self.ui.button(id!(tm_remove_btn)).apply_over(
+            cx,
+            live! {
+                draw_bg: {
+                    acrylic_on: 0.0,
+                    accent_col: (accent),
+                    surface_col: (modal_btn_col),
+                    border_col: (modal_border),
+                    tint_col: (acrylic_tint),
+                    light_mode: (lm)
+                }
+                draw_text: { color: (danger_col), color_hover: (danger_col), color_focus: (danger_col), color_down: (danger_col) }
+            },
+        );
+        for chip_id in [
+            id!(tm_pl_0),
+            id!(tm_pl_1),
+            id!(tm_pl_2),
+            id!(tm_pl_3),
+            id!(tm_pl_4),
+            id!(tm_pl_5),
+        ] {
+            self.ui.button(chip_id).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        acrylic_on: 0.0,
+                        surface_col: (modal_btn_col),
+                        border_col: (modal_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                    draw_text: { color: (text_secondary), light_mode: (lm) }
+                },
+            );
+        }
+    }
+
     fn finish_fullscreen_close(&mut self, cx: &mut Cx) {
         self.fs_reveal_t = 0.0;
         self.fs_reveal_target = 0.0;
@@ -6509,10 +6863,15 @@ impl App {
             self.fs_video_morph_target = t0;
             self.fs_video_bounds_sync_pending = self.video_open;
             self.fs_reveal_target = 1.0;
-            self.ui
-                .ferric_ambient_stage(id!(fs_backdrop))
-                .set_state(cx, true, is_playing, accent, acr);
-            self.last_fs_backdrop_playing = Some(is_playing);
+            let fs_active = self.fs_backdrop_active();
+            self.ui.ferric_ambient_stage(id!(fs_backdrop)).set_state(
+                cx,
+                fs_active,
+                fs_active && is_playing,
+                accent,
+                acr,
+            );
+            self.last_fs_backdrop_playing = if fs_active { Some(is_playing) } else { None };
             self.sync_fullscreen_backdrop_artwork(cx);
             self.style_fs_chip_btn(cx, id!(fs_mode_art_btn), !self.video_open);
             self.style_fs_chip_btn(cx, id!(fs_mode_video_btn), self.video_open);
@@ -6521,7 +6880,7 @@ impl App {
         } else {
             self.fs_video_bounds_sync_pending = false;
             self.fs_reveal_target = 0.0;
-            if self.fs_reveal_t <= 0.01 {
+            if self.fs_reveal_t <= 0.01 || self.is_window_hidden_now() {
                 self.finish_fullscreen_close(cx);
             } else {
                 // Keep backdrop alive for the ~220ms exit dissolve, then stop cleanly in `finish_fullscreen_close`
@@ -6913,11 +7272,10 @@ impl App {
         prefer_hero: bool,
     ) {
         let accent = self.current_accent();
-        let key_opt = track_opt.and_then(ArtworkCache::key_for_track).or_else(|| {
-            url_opt
-                .map(normalize_ytm_thumbnail_url)
-                .filter(|s| !s.is_empty())
-        });
+        let key_opt = url_opt
+            .map(normalize_ytm_thumbnail_url)
+            .filter(|s| !s.is_empty())
+            .or_else(|| track_opt.and_then(ArtworkCache::key_for_track));
         if let Some(key) = key_opt
             && let Some(cache) = &self.artwork
             && let Some(cached) = if prefer_hero {
@@ -6943,7 +7301,8 @@ impl App {
             self.ensure_artwork_snapshot();
         }
         if active_cover_changed {
-            self.apply_adaptive_accent_live(cx);
+            self.accent_live_sync_pending = true;
+            SignalToUI::set_ui_signal();
         }
         if self.active_page == MainPage::Home {
             self.refresh_home_ui(cx);
@@ -6960,11 +7319,8 @@ impl App {
         }
         self.refresh_sidebar_library(cx);
         self.refresh_right_sidebar(cx);
-        let is_playing = self
-            .audio
-            .as_ref()
-            .is_some_and(|a| a.telemetry().is_playing);
-        if let Some(cur) = self.queue.current().cloned() {
+        let is_playing = self.effective_is_playing();
+        if let Some(cur) = self.effective_display_track() {
             self.bind_hero_cover_art_url(
                 cx,
                 self.ui.ferric_cover_art(id!(np_art)),
@@ -7095,6 +7451,54 @@ impl App {
             .set_state(cx, rep_mode, fs_rep_col, fs_rep_hov, 0.0, 1.0);
     }
 
+    fn sync_like_buttons(&self, cx: &mut Cx, is_liked: bool) {
+        let pal = self.adaptive_palette();
+        let icon_muted = rgba_to_vec4(pal.icon_muted);
+        let icon_hover = rgba_to_vec4(pal.icon_hover);
+        let heart_red = vec4(0.957, 0.247, 0.369, 1.0);
+        let heart_red_hover = vec4(1.0, 0.380, 0.482, 1.0);
+        let heart_red_down = vec4(0.882, 0.114, 0.282, 1.0);
+
+        let (np_col, np_hov, np_down) = if is_liked {
+            (heart_red, heart_red_hover, heart_red_down)
+        } else {
+            (icon_muted, icon_hover, heart_red)
+        };
+        self.ui.button(id!(np_like_btn)).apply_over(
+            cx,
+            live! {
+                draw_icon: {
+                    color: (np_col),
+                    color_hover: (np_hov),
+                    color_focus: (np_hov),
+                    color_down: (np_down)
+                }
+            },
+        );
+
+        let (fs_col, fs_hov, fs_down) = if is_liked {
+            (heart_red, heart_red_hover, heart_red_down)
+        } else {
+            (
+                vec4(1.0, 1.0, 1.0, 0.72),
+                vec4(1.0, 1.0, 1.0, 1.0),
+                heart_red,
+            )
+        };
+        self.ui.button(id!(fs_like_btn)).apply_over(
+            cx,
+            live! {
+                draw_bg: { acrylic_on: 1.0, light_mode: 0.0 }
+                draw_icon: {
+                    color: (fs_col),
+                    color_hover: (fs_hov),
+                    color_focus: (fs_hov),
+                    color_down: (fs_down)
+                }
+            },
+        );
+    }
+
     /// Lightweight visible-only color lerp step (runs smoothly during track-switch accent transitions
     /// without mutating hidden Settings/EQ widgets or rebuilding sidebar library entries every tick).
     fn apply_adaptive_accent_lerp_step(&self, cx: &mut Cx) {
@@ -7110,10 +7514,14 @@ impl App {
         };
         let op = self.theme.acrylic_opacity.clamp(0.18, 0.94);
         let z = self.theme.ui_zoom.clamp(0.65, 1.40);
-        let is_playing = self
-            .audio
-            .as_ref()
-            .is_some_and(|a| a.telemetry().is_playing);
+        let is_playing = self.active_remote_peer().map_or_else(
+            || {
+                self.audio
+                    .as_ref()
+                    .is_some_and(|a| a.telemetry().is_playing)
+            },
+            |p| p.is_playing,
+        );
         self.ui.view(id!(body)).apply_over(
             cx,
             live! {
@@ -7197,10 +7605,7 @@ impl App {
                 .find(|t| t.id == cur.id)
                 .map_or(cur.liked, |t| t.liked)
         });
-        self.ui.button(id!(np_like_btn)).apply_over(
-            cx,
-            live! { draw_icon: { color: (if is_liked { accent } else { icon_muted }) } },
-        );
+        self.sync_like_buttons(cx, is_liked);
         self.sync_transport_mode_icons(cx);
         self.ui.button(id!(rs_radio_btn)).apply_over(
             cx,
@@ -7249,31 +7654,30 @@ impl App {
                     live! { draw_bg: { accent_col: (accent), acrylic_on: (acr), light_mode: (lm) } },
                 );
                 self.ui
+                    .view(id!(q_now_row))
+                    .label(id!(title))
+                    .apply_over(cx, live! { draw_text: { color: (accent) } });
+                self.ui
                     .label(id!(q_now_header))
                     .apply_over(cx, live! { draw_text: { color: (accent) } });
             }
         }
         if self.fullscreen_open {
-            self.ui
-                .ferric_ambient_stage(id!(fs_backdrop))
-                .set_state(cx, true, is_playing, raw_accent, acr);
+            let fs_active = self.fs_backdrop_active();
+            self.ui.ferric_ambient_stage(id!(fs_backdrop)).set_state(
+                cx,
+                fs_active,
+                fs_active && is_playing,
+                raw_accent,
+                acr,
+            );
             self.ui
                 .ferric_bar_slider(id!(fs_seek_slider))
                 .apply_over(cx, live! { draw_bg: { fill_col: (raw_accent) } });
             self.ui
                 .ferric_bar_slider(id!(fs_vol_slider))
                 .apply_over(cx, live! { draw_bg: { fill_col: (raw_accent) } });
-            self.ui.button(id!(fs_like_btn)).apply_over(
-                cx,
-                live! {
-                    draw_bg: { acrylic_on: 1.0, light_mode: 0.0 }
-                    draw_icon: {
-                        color: (if is_liked { raw_accent } else { vec4(1.0, 1.0, 1.0, 0.72) }),
-                        color_hover: #FFFFFF,
-                        color_focus: #FFFFFF
-                    }
-                },
-            );
+            self.sync_like_buttons(cx, is_liked);
             self.ui.view(id!(np_canvas)).apply_over(
                 cx,
                 live! { draw_bg: { accent: (raw_accent), acrylic_on: (acr) } },
@@ -7281,6 +7685,127 @@ impl App {
             self.ui
                 .ferric_lyrics_view(id!(fs_lyrics_scroll))
                 .set_style(cx, raw_accent, z, false);
+        }
+        if self.active_page == MainPage::Settings {
+            let (card_col, _, card_border, _) = self.theme_surface_tokens();
+            self.ui.view(id!(card_eq_main)).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        acrylic_on: (acr),
+                        accent_col: (accent),
+                        card_col: (card_col),
+                        border_col: (card_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                },
+            );
+            self.ui.ferric_eq_graph(id!(eq_graph)).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        accent: (accent),
+                        acrylic_on: (acr),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                },
+            );
+            for sid in [
+                id!(xfade_slider),
+                id!(fadein_slider),
+                id!(eq_preamp_slider),
+                id!(acrylic_opacity_slider),
+            ] {
+                self.ui
+                    .ferric_bar_slider(sid)
+                    .apply_over(cx, live! { draw_bg: { fill_col: (accent) } });
+            }
+            for (slider_id, _) in eq_band_ids() {
+                self.ui
+                    .ferric_vert_slider(slider_id)
+                    .apply_over(cx, live! { draw_bg: { fill_col: (accent) } });
+            }
+            for tid in [
+                id!(close_to_tray_toggle),
+                id!(radio_toggle),
+                id!(gapless_lock_toggle),
+                id!(trim_silence_toggle),
+                id!(replay_gain_toggle),
+                id!(mono_toggle),
+                id!(eq_enable_toggle),
+                id!(acrylic_toggle),
+                id!(adaptive_acrylic_tint_toggle),
+                id!(adaptive_art_toggle),
+                id!(discord_enable_toggle),
+                id!(discord_paused_toggle),
+                id!(discord_cover_toggle),
+                id!(discord_button_toggle),
+                id!(discord_hide_details_toggle),
+                id!(auto_update_toggle),
+            ] {
+                self.ui
+                    .ferric_toggle(tid)
+                    .apply_over(cx, live! { draw_bg: { on_col: (accent) } });
+            }
+            for lid in [
+                id!(zoom_val_lbl),
+                id!(acrylic_opacity_lbl),
+                id!(acrylic_tint_lbl),
+                id!(eq_preamp_lbl),
+                id!(connect_lan_ip_lbl),
+                id!(about_version_lbl),
+                id!(pb_device_active_lbl),
+                id!(xfade_val_lbl),
+                id!(fadein_val_lbl),
+            ] {
+                self.ui
+                    .label(lid)
+                    .apply_over(cx, live! { draw_text: { color: (accent) } });
+            }
+        }
+        let text_primary = rgba_to_vec4(pal.text_primary);
+        let liked_act =
+            self.active_page == MainPage::Songs && self.active_filter == LibraryFilter::Liked;
+        let local_act =
+            self.active_page == MainPage::Songs && self.active_filter == LibraryFilter::Local;
+        self.ui
+            .view(id!(pin_liked_row))
+            .apply_over(cx, live! { draw_bg: { accent_col: (accent) } });
+        self.ui
+            .view(id!(pin_liked_row))
+            .label(id!(title))
+            .apply_over(
+                cx,
+                live! { draw_text: { color: (if liked_act { accent } else { text_primary }) } },
+            );
+        self.ui
+            .view(id!(pin_local_row))
+            .apply_over(cx, live! { draw_bg: { accent_col: (accent) } });
+        self.ui
+            .view(id!(pin_local_row))
+            .label(id!(title))
+            .apply_over(
+                cx,
+                live! { draw_text: { color: (if local_act { accent } else { text_primary }) } },
+            );
+        if self.active_page == MainPage::Detail {
+            self.ui
+                .label(id!(detail_kind_lbl))
+                .apply_over(cx, live! { draw_text: { color: (accent) } });
+            let entries = self.resolve_sidebar_library_entries();
+            if let Some(pos) = entries.iter().position(|e| e.id == self.detail_state.id)
+                && let Some(slot) = sidebar_pin_slot_ids().get(pos)
+            {
+                self.ui
+                    .view(slot)
+                    .apply_over(cx, live! { draw_bg: { accent_col: (accent) } });
+                self.ui
+                    .view(slot)
+                    .label(id!(title))
+                    .apply_over(cx, live! { draw_text: { color: (accent) } });
+            }
         }
         self.ui.redraw(cx);
     }
@@ -7346,10 +7871,14 @@ impl App {
         };
         let op = self.theme.acrylic_opacity.clamp(0.18, 0.94);
         let z = self.theme.ui_zoom.clamp(0.65, 1.40);
-        let is_playing = self
-            .audio
-            .as_ref()
-            .is_some_and(|a| a.telemetry().is_playing);
+        let is_playing = self.active_remote_peer().map_or_else(
+            || {
+                self.audio
+                    .as_ref()
+                    .is_some_and(|a| a.telemetry().is_playing)
+            },
+            |p| p.is_playing,
+        );
         self.ui.view(id!(body)).apply_over(
             cx,
             live! {
@@ -7392,13 +7921,15 @@ impl App {
             },
         );
         // Fullscreen overlay always sits over its own dark velvet aurora backdrop -> keep vivid raw cover accent
+        let fs_active = self.fs_backdrop_active();
         self.ui.ferric_ambient_stage(id!(fs_backdrop)).set_state(
             cx,
-            self.fullscreen_open,
-            is_playing,
+            fs_active,
+            fs_active && is_playing,
             raw_accent,
             acr,
         );
+        self.apply_modal_theme_live(cx);
         self.ui
             .ferric_bar_slider(id!(seek_slider))
             .apply_over(cx, live! { draw_bg: { fill_col: (accent) } });
@@ -7417,25 +7948,34 @@ impl App {
         self.ui
             .ferric_bar_slider(id!(fs_vol_slider))
             .apply_over(cx, live! { draw_bg: { fill_col: (raw_accent) } });
-        self.ui.view(id!(card_rs_conn_active)).apply_over(
-            cx,
-            live! {
-                draw_bg: {
-                    acrylic_on: (acr),
-                    accent_col: (accent),
-                    card_col: (card_col),
-                    border_col: (card_border),
-                    tint_col: (acrylic_tint),
-                    light_mode: (lm)
-                }
-            },
-        );
+        for card_id in [id!(card_rs_conn_active), id!(card_rs_conn_pending)] {
+            self.ui.view(card_id).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        acrylic_on: (acr),
+                        accent_col: (accent),
+                        card_col: (card_col),
+                        border_col: (card_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                },
+            );
+        }
         for cid in [
             id!(rs_conn_local_btn),
             id!(rs_conn_peer_0),
             id!(rs_conn_peer_1),
             id!(rs_conn_peer_2),
             id!(rs_conn_peer_3),
+            id!(rs_conn_approve_btn),
+            id!(rs_conn_deny_btn),
+            id!(rs_conn_trusted_0),
+            id!(rs_conn_trusted_1),
+            id!(rs_conn_trusted_2),
+            id!(rs_conn_trusted_3),
+            id!(rs_conn_toggle_btn),
             id!(rs_conn_qr_btn),
         ] {
             self.ui.button(cid).apply_over(
@@ -7480,21 +8020,8 @@ impl App {
                 .map_or(cur.liked, |t| t.liked)
         });
         let like_col = if is_liked { accent } else { icon_muted };
-        let fs_like_col = if is_liked {
-            raw_accent
-        } else {
-            vec4(1.0, 1.0, 1.0, 0.72)
-        };
-        self.ui
-            .button(id!(np_like_btn))
-            .apply_over(cx, live! { draw_icon: { color: (like_col) } });
-        self.ui.button(id!(fs_like_btn)).apply_over(
-            cx,
-            live! {
-                draw_bg: { acrylic_on: 1.0, light_mode: 0.0 }
-                draw_icon: { color: (fs_like_col), color_hover: #FFFFFF, color_focus: #FFFFFF }
-            },
-        );
+        let _ = like_col;
+        self.sync_like_buttons(cx, is_liked);
         self.sync_transport_mode_icons(cx);
         self.ui.button(id!(rs_radio_btn)).apply_over(
             cx,
@@ -7707,9 +8234,56 @@ impl App {
             cx,
             live! { draw_bg: { accent: (raw_accent), acrylic_on: (acr) } },
         );
-        self.ui
-            .ferric_eq_graph(id!(eq_graph))
-            .apply_over(cx, live! { draw_bg: { accent: (accent) } });
+        for card_id in [
+            id!(card_acct_yt),
+            id!(card_acct_spotify_web),
+            id!(card_acct_import),
+            id!(card_acct_sub),
+            id!(card_pb_device),
+            id!(card_pb_xfade),
+            id!(card_pb_quality),
+            id!(card_pb_behavior),
+            id!(card_pb_speed),
+            id!(card_eq_main),
+            id!(card_app_theme),
+            id!(card_app_acrylic),
+            id!(card_app_profiles),
+            id!(card_discord_rpc),
+            id!(card_st_cache),
+            id!(card_st_update),
+            id!(card_st_keys),
+            id!(card_conn_main),
+            id!(card_ab_hero),
+            id!(card_ab_links),
+            id!(card_ab_support),
+            id!(card_ab_system),
+            id!(playlists_empty_card),
+        ] {
+            self.ui.view(card_id).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        acrylic_on: (acr),
+                        accent_col: (accent),
+                        card_col: (card_col),
+                        border_col: (card_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                },
+            );
+        }
+        self.ui.ferric_eq_graph(id!(eq_graph)).apply_over(
+            cx,
+            live! {
+                draw_bg: {
+                    accent: (accent),
+                    acrylic_on: (acr),
+                    tint_col: (acrylic_tint),
+                    light_mode: (lm)
+                }
+            },
+        );
         self.ui
             .ferric_lyrics_view(id!(rs_lyrics_scroll))
             .set_style(cx, accent, z, pal.is_light);
@@ -7721,31 +8295,23 @@ impl App {
     }
 
     fn rebuild_library_views(&mut self, cx: &mut Cx) {
-        let mut list: Vec<Track> = match self.active_filter {
-            LibraryFilter::All => self.all_tracks.clone(),
-            LibraryFilter::Liked => self
-                .all_tracks
-                .iter()
-                .filter(|t| t.liked)
-                .cloned()
-                .collect(),
+        let mut list: Vec<&Track> = match self.active_filter {
+            LibraryFilter::All => self.all_tracks.iter().collect(),
+            LibraryFilter::Liked => self.all_tracks.iter().filter(|t| t.liked).collect(),
             LibraryFilter::Local => self
                 .all_tracks
                 .iter()
                 .filter(|t| t.source == TrackSource::Local)
-                .cloned()
                 .collect(),
             LibraryFilter::Spotify => self
                 .all_tracks
                 .iter()
                 .filter(|t| t.source == TrackSource::Spotify)
-                .cloned()
                 .collect(),
             LibraryFilter::YouTube => self
                 .all_tracks
                 .iter()
                 .filter(|t| t.source == TrackSource::YouTubeMusic)
-                .cloned()
                 .collect(),
         };
 
@@ -7842,14 +8408,16 @@ impl App {
             .button(id!(sort_cycle_btn))
             .set_text(cx, self.sort_field.label());
 
-        self.filtered_tracks = Rc::new(list);
+        self.filtered_tracks = Rc::new(list.into_iter().cloned().collect());
 
-        // Recents chronological list
+        // Recents chronological list (O(1) lookup by ID instead of O(R*N) scan)
+        let track_by_id: HashMap<&str, &Track> =
+            self.all_tracks.iter().map(|t| (t.id.as_str(), t)).collect();
         let recents: Vec<Track> = self
             .session_state
             .recent_track_ids
             .iter()
-            .filter_map(|id| self.all_tracks.iter().find(|t| &t.id == id).cloned())
+            .filter_map(|id| track_by_id.get(id.as_str()).map(|&t| t.clone()))
             .collect();
         self.ui.label(id!(recents_sub_lbl)).set_text(
             cx,
@@ -8178,11 +8746,24 @@ impl App {
             }
             let sub = format_pl_sub(pl, false);
             if matches_query(&pl.name, &sub) && seen.insert(pl.id.clone()) {
+                let thumb = pl
+                    .thumbnail_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        self.db.as_ref().and_then(|d| {
+                            d.list_playlist_tracks(&pl.id).ok().and_then(|ts| {
+                                ts.into_iter().find_map(|t| ArtworkCache::key_for_track(&t))
+                            })
+                        })
+                    });
                 out.push(SidebarLibraryEntry {
                     id: pl.id.clone(),
                     title: pl.name.clone(),
                     subtitle: sub,
-                    thumbnail_url: pl.thumbnail_url.clone(),
+                    thumbnail_url: thumb,
                     is_circle: false,
                 });
             }
@@ -8451,11 +9032,9 @@ impl App {
             }
         }
 
-        let active_id = self.queue.current().map(|t| t.id.as_str());
-        let is_playing = self
-            .audio
-            .as_ref()
-            .is_some_and(|a| a.telemetry().is_playing);
+        let active_track = self.effective_display_track();
+        let active_id = active_track.as_ref().map(|t| t.id.as_str());
+        let is_playing = self.effective_is_playing();
         let acr = if self.theme.acrylic_enabled {
             1.0_f32
         } else {
@@ -9059,8 +9638,25 @@ impl App {
         let start = self.albums_page * PER_PAGE;
         if let Some(cache) = &mut self.artwork {
             for g in self.album_groups.iter().skip(start).take(PER_PAGE) {
-                if let Some(url) = g.thumbnail_url.as_deref() {
+                if let Some(url) = g
+                    .thumbnail_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     let _ = cache.request_url(url);
+                } else if let Some(best_track) = g
+                    .tracks
+                    .iter()
+                    .find(|t| {
+                        t.thumbnail_url
+                            .as_deref()
+                            .is_some_and(|u| !u.trim().is_empty())
+                            || t.youtube_video_id.is_some()
+                    })
+                    .or_else(|| g.tracks.first())
+                {
+                    let _ = cache.request_for_track(best_track);
                 }
             }
         }
@@ -9107,7 +9703,12 @@ impl App {
                 let best_track = g
                     .tracks
                     .iter()
-                    .find(|t| t.thumbnail_url.is_some() || t.youtube_video_id.is_some())
+                    .find(|t| {
+                        t.thumbnail_url
+                            .as_deref()
+                            .is_some_and(|u| !u.trim().is_empty())
+                            || t.youtube_video_id.is_some()
+                    })
                     .or_else(|| g.tracks.first());
                 self.bind_cover_art_url(
                     cx,
@@ -9140,8 +9741,25 @@ impl App {
         let start = self.artists_page * PER_PAGE;
         if let Some(cache) = &mut self.artwork {
             for g in self.artist_groups.iter().skip(start).take(PER_PAGE) {
-                if let Some(url) = g.thumbnail_url.as_deref() {
+                if let Some(url) = g
+                    .thumbnail_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     let _ = cache.request_url(url);
+                } else if let Some(best_track) = g
+                    .tracks
+                    .iter()
+                    .find(|t| {
+                        t.thumbnail_url
+                            .as_deref()
+                            .is_some_and(|u| !u.trim().is_empty())
+                            || t.youtube_video_id.is_some()
+                    })
+                    .or_else(|| g.tracks.first())
+                {
+                    let _ = cache.request_for_track(best_track);
                 }
             }
         }
@@ -9188,7 +9806,12 @@ impl App {
                 let best_track = g
                     .tracks
                     .iter()
-                    .find(|t| t.thumbnail_url.is_some() || t.youtube_video_id.is_some())
+                    .find(|t| {
+                        t.thumbnail_url
+                            .as_deref()
+                            .is_some_and(|u| !u.trim().is_empty())
+                            || t.youtube_video_id.is_some()
+                    })
                     .or_else(|| g.tracks.first());
                 self.bind_cover_art_url(
                     cx,
@@ -9230,11 +9853,28 @@ impl App {
                 .set_text(cx, &empty_title);
         }
         let start = self.playlists_page * PER_PAGE;
+        let resolved_thumbs: Vec<Option<String>> = filtered
+            .iter()
+            .skip(start)
+            .take(PER_PAGE)
+            .map(|pl| {
+                pl.thumbnail_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        self.db.as_ref().and_then(|d| {
+                            d.list_playlist_tracks(&pl.id).ok().and_then(|ts| {
+                                ts.into_iter().find_map(|t| ArtworkCache::key_for_track(&t))
+                            })
+                        })
+                    })
+            })
+            .collect();
         if let Some(cache) = &mut self.artwork {
-            for pl in filtered.iter().skip(start).take(PER_PAGE) {
-                if let Some(url) = pl.thumbnail_url.as_deref() {
-                    let _ = cache.request_url(url);
-                }
+            for thumb in resolved_thumbs.iter().flatten() {
+                let _ = cache.request_url(thumb);
             }
         }
         let rows = [
@@ -9286,7 +9926,7 @@ impl App {
                 self.bind_cover_art_url(
                     cx,
                     v.ferric_cover_art(id!(art)),
-                    pl.thumbnail_url.as_deref(),
+                    resolved_thumbs.get(i).and_then(|u| u.as_deref()),
                     None,
                     false,
                     0.4,
@@ -10183,6 +10823,7 @@ impl App {
             id!(card_st_keys),
             id!(card_conn_main),
             id!(card_rs_conn_active),
+            id!(card_rs_conn_pending),
             id!(card_ab_hero),
             id!(card_ab_links),
             id!(card_ab_support),
@@ -10203,19 +10844,7 @@ impl App {
                 },
             );
         }
-        // Modal cards sit over a dark scrim, so keep them opaque solid matching dark/light polarity
-        for modal_card_id in [id!(card_cmdk), id!(card_update_popup), id!(card_track_menu)] {
-            self.ui.view(modal_card_id).apply_over(
-                cx,
-                live! {
-                    draw_bg: {
-                        acrylic_on: 0.0,
-                        accent_col: (accent),
-                        light_mode: (lm)
-                    }
-                },
-            );
-        }
+        self.apply_modal_theme_live(cx);
 
         // Propagate surface polarity + adaptive title/sub text to all tiles, shelf cards & grid cards
         for card_id in [
@@ -10610,6 +11239,7 @@ impl App {
             id!(match_local_btn),
             id!(rescan_btn),
             id!(sub_sync_btn),
+            id!(sub_logout_btn),
             id!(xf_0_btn),
             id!(xf_3_btn),
             id!(xf_6_btn),
@@ -10655,6 +11285,7 @@ impl App {
             id!(load_demo_btn),
             id!(check_updates_btn),
             id!(open_releases_btn),
+            id!(connect_toggle_btn),
             id!(connect_gen_pair_btn),
             id!(connect_copy_pair_btn),
             id!(rs_conn_local_btn),
@@ -10662,6 +11293,13 @@ impl App {
             id!(rs_conn_peer_1),
             id!(rs_conn_peer_2),
             id!(rs_conn_peer_3),
+            id!(rs_conn_approve_btn),
+            id!(rs_conn_deny_btn),
+            id!(rs_conn_trusted_0),
+            id!(rs_conn_trusted_1),
+            id!(rs_conn_trusted_2),
+            id!(rs_conn_trusted_3),
+            id!(rs_conn_toggle_btn),
             id!(rs_conn_qr_btn),
             id!(about_web_btn),
             id!(about_github_btn),
@@ -10678,36 +11316,6 @@ impl App {
             id!(rs_watch_video),
             id!(speed_pill_btn),
             id!(codec_pill_btn),
-            id!(cmdk_close_btn),
-            id!(cmdk_home_btn),
-            id!(cmdk_search_btn),
-            id!(cmdk_songs_btn),
-            id!(cmdk_albums_btn),
-            id!(cmdk_artists_btn),
-            id!(cmdk_playlists_btn),
-            id!(cmdk_eq_btn),
-            id!(cmdk_fade_btn),
-            id!(cmdk_google_btn),
-            id!(cmdk_fs_btn),
-            id!(cmdk_demo_btn),
-            id!(cmdk_copy_link_btn),
-            id!(cmdk_copy_pl_btn),
-            id!(cmdk_save_q_btn),
-            id!(cmdk_about_btn),
-            id!(tm_close_btn),
-            id!(tm_play_next_btn),
-            id!(tm_add_queue_btn),
-            id!(tm_radio_btn),
-            id!(tm_like_btn),
-            id!(tm_artist_btn),
-            id!(tm_album_btn),
-            id!(tm_lyrics_btn),
-            id!(tm_copy_link_btn),
-            id!(tm_copy_btn),
-            id!(tm_copy_alt_link_btn),
-            id!(tm_open_source_btn),
-            id!(update_whats_new_btn),
-            id!(update_popup_close_btn),
         ] {
             self.ui.button(btn_id).apply_over(
                 cx,
@@ -10733,7 +11341,6 @@ impl App {
             id!(detail_delete_btn),
             id!(remove_demo_btn),
             id!(clear_local_btn),
-            id!(tm_remove_btn),
         ] {
             self.ui.button(danger_btn_id).apply_over(
                 cx,
@@ -10863,12 +11470,6 @@ impl App {
             id!(svq_480_btn),
             id!(svq_720_btn),
             id!(svq_1080_btn),
-            id!(tm_pl_0),
-            id!(tm_pl_1),
-            id!(tm_pl_2),
-            id!(tm_pl_3),
-            id!(tm_pl_4),
-            id!(tm_pl_5),
         ] {
             self.ui.button(chip_id).apply_over(
                 cx,
@@ -11033,7 +11634,9 @@ impl App {
             );
         }
         let (vert_track, vert_tick) = if pal.is_light {
-            (vec4(0.06, 0.07, 0.11, 0.22), vec4(0.06, 0.07, 0.11, 0.36))
+            (vec4(0.06, 0.07, 0.11, 0.20), vec4(0.06, 0.07, 0.11, 0.34))
+        } else if self.theme.acrylic_enabled {
+            (vec4(1.0, 1.0, 1.0, 0.16), vec4(1.0, 1.0, 1.0, 0.30))
         } else {
             (rgba_vec4("#262834"), rgba_vec4("#323544"))
         };
@@ -11078,7 +11681,15 @@ impl App {
         };
         self.ui.ferric_eq_graph(id!(eq_graph)).apply_over(
             cx,
-            live! { draw_bg: { bg_col: (eq_bg), border_col: (eq_border), light_mode: (lm) } },
+            live! {
+                draw_bg: {
+                    bg_col: (eq_bg),
+                    border_col: (eq_border),
+                    light_mode: (lm),
+                    acrylic_on: (acr),
+                    tint_col: (acrylic_tint)
+                }
+            },
         );
 
         // Dividers adapt cleanly to light/dark background
@@ -11427,7 +12038,11 @@ impl App {
             } else {
                 None
             },
-            Some(track),
+            if self.discord_settings.show_cover_art && !self.discord_settings.hide_details {
+                Some(track)
+            } else {
+                None
+            },
             false,
             0.55,
             false,
@@ -11507,7 +12122,13 @@ impl App {
         {
             return;
         }
-        if next_track.youtube_video_id.is_none()
+        let is_subsonic = matches!(next_track.source, TrackSource::Subsonic)
+            || next_track.id.starts_with("subsonic:");
+        if is_subsonic {
+            if !self.accounts.subsonic_connected {
+                return;
+            }
+        } else if next_track.youtube_video_id.is_none()
             && next_track.source != TrackSource::Spotify
             && next_track.source != TrackSource::YouTubeMusic
         {
@@ -11515,6 +12136,64 @@ impl App {
         }
         self.prefetch_stream_track_id = Some(next_track.id.clone());
         self.spawn_stream_resolve(next_track, false);
+    }
+
+    fn refresh_local_queue(&mut self, cx: &mut Cx) {
+        let mut seed_state = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x9E37_79B9_7F4A_7C15_u64, |d| d.as_nanos() as u64)
+            | 1;
+        let mut next_u64 = || {
+            seed_state ^= seed_state << 13;
+            seed_state ^= seed_state >> 7;
+            seed_state ^= seed_state << 17;
+            seed_state
+        };
+
+        if let Some(cur) = self.queue.current().cloned() {
+            self.queue
+                .clear_auto_up_next_preserving_history_and_manual();
+            self.last_radio_seed_id = None;
+            if cur.youtube_video_id.is_some() {
+                self.maybe_fetch_radio_for_track(&cur, true);
+                self.sync_next_deck_to_engine();
+                self.refresh_right_sidebar(cx);
+                self.push_connect_playback_snapshot();
+                self.show_toast(cx, "Refreshing Up next queue...");
+            } else {
+                let mut pool: Vec<Track> = self
+                    .home_quick_picks_pool()
+                    .into_iter()
+                    .filter(|t| t.id != cur.id)
+                    .collect();
+                for i in (1..pool.len()).rev() {
+                    let j = (next_u64() as usize) % (i + 1);
+                    pool.swap(i, j);
+                }
+                self.queue
+                    .append_tracks(pool.into_iter().take(12).collect());
+                self.sync_next_deck_to_engine();
+                self.refresh_right_sidebar(cx);
+                self.push_connect_playback_snapshot();
+                self.show_toast(cx, "Up next queue refreshed");
+            }
+        } else {
+            let mut pool = self.home_quick_picks_pool();
+            for i in (1..pool.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                pool.swap(i, j);
+            }
+            if !pool.is_empty() {
+                self.queue
+                    .set_tracks(pool.into_iter().take(12).collect(), None);
+                self.sync_next_deck_to_engine();
+                self.refresh_right_sidebar(cx);
+                self.push_connect_playback_snapshot();
+                self.show_toast(cx, "Up next queue refreshed");
+            } else {
+                self.show_toast(cx, "No tracks available to refresh queue");
+            }
+        }
     }
 
     fn maybe_fetch_radio_for_track(&mut self, track: &Track, force: bool) {
@@ -11618,17 +12297,22 @@ impl App {
             id!(autoeq_input),
             id!(acrylic_tint_input),
             id!(discord_client_id_input),
-            id!(cmdk_input),
-            id!(tm_new_pl_input),
         ] {
             if cx.has_key_focus(self.ui.widget(input_id).area()) {
                 return true;
             }
         }
+        if self.cmdk_open && cx.has_key_focus(self.ui.widget(id!(cmdk_input)).area()) {
+            return true;
+        }
+        if self.track_menu_open && cx.has_key_focus(self.ui.widget(id!(tm_new_pl_input)).area()) {
+            return true;
+        }
         false
     }
 
     fn open_track_menu(&mut self, cx: &mut Cx, track: Track) {
+        self.apply_modal_theme_live(cx);
         self.ui
             .label(id!(tm_title_lbl))
             .set_text(cx, &clip_text(&clean_display_text(&track.title), 44));
@@ -11713,15 +12397,26 @@ impl App {
         self.ui.text_input(id!(tm_new_pl_input)).set_text(cx, "");
         self.track_menu_target = Some(track);
         self.track_menu_open = true;
+        self.track_menu_reveal_t = 0.0;
+        self.track_menu_reveal_target = 1.0;
         self.ui.view(id!(track_menu_modal)).set_visible(cx, true);
+        self.apply_modal_reveal(cx, id!(track_menu_modal), 0.45, 0.0);
         self.sync_video_bounds(cx);
+        self.start_motion(cx);
         self.ui.redraw(cx);
     }
 
     fn close_track_menu(&mut self, cx: &mut Cx) {
         self.track_menu_open = false;
         self.track_menu_target = None;
-        self.ui.view(id!(track_menu_modal)).set_visible(cx, false);
+        self.track_menu_reveal_target = 0.0;
+        cx.set_key_focus(Area::Empty);
+        if self.track_menu_reveal_t <= 0.01 || self.is_window_hidden_now() {
+            self.track_menu_reveal_t = 0.0;
+            self.ui.view(id!(track_menu_modal)).set_visible(cx, false);
+        } else {
+            self.start_motion(cx);
+        }
         self.sync_video_bounds(cx);
         self.ui.redraw(cx);
     }
@@ -11816,7 +12511,8 @@ impl App {
         win32_update_tray_tooltip("Ferric - Music Player");
         win32_update_taskbar_playback("", "", false);
         self.refresh_discord_preview(cx);
-        self.apply_adaptive_accent_live(cx);
+        self.accent_live_sync_pending = true;
+        SignalToUI::set_ui_signal();
     }
 
     fn remove_track_contextually(&mut self, cx: &mut Cx, target: &Track) {
@@ -12648,6 +13344,18 @@ impl App {
         let session = self.current_ytm_session();
         let cache_dir = app_data_dir().join("stream_cache");
         let audio_quality = self.dsp.audio_quality;
+        let is_subsonic =
+            matches!(track.source, TrackSource::Subsonic) || track.id.starts_with("subsonic:");
+        let subsonic_creds =
+            (is_subsonic && self.accounts.subsonic_connected).then(|| SubsonicCredentials {
+                base_url: self.accounts.subsonic_url.clone(),
+                username: self.accounts.subsonic_username.clone(),
+                password: self.accounts.subsonic_password.clone(),
+            });
+        let subsonic_suffix = track.codec.clone();
+        let subsonic_duration_ms = track.duration_ms;
+        let subsonic_bitrate = track.bitrate_kbps;
+        let subsonic_rg = track.replay_gain_db;
         let track_id = track.id;
         let artist = track.artist;
         let title = track.title;
@@ -12659,25 +13367,52 @@ impl App {
             if is_stale() {
                 return;
             }
-            let outcome = (|| {
-                let vid = match existing_vid {
-                    Some(v) if !v.trim().is_empty() => v,
-                    _ => resolve_best_video_id_for_track(&session, &artist, &title)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("No YouTube Music stream found for '{title}'"))?,
-                };
-                if is_stale() {
-                    return Err(String::new());
+            let outcome = if is_subsonic {
+                match subsonic_creds {
+                    Some(creds) => download_and_cache_subsonic_stream(
+                        &creds,
+                        &track_id,
+                        &subsonic_suffix,
+                        &cache_dir,
+                    )
+                    .map(|cached| {
+                        (
+                            String::new(),
+                            ferric_providers::ytmusic::CachedAudioStream {
+                                path: cached.path,
+                                codec: cached.codec,
+                                bitrate_kbps: subsonic_bitrate,
+                                duration_ms: subsonic_duration_ms,
+                                replay_gain_db: subsonic_rg,
+                            },
+                        )
+                    })
+                    .map_err(|e| e.to_string()),
+                    None => Err("Subsonic account is not connected on Desktop".to_string()),
                 }
-                let stream = resolve_and_cache_audio_stream_with_quality(
-                    &vid,
-                    &session,
-                    &cache_dir,
-                    audio_quality,
-                )
-                .map_err(|e| e.to_string())?;
-                Ok::<_, String>((vid, stream))
-            })();
+            } else {
+                (|| {
+                    let vid = match existing_vid {
+                        Some(v) if !v.trim().is_empty() => v,
+                        _ => resolve_best_video_id_for_track(&session, &artist, &title)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| {
+                                format!("No YouTube Music stream found for '{title}'")
+                            })?,
+                    };
+                    if is_stale() {
+                        return Err(String::new());
+                    }
+                    let stream = resolve_and_cache_audio_stream_with_quality(
+                        &vid,
+                        &session,
+                        &cache_dir,
+                        audio_quality,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok::<_, String>((vid, stream))
+                })()
+            };
             if is_stale() {
                 return;
             }
@@ -12730,14 +13465,12 @@ impl App {
                 ordered.into_iter().map(QueueEntry::from_track).collect();
             let (tracks_to_send, start_index) = if entries.is_empty() {
                 (vec![QueueEntry::from_track(&track)], 0)
+            } else if entries.get(idx).is_some_and(|e| e.track_id == track.id) {
+                (entries, idx)
+            } else if let Some(pos) = entries.iter().position(|t| t.track_id == track.id) {
+                (entries, pos)
             } else {
-                let found_idx = entries
-                    .get(idx)
-                    .is_some_and(|e| e.track_id == track.id)
-                    .then_some(idx)
-                    .or_else(|| entries.iter().position(|t| t.track_id == track.id))
-                    .unwrap_or(idx);
-                (entries, found_idx)
+                (vec![QueueEntry::from_track(&track)], 0)
             };
             engine.send_remote_action(RemoteAction::PlayQueue {
                 tracks: tracks_to_send,
@@ -12746,8 +13479,11 @@ impl App {
             });
             return;
         }
-        self.play_track_inner(cx, track, true);
-        self.push_connect_playback_snapshot();
+        match self.play_track_inner(cx, track, true) {
+            Some(true) => self.push_connect_playback_snapshot_override(Some(true), Some(0)),
+            Some(false) => self.push_connect_playback_snapshot_override(Some(false), Some(0)),
+            None => self.push_connect_playback_snapshot_override(Some(false), None),
+        }
     }
 
     fn send_remote_queue_play(&self, tracks: &[Track], start_index: usize, context: &str) {
@@ -12755,12 +13491,7 @@ impl App {
             return;
         }
         if let Some(engine) = &self.connect_engine {
-            let entries: Vec<QueueEntry> = tracks
-                .iter()
-                .take(200)
-                .map(QueueEntry::from_track)
-                .collect();
-            let idx = start_index.min(entries.len().saturating_sub(1));
+            let (entries, idx) = slice_queue_window_around(tracks, start_index, 200);
             engine.send_remote_action(RemoteAction::PlayQueue {
                 tracks: entries,
                 start_index: idx,
@@ -12769,10 +13500,20 @@ impl App {
         }
     }
 
-    fn play_track_inner(&mut self, cx: &mut Cx, track: Track, reset_failures: bool) {
-        self.play_track_inner_with_handoff(cx, track, reset_failures, false, None);
+    fn play_track_inner(
+        &mut self,
+        cx: &mut Cx,
+        track: Track,
+        reset_failures: bool,
+    ) -> Option<bool> {
+        self.play_track_inner_with_handoff(cx, track, reset_failures, false, None)
     }
 
+    /// Dispatches local playback or async online/Subsonic resolution.
+    /// Returns:
+    /// - `Some(true)`: local file dispatched directly to audio engine
+    /// - `Some(false)`: async online/Subsonic stream download started (buffering, not yet playing)
+    /// - `None`: unplayable track or missing account credentials
     fn play_track_inner_with_handoff(
         &mut self,
         cx: &mut Cx,
@@ -12780,7 +13521,7 @@ impl App {
         reset_failures: bool,
         handoff_start_paused: bool,
         handoff_seek_ms: Option<u64>,
-    ) {
+    ) -> Option<bool> {
         if reset_failures {
             self.consecutive_stream_failures = 0;
         }
@@ -12798,9 +13539,10 @@ impl App {
             self.pending_stream_track = None;
             self.pending_handoff_seek_ms = None;
             self.pending_handoff_paused = false;
+            self.awaiting_local_load = true;
             if handoff_start_paused {
                 if let Some(seek_ms) = handoff_seek_ms
-                    && seek_ms > 1_000
+                    && seek_ms > 0
                 {
                     self.last_seek_override = Some((seek_ms, std::time::Instant::now()));
                 }
@@ -12815,7 +13557,7 @@ impl App {
             } else {
                 self.send_play_or_crossfade(path, track.replay_gain_db, track.duration_ms);
                 if let Some(seek_ms) = handoff_seek_ms
-                    && seek_ms > 1_000
+                    && seek_ms > 0
                     && let Some(audio) = &self.audio
                 {
                     self.last_seek_override = Some((seek_ms, std::time::Instant::now()));
@@ -12830,10 +13572,27 @@ impl App {
             } else {
                 self.update_now_playing_metadata(cx, &track);
             }
-            return;
+            return Some(true);
         }
 
-        if track.youtube_video_id.is_some()
+        let is_subsonic =
+            matches!(track.source, TrackSource::Subsonic) || track.id.starts_with("subsonic:");
+        if is_subsonic && !self.accounts.subsonic_connected {
+            self.pending_stream_track_id = None;
+            self.pending_stream_track = None;
+            self.pending_handoff_seek_ms = None;
+            self.pending_handoff_paused = false;
+            if !is_hidden {
+                self.show_toast(
+                    cx,
+                    "Subsonic account is not connected on Desktop. Connect it in Settings -> Accounts.",
+                );
+            }
+            return None;
+        }
+
+        if is_subsonic
+            || track.youtube_video_id.is_some()
             || matches!(
                 track.source,
                 TrackSource::YouTubeMusic | TrackSource::Spotify
@@ -12841,9 +13600,11 @@ impl App {
         {
             self.pending_stream_track_id = Some(track.id.clone());
             self.pending_stream_track = Some(track.clone());
-            // Clear any preloaded Deck B while resolving a manual online stream so an old track
-            // cannot crossfade mid-buffering.
+            self.awaiting_local_load = false;
+            // Pause Deck A and clear preloaded Deck B immediately so prior audio never keeps playing
+            // or crossfades while the new online/Subsonic stream is buffering.
             if let Some(audio) = &self.audio {
+                audio.send(EngineCommand::Pause);
                 audio.send(EngineCommand::QueueNextTrack {
                     path: None,
                     same_album_consecutive: false,
@@ -12871,6 +13632,12 @@ impl App {
                 self.ui
                     .button(id!(codec_pill_btn))
                     .set_text(cx, "BUFFERING");
+                self.ui
+                    .ferric_play_btn(id!(play_pause_btn))
+                    .set_playing(cx, false);
+                self.ui
+                    .ferric_play_btn(id!(fs_play_pause_btn))
+                    .set_playing(cx, false);
                 self.bind_cover_art_url(
                     cx,
                     self.ui.ferric_cover_art(id!(np_art)),
@@ -12880,7 +13647,7 @@ impl App {
                     0.5,
                     false,
                 );
-                self.bind_cover_art_url(
+                self.bind_hero_cover_art_url(
                     cx,
                     self.ui.ferric_cover_art(id!(fs_art)),
                     track.thumbnail_url.as_deref(),
@@ -12891,13 +13658,19 @@ impl App {
                 );
                 self.sync_fullscreen_backdrop_artwork(cx);
                 self.refresh_right_sidebar(cx);
+                self.accent_live_sync_pending = true;
+                SignalToUI::set_ui_signal();
                 self.ui.redraw(cx);
             }
             self.spawn_stream_resolve(track.clone(), true);
             self.maybe_fetch_radio_for_track(&track, false);
-            return;
+            return Some(false);
         }
 
+        self.pending_stream_track_id = None;
+        self.pending_stream_track = None;
+        self.pending_handoff_seek_ms = None;
+        self.pending_handoff_paused = false;
         if !is_hidden {
             self.show_toast(
                 cx,
@@ -12907,6 +13680,34 @@ impl App {
                 ),
             );
         }
+        None
+    }
+
+    fn advance_next_local(&mut self, cx: &mut Cx) -> Option<bool> {
+        if let Some(next) = self.queue.next_track_manual().cloned() {
+            self.waiting_for_radio_after_eof = false;
+            return self.play_track_inner(cx, next, true);
+        }
+        if self.queue.repeat == RepeatMode::Off
+            && let Some(cur) = self.queue.current().cloned()
+        {
+            self.waiting_for_radio_after_eof = true;
+            self.last_radio_seed_id = None;
+            self.maybe_fetch_radio_for_track(&cur, true);
+            if let Some(next) = self.queue.next_track_manual().cloned() {
+                self.waiting_for_radio_after_eof = false;
+                let res = self.play_track_inner(cx, next, true);
+                self.refresh_right_sidebar(cx);
+                return res;
+            }
+            if self.radio_loading {
+                self.show_toast(cx, "Refreshing queue with more songs...");
+                return None;
+            }
+            self.waiting_for_radio_after_eof = false;
+            self.show_toast(cx, "End of queue");
+        }
+        None
     }
 
     fn persist_track_to_library(&mut self, track: &Track) {
@@ -12946,27 +13747,12 @@ impl App {
             self.all_tracks.push(saved.clone());
         }
         self.queue.set_track_liked(&saved.id, next_liked);
-        if self.queue.current().map(|t| t.id.as_str()) == Some(saved.id.as_str()) {
-            let pal = self.adaptive_palette();
-            let accent = rgba_to_vec4(pal.accent);
-            let raw_accent = self.current_accent();
-            let like_col = if next_liked {
-                accent
-            } else {
-                rgba_to_vec4(pal.icon_muted)
-            };
-            let fs_like_col = if next_liked {
-                raw_accent
-            } else {
-                vec4(1.0, 1.0, 1.0, 0.72)
-            };
-            self.ui
-                .button(id!(np_like_btn))
-                .apply_over(cx, live! { draw_icon: { color: (like_col) } });
-            self.ui.button(id!(fs_like_btn)).apply_over(
-                cx,
-                live! { draw_bg: { acrylic_on: 1.0, light_mode: 0.0 }, draw_icon: { color: (fs_like_col) } },
-            );
+        if self
+            .effective_display_track()
+            .is_some_and(|t| t.id == saved.id)
+        {
+            self.sync_like_buttons(cx, next_liked);
+            self.ui.redraw(cx);
         }
         self.rebuild_library_views(cx);
         self.spawn_cloud_like_track(saved.clone(), next_liked);
@@ -13044,31 +13830,12 @@ impl App {
             .button(id!(codec_pill_btn))
             .set_text(cx, &track.quality_badge());
 
-        let pal = self.adaptive_palette();
-        let accent = rgba_to_vec4(pal.accent);
-        let raw_accent = self.current_accent();
         let is_liked = self
             .all_tracks
             .iter()
             .find(|t| t.id == track.id)
             .map_or(track.liked, |t| t.liked);
-        let like_col = if is_liked {
-            accent
-        } else {
-            rgba_to_vec4(pal.icon_muted)
-        };
-        let fs_like_col = if is_liked {
-            raw_accent
-        } else {
-            vec4(1.0, 1.0, 1.0, 0.72)
-        };
-        self.ui
-            .button(id!(np_like_btn))
-            .apply_over(cx, live! { draw_icon: { color: (like_col) } });
-        self.ui.button(id!(fs_like_btn)).apply_over(
-            cx,
-            live! { draw_bg: { acrylic_on: 1.0, light_mode: 0.0 }, draw_icon: { color: (fs_like_col) } },
-        );
+        self.sync_like_buttons(cx, is_liked);
         self.ui
             .ferric_play_btn(id!(play_pause_btn))
             .set_playing(cx, is_playing);
@@ -13105,7 +13872,8 @@ impl App {
             false,
         );
         self.sync_fullscreen_backdrop_artwork(cx);
-        self.apply_adaptive_accent_live(cx);
+        self.accent_live_sync_pending = true;
+        SignalToUI::set_ui_signal();
         if self.active_page == MainPage::Settings {
             self.refresh_discord_preview(cx);
         }
@@ -14117,7 +14885,119 @@ impl App {
         });
     }
 
+    fn start_connect_engine(&mut self) {
+        if self.connect_engine.is_some() {
+            return;
+        }
+        let Some(conn_tx) = self.bg_tx.clone() else {
+            return;
+        };
+        let dev_id = persistent_connect_device_id();
+        let pc_name = std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Desktop-PC".to_string());
+        let trusted_devices: Vec<TrustedDeviceRecord> = self
+            .db
+            .as_ref()
+            .and_then(|db| db.list_paired_devices().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|row| {
+                let pair_key = hex_decode_32(&row.pair_key_hex)?;
+                Some(TrustedDeviceRecord {
+                    device_id: row.device_id.clone(),
+                    device_name: row.device_name.clone(),
+                    device_kind: DeviceKind::parse(&row.device_kind),
+                    pair_key,
+                    trusted_at_utc: row.trusted_at_utc,
+                })
+            })
+            .collect();
+        if let Ok(engine) = ConnectEngine::start(
+            ConnectConfig {
+                device_id: dev_id,
+                device_name: pc_name,
+                device_kind: DeviceKind::Desktop,
+                bind_ephemeral_udp: false,
+                trusted_devices,
+                require_device_approval: true,
+            },
+            Arc::new(move |ev| {
+                let _ = conn_tx.send(BgMessage::Connect(Box::new(ev)));
+                SignalToUI::set_ui_signal();
+            }),
+        ) {
+            let engine = Arc::new(engine);
+            self.connect_snap = Some(engine.snapshot());
+            self.connect_engine = Some(engine);
+            self.sync_connect_accounts();
+            self.push_connect_playback_snapshot();
+        }
+    }
+
+    fn set_connect_enabled(&mut self, cx: &mut Cx, enabled: bool) {
+        self.connect_enabled = enabled;
+        if let Some(db) = &self.db {
+            let _ = db.save_connect_enabled(enabled);
+        }
+        if enabled {
+            self.start_connect_engine();
+            if self.active_page == MainPage::Settings
+                && self.active_settings_tab == SettingsTab::Connect
+                && self.pairing_uri.is_empty()
+            {
+                self.regenerate_pairing_qr(cx);
+            }
+            self.refresh_connect_panel(cx);
+            self.show_toast(cx, "Ferric Connect enabled");
+        } else {
+            if let Some(engine) = self.connect_engine.take() {
+                engine.shutdown();
+            }
+            self.connect_snap = None;
+            self.connect_peer_ids = Default::default();
+            self.pairing_uri.clear();
+            self.ui
+                .ferric_qr_view(id!(connect_qr_view))
+                .set_matrix(cx, 0, Vec::new());
+            if self.was_controlling_remote {
+                self.was_controlling_remote = false;
+                self.last_remote_mirror_key.clear();
+                self.last_remote_track_key.clear();
+                self.last_pos_txt.clear();
+                self.last_dur_txt.clear();
+                self.last_codec_txt.clear();
+                if let Some(cur) = self.queue.current().cloned() {
+                    let is_playing = self
+                        .audio
+                        .as_ref()
+                        .is_some_and(|a| a.telemetry().is_playing);
+                    self.sync_now_playing_ui_widgets(cx, &cur, is_playing);
+                } else {
+                    self.clear_now_playing_ui(cx);
+                }
+                self.sync_controls_from_state(cx);
+                self.refresh_right_sidebar(cx);
+            }
+            self.refresh_connect_panel(cx);
+            self.show_toast(cx, "Ferric Connect turned off (local playback active)");
+        }
+        self.ui.redraw(cx);
+    }
+
     fn regenerate_pairing_qr(&mut self, cx: &mut Cx) {
+        if !self.connect_enabled {
+            self.pairing_uri.clear();
+            self.ui
+                .ferric_qr_view(id!(connect_qr_view))
+                .set_matrix(cx, 0, Vec::new());
+            self.ui
+                .label(id!(connect_lan_ip_lbl))
+                .set_text(cx, "Ferric Connect is turned off");
+            return;
+        }
         let (uri, port) = if let Some(engine) = &self.connect_engine {
             (engine.regenerate_qr_uri(), engine.local_tcp_port())
         } else {
@@ -14232,6 +15112,16 @@ impl App {
         }
     }
 
+    fn effective_is_playing(&self) -> bool {
+        if let Some(peer) = self.active_remote_peer() {
+            peer.is_playing
+        } else {
+            self.audio
+                .as_ref()
+                .is_some_and(|a| a.telemetry().is_playing)
+        }
+    }
+
     fn effective_volume(&self) -> f32 {
         self.active_remote_peer()
             .map_or(self.session_state.volume, |p| p.volume_norm)
@@ -14307,14 +15197,19 @@ impl App {
             } else {
                 0.0_f32
             };
+            let fs_active = self.fs_backdrop_active();
             self.ui.ferric_ambient_stage(id!(fs_backdrop)).set_state(
                 cx,
-                true,
-                peer.is_playing,
+                fs_active,
+                fs_active && peer.is_playing,
                 self.current_accent(),
                 acr,
             );
-            self.last_fs_backdrop_playing = Some(peer.is_playing);
+            self.last_fs_backdrop_playing = if fs_active {
+                Some(peer.is_playing)
+            } else {
+                None
+            };
         }
         self.sync_playback_controls_only(cx);
 
@@ -14372,6 +15267,9 @@ impl App {
                 if let Some(cache) = &mut self.artwork {
                     cache.pin_active_track(Some(tr));
                 }
+                if let Some(smtc) = &mut self.smtc {
+                    smtc.set_metadata_for_track(tr);
+                }
                 self.bind_hero_cover_art_url(
                     cx,
                     self.ui.ferric_cover_art(id!(np_art)),
@@ -14391,7 +15289,8 @@ impl App {
                     false,
                 );
                 self.sync_fullscreen_backdrop_artwork(cx);
-                self.apply_adaptive_accent_live(cx);
+                self.accent_live_sync_pending = true;
+                SignalToUI::set_ui_signal();
                 self.load_lyrics_for_track(cx, tr);
                 if self.video_open && self.video_track_id.as_deref() != Some(tr.id.as_str()) {
                     self.open_native_video_stage(cx);
@@ -14411,7 +15310,12 @@ impl App {
         }
     }
 
-    fn update_remote_timeline_tick(&mut self, cx: &mut Cx, window_hidden: bool) -> bool {
+    fn update_remote_timeline_tick(
+        &mut self,
+        cx: &mut Cx,
+        window_hidden: bool,
+        color_lerping: bool,
+    ) -> bool {
         let Some(peer) = self.active_remote_peer().cloned() else {
             return false;
         };
@@ -14425,7 +15329,10 @@ impl App {
             self.ui
                 .ferric_play_btn(id!(fs_play_pause_btn))
                 .set_playing(cx, peer.is_playing);
-            if self.last_fs_backdrop_playing != Some(peer.is_playing) {
+            if !window_hidden
+                && !self.window_hidden_or_minimized
+                && self.last_fs_backdrop_playing != Some(peer.is_playing)
+            {
                 self.last_fs_backdrop_playing = Some(peer.is_playing);
                 let acr = if self.theme.acrylic_enabled {
                     1.0_f32
@@ -14494,6 +15401,8 @@ impl App {
 
         let desired = if window_hidden {
             if peer.is_playing { 500 } else { 1000 }
+        } else if color_lerping {
+            100
         } else if peer.is_playing {
             220
         } else {
@@ -14527,17 +15436,23 @@ impl App {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let effective_pos_ms = pos_override_ms
-            .or(self.pending_handoff_seek_ms)
-            .or_else(|| {
-                self.last_seek_override.and_then(|(ms, at)| {
-                    (at.elapsed() < std::time::Duration::from_millis(800)).then_some(ms)
+        let effective_pos_ms = if self.pending_stream_track_id.is_some() {
+            pos_override_ms
+                .or(self.pending_handoff_seek_ms)
+                .unwrap_or(0)
+        } else {
+            pos_override_ms
+                .or(self.pending_handoff_seek_ms)
+                .or_else(|| {
+                    self.last_seek_override.and_then(|(ms, at)| {
+                        (at.elapsed() < std::time::Duration::from_millis(800)).then_some(ms)
+                    })
                 })
-            })
-            .unwrap_or(tele.position_ms);
+                .unwrap_or(tele.position_ms)
+        };
         let is_playing = is_playing_override.unwrap_or_else(|| {
             if self.pending_stream_track_id.is_some() {
-                !self.pending_handoff_paused
+                false
             } else {
                 tele.is_playing
             }
@@ -14556,6 +15471,107 @@ impl App {
     }
 
     fn refresh_connect_panel(&mut self, cx: &mut Cx) {
+        let pal = self.adaptive_palette();
+        let accent = rgba_to_vec4(pal.accent);
+        let muted = rgba_to_vec4(pal.icon_idle);
+        let txt_primary = rgba_to_vec4(pal.text_primary);
+        let txt_secondary = rgba_to_vec4(pal.text_secondary);
+        let (card_col, btn_col, card_border, acrylic_tint) = self.theme_surface_tokens();
+        let acr = if self.theme.acrylic_enabled {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
+
+        self.ui.button(id!(rs_conn_toggle_btn)).set_text(
+            cx,
+            if self.connect_enabled {
+                "Turn Off Ferric Connect"
+            } else {
+                "Turn On Ferric Connect"
+            },
+        );
+        self.ui.button(id!(connect_toggle_btn)).set_text(
+            cx,
+            if self.connect_enabled {
+                "Turn Off Connect"
+            } else {
+                "Turn On Connect"
+            },
+        );
+        for tbid in [id!(rs_conn_toggle_btn), id!(connect_toggle_btn)] {
+            self.ui.button(tbid).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        active: (if self.connect_enabled { 0.0 } else { 1.0 }),
+                        acrylic_on: (acr),
+                        accent_col: (accent),
+                        surface_col: (btn_col),
+                        border_col: (card_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                    draw_text: { color: (if self.connect_enabled { txt_primary } else { accent }) }
+                },
+            );
+        }
+
+        if !self.connect_enabled {
+            self.connect_peer_ids = Default::default();
+            self.connect_pending_id.clear();
+            self.connect_trusted_ids = Default::default();
+            self.ui
+                .view(id!(card_rs_conn_pending))
+                .set_visible(cx, false);
+            self.ui.label(id!(lbl_m_rs_trusted)).set_visible(cx, false);
+            for tbid in [
+                id!(rs_conn_trusted_0),
+                id!(rs_conn_trusted_1),
+                id!(rs_conn_trusted_2),
+                id!(rs_conn_trusted_3),
+            ] {
+                self.ui.button(tbid).set_visible(cx, false);
+            }
+            self.ui
+                .label(id!(rs_conn_active_lbl))
+                .set_text(cx, "Ferric Connect Off");
+            let now = self
+                .queue
+                .current()
+                .map(|t| format!("{} - {}", t.title, t.artist))
+                .unwrap_or_else(|| "Local playback active · Accounts stay signed in".to_string());
+            self.ui
+                .label(id!(rs_conn_now_lbl))
+                .set_text(cx, &clip_text(&now, 34));
+            self.ui
+                .ferric_bar_slider(id!(rs_conn_vol_slider))
+                .set_value(cx, f64::from(self.session_state.volume.clamp(0.0, 1.0)));
+            self.ui
+                .button(id!(rs_conn_local_btn))
+                .set_text(cx, "This PC (Local Only)");
+            for btn_id in [
+                id!(rs_conn_peer_0),
+                id!(rs_conn_peer_1),
+                id!(rs_conn_peer_2),
+                id!(rs_conn_peer_3),
+            ] {
+                self.ui.button(btn_id).set_visible(cx, false);
+            }
+            let off_msg = "Ferric Connect is off. Cloud Relay and LAN discovery are paused while local playback and music accounts remain active.";
+            self.ui.label(id!(rs_conn_status_lbl)).set_text(cx, off_msg);
+            self.ui.label(id!(connect_peers_lbl)).set_text(cx, off_msg);
+            self.ui
+                .label(id!(connect_lan_ip_lbl))
+                .set_text(cx, "Ferric Connect is turned off");
+            self.ui.button(id!(bar_connect_btn)).apply_over(
+                cx,
+                live! { draw_icon: { color: (if self.right_sidebar_open && self.right_connect_tab { accent } else { muted }) } },
+            );
+            return;
+        }
+
         let Some(snap) = self.connect_snap.clone() else {
             return;
         };
@@ -14641,8 +15657,98 @@ impl App {
             }
         }
 
+        if let Some(pending) = snap.pending_approvals.first() {
+            self.connect_pending_id = pending.device_id.clone();
+            let count = snap.pending_approvals.len();
+            let title = if count > 1 {
+                format!("Approval Needed ({count})")
+            } else {
+                "Approval Needed".to_string()
+            };
+            let kind_lbl = match pending.device_kind {
+                DeviceKind::Desktop => "PC",
+                DeviceKind::Phone => "Phone",
+            };
+            let transport_lbl = if pending.via_relay {
+                "Cloud E2EE"
+            } else {
+                "Wi-Fi"
+            };
+            let body = if pending.locally_approved {
+                format!(
+                    "{} ({kind_lbl} · {transport_lbl})\nWaiting for approval on other device...",
+                    clip_text(&pending.device_name, 22)
+                )
+            } else if pending.peer_already_approved {
+                format!(
+                    "{} ({kind_lbl} · {transport_lbl})\nApproved on other device · Click Allow to link",
+                    clip_text(&pending.device_name, 22)
+                )
+            } else {
+                format!(
+                    "{} ({kind_lbl} · {transport_lbl})\nWants to connect to this PC",
+                    clip_text(&pending.device_name, 22)
+                )
+            };
+            self.ui
+                .label(id!(rs_conn_pending_title_lbl))
+                .set_text(cx, &title);
+            self.ui
+                .label(id!(rs_conn_pending_body_lbl))
+                .set_text(cx, &body);
+            self.ui.button(id!(rs_conn_approve_btn)).set_text(
+                cx,
+                if pending.locally_approved {
+                    "Waiting..."
+                } else {
+                    "Allow"
+                },
+            );
+            self.ui
+                .view(id!(card_rs_conn_pending))
+                .set_visible(cx, true);
+        } else {
+            self.connect_pending_id.clear();
+            self.ui
+                .view(id!(card_rs_conn_pending))
+                .set_visible(cx, false);
+        }
+
+        let trusted_btn_ids = [
+            id!(rs_conn_trusted_0),
+            id!(rs_conn_trusted_1),
+            id!(rs_conn_trusted_2),
+            id!(rs_conn_trusted_3),
+        ];
+        self.connect_trusted_ids = Default::default();
+        self.ui
+            .label(id!(lbl_m_rs_trusted))
+            .set_visible(cx, !snap.trusted_devices.is_empty());
+        for (idx, btn_id) in trusted_btn_ids.iter().enumerate() {
+            if let Some(tr) = snap.trusted_devices.get(idx) {
+                self.connect_trusted_ids[idx] = tr.device_id.clone();
+                let st = if tr.connected { "Online" } else { "Offline" };
+                self.ui.button(*btn_id).set_text(
+                    cx,
+                    &format!(
+                        "{} (#{} · {st}) · Revoke",
+                        clip_text(&tr.device_name, 14),
+                        tr.fingerprint
+                    ),
+                );
+                self.ui.button(*btn_id).set_visible(cx, true);
+            } else {
+                self.ui.button(*btn_id).set_visible(cx, false);
+            }
+        }
+
         let status = if snap.is_account_ready {
-            if snap.peers.is_empty() {
+            if !snap.pending_approvals.is_empty() && snap.peers.is_empty() {
+                format!(
+                    "{} new device(s) waiting for 1-click approval above.",
+                    snap.pending_approvals.len()
+                )
+            } else if snap.peers.is_empty() {
                 if snap.relay_connected {
                     "Cloud E2EE online · Open Ferric Android on the same account (any Wi-Fi/cellular)..."
                         .to_string()
@@ -14672,47 +15778,97 @@ impl App {
         };
         self.ui.label(id!(rs_conn_status_lbl)).set_text(cx, &status);
 
-        let settings_peers = if snap.peers.is_empty() {
+        let settings_peers = if snap.peers.is_empty()
+            && snap.pending_approvals.is_empty()
+            && snap.trusted_devices.is_empty()
+        {
             status
         } else {
-            snap.peers
-                .iter()
-                .map(|p| {
-                    let st = if p.connected { "Connected" } else { "Found" };
-                    format!("- {} ({st} · {})", p.device_name, p.addr)
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+            let mut lines = Vec::new();
+            for p in &snap.peers {
+                let st = if p.connected { "Connected" } else { "Found" };
+                lines.push(format!("- {} ({st} · {})", p.device_name, p.addr));
+            }
+            for pend in &snap.pending_approvals {
+                lines.push(format!(
+                    "- {} (Pending Approval — open Connect panel to Allow/Deny)",
+                    pend.device_name
+                ));
+            }
+            if !snap.trusted_devices.is_empty() {
+                lines.push(format!(
+                    "Trusted devices saved: {} (manage or revoke in Connect sidebar)",
+                    snap.trusted_devices.len()
+                ));
+            }
+            lines.join("\n")
         };
         self.ui
             .label(id!(connect_peers_lbl))
             .set_text(cx, &settings_peers);
 
-        let pal = self.adaptive_palette();
-        let accent = rgba_to_vec4(pal.accent);
-        let muted = rgba_to_vec4(pal.icon_idle);
-        let txt_primary = rgba_to_vec4(pal.text_primary);
-        let txt_secondary = rgba_to_vec4(pal.text_secondary);
-        let (card_col, btn_col, card_border, acrylic_tint) = self.theme_surface_tokens();
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
-        let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
-        self.ui.view(id!(card_rs_conn_active)).apply_over(
+        for card_id in [id!(card_rs_conn_active), id!(card_rs_conn_pending)] {
+            self.ui.view(card_id).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        acrylic_on: (acr),
+                        accent_col: (accent),
+                        card_col: (card_col),
+                        border_col: (card_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                },
+            );
+        }
+        self.ui
+            .label(id!(rs_conn_pending_title_lbl))
+            .apply_over(cx, live! { draw_text: { color: (accent) } });
+        self.ui
+            .label(id!(rs_conn_pending_body_lbl))
+            .apply_over(cx, live! { draw_text: { color: (txt_primary) } });
+        self.ui
+            .label(id!(lbl_m_rs_trusted))
+            .apply_over(cx, live! { draw_text: { color: (txt_secondary) } });
+        self.ui.button(id!(rs_conn_approve_btn)).apply_over(
             cx,
             live! {
                 draw_bg: {
+                    active: 1.0,
                     acrylic_on: (acr),
                     accent_col: (accent),
-                    card_col: (card_col),
+                    surface_col: (btn_col),
                     border_col: (card_border),
                     tint_col: (acrylic_tint),
                     light_mode: (lm)
                 }
+                draw_text: { color: (accent) }
             },
         );
+        for btn_id in [
+            id!(rs_conn_deny_btn),
+            id!(rs_conn_trusted_0),
+            id!(rs_conn_trusted_1),
+            id!(rs_conn_trusted_2),
+            id!(rs_conn_trusted_3),
+        ] {
+            self.ui.button(btn_id).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        active: 0.0,
+                        acrylic_on: (acr),
+                        accent_col: (accent),
+                        surface_col: (btn_col),
+                        border_col: (card_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                    draw_text: { color: (txt_primary) }
+                },
+            );
+        }
         self.ui
             .label(id!(rs_conn_active_lbl))
             .apply_over(cx, live! { draw_text: { color: (accent) } });
@@ -14800,7 +15956,7 @@ impl App {
                 draw_text: { color: (txt_primary) }
             },
         );
-        let has_peer = snap.peers.iter().any(|p| p.connected);
+        let has_peer = snap.peers.iter().any(|p| p.connected) || !snap.pending_approvals.is_empty();
         self.ui.button(id!(bar_connect_btn)).apply_over(
             cx,
             live! { draw_icon: { color: (if (self.right_sidebar_open && self.right_connect_tab) || has_peer { accent } else { muted }) } },
@@ -14808,13 +15964,20 @@ impl App {
     }
 
     fn handle_connect_event(&mut self, cx: &mut Cx, ev: ConnectEvent) {
+        if !self.connect_enabled {
+            return;
+        }
         match ev {
             ConnectEvent::StateUpdated(snap) => {
+                let was_local = self
+                    .connect_snap
+                    .as_ref()
+                    .is_none_or(|s| s.is_local_active_speaker);
                 self.connect_snap = Some(snap);
                 self.refresh_connect_panel(cx);
                 if self.is_controlling_remote() {
                     self.sync_remote_mirror_ui(cx);
-                } else if self.was_controlling_remote {
+                } else if self.was_controlling_remote || !was_local {
                     self.was_controlling_remote = false;
                     self.last_remote_mirror_key.clear();
                     self.last_remote_track_key.clear();
@@ -14827,6 +15990,9 @@ impl App {
                             .as_ref()
                             .is_some_and(|a| a.telemetry().is_playing);
                         self.sync_now_playing_ui_widgets(cx, &cur, is_playing);
+                        if let Some(smtc) = &mut self.smtc {
+                            smtc.set_metadata_for_track(&cur);
+                        }
                     } else {
                         self.ui
                             .label(id!(np_title_lbl))
@@ -14853,6 +16019,13 @@ impl App {
                         self.ui
                             .ferric_cover_art(id!(fs_art))
                             .set_texture(cx, None, 1.0);
+                        if let Some(cache) = &mut self.artwork {
+                            cache.pin_active_track(None);
+                        }
+                        self.sync_fullscreen_backdrop_artwork(cx);
+                        if let Some(smtc) = &mut self.smtc {
+                            smtc.set_stopped();
+                        }
                     }
                     self.sync_controls_from_state(cx);
                     self.refresh_right_sidebar(cx);
@@ -14906,7 +16079,7 @@ impl App {
                         0
                     };
                     let seek_ms = state.base_position_ms.saturating_add(drift);
-                    self.play_track_inner_with_handoff(
+                    let dispatch = self.play_track_inner_with_handoff(
                         cx,
                         chosen,
                         true,
@@ -14915,12 +16088,26 @@ impl App {
                     );
                     self.sync_controls_from_state(cx);
                     self.refresh_right_sidebar(cx);
-                    self.show_toast(cx, "Switched playback to Desktop PC");
                     self.refresh_connect_panel(cx);
-                    self.push_connect_playback_snapshot_override(
-                        Some(state.is_playing),
-                        Some(seek_ms),
-                    );
+                    match dispatch {
+                        Some(true) => {
+                            self.show_toast(cx, "Switched playback to Desktop PC");
+                            self.push_connect_playback_snapshot_override(
+                                Some(state.is_playing),
+                                Some(seek_ms),
+                            );
+                        }
+                        Some(false) => {
+                            self.show_toast(cx, "Buffering playback on Desktop PC...");
+                            self.push_connect_playback_snapshot_override(
+                                Some(false),
+                                Some(seek_ms),
+                            );
+                        }
+                        None => {
+                            self.push_connect_playback_snapshot_override(Some(false), Some(0));
+                        }
+                    }
                 } else {
                     self.refresh_connect_panel(cx);
                     self.push_connect_playback_snapshot();
@@ -14929,12 +16116,38 @@ impl App {
             ConnectEvent::YieldedActiveSpeaker {
                 new_speaker_name, ..
             } => {
+                if let Some(seq) = &self.stream_request_seq {
+                    seq.fetch_add(1, Ordering::AcqRel);
+                }
+                self.pending_stream_track_id = None;
+                self.pending_stream_track = None;
+                self.pending_handoff_seek_ms = None;
+                self.pending_handoff_paused = true;
+                self.awaiting_local_load = false;
                 if let Some(audio) = &self.audio {
                     audio.send(EngineCommand::Pause);
                 }
+                self.push_connect_playback_snapshot_override(Some(false), None);
                 self.show_toast(cx, &format!("Playing on {new_speaker_name}"));
                 self.refresh_connect_panel(cx);
                 self.sync_remote_mirror_ui(cx);
+            }
+            ConnectEvent::TrustedDeviceAdded(rec) => {
+                if let Some(db) = &self.db {
+                    let row = PairedDeviceRow {
+                        device_id: rec.device_id.clone(),
+                        device_name: rec.device_name.clone(),
+                        device_kind: rec.device_kind.as_str().to_string(),
+                        pair_key_hex: hex_encode(&rec.pair_key),
+                        trusted_at_utc: rec.trusted_at_utc,
+                    };
+                    let _ = db.upsert_paired_device(&row);
+                }
+            }
+            ConnectEvent::TrustedDeviceRemoved(device_id) => {
+                if let Some(db) = &self.db {
+                    let _ = db.remove_paired_device(&device_id);
+                }
             }
             ConnectEvent::Toast(msg) => {
                 self.show_toast(cx, &msg);
@@ -14948,12 +16161,22 @@ impl App {
         match action {
             RemoteAction::Play => {
                 self.pending_handoff_paused = false;
-                if self.pending_stream_track_id.is_none()
-                    && let Some(audio) = &self.audio
-                {
-                    audio.send(EngineCommand::Play);
+                if self.pending_stream_track_id.is_some() {
+                    is_playing_ov = Some(false);
+                } else if let Some(audio) = &self.audio {
+                    let tele = audio.telemetry();
+                    if tele.duration_ms > 0 {
+                        audio.send(EngineCommand::Play);
+                        is_playing_ov = Some(true);
+                    } else if let Some(cur) = self.queue.current().cloned() {
+                        is_playing_ov = Some(self.play_track_inner(cx, cur, true) == Some(true));
+                        pos_ov = Some(0);
+                    } else {
+                        is_playing_ov = Some(false);
+                    }
+                } else {
+                    is_playing_ov = Some(false);
                 }
-                is_playing_ov = Some(true);
             }
             RemoteAction::Pause => {
                 self.pending_handoff_paused = true;
@@ -14965,11 +16188,21 @@ impl App {
             RemoteAction::TogglePlayPause => {
                 if self.pending_stream_track_id.is_some() {
                     self.pending_handoff_paused = !self.pending_handoff_paused;
-                    is_playing_ov = Some(!self.pending_handoff_paused);
+                    is_playing_ov = Some(false);
                 } else if let Some(audio) = &self.audio {
-                    let was_playing = audio.telemetry().is_playing;
-                    audio.send(EngineCommand::TogglePlayPause);
-                    is_playing_ov = Some(!was_playing);
+                    let tele = audio.telemetry();
+                    if !tele.is_playing && tele.duration_ms == 0 {
+                        if let Some(cur) = self.queue.current().cloned() {
+                            is_playing_ov =
+                                Some(self.play_track_inner(cx, cur, true) == Some(true));
+                            pos_ov = Some(0);
+                        } else {
+                            is_playing_ov = Some(false);
+                        }
+                    } else {
+                        audio.send(EngineCommand::TogglePlayPause);
+                        is_playing_ov = Some(!tele.is_playing);
+                    }
                 }
             }
             RemoteAction::SeekTo { position_ms } => {
@@ -14985,22 +16218,37 @@ impl App {
             RemoteAction::SkipNext => {
                 self.pending_handoff_seek_ms = None;
                 self.pending_handoff_paused = false;
-                if let Some(next) = self.queue.next_track_manual().cloned() {
-                    self.play_track_inner(cx, next, true);
+                if let Some(dispatched_local) = self.advance_next_local(cx) {
+                    is_playing_ov = Some(dispatched_local);
+                    pos_ov = Some(0);
                 }
             }
             RemoteAction::SkipPrev => {
                 self.pending_handoff_seek_ms = None;
                 self.pending_handoff_paused = false;
                 if let Some(prev) = self.queue.prev_track().cloned() {
-                    self.play_track_inner(cx, prev, true);
+                    is_playing_ov = Some(self.play_track_inner(cx, prev, true) == Some(true));
+                    pos_ov = Some(0);
                 }
             }
             RemoteAction::JumpToQueueIndex { index } => {
                 self.pending_handoff_seek_ms = None;
                 self.pending_handoff_paused = false;
                 if let Some(chosen) = self.queue.jump_to_connect_window_index(index, 200).cloned() {
-                    self.play_track_inner(cx, chosen, true);
+                    is_playing_ov = Some(self.play_track_inner(cx, chosen, true) == Some(true));
+                    pos_ov = Some(0);
+                }
+            }
+            RemoteAction::JumpToQueueTrack { track_id, index } => {
+                self.pending_handoff_seek_ms = None;
+                self.pending_handoff_paused = false;
+                if let Some(chosen) = self
+                    .queue
+                    .jump_to_track_id_or_window_index(&track_id, index, 200)
+                    .cloned()
+                {
+                    is_playing_ov = Some(self.play_track_inner(cx, chosen, true) == Some(true));
+                    pos_ov = Some(0);
                 }
             }
             RemoteAction::PlayQueue {
@@ -15015,7 +16263,8 @@ impl App {
                     let idx = start_index.min(hydrated.len() - 1);
                     let chosen = hydrated[idx].clone();
                     self.queue.set_tracks(hydrated, Some(idx));
-                    self.play_track_inner(cx, chosen, true);
+                    is_playing_ov = Some(self.play_track_inner(cx, chosen, true) == Some(true));
+                    pos_ov = Some(0);
                 }
             }
             RemoteAction::SetVolume { volume_norm, .. } => {
@@ -15091,13 +16340,12 @@ impl App {
                 }
             }
             RemoteAction::ClearUpNext => {
-                if let Some(cur) = self.queue.current().cloned() {
-                    self.queue.set_tracks(vec![cur], Some(0));
-                } else {
-                    self.queue.set_tracks(Vec::new(), None);
-                }
+                self.queue.clear_up_next_preserving_history();
                 self.sync_next_deck_to_engine();
                 self.refresh_right_sidebar(cx);
+            }
+            RemoteAction::RefreshQueue => {
+                self.refresh_local_queue(cx);
             }
             RemoteAction::TransferActiveSpeaker { .. } | RemoteAction::SetSimulcastMode { .. } => {}
         }
@@ -15136,8 +16384,12 @@ impl App {
     }
 
     fn show_update_popup(&mut self, cx: &mut Cx, info: &ReleaseInfo) {
+        self.apply_modal_theme_live(cx);
         self.update_popup_visible = true;
+        self.update_popup_reveal_t = 0.0;
+        self.update_popup_reveal_target = 1.0;
         self.ui.view(id!(update_popup)).set_visible(cx, true);
+        self.apply_modal_reveal(cx, id!(update_popup), 0.30, 0.0);
         self.ui
             .label(id!(update_popup_title))
             .set_text(cx, &format!("Ferric {} Available", info.tag));
@@ -15151,6 +16403,8 @@ impl App {
         self.ui
             .label(id!(update_popup_notes))
             .set_text(cx, &info.summary);
+        self.sync_video_bounds(cx);
+        self.start_motion(cx);
         self.ui.redraw(cx);
     }
 
@@ -15161,7 +16415,14 @@ impl App {
         self.update_download_gen = self.update_download_gen.wrapping_add(1);
         self.update_download_in_flight = false;
         self.update_popup_visible = false;
-        self.ui.view(id!(update_popup)).set_visible(cx, false);
+        self.update_popup_reveal_target = 0.0;
+        if self.update_popup_reveal_t <= 0.01 || self.is_window_hidden_now() {
+            self.update_popup_reveal_t = 0.0;
+            self.ui.view(id!(update_popup)).set_visible(cx, false);
+        } else {
+            self.start_motion(cx);
+        }
+        self.sync_video_bounds(cx);
         self.ui.redraw(cx);
     }
 
@@ -15288,12 +16549,14 @@ impl App {
                     // or paging out DirectComposition so unminimizing restores Acrylic blur instantaneously.
                     self.flush_session_state_now();
                     self.window_hidden_or_minimized = true;
+                    self.finish_hidden_closing_modals(cx);
                     if self.video_open {
                         self.close_native_video_stage_inner(cx, false);
                     }
                     if !self.fullscreen_open && self.fs_reveal_t > 0.004 {
                         self.finish_fullscreen_close(cx);
                     }
+                    self.last_fs_backdrop_playing = None;
                     let accent = self.current_accent();
                     let acr = if self.theme.acrylic_enabled {
                         1.0_f32
@@ -15318,12 +16581,14 @@ impl App {
                     self.flush_session_state_now();
                     self.window_hidden_or_minimized = true;
                     self.ui_dirty_while_hidden = true;
+                    self.finish_hidden_closing_modals(cx);
                     if self.video_open {
                         self.close_native_video_stage_inner(cx, false);
                     }
                     if !self.fullscreen_open && self.fs_reveal_t > 0.004 {
                         self.finish_fullscreen_close(cx);
                     }
+                    self.last_fs_backdrop_playing = None;
                     // Immediately halt hidden 60 FPS lyrics/ambient GPU frames so DX11 stays completely asleep in tray
                     let accent = self.current_accent();
                     let acr = if self.theme.acrylic_enabled {
@@ -15366,23 +16631,33 @@ impl App {
                     self.window_hidden_or_minimized = false;
                     self.tray_second_trim_at = None;
                     self.sync_tick_timer_rate(cx, 100);
-                    let (is_playing, pos_ms) = self.audio.as_ref().map_or((false, 0), |a| {
-                        let t = a.telemetry();
-                        (t.is_playing, t.position_ms)
-                    });
+                    let (is_playing, pos_ms) = if let Some(peer) = self.active_remote_peer() {
+                        (peer.is_playing, peer.interpolated_position_ms())
+                    } else {
+                        self.audio.as_ref().map_or((false, 0), |a| {
+                            let t = a.telemetry();
+                            (t.is_playing, t.position_ms)
+                        })
+                    };
                     if let Some(cache) = &mut self.artwork {
                         cache.resume_from_tray();
                     }
                     if self.fullscreen_open {
+                        let fs_active = self.fs_backdrop_active();
                         let accent = self.current_accent();
                         let acr = if self.theme.acrylic_enabled {
                             1.0_f32
                         } else {
                             0.0_f32
                         };
-                        self.ui
-                            .ferric_ambient_stage(id!(fs_backdrop))
-                            .set_state(cx, true, is_playing, accent, acr);
+                        self.ui.ferric_ambient_stage(id!(fs_backdrop)).set_state(
+                            cx,
+                            fs_active,
+                            fs_active && is_playing,
+                            accent,
+                            acr,
+                        );
+                        self.last_fs_backdrop_playing = Some(fs_active && is_playing);
                     }
                     let was_dirty = self.ui_dirty_while_hidden;
                     self.ui_dirty_while_hidden = false;
@@ -15406,7 +16681,11 @@ impl App {
                                 ),
                             );
                         }
-                        if let Some(cur) = self.queue.current().cloned() {
+                        if self.is_controlling_remote() {
+                            self.last_remote_mirror_key.clear();
+                            self.last_remote_track_key.clear();
+                            self.sync_remote_mirror_ui(cx);
+                        } else if let Some(cur) = self.queue.current().cloned() {
                             self.sync_now_playing_ui_widgets(cx, &cur, is_playing);
                         } else {
                             self.rebuild_library_views(cx);
@@ -15415,10 +16694,15 @@ impl App {
                         }
                     }
                     if was_cleared {
-                        if let Some(cur) = self.queue.current().cloned()
+                        if let Some(cur) = self.effective_display_track()
                             && let Some(cache) = &mut self.artwork
                         {
                             cache.pin_active_track(Some(&cur));
+                        }
+                        if self.is_controlling_remote() {
+                            self.last_remote_mirror_key.clear();
+                            self.last_remote_track_key.clear();
+                            self.sync_remote_mirror_ui(cx);
                         }
                         self.refresh_all_artwork_slots(cx);
                     }
@@ -15432,7 +16716,9 @@ impl App {
                             engine.send_remote_action(RemoteAction::TogglePlayPause);
                         }
                     } else if let Some(a) = &self.audio {
+                        let was_playing = a.telemetry().is_playing;
                         a.send(EngineCommand::TogglePlayPause);
+                        self.push_connect_playback_snapshot_override(Some(!was_playing), None);
                     }
                 }
                 TrayEvent::NextTrack => {
@@ -15440,8 +16726,11 @@ impl App {
                         if let Some(engine) = &self.connect_engine {
                             engine.send_remote_action(RemoteAction::SkipNext);
                         }
-                    } else if let Some(next) = self.queue.next_track_manual().cloned() {
-                        self.play_track(cx, next);
+                    } else if let Some(dispatched_local) = self.advance_next_local(cx) {
+                        self.push_connect_playback_snapshot_override(
+                            Some(dispatched_local),
+                            Some(0),
+                        );
                     }
                 }
                 TrayEvent::PrevTrack => {
@@ -15478,10 +16767,10 @@ impl App {
             if changed {
                 self.refresh_all_artwork_slots_inner(cx, pinned_changed);
                 if pinned_changed
-                    && let Some(cur) = self.queue.current()
+                    && let Some(cur) = self.effective_display_track()
                     && let Some(smtc) = &mut self.smtc
                 {
-                    smtc.refresh_cover_if_cached(cur);
+                    smtc.refresh_cover_if_cached(&cur);
                 }
             }
             if pending {
@@ -15511,46 +16800,53 @@ impl App {
         // 0d. Smooth exponential accent + adaptive Acrylic glass tint lerp when switching tracks
         let mut color_lerping = false;
         if !window_hidden {
-            let mut color_moved = false;
             let target = self.target_accent();
-            let diff = (target.x - self.displayed_accent.x).abs()
-                + (target.y - self.displayed_accent.y).abs()
-                + (target.z - self.displayed_accent.z).abs();
-            if diff > 0.008 {
-                let k = 0.16_f32;
-                self.displayed_accent = vec4(
-                    self.displayed_accent.x + (target.x - self.displayed_accent.x) * k,
-                    self.displayed_accent.y + (target.y - self.displayed_accent.y) * k,
-                    self.displayed_accent.z + (target.z - self.displayed_accent.z) * k,
-                    1.0,
-                );
-                color_moved = true;
-            }
+            let (next_accent, accent_moving, accent_changed) =
+                step_adaptive_color(self.displayed_accent, target, 0.24, 0.008);
+            self.displayed_accent = next_accent;
+
             let target_tint = self.target_acrylic_tint();
-            if self.displayed_acrylic_tint.w < 0.5 {
-                self.displayed_acrylic_tint = target_tint;
-                color_moved = true;
-            } else {
-                let diff_tint = (target_tint.x - self.displayed_acrylic_tint.x).abs()
-                    + (target_tint.y - self.displayed_acrylic_tint.y).abs()
-                    + (target_tint.z - self.displayed_acrylic_tint.z).abs();
-                if diff_tint > 0.004 {
-                    let kt = 0.085_f32;
-                    self.displayed_acrylic_tint = vec4(
-                        self.displayed_acrylic_tint.x
-                            + (target_tint.x - self.displayed_acrylic_tint.x) * kt,
-                        self.displayed_acrylic_tint.y
-                            + (target_tint.y - self.displayed_acrylic_tint.y) * kt,
-                        self.displayed_acrylic_tint.z
-                            + (target_tint.z - self.displayed_acrylic_tint.z) * kt,
-                        1.0,
-                    );
-                    color_moved = true;
-                }
+            let (next_tint, tint_moving, tint_changed) =
+                step_adaptive_color(self.displayed_acrylic_tint, target_tint, 0.16, 0.004);
+            self.displayed_acrylic_tint = next_tint;
+
+            if accent_changed || tint_changed {
+                self.accent_live_sync_pending = true;
             }
-            if color_moved {
+            if accent_moving || tint_moving {
                 color_lerping = true;
                 self.apply_adaptive_accent_lerp_step(cx);
+            } else if self.accent_live_sync_pending {
+                self.accent_live_sync_pending = false;
+                self.apply_adaptive_accent_live(cx);
+                let is_playing = self.effective_is_playing();
+                let settled_accent = self.current_accent();
+                self.ui.ferric_cover_art(id!(np_art)).set_state(
+                    cx,
+                    is_playing,
+                    0.55,
+                    settled_accent,
+                    false,
+                );
+                self.ui.ferric_cover_art(id!(fs_art)).set_state(
+                    cx,
+                    false,
+                    0.55,
+                    settled_accent,
+                    false,
+                );
+                if self.active_page == MainPage::Home {
+                    self.refresh_home_ui(cx);
+                } else if self.active_page == MainPage::Settings {
+                    self.sync_controls_from_state(cx);
+                }
+                if self.right_sidebar_open {
+                    if self.right_connect_tab {
+                        self.refresh_connect_panel(cx);
+                    } else if !self.right_lyrics_tab {
+                        self.refresh_right_sidebar(cx);
+                    }
+                }
             }
         }
 
@@ -15706,21 +17002,19 @@ impl App {
                     self.home_loading_more = false;
                     self.ui.button(id!(home_retry_btn)).set_visible(cx, true);
                     let has_cached = !self.home_quick_picks_pool().is_empty();
+                    let human = friendly_error_context(&err, "load Home");
                     if has_cached {
                         let pick_n = self.home_quick_picks_pool().len();
                         let shelf_n = self.rich_home.shelves.len();
                         self.ui
                             .label(id!(home_status_lbl))
                             .set_text(cx, &format!("{pick_n} songs · {shelf_n} shelves"));
-                        self.show_toast(cx, "YouTube Music timed out; showing cached feed");
+                        self.show_toast(cx, &format!("{human} Showing cached feed."));
                     } else {
-                        self.ui
-                            .label(id!(home_status_lbl))
-                            .set_text(cx, "Connection timed out. Click Retry");
+                        self.ui.label(id!(home_status_lbl)).set_text(cx, &human);
+                        self.show_toast(cx, &human);
                     }
-                    self.ui
-                        .label(id!(oauth_status_lbl))
-                        .set_text(cx, &format!("Home refresh failed: {err}"));
+                    self.ui.label(id!(oauth_status_lbl)).set_text(cx, &human);
                 }
                 BgMessage::YtmHomeMoreLoaded(more) => {
                     let more = *more;
@@ -15799,7 +17093,8 @@ impl App {
                     self.ui
                         .button(id!(home_load_more_btn))
                         .set_text(cx, "Load More Recommendations");
-                    self.show_toast(cx, &format!("Load more failed: {err}"));
+                    let clean = friendly_error_context(&err, "load more music");
+                    self.show_toast(cx, &clean);
                 }
                 BgMessage::YtmBrowseDetailLoaded(detail) => {
                     let detail = *detail;
@@ -15834,7 +17129,8 @@ impl App {
                 BgMessage::YtmBrowseDetailFailed { browse_id, error } => {
                     if self.detail_state.id == browse_id {
                         self.detail_state.loading = false;
-                        self.detail_state.subtitle = format!("Failed to load: {error}");
+                        self.detail_state.subtitle =
+                            friendly_error_context(&error, "load collection");
                         self.refresh_detail_hero(cx);
                     }
                 }
@@ -15860,9 +17156,14 @@ impl App {
                     if seq != self.search_request_seq {
                         continue;
                     }
+                    let ctx = if query.trim().is_empty() {
+                        "search online".to_string()
+                    } else {
+                        format!("search for '{}'", query.trim())
+                    };
                     self.ui
                         .label(id!(search_status_lbl))
-                        .set_text(cx, &format!("Search '{query}' failed: {error}"));
+                        .set_text(cx, &friendly_error_context(&error, &ctx));
                 }
                 BgMessage::RadioLoaded {
                     seed_track_id,
@@ -15953,6 +17254,9 @@ impl App {
                         } else {
                             self.refresh_right_sidebar(cx);
                         }
+                        if added > 0 {
+                            self.push_connect_playback_snapshot();
+                        }
                     }
                 }
                 BgMessage::RadioFailed {
@@ -15991,6 +17295,9 @@ impl App {
                         } else {
                             self.refresh_right_sidebar(cx);
                         }
+                        if added > 0 {
+                            self.push_connect_playback_snapshot();
+                        }
                     }
                 }
                 BgMessage::GoogleLoginResult(outcome) => match outcome {
@@ -16015,9 +17322,8 @@ impl App {
                             .set_text(cx, "Google sign-in closed. Guest Mode remains active.");
                     }
                     GoogleLoginOutcome::Failed(err) => {
-                        self.ui
-                            .label(id!(oauth_status_lbl))
-                            .set_text(cx, &format!("Google sign-in error: {err}"));
+                        let clean = friendly_error_context(&err, "sign in to Google");
+                        self.ui.label(id!(oauth_status_lbl)).set_text(cx, &clean);
                     }
                 },
                 BgMessage::YtmAccountSynced(lib) => {
@@ -16059,9 +17365,8 @@ impl App {
                     self.spawn_recommended_stations(cx, false);
                 }
                 BgMessage::YtmAccountSyncFailed(err) => {
-                    self.ui
-                        .label(id!(oauth_status_lbl))
-                        .set_text(cx, &format!("YouTube Music sync failed: {err}"));
+                    let clean = friendly_error_context(&err, "sync YouTube Music");
+                    self.ui.label(id!(oauth_status_lbl)).set_text(cx, &clean);
                 }
                 BgMessage::SpotifyCatalogSynced {
                     web_session,
@@ -16157,10 +17462,10 @@ impl App {
                 }
                 BgMessage::SpotifySyncFailed(error) => {
                     self.spotify_sync_in_flight = false;
-                    let clean = friendly_error_message(&error);
+                    let clean = friendly_error_context(&error, "sync Spotify");
                     self.ui
                         .label(id!(spotify_web_status_lbl))
-                        .set_text(cx, &format!("Spotify sync failed: {clean}"));
+                        .set_text(cx, &clean);
                 }
                 BgMessage::SpotifyWebLoginResult { sp_dc, token_json } => {
                     match ferric_providers::spotify_web::parse_web_token_json(&token_json) {
@@ -16179,9 +17484,11 @@ impl App {
                             self.sync_spotify_library_for(cx, true, 500);
                         }
                         Err(err) => {
+                            let clean =
+                                friendly_error_context(&err.to_string(), "sign in to Spotify");
                             self.ui
                                 .label(id!(spotify_web_status_lbl))
-                                .set_text(cx, &format!("Spotify Web sign-in: {err}"));
+                                .set_text(cx, &clean);
                         }
                     }
                 }
@@ -16276,10 +17583,11 @@ impl App {
                 }
                 BgMessage::StationTracksFailed { station_id, error } => {
                     if self.detail_state.id == station_id {
+                        let clean = friendly_error_context(&error, "load station");
                         self.detail_state.loading = false;
-                        self.detail_state.subtitle = format!("Station load failed: {error}");
+                        self.detail_state.subtitle = clean.clone();
                         self.refresh_detail_hero(cx);
-                        self.show_toast(cx, "Could not load station tracks; retry shortly");
+                        self.show_toast(cx, &clean);
                     }
                 }
                 BgMessage::CloudPlaylistCreated {
@@ -16366,7 +17674,9 @@ impl App {
                     for t in &mut self.all_tracks {
                         if t.id == track_id {
                             t.path = Some(stream.path.clone());
-                            t.youtube_video_id = Some(video_id.clone());
+                            if !video_id.is_empty() {
+                                t.youtube_video_id = Some(video_id.clone());
+                            }
                             t.codec = stream.codec.clone();
                             if stream.bitrate_kbps > 0 {
                                 t.bitrate_kbps = stream.bitrate_kbps;
@@ -16385,7 +17695,7 @@ impl App {
                         &track_id,
                         ferric_core::queue::CachedStreamUpdate {
                             path: &stream.path,
-                            video_id: Some(video_id.as_str()),
+                            video_id: (!video_id.is_empty()).then_some(video_id.as_str()),
                             codec: &stream.codec,
                             bitrate_kbps: stream.bitrate_kbps,
                             duration_ms: stream.duration_ms,
@@ -16396,71 +17706,100 @@ impl App {
                         && let Some(db) = &mut self.db
                     {
                         let _ = db.upsert_tracks(std::slice::from_ref(tr));
+                    } else if stream.replay_gain_db != 0
+                        && let Some(db) = &mut self.db
+                        && let Some(cur) = self
+                            .pending_stream_track
+                            .as_ref()
+                            .filter(|t| t.id == track_id)
+                            .or_else(|| self.queue.current())
+                        && cur.id == track_id
+                    {
+                        let mut persisted = cur.clone();
+                        persisted.replay_gain_db = stream.replay_gain_db;
+                        if !video_id.is_empty() && persisted.youtube_video_id.is_none() {
+                            persisted.youtube_video_id = Some(video_id.clone());
+                        }
+                        if stream.duration_ms > 0 && persisted.duration_ms == 0 {
+                            persisted.duration_ms = stream.duration_ms;
+                        }
+                        let _ = db.upsert_tracks(std::slice::from_ref(&persisted));
                     }
 
                     if auto_play
                         && self.pending_stream_track_id.as_deref() == Some(track_id.as_str())
                     {
                         self.pending_stream_track_id = None;
-                        self.consecutive_stream_failures = 0;
-                        let pending_meta = self.pending_stream_track.take().map(|mut t| {
-                            t.path = Some(stream.path.clone());
-                            t.codec = stream.codec.clone();
-                            if stream.bitrate_kbps > 0 {
-                                t.bitrate_kbps = stream.bitrate_kbps;
-                            }
-                            if stream.duration_ms > 0 && t.duration_ms == 0 {
-                                t.duration_ms = stream.duration_ms;
-                            }
-                            if stream.replay_gain_db != 0 && t.replay_gain_db == 0 {
-                                t.replay_gain_db = stream.replay_gain_db;
-                            }
-                            t
-                        });
-                        let resolved_track = updated_track
-                            .or(pending_meta)
-                            .or_else(|| self.queue.current().cloned());
-                        let rg = resolved_track.as_ref().map_or(0, |t| t.replay_gain_db);
-                        let dur_ms = resolved_track.as_ref().map_or(stream.duration_ms, |t| {
-                            t.duration_ms.max(stream.duration_ms)
-                        });
-                        let seek_ms = self.pending_handoff_seek_ms.take();
-                        let start_paused = self.pending_handoff_paused;
-                        self.pending_handoff_paused = false;
-                        if start_paused {
-                            if let Some(ms) = seek_ms
-                                && ms > 1_000
-                            {
-                                self.last_seek_override = Some((ms, std::time::Instant::now()));
-                            }
-                            if let Some(audio) = &self.audio {
-                                audio.send(EngineCommand::LoadPausedTrack {
-                                    path: stream.path,
-                                    replay_gain_db: rg,
-                                    fallback_duration_ms: dur_ms,
-                                    seek_ms: seek_ms.unwrap_or(0),
-                                });
-                            }
+                        if self.is_controlling_remote() {
+                            self.pending_stream_track = None;
+                            self.pending_handoff_seek_ms = None;
+                            self.pending_handoff_paused = false;
+                            self.awaiting_local_load = false;
                         } else {
-                            self.send_play_or_crossfade(stream.path, rg, dur_ms);
-                            if let Some(ms) = seek_ms
-                                && ms > 1_000
-                                && let Some(audio) = &self.audio
-                            {
-                                self.last_seek_override = Some((ms, std::time::Instant::now()));
-                                audio.send(EngineCommand::SeekMs(ms));
-                            }
-                        }
-                        self.sync_next_deck_to_engine();
-                        self.prefetch_next_online_track();
-                        if let Some(tr) = resolved_track {
+                            self.consecutive_stream_failures = 0;
+                            let pending_meta = self.pending_stream_track.take().map(|mut t| {
+                                t.path = Some(stream.path.clone());
+                                t.codec = stream.codec.clone();
+                                if stream.bitrate_kbps > 0 {
+                                    t.bitrate_kbps = stream.bitrate_kbps;
+                                }
+                                if stream.duration_ms > 0 && t.duration_ms == 0 {
+                                    t.duration_ms = stream.duration_ms;
+                                }
+                                if stream.replay_gain_db != 0 && t.replay_gain_db == 0 {
+                                    t.replay_gain_db = stream.replay_gain_db;
+                                }
+                                t
+                            });
+                            let resolved_track = updated_track
+                                .or(pending_meta)
+                                .or_else(|| self.queue.current().cloned());
+                            let rg = resolved_track.as_ref().map_or(0, |t| t.replay_gain_db);
+                            let dur_ms = resolved_track.as_ref().map_or(stream.duration_ms, |t| {
+                                t.duration_ms.max(stream.duration_ms)
+                            });
+                            let seek_ms = self.pending_handoff_seek_ms.take();
+                            let start_paused = self.pending_handoff_paused;
+                            self.pending_handoff_paused = false;
+                            self.awaiting_local_load = true;
                             if start_paused {
-                                self.sync_now_playing_ui_widgets(cx, &tr, false);
+                                if let Some(ms) = seek_ms
+                                    && ms > 0
+                                {
+                                    self.last_seek_override = Some((ms, std::time::Instant::now()));
+                                }
+                                if let Some(audio) = &self.audio {
+                                    audio.send(EngineCommand::LoadPausedTrack {
+                                        path: stream.path,
+                                        replay_gain_db: rg,
+                                        fallback_duration_ms: dur_ms,
+                                        seek_ms: seek_ms.unwrap_or(0),
+                                    });
+                                }
                             } else {
-                                self.update_now_playing_metadata(cx, &tr);
+                                self.send_play_or_crossfade(stream.path, rg, dur_ms);
+                                if let Some(ms) = seek_ms
+                                    && ms > 0
+                                    && let Some(audio) = &self.audio
+                                {
+                                    self.last_seek_override = Some((ms, std::time::Instant::now()));
+                                    audio.send(EngineCommand::SeekMs(ms));
+                                }
                             }
+                            self.sync_next_deck_to_engine();
+                            self.prefetch_next_online_track();
+                            if let Some(tr) = resolved_track {
+                                if start_paused {
+                                    self.sync_now_playing_ui_widgets(cx, &tr, false);
+                                } else {
+                                    self.update_now_playing_metadata(cx, &tr);
+                                }
+                            }
+                            self.push_connect_playback_snapshot_override(
+                                Some(!start_paused),
+                                seek_ms,
+                            );
                         }
-                        self.push_connect_playback_snapshot_override(Some(!start_paused), seek_ms);
                     } else {
                         self.sync_next_deck_to_engine();
                     }
@@ -16483,25 +17822,53 @@ impl App {
                         self.pending_stream_track = None;
                         self.pending_handoff_seek_ms = None;
                         self.pending_handoff_paused = false;
+                        self.awaiting_local_load = false;
+                        if self.is_controlling_remote() {
+                            continue;
+                        }
+                        let err_lower = error.to_ascii_lowercase();
+                        let is_offline_err = err_lower.contains("offline")
+                            || err_lower.contains("no internet")
+                            || err_lower.contains("failed to lookup")
+                            || err_lower.contains("no such host")
+                            || err_lower.contains("os error 11001")
+                            || err_lower.contains("os error 101")
+                            || err_lower.contains("network is unreachable")
+                            || err_lower.contains("timed out");
                         self.consecutive_stream_failures =
                             self.consecutive_stream_failures.saturating_add(1);
-                        if self.consecutive_stream_failures <= 3
+                        if !is_offline_err
+                            && self.consecutive_stream_failures <= 3
                             && let Some(next_candidate) = self.queue.next_track_manual().cloned()
                             && next_candidate.id != track_id
                         {
                             if !window_hidden {
                                 self.show_toast(cx, "Skipping unavailable stream...");
                             }
-                            self.play_track_inner(cx, next_candidate, false);
-                        } else if window_hidden {
-                            self.ui_dirty_while_hidden = true;
+                            match self.play_track_inner(cx, next_candidate, false) {
+                                Some(true) => self
+                                    .push_connect_playback_snapshot_override(Some(true), Some(0)),
+                                _ => self
+                                    .push_connect_playback_snapshot_override(Some(false), Some(0)),
+                            }
                         } else {
-                            self.ui
-                                .label(id!(np_artist_lbl))
-                                .set_text(cx, "Stream unavailable");
-                            self.ui.button(id!(codec_pill_btn)).set_text(cx, "OFFLINE");
-                            let clean = friendly_error_message(&error);
-                            self.show_toast(cx, &format!("Stream failed: {clean}"));
+                            self.push_connect_playback_snapshot_override(Some(false), None);
+                            if window_hidden {
+                                self.ui_dirty_while_hidden = true;
+                            } else {
+                                self.ui
+                                    .label(id!(np_artist_lbl))
+                                    .set_text(cx, "Stream unavailable");
+                                self.ui.button(id!(codec_pill_btn)).set_text(cx, "OFFLINE");
+                                self.ui
+                                    .ferric_play_btn(id!(play_pause_btn))
+                                    .set_playing(cx, false);
+                                self.ui
+                                    .ferric_play_btn(id!(fs_play_pause_btn))
+                                    .set_playing(cx, false);
+                                let clean = friendly_error_context(&error, "play this song");
+                                self.show_toast(cx, &clean);
+                            }
                         }
                     }
                 }
@@ -16531,7 +17898,7 @@ impl App {
                             .set_text(cx, "Video unavailable");
                         self.ui
                             .label(id!(vid_stage_hint_lbl))
-                            .set_text(cx, &format!("Could not load video clip: {error}"));
+                            .set_text(cx, &friendly_error_context(&error, "load video clip"));
                     }
                 }
                 BgMessage::PublicSyncCompleted { provider, payload } => {
@@ -16564,14 +17931,35 @@ impl App {
                     );
                 }
                 BgMessage::PublicSyncFailed { provider, error } => {
-                    self.ui
-                        .label(id!(oauth_status_lbl))
-                        .set_text(cx, &format!("{provider} import failed: {error}"));
-                    self.show_toast(cx, &format!("{provider} import failed"));
+                    let clean = friendly_error_context(&error, &format!("import {provider} link"));
+                    self.ui.label(id!(oauth_status_lbl)).set_text(cx, &clean);
+                    self.show_toast(cx, &clean);
                 }
-                BgMessage::SubsonicSynced { tracks, playlists } => {
+                BgMessage::SubsonicSynced {
+                    sync_gen,
+                    base_url,
+                    username,
+                    password,
+                    tracks,
+                    playlists,
+                } => {
+                    if sync_gen != self.subsonic_sync_gen {
+                        continue;
+                    }
+                    let prev_url = self
+                        .accounts
+                        .subsonic_url
+                        .trim()
+                        .trim_end_matches('/')
+                        .to_string();
                     self.accounts.subsonic_connected = true;
+                    self.accounts.subsonic_url = base_url.clone();
+                    self.accounts.subsonic_username = username;
+                    self.accounts.subsonic_password = password;
                     if let Some(db) = &mut self.db {
+                        if !prev_url.is_empty() && !prev_url.eq_ignore_ascii_case(&base_url) {
+                            let _ = db.delete_subsonic_data();
+                        }
                         let _ = db.save_accounts(&self.accounts);
                         let _ = db.upsert_tracks(&tracks);
                         for (pl, pl_tracks) in &playlists {
@@ -16583,12 +17971,17 @@ impl App {
                         self.playlists = db.list_playlists().unwrap_or_default();
                     }
                     self.rebuild_library_views(cx);
-                    self.show_toast(cx, &format!("Subsonic synced {} songs", tracks.len()));
-                }
-                BgMessage::SubsonicFailed(err) => {
                     self.ui
                         .label(id!(oauth_status_lbl))
-                        .set_text(cx, &format!("Subsonic error: {err}"));
+                        .set_text(cx, &format!("Subsonic synced {} songs", tracks.len()));
+                    self.show_toast(cx, &format!("Subsonic synced {} songs", tracks.len()));
+                }
+                BgMessage::SubsonicFailed { sync_gen, error } => {
+                    if sync_gen == self.subsonic_sync_gen {
+                        let clean = friendly_error_context(&error, "connect to Subsonic");
+                        self.ui.label(id!(oauth_status_lbl)).set_text(cx, &clean);
+                        self.show_toast(cx, &clean);
+                    }
                 }
                 BgMessage::UpdateChecked { manual, result } => {
                     let status = format_check_status(&result, APP_VERSION);
@@ -16642,9 +18035,10 @@ impl App {
                             }
                         }
                         DownloadEvent::Failed(err) => {
+                            let clean = friendly_error_context(&err, "download update");
                             self.update_download_in_flight = false;
                             self.ui.button(id!(update_now_btn)).set_text(cx, "Retry");
-                            self.ui.label(id!(update_popup_sub)).set_text(cx, &err);
+                            self.ui.label(id!(update_popup_sub)).set_text(cx, &clean);
                         }
                     }
                 }
@@ -16694,8 +18088,11 @@ impl App {
                 SmtcCommand::Next => {
                     if let Some(engine) = remote_engine {
                         engine.send_remote_action(RemoteAction::SkipNext);
-                    } else if let Some(next) = self.queue.next_track_manual().cloned() {
-                        self.play_track(cx, next);
+                    } else if let Some(dispatched_local) = self.advance_next_local(cx) {
+                        self.push_connect_playback_snapshot_override(
+                            Some(dispatched_local),
+                            Some(0),
+                        );
                     }
                 }
                 SmtcCommand::Previous => {
@@ -16773,14 +18170,20 @@ impl App {
             }
         }
 
-        // 4. Periodic Ferric Connect playback state sync (~1 Hz while playing + immediate on state flip)
+        // 4. Periodic Ferric Connect playback state sync (~1 Hz while playing with an active peer + immediate on state flip)
         if !self.is_controlling_remote()
             && let Some(audio) = &self.audio
         {
             let playing_now = audio.telemetry().is_playing;
             let state_flipped = self.last_connect_pushed_playing != Some(playing_now);
+            let has_connected_peer = self
+                .connect_snap
+                .as_ref()
+                .is_some_and(|s| s.peers.iter().any(|p| p.connected));
             self.connect_sync_ticks = self.connect_sync_ticks.wrapping_add(1);
-            if state_flipped || (playing_now && self.connect_sync_ticks.is_multiple_of(10)) {
+            if state_flipped
+                || (has_connected_peer && playing_now && self.connect_sync_ticks.is_multiple_of(10))
+            {
                 self.last_connect_pushed_playing = Some(playing_now);
                 self.push_connect_playback_snapshot();
             }
@@ -16799,7 +18202,11 @@ impl App {
         }
 
         // When another Ferric device is active speaker, mirror its timeline smoothly at 250ms and skip local seekbar overwrite.
-        if self.update_remote_timeline_tick(cx, window_hidden) {
+        if self.update_remote_timeline_tick(
+            cx,
+            window_hidden,
+            color_lerping || self.accent_live_sync_pending,
+        ) {
             return;
         }
 
@@ -16809,13 +18216,57 @@ impl App {
         {
             audio.poll_device_recovery();
         }
-        if let Some(audio) = &self.audio {
-            let snap = audio.telemetry();
+        if let Some(snap) = self.audio.as_ref().map(AudioEngine::telemetry) {
+            if snap.load_ok_seq != self.last_load_ok_seq {
+                self.last_load_ok_seq = snap.load_ok_seq;
+                if self.awaiting_local_load {
+                    self.awaiting_local_load = false;
+                    // Discard any stale EOF sequence from the previous track before this load settled.
+                    self.last_finished_seq = snap.track_finished_seq;
+                }
+            }
+            if snap.load_error_seq != self.last_load_error_seq {
+                self.last_load_error_seq = snap.load_error_seq;
+                self.awaiting_local_load = false;
+                self.last_finished_seq = snap.track_finished_seq;
+                let err_msg = self
+                    .audio
+                    .as_ref()
+                    .and_then(AudioEngine::last_error)
+                    .unwrap_or_else(|| "Audio decode error".to_string());
+                self.push_connect_playback_snapshot_override(Some(false), None);
+                if window_hidden {
+                    self.ui_dirty_while_hidden = true;
+                } else {
+                    self.ui
+                        .ferric_play_btn(id!(play_pause_btn))
+                        .set_playing(cx, false);
+                    self.ui
+                        .ferric_play_btn(id!(fs_play_pause_btn))
+                        .set_playing(cx, false);
+                    self.show_toast(cx, &format!("Playback failed: {err_msg}"));
+                }
+            }
+            if snap.seek_error_seq != self.last_seek_error_seq {
+                self.last_seek_error_seq = snap.seek_error_seq;
+                if !window_hidden {
+                    let err_msg = self
+                        .audio
+                        .as_ref()
+                        .and_then(AudioEngine::last_error)
+                        .unwrap_or_else(|| "Seek failed".to_string());
+                    self.show_toast(cx, &format!("Seek failed: {err_msg}"));
+                }
+            }
             if snap.track_finished_seq != self.last_finished_seq {
                 self.last_finished_seq = snap.track_finished_seq;
-                if matches!(self.sleep_timer, SleepTimerMode::EndOfTrack) {
+                if self.awaiting_local_load || self.pending_stream_track_id.is_some() {
+                    // Ignore stale EOF from prior track while a new track is loading/buffering.
+                } else if matches!(self.sleep_timer, SleepTimerMode::EndOfTrack) {
                     self.sleep_timer = SleepTimerMode::Off;
-                    audio.send(EngineCommand::Stop);
+                    if let Some(audio) = &self.audio {
+                        audio.send(EngineCommand::Stop);
+                    }
                     if window_hidden {
                         self.ui_dirty_while_hidden = true;
                     } else {
@@ -16962,6 +18413,14 @@ impl App {
                 }
             }
 
+            let want_spectrum = !window_hidden && snap.is_playing && !self.video_open;
+            if self.last_spectrum_enabled != Some(want_spectrum) {
+                self.last_spectrum_enabled = Some(want_spectrum);
+                if let Some(audio) = &self.audio {
+                    audio.set_spectrum_enabled(want_spectrum);
+                }
+            }
+
             // Skip GPU UI telemetry redraws when hidden in tray / minimized -> near-0% idle GPU/CPU
             if window_hidden {
                 let desired = if snap.is_playing { 500 } else { 1000 };
@@ -16971,6 +18430,7 @@ impl App {
             let desired_open = if snap.is_playing
                 || self.artwork_was_pending
                 || color_lerping
+                || self.accent_live_sync_pending
                 || self.pending_live_search.is_some()
                 || self.toast_until.is_some()
                 || self.pending_stream_track_id.is_some()
@@ -17033,7 +18493,9 @@ impl App {
                 self.ui
                     .ferric_play_btn(id!(fs_play_pause_btn))
                     .set_playing(cx, snap.is_playing);
-                if self.last_fs_backdrop_playing != Some(snap.is_playing) {
+                if self.fs_backdrop_active()
+                    && self.last_fs_backdrop_playing != Some(snap.is_playing)
+                {
                     self.last_fs_backdrop_playing = Some(snap.is_playing);
                     let acr = if self.theme.acrylic_enabled {
                         1.0_f32
@@ -17098,20 +18560,18 @@ impl App {
                             .set_state(cx, true, q_avg, accent, false);
                     }
                 }
-            } else {
-                if self.last_fs_viz_playing != Some(false) {
-                    self.last_fs_viz_playing = Some(false);
-                    self.ui.view(id!(np_canvas)).apply_over(
-                        cx,
-                        live! {
-                            draw_bg: {
-                                mode: 1.0,
-                                s0: 0.05, s1: 0.05, s2: 0.05, s3: 0.05,
-                                s4: 0.05, s5: 0.05, s6: 0.05, s7: 0.05
-                            }
-                        },
-                    );
-                }
+            } else if self.last_fs_viz_playing != Some(false) {
+                self.last_fs_viz_playing = Some(false);
+                self.ui.view(id!(np_canvas)).apply_over(
+                    cx,
+                    live! {
+                        draw_bg: {
+                            mode: 1.0,
+                            s0: 0.05, s1: 0.05, s2: 0.05, s3: 0.05,
+                            s4: 0.05, s5: 0.05, s6: 0.05, s7: 0.05
+                        }
+                    },
+                );
                 self.ui
                     .ferric_cover_art(id!(np_art))
                     .set_state(cx, false, 0.3, accent, false);
@@ -18243,13 +19703,7 @@ impl App {
                             let (tracks_to_send, send_idx) = if use_search_radio {
                                 (vec![QueueEntry::from_track(&clicked)], 0)
                             } else {
-                                let entries: Vec<QueueEntry> = active_list
-                                    .iter()
-                                    .take(200)
-                                    .map(QueueEntry::from_track)
-                                    .collect();
-                                let clamped = idx.min(entries.len().saturating_sub(1));
-                                (entries, clamped)
+                                slice_queue_window_around(&active_list, idx, 200)
                             };
                             engine.send_remote_action(RemoteAction::PlayQueue {
                                 tracks: tracks_to_send,
@@ -18288,11 +19742,20 @@ impl App {
                 }
                 TrackListAction::AddToQueue(idx) => {
                     if let Some(target) = active_list.get(idx).cloned() {
-                        let title = target.title.clone();
-                        self.queue.insert_play_next(target);
-                        self.sync_next_deck_to_engine();
-                        self.prefetch_next_online_track();
-                        self.refresh_right_sidebar(cx);
+                        let title = clip_text(&target.title, 26);
+                        if self.is_controlling_remote() {
+                            if let Some(engine) = &self.connect_engine {
+                                engine.send_remote_action(RemoteAction::PlayNextTrack(
+                                    QueueEntry::from_track(&target),
+                                ));
+                            }
+                        } else {
+                            self.queue.insert_play_next(target);
+                            self.sync_next_deck_to_engine();
+                            self.prefetch_next_online_track();
+                            self.push_connect_playback_snapshot();
+                            self.refresh_right_sidebar(cx);
+                        }
                         self.show_toast(cx, &format!("Playing next: '{title}'"));
                     }
                 }
@@ -18361,6 +19824,34 @@ impl App {
                 engine.transfer_active_speaker(self.connect_peer_ids[idx].clone());
             }
         }
+        if self.ui.button(id!(rs_conn_approve_btn)).clicked(actions)
+            && !self.connect_pending_id.is_empty()
+            && let Some(engine) = &self.connect_engine
+        {
+            engine.approve_peer(self.connect_pending_id.clone());
+        }
+        if self.ui.button(id!(rs_conn_deny_btn)).clicked(actions)
+            && !self.connect_pending_id.is_empty()
+            && let Some(engine) = &self.connect_engine
+        {
+            engine.deny_peer(self.connect_pending_id.clone());
+        }
+        for (idx, btn_id) in [
+            id!(rs_conn_trusted_0),
+            id!(rs_conn_trusted_1),
+            id!(rs_conn_trusted_2),
+            id!(rs_conn_trusted_3),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if self.ui.button(*btn_id).clicked(actions)
+                && !self.connect_trusted_ids[idx].is_empty()
+                && let Some(engine) = &self.connect_engine
+            {
+                engine.revoke_trusted_device(self.connect_trusted_ids[idx].clone());
+            }
+        }
         if let Some(cvol) = self
             .ui
             .ferric_bar_slider(id!(rs_conn_vol_slider))
@@ -18418,6 +19909,9 @@ impl App {
                 self.push_connect_playback_snapshot();
             }
         }
+        if self.ui.button(id!(rs_conn_toggle_btn)).clicked(actions) {
+            self.set_connect_enabled(cx, !self.connect_enabled);
+        }
         if self.ui.button(id!(rs_conn_qr_btn)).clicked(actions) {
             self.navigate_to(cx, MainPage::Settings, false);
             self.switch_settings_tab(cx, SettingsTab::Connect);
@@ -18445,57 +19939,14 @@ impl App {
             );
         }
         if self.ui.button(id!(rs_refresh_queue_btn)).clicked(actions) {
-            let mut seed_state = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0x9E37_79B9_7F4A_7C15_u64, |d| d.as_nanos() as u64)
-                | 1;
-            let mut next_u64 = || {
-                seed_state ^= seed_state << 13;
-                seed_state ^= seed_state >> 7;
-                seed_state ^= seed_state << 17;
-                seed_state
-            };
-
-            if let Some(cur) = self.queue.current().cloned() {
-                self.queue.set_tracks(vec![cur.clone()], Some(0));
-                self.last_radio_seed_id = None;
-                if cur.youtube_video_id.is_some() {
-                    self.maybe_fetch_radio_for_track(&cur, true);
-                    self.sync_next_deck_to_engine();
-                    self.refresh_right_sidebar(cx);
-                    self.show_toast(cx, "Refreshing Up next queue...");
-                } else {
-                    let mut pool: Vec<Track> = self
-                        .home_quick_picks_pool()
-                        .into_iter()
-                        .filter(|t| t.id != cur.id)
-                        .collect();
-                    for i in (1..pool.len()).rev() {
-                        let j = (next_u64() as usize) % (i + 1);
-                        pool.swap(i, j);
-                    }
-                    let mut rebuilt = vec![cur];
-                    rebuilt.extend(pool.into_iter().take(12));
-                    self.queue.set_tracks(rebuilt, Some(0));
-                    self.sync_next_deck_to_engine();
-                    self.refresh_right_sidebar(cx);
-                    self.show_toast(cx, "Up next queue refreshed");
+            self.trigger_icon_pulse(cx, id!(rs_refresh_queue_btn), 0.0);
+            if self.is_controlling_remote() {
+                if let Some(engine) = &self.connect_engine {
+                    engine.send_remote_action(RemoteAction::RefreshQueue);
                 }
+                self.show_toast(cx, "Refreshing remote queue...");
             } else {
-                let mut pool = self.home_quick_picks_pool();
-                for i in (1..pool.len()).rev() {
-                    let j = (next_u64() as usize) % (i + 1);
-                    pool.swap(i, j);
-                }
-                if !pool.is_empty() {
-                    self.queue
-                        .set_tracks(pool.into_iter().take(12).collect(), None);
-                    self.sync_next_deck_to_engine();
-                    self.refresh_right_sidebar(cx);
-                    self.show_toast(cx, "Up next queue refreshed");
-                } else {
-                    self.show_toast(cx, "No tracks available to refresh queue");
-                }
+                self.refresh_local_queue(cx);
             }
         }
         if self.ui.button(id!(rs_save_queue_btn)).clicked(actions) {
@@ -18511,11 +19962,7 @@ impl App {
                 }
                 self.show_toast(cx, "Up next queue cleared");
             } else {
-                if let Some(cur) = self.queue.current().cloned() {
-                    self.queue.set_tracks(vec![cur], Some(0));
-                } else {
-                    self.queue.set_tracks(Vec::new(), None);
-                }
+                self.queue.clear_up_next_preserving_history();
                 self.sync_next_deck_to_engine();
                 self.refresh_right_sidebar(cx);
                 self.push_connect_playback_snapshot();
@@ -18616,9 +20063,16 @@ impl App {
                     {
                         let target_idx =
                             snap.active_queue_index.saturating_add(1).saturating_add(i);
-                        engine.send_remote_action(RemoteAction::JumpToQueueIndex {
-                            index: target_idx,
-                        });
+                        if let Some(entry) = snap.active_queue.get(target_idx) {
+                            engine.send_remote_action(RemoteAction::JumpToQueueTrack {
+                                track_id: entry.track_id.clone(),
+                                index: target_idx,
+                            });
+                        } else {
+                            engine.send_remote_action(RemoteAction::JumpToQueueIndex {
+                                index: target_idx,
+                            });
+                        }
                     }
                 } else if let Some(target) = self.queue.jump_to_upcoming(i).cloned() {
                     self.play_track(cx, target);
@@ -18702,7 +20156,7 @@ impl App {
                     }
                 } else {
                     audio.send(EngineCommand::TogglePlayPause);
-                    self.push_connect_playback_snapshot();
+                    self.push_connect_playback_snapshot_override(Some(!snap.is_playing), None);
                 }
             }
         }
@@ -18713,8 +20167,8 @@ impl App {
                 && let Some(engine) = &self.connect_engine
             {
                 engine.send_remote_action(RemoteAction::SkipNext);
-            } else if let Some(next) = self.queue.next_track_manual().cloned() {
-                self.play_track(cx, next);
+            } else if let Some(dispatched_local) = self.advance_next_local(cx) {
+                self.push_connect_playback_snapshot_override(Some(dispatched_local), Some(0));
             }
         }
         if self.ui.button(id!(prev_btn)).clicked(actions)
@@ -19092,14 +20546,10 @@ impl App {
 
         // 8. POWERBAR MODAL (Ctrl+K)
         if self.ui.button(id!(cmdk_close_btn)).clicked(actions) {
-            self.cmdk_open = false;
-            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
-            self.sync_video_bounds(cx);
-            self.ui.redraw(cx);
+            self.close_cmdk(cx);
         }
         if let Some((submitted, _)) = self.ui.text_input(id!(cmdk_input)).returned(actions) {
-            self.cmdk_open = false;
-            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+            self.close_cmdk(cx);
             self.ui.text_input(id!(cmdk_input)).set_text(cx, "");
             self.spawn_rich_search(cx, submitted);
         }
@@ -19112,41 +20562,34 @@ impl App {
             (id!(cmdk_playlists_btn), MainPage::Playlists),
         ] {
             if self.ui.button(btn).clicked(actions) {
-                self.cmdk_open = false;
-                self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+                self.close_cmdk(cx);
                 self.navigate_to(cx, page, true);
             }
         }
         if self.ui.button(id!(cmdk_eq_btn)).clicked(actions) {
-            self.cmdk_open = false;
-            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+            self.close_cmdk(cx);
             self.navigate_to(cx, MainPage::Settings, true);
             self.switch_settings_tab(cx, SettingsTab::Equalizer);
         }
         if self.ui.button(id!(cmdk_fade_btn)).clicked(actions) {
-            self.cmdk_open = false;
-            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+            self.close_cmdk(cx);
             self.navigate_to(cx, MainPage::Settings, true);
             self.switch_settings_tab(cx, SettingsTab::Playback);
         }
         if self.ui.button(id!(cmdk_google_btn)).clicked(actions) {
-            self.cmdk_open = false;
-            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+            self.close_cmdk(cx);
             self.start_google_webview_login(cx);
         }
         if self.ui.button(id!(cmdk_fs_btn)).clicked(actions) {
-            self.cmdk_open = false;
-            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+            self.close_cmdk(cx);
             self.set_fullscreen(cx, true);
         }
         if self.ui.button(id!(cmdk_demo_btn)).clicked(actions) {
-            self.cmdk_open = false;
-            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+            self.close_cmdk(cx);
             self.load_and_play_demo_suite(cx);
         }
         if self.ui.button(id!(cmdk_copy_link_btn)).clicked(actions) {
-            self.cmdk_open = false;
-            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+            self.close_cmdk(cx);
             if let Some(cur) = self.queue.current().cloned() {
                 self.copy_track_share_link(cx, &cur);
             } else {
@@ -19154,8 +20597,7 @@ impl App {
             }
         }
         if self.ui.button(id!(cmdk_copy_pl_btn)).clicked(actions) {
-            self.cmdk_open = false;
-            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+            self.close_cmdk(cx);
             if let Some((platform, url)) = self.detail_share_link() {
                 let _ = copy_text_to_clipboard(&url);
                 self.show_toast(
@@ -19173,13 +20615,11 @@ impl App {
             }
         }
         if self.ui.button(id!(cmdk_save_q_btn)).clicked(actions) {
-            self.cmdk_open = false;
-            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+            self.close_cmdk(cx);
             self.save_queue_as_playlist(cx);
         }
         if self.ui.button(id!(cmdk_about_btn)).clicked(actions) {
-            self.cmdk_open = false;
-            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
+            self.close_cmdk(cx);
             self.navigate_to(cx, MainPage::Settings, true);
             self.switch_settings_tab(cx, SettingsTab::About);
         }
@@ -19328,46 +20768,103 @@ impl App {
             }
         }
         if self.ui.button(id!(sub_sync_btn)).clicked(actions) {
-            self.accounts.subsonic_url = self
+            let next_url = self
                 .ui
                 .text_input(id!(sub_url_input))
                 .text()
                 .trim()
+                .trim_end_matches('/')
                 .to_string();
-            self.accounts.subsonic_username = self
-                .ui
-                .text_input(id!(sub_user_input))
-                .text()
-                .trim()
-                .to_string();
-            self.accounts.subsonic_password = self
-                .ui
-                .text_input(id!(sub_pass_input))
-                .text()
-                .trim()
-                .to_string();
-            if let Some(db) = &self.db {
-                let _ = db.save_accounts(&self.accounts);
+            if next_url.is_empty() {
+                self.show_toast(cx, "Enter a Subsonic server URL first");
+            } else {
+                let next_user = self
+                    .ui
+                    .text_input(id!(sub_user_input))
+                    .text()
+                    .trim()
+                    .to_string();
+                let raw_pass = self
+                    .ui
+                    .text_input(id!(sub_pass_input))
+                    .text()
+                    .trim()
+                    .to_string();
+                let prev_url = self
+                    .accounts
+                    .subsonic_url
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string();
+                let next_pass = if raw_pass.is_empty() && prev_url.eq_ignore_ascii_case(&next_url) {
+                    self.accounts.subsonic_password.clone()
+                } else {
+                    raw_pass
+                };
+                self.subsonic_sync_gen = self.subsonic_sync_gen.wrapping_add(1);
+                let sync_gen = self.subsonic_sync_gen;
+                self.ui
+                    .label(id!(oauth_status_lbl))
+                    .set_text(cx, "Connecting to Subsonic server...");
+                let creds = SubsonicCredentials {
+                    base_url: next_url.clone(),
+                    username: next_user.clone(),
+                    password: next_pass.clone(),
+                };
+                if let Some(tx) = self.bg_tx.clone() {
+                    thread::spawn(move || match sync_subsonic_catalog(&creds) {
+                        Ok((tracks, bundles)) => {
+                            let playlists = bundles
+                                .into_iter()
+                                .map(|b| (b.playlist, b.tracks))
+                                .collect();
+                            let _ = tx.send(BgMessage::SubsonicSynced {
+                                sync_gen,
+                                base_url: next_url,
+                                username: next_user,
+                                password: next_pass,
+                                tracks,
+                                playlists,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BgMessage::SubsonicFailed {
+                                sync_gen,
+                                error: e.to_string(),
+                            });
+                        }
+                    });
+                }
             }
-            let creds = SubsonicCredentials {
-                base_url: self.accounts.subsonic_url.clone(),
-                username: self.accounts.subsonic_username.clone(),
-                password: self.accounts.subsonic_password.clone(),
-            };
-            if let Some(tx) = self.bg_tx.clone() {
-                thread::spawn(move || match sync_subsonic_catalog(&creds) {
-                    Ok((tracks, bundles)) => {
-                        let playlists = bundles
-                            .into_iter()
-                            .map(|b| (b.playlist, b.tracks))
-                            .collect();
-                        let _ = tx.send(BgMessage::SubsonicSynced { tracks, playlists });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(BgMessage::SubsonicFailed(e.to_string()));
-                    }
+        }
+        if self.ui.button(id!(sub_logout_btn)).clicked(actions) {
+            self.subsonic_sync_gen = self.subsonic_sync_gen.wrapping_add(1);
+            self.accounts.zeroize_subsonic_secrets();
+            self.accounts.subsonic_connected = false;
+            self.accounts.subsonic_url.clear();
+            self.accounts.subsonic_username.clear();
+            self.ui.text_input(id!(sub_url_input)).set_text(cx, "");
+            self.ui.text_input(id!(sub_user_input)).set_text(cx, "");
+            self.ui.text_input(id!(sub_pass_input)).set_text(cx, "");
+            if let Some(db) = &mut self.db {
+                let _ = db.delete_subsonic_data();
+                let _ = db.save_accounts(&self.accounts);
+                self.all_tracks = db.list_tracks("").unwrap_or_default();
+                self.playlists = db.list_playlists().unwrap_or_default();
+            } else {
+                self.all_tracks.retain(|t| {
+                    t.source != TrackSource::Subsonic && !t.id.starts_with("subsonic:")
+                });
+                self.playlists.retain(|pl| {
+                    pl.source != TrackSource::Subsonic && !pl.id.starts_with("subsonic:playlist:")
                 });
             }
+            self.rebuild_library_views(cx);
+            self.refresh_playlists_grid(cx);
+            self.ui
+                .label(id!(oauth_status_lbl))
+                .set_text(cx, "Disconnected Subsonic server.");
+            self.show_toast(cx, "Disconnected Subsonic server");
         }
 
         // Playback & Fade-In Tab
@@ -19823,6 +21320,7 @@ impl App {
                 self.theme.acrylic_enabled = true;
                 self.theme.name = "Native Acrylic".to_string();
             }
+            self.displayed_acrylic_tint = self.target_acrylic_tint();
             self.sync_controls_from_state(cx);
             self.apply_theme_live(cx);
             self.show_toast(
@@ -20051,6 +21549,8 @@ impl App {
             match ThemeConfig::import_from_file(&file) {
                 Ok(loaded) => {
                     self.theme = loaded;
+                    self.displayed_accent = self.target_accent();
+                    self.displayed_acrylic_tint = self.target_acrylic_tint();
                     self.sync_controls_from_state(cx);
                     self.apply_theme_live(cx);
                     self.show_toast(cx, &format!("Imported theme '{}'", self.theme.name));
@@ -20069,9 +21569,18 @@ impl App {
         }
         if self.ui.button(id!(clear_art_cache_btn)).clicked(actions) {
             clear_flat_cache_files(&app_data_dir().join("artwork_cache"));
+            self.unbind_all_cover_textures_for_tray(cx);
+            self.artwork_snapshot = Rc::new(HashMap::new());
+            self.artwork_snapshot_dirty = true;
+            let active_disp = self.effective_display_track();
             if let Some(cache) = &mut self.artwork {
                 cache.clear_memory();
+                if let Some(cur) = active_disp.as_ref() {
+                    cache.pin_active_track(Some(cur));
+                }
             }
+            cx.textures.free_unused_textures();
+            self.refresh_all_artwork_slots(cx);
             self.refresh_storage_stats(cx);
             self.show_toast(cx, "Artwork cache cleared");
         }
@@ -20136,12 +21645,19 @@ impl App {
                 &format!("Cleared local folders ({removed} tracks removed)"),
             );
         }
+        if self.ui.button(id!(connect_toggle_btn)).clicked(actions) {
+            self.set_connect_enabled(cx, !self.connect_enabled);
+        }
         if self.ui.button(id!(connect_gen_pair_btn)).clicked(actions) {
             self.regenerate_pairing_qr(cx);
         }
         if self.ui.button(id!(connect_copy_pair_btn)).clicked(actions) {
-            let _ = copy_text_to_clipboard(&self.pairing_uri);
-            self.show_toast(cx, "Pairing URI copied");
+            if self.pairing_uri.is_empty() {
+                self.show_toast(cx, "Turn on Ferric Connect to generate a pairing URI");
+            } else {
+                let _ = copy_text_to_clipboard(&self.pairing_uri);
+                self.show_toast(cx, "Pairing URI copied");
+            }
         }
         if self.ui.button(id!(update_badge_btn)).clicked(actions)
             && let Some(info) = self.available_update.clone()
@@ -20313,8 +21829,13 @@ impl App {
                 }
             } else if self.ui.button(id!(tm_lyrics_btn)).clicked(actions) {
                 self.close_track_menu(cx);
-                let is_current = self.queue.current().is_some_and(|cur| cur.id == target.id);
+                let is_current = self
+                    .effective_display_track()
+                    .is_some_and(|cur| cur.id == target.id);
                 if !is_current {
+                    self.queue_context = format!("{} radio", target.title);
+                    self.queue.set_tracks(vec![target.clone()], Some(0));
+                    self.last_radio_seed_id = None;
                     self.play_track(cx, target);
                 }
                 self.set_right_sidebar(cx, true, true);
@@ -20469,10 +21990,7 @@ impl AppMain for App {
                         if self.track_menu_open {
                             self.close_track_menu(cx);
                         } else if self.cmdk_open {
-                            self.cmdk_open = false;
-                            self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
-                            self.sync_video_bounds(cx);
-                            self.ui.redraw(cx);
+                            self.close_cmdk(cx);
                         } else if self.update_popup_visible {
                             self.dismiss_update_popup(cx);
                         }
@@ -20588,6 +22106,7 @@ impl AppMain for App {
 
         // Keyboard Shortcuts (including Ctrl+ / Ctrl- / Ctrl+0 UI Zoom)
         if let Event::KeyDown(ke) = event {
+            let modal_open = self.cmdk_open || self.track_menu_open || self.update_popup_visible;
             if ke.modifiers.control && matches!(ke.key_code, KeyCode::Equals | KeyCode::NumpadAdd) {
                 self.adjust_ui_zoom(cx, 0.10);
                 return;
@@ -20602,7 +22121,7 @@ impl AppMain for App {
                 self.set_ui_zoom(cx, 1.0);
                 return;
             }
-            if ke.modifiers.control && ke.key_code == KeyCode::KeyK {
+            if !modal_open && ke.modifiers.control && ke.key_code == KeyCode::KeyK {
                 if self.active_page == MainPage::Search {
                     self.ui.widget(id!(search_page_input)).set_key_focus(cx);
                 } else {
@@ -20612,36 +22131,34 @@ impl AppMain for App {
                 return;
             }
             if ke.modifiers.control && ke.key_code == KeyCode::KeyP {
-                self.cmdk_open = !self.cmdk_open;
-                self.ui
-                    .view(id!(cmdk_modal))
-                    .set_visible(cx, self.cmdk_open);
                 if self.cmdk_open {
-                    self.cmdk_reveal_t = 0.0;
-                    self.ui.widget(id!(cmdk_input)).set_key_focus(cx);
-                    self.start_motion(cx);
+                    self.close_cmdk(cx);
+                } else {
+                    self.open_cmdk(cx);
                 }
-                self.sync_video_bounds(cx);
-                self.ui.redraw(cx);
                 return;
             }
-            if ke.modifiers.control && ke.key_code == KeyCode::KeyF {
+            if !modal_open && ke.modifiers.control && ke.key_code == KeyCode::KeyF {
                 self.navigate_to(cx, MainPage::Search, true);
                 return;
             }
-            if ke.modifiers.control && ke.key_code == KeyCode::KeyQ {
+            if !modal_open && ke.modifiers.control && ke.key_code == KeyCode::KeyQ {
                 self.set_right_sidebar(cx, !self.right_sidebar_open, false);
                 return;
             }
-            if ke.modifiers.control && ke.key_code == KeyCode::KeyL {
+            if !modal_open && ke.modifiers.control && ke.key_code == KeyCode::KeyL {
                 self.set_right_sidebar(cx, true, !self.right_lyrics_tab);
                 return;
             }
-            if ke.modifiers.control && ke.key_code == KeyCode::Comma {
+            if !modal_open && ke.modifiers.control && ke.key_code == KeyCode::Comma {
                 self.navigate_to(cx, MainPage::Settings, true);
                 return;
             }
-            if ke.modifiers.control && ke.modifiers.shift && ke.key_code == KeyCode::KeyC {
+            if !modal_open
+                && ke.modifiers.control
+                && ke.modifiers.shift
+                && ke.key_code == KeyCode::KeyC
+            {
                 if let Some(cur) = self.queue.current().cloned() {
                     self.copy_track_share_link(cx, &cur);
                 } else if self.active_page == MainPage::Detail
@@ -20658,23 +22175,25 @@ impl AppMain for App {
                 }
                 return;
             }
-            if ke.modifiers.control && ke.key_code == KeyCode::KeyE {
+            if !modal_open && ke.modifiers.control && ke.key_code == KeyCode::KeyE {
                 self.navigate_to(cx, MainPage::Settings, true);
                 self.switch_settings_tab(cx, SettingsTab::Equalizer);
                 return;
             }
-            if ke.key_code == KeyCode::F11 {
+            if !modal_open && ke.key_code == KeyCode::F11 {
                 self.set_fullscreen(cx, !self.fullscreen_open);
                 return;
             }
-            if ke.modifiers.alt
+            if !modal_open
+                && ke.modifiers.alt
                 && ke.key_code == KeyCode::ArrowLeft
                 && let Some(prev) = self.nav_history.as_mut().and_then(NavHistory::go_back)
             {
                 self.navigate_to_entry(cx, prev);
                 return;
             }
-            if ke.modifiers.alt
+            if !modal_open
+                && ke.modifiers.alt
                 && ke.key_code == KeyCode::ArrowRight
                 && let Some(next) = self.nav_history.as_mut().and_then(NavHistory::go_forward)
             {
@@ -20687,8 +22206,8 @@ impl AppMain for App {
                 {
                     engine.send_remote_action(RemoteAction::SkipNext);
                     return;
-                } else if let Some(next) = self.queue.next_track_manual().cloned() {
-                    self.play_track(cx, next);
+                } else if let Some(dispatched_local) = self.advance_next_local(cx) {
+                    self.push_connect_playback_snapshot_override(Some(dispatched_local), Some(0));
                     return;
                 }
             }
@@ -20750,7 +22269,6 @@ impl AppMain for App {
                 return;
             }
             let typing = self.is_text_input_focused(cx);
-            let modal_open = self.cmdk_open || self.track_menu_open || self.update_popup_visible;
             if !typing
                 && !modal_open
                 && !ke.modifiers.control
@@ -20776,6 +22294,10 @@ impl AppMain for App {
                             }
                         } else {
                             audio.send(EngineCommand::TogglePlayPause);
+                            self.push_connect_playback_snapshot_override(
+                                Some(!snap.is_playing),
+                                None,
+                            );
                         }
                         return;
                     }
@@ -20963,16 +22485,13 @@ impl AppMain for App {
                 if self.track_menu_open {
                     self.close_track_menu(cx);
                 } else if self.cmdk_open {
-                    self.cmdk_open = false;
-                    self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
-                    self.sync_video_bounds(cx);
-                    self.ui.redraw(cx);
+                    self.close_cmdk(cx);
+                } else if self.update_popup_visible {
+                    self.dismiss_update_popup(cx);
                 } else if self.video_open {
                     self.close_native_video_stage(cx);
                 } else if self.fullscreen_open {
                     self.set_fullscreen(cx, false);
-                } else if self.update_popup_visible {
-                    self.dismiss_update_popup(cx);
                 }
             }
         }
@@ -20996,11 +22515,11 @@ impl AppMain for App {
         let props = TrackListScope {
             tracks: self.active_track_list(),
             active_track_id: if on_track_list {
-                self.queue.current().map(|t| t.id.clone())
+                self.effective_display_track().map(|t| t.id)
             } else {
                 None
             },
-            is_playing: snap_opt.is_some_and(|s| s.is_playing),
+            is_playing: self.effective_is_playing(),
             audio_level: avg_lvl,
             accent: rgba_to_vec4(pal.accent),
             acrylic_on: if self.theme.acrylic_enabled { 1.0 } else { 0.0 },
@@ -21191,6 +22710,29 @@ fn rgba_to_vec4(c: [f32; 4]) -> Vec4 {
     vec4(c[0], c[1], c[2], c[3])
 }
 
+/// Advance an adaptive RGB color one exponential lerp step toward `target`, snapping cleanly
+/// once within `snap_eps`. Returns `(next_color, still_moving, changed)`.
+fn step_adaptive_color(current: Vec4, target: Vec4, k: f32, snap_eps: f32) -> (Vec4, bool, bool) {
+    if current.w < 0.5 {
+        return (target, false, true);
+    }
+    let diff =
+        (target.x - current.x).abs() + (target.y - current.y).abs() + (target.z - current.z).abs();
+    if diff > snap_eps {
+        let next = vec4(
+            current.x + (target.x - current.x) * k,
+            current.y + (target.y - current.y) * k,
+            current.z + (target.z - current.z) * k,
+            1.0,
+        );
+        (next, true, true)
+    } else if diff > 1e-4 {
+        (target, false, true)
+    } else {
+        (current, false, false)
+    }
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         self.flush_session_state_now();
@@ -21201,3 +22743,45 @@ impl Drop for App {
 }
 
 app_main!(App);
+
+#[cfg(test)]
+mod adaptive_accent_tests {
+    use super::*;
+
+    #[test]
+    fn step_adaptive_color_converges_and_snaps_to_exact_target() {
+        let mut cur = vec4(0.10, 0.30, 0.90, 1.0);
+        let target = vec4(0.92, 0.25, 0.18, 1.0);
+        let mut steps = 0usize;
+        let mut snapped = false;
+        while steps < 64 {
+            let (next, moving, changed) = step_adaptive_color(cur, target, 0.24, 0.008);
+            cur = next;
+            steps += 1;
+            if !moving {
+                assert!(
+                    changed,
+                    "final settle tick must report changed so live sync runs"
+                );
+                snapped = true;
+                break;
+            }
+        }
+        assert!(snapped, "adaptive accent must converge within 64 ticks");
+        assert_eq!(cur, target, "settled accent must snap to exact target RGB");
+
+        let (steady, moving, changed) = step_adaptive_color(cur, target, 0.24, 0.008);
+        assert_eq!(steady, target);
+        assert!(!moving && !changed, "already-settled accent must stay idle");
+    }
+
+    #[test]
+    fn step_adaptive_color_initializes_immediately_when_alpha_unset() {
+        let target = vec4(0.45, 0.72, 0.61, 1.0);
+        let (next, moving, changed) =
+            step_adaptive_color(vec4(0.0, 0.0, 0.0, 0.0), target, 0.24, 0.008);
+        assert_eq!(next, target);
+        assert!(!moving);
+        assert!(changed);
+    }
+}

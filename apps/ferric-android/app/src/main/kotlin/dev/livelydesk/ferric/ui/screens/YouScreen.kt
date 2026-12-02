@@ -196,7 +196,9 @@ fun YouScreen(
                 HubActionRow(
                     icon = Icons.Rounded.Devices,
                     title = "Ferric Connect",
-                    subtitle = if (connectedPeers.isNotEmpty()) {
+                    subtitle = if (!state.connectState.enabled) {
+                        "Off · Local playback active"
+                    } else if (connectedPeers.isNotEmpty()) {
                         "Connected to ${connectedPeers.joinToString { it.deviceName }}"
                     } else if (state.connectState.isAccountReady) {
                         if (state.connectState.relayConnected) {
@@ -207,8 +209,12 @@ fun YouScreen(
                     } else {
                         "Link Desktop & phone"
                     },
-                    badgeText = if (connectedPeers.isNotEmpty()) "${connectedPeers.size} LIVE" else null,
-                    badgeColor = Color(0xFF22C55E),
+                    badgeText = when {
+                        !state.connectState.enabled -> "OFF"
+                        connectedPeers.isNotEmpty() -> "${connectedPeers.size} LIVE"
+                        else -> null
+                    },
+                    badgeColor = if (!state.connectState.enabled) palette.textSecondary else Color(0xFF22C55E),
                     onClick = onOpenConnect,
                 )
                 HorizontalDivider(color = dividerColor, modifier = Modifier.padding(horizontal = 16.dp))

@@ -399,8 +399,9 @@ fn verify_resolved_subsonic_target(host: &str, port: u16, is_https: bool) -> Pro
 }
 
 fn build_auth_query_with_salt(creds: &SubsonicCredentials, salt: &str) -> String {
-    let token_input = format!("{}{}", creds.password, salt);
+    let mut token_input = format!("{}{}", creds.password, salt);
     let token = md5_hex(token_input.as_bytes());
+    ferric_core::secrets::zeroize_string(&mut token_input);
     format!(
         "f=json&v={SUBSONIC_API_VERSION}&c={SUBSONIC_CLIENT_NAME}&u={}&t={token}&s={}",
         url_encode(creds.username.trim()),
@@ -413,10 +414,61 @@ fn build_auth_query(creds: &SubsonicCredentials) -> String {
     build_auth_query_with_salt(creds, &salt)
 }
 
+/// Compute an 8-hex-character server scope prefix from a normalized Subsonic server base URL.
+pub fn subsonic_server_scope(base_url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let clean = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let digest = Sha256::digest(clean.as_bytes());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(8);
+    for &b in &digest[..4] {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0F)]));
+    }
+    out
+}
+
+/// Extract the 8-hex server scope from a server-scoped track ID (`subsonic:<srv8>:<raw_id>`).
+/// Returns `None` for legacy unscoped `subsonic:<raw_id>` identifiers.
+pub fn subsonic_track_server_scope(song_id: &str) -> Option<&str> {
+    let rest = song_id.strip_prefix("subsonic:")?;
+    let (prefix, raw) = rest.split_once(':')?;
+    if prefix.len() == 8 && prefix.bytes().all(|b| b.is_ascii_hexdigit()) && !raw.trim().is_empty()
+    {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+/// Extract the raw Subsonic server song ID from either `subsonic:<srv8>:<raw_id>` or legacy `subsonic:<raw_id>`.
+pub fn extract_subsonic_raw_song_id(song_id: &str) -> &str {
+    let rest = song_id.strip_prefix("subsonic:").unwrap_or(song_id);
+    if let Some((prefix, raw)) = rest.split_once(':')
+        && prefix.len() == 8
+        && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+        && !raw.trim().is_empty()
+    {
+        return raw.trim();
+    }
+    rest.trim()
+}
+
 /// Construct direct OpenSubsonic/Navidrome audio stream URL for `song_id`.
 pub fn subsonic_stream_url(creds: &SubsonicCredentials, song_id: &str) -> ProviderResult<String> {
     let base = normalized_base_url(&creds.base_url)?;
-    let raw_id = song_id.strip_prefix("subsonic:").unwrap_or(song_id);
+    if let Some(track_scope) = subsonic_track_server_scope(song_id) {
+        let server_scope = subsonic_server_scope(&base);
+        if !track_scope.eq_ignore_ascii_case(&server_scope) {
+            return Err(ProviderError::Http(
+                "Subsonic track belongs to a different server".to_string(),
+            ));
+        }
+    }
+    let raw_id = extract_subsonic_raw_song_id(song_id);
+    if raw_id.is_empty() {
+        return Err(ProviderError::Http("Empty Subsonic song ID".to_string()));
+    }
     Ok(format!(
         "{base}/rest/stream.view?id={}&{}",
         url_encode(raw_id),
@@ -582,6 +634,14 @@ struct SubsonicPlaylistDetail {
 }
 
 #[derive(Debug, Deserialize)]
+struct SubsonicReplayGain {
+    #[serde(rename = "trackGain")]
+    track_gain: Option<f64>,
+    #[serde(rename = "albumGain")]
+    album_gain: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct SubsonicSong {
     #[serde(deserialize_with = "deserialize_string_or_int")]
     id: String,
@@ -599,11 +659,13 @@ struct SubsonicSong {
     #[serde(rename = "bitDepth")]
     bit_depth: Option<u16>,
     starred: Option<serde_json::Value>,
+    #[serde(rename = "replayGain")]
+    replay_gain: Option<SubsonicReplayGain>,
     #[serde(default, deserialize_with = "deserialize_first_isrc")]
     isrc: Option<String>,
 }
 
-fn map_subsonic_song(song: SubsonicSong) -> Option<Track> {
+fn map_subsonic_song(song: SubsonicSong, server_scope: &str) -> Option<Track> {
     let raw_id = song.id.trim();
     if raw_id.is_empty() {
         return None;
@@ -635,8 +697,22 @@ fn map_subsonic_song(song: SubsonicSong) -> Option<Track> {
     let bit_depth = song.bit_depth.filter(|&bd| bd > 0).unwrap_or(16);
     let bitrate_kbps = song.bit_rate.unwrap_or(0);
 
+    let scoped_id = if server_scope.is_empty() {
+        format!("subsonic:{raw_id}")
+    } else {
+        format!("subsonic:{server_scope}:{raw_id}")
+    };
+
+    let replay_gain_db = song
+        .replay_gain
+        .as_ref()
+        .and_then(|rg| rg.track_gain.or(rg.album_gain))
+        .filter(|g| g.is_finite())
+        .map(|g| g.round().clamp(-12.0, 6.0) as i32)
+        .unwrap_or(0);
+
     Some(Track {
-        id: format!("subsonic:{raw_id}"),
+        id: scoped_id,
         title,
         artist,
         album,
@@ -651,7 +727,7 @@ fn map_subsonic_song(song: SubsonicSong) -> Option<Track> {
         spotify_id: None,
         youtube_video_id: None,
         thumbnail_url: None,
-        replay_gain_db: 0,
+        replay_gain_db,
         liked: song.starred.is_some(),
     })
 }
@@ -659,16 +735,22 @@ fn map_subsonic_song(song: SubsonicSong) -> Option<Track> {
 const MAX_SUBSONIC_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 
 fn redact_subsonic_url_error(err: &str) -> String {
-    match err.find('?') {
-        Some(q) => {
-            let tail = &err[q..];
-            let end = tail
-                .find(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == '"')
-                .unwrap_or(tail.len());
-            format!("{}?[REDACTED]{}", &err[..q], &tail[end..])
-        }
-        None => err.to_string(),
+    if !err.contains('?') {
+        return err.to_string();
     }
+    let mut out = String::with_capacity(err.len());
+    let mut rest = err;
+    while let Some(q) = rest.find('?') {
+        out.push_str(&rest[..q]);
+        out.push_str("?[REDACTED]");
+        let tail = &rest[q + 1..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == '"')
+            .unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn prune_subsonic_cache_lru(cache_dir: &std::path::Path, max_bytes: u64, keep: &std::path::Path) {
@@ -766,6 +848,7 @@ pub fn sync_subsonic_catalog(
 ) -> ProviderResult<(Vec<Track>, Vec<SyncedPlaylistBundle>)> {
     let (base, is_https, host, port) = parse_validated_host_port(&creds.base_url)?;
     verify_resolved_subsonic_target(&host, port, is_https)?;
+    let server_scope = subsonic_server_scope(&base);
 
     let agent = subsonic_http_agent();
 
@@ -777,7 +860,7 @@ pub fn sync_subsonic_catalog(
     let mut catalog_tracks = Vec::new();
     if let Some(sr) = search_body.search_result3 {
         for song in sr.song {
-            if let Some(track) = map_subsonic_song(song) {
+            if let Some(track) = map_subsonic_song(song, &server_scope) {
                 catalog_tracks.push(track);
             }
         }
@@ -808,7 +891,7 @@ pub fn sync_subsonic_catalog(
         let mut pl_tracks =
             Vec::with_capacity(detail.entry.len().min(MAX_SUBSONIC_PLAYLIST_TRACKS));
         for entry in detail.entry.into_iter().take(MAX_SUBSONIC_PLAYLIST_TRACKS) {
-            if let Some(track) = map_subsonic_song(entry) {
+            if let Some(track) = map_subsonic_song(entry, &server_scope) {
                 pl_tracks.push(track);
             }
         }
@@ -821,7 +904,7 @@ pub fn sync_subsonic_catalog(
             .unwrap_or_else(|| "Subsonic Playlist".to_string());
 
         let playlist = Playlist {
-            id: format!("subsonic:playlist:{}", detail.id),
+            id: format!("subsonic:playlist:{server_scope}:{}", detail.id),
             name,
             source: TrackSource::Subsonic,
             etag: detail.changed.or(summary.changed),
@@ -915,7 +998,15 @@ pub fn download_and_cache_subsonic_stream(
 
     let (base, is_https, host, port) = parse_validated_host_port(&creds.base_url)?;
     verify_resolved_subsonic_target(&host, port, is_https)?;
-    let raw_id = song_id.strip_prefix("subsonic:").unwrap_or(song_id).trim();
+    if let Some(track_scope) = subsonic_track_server_scope(song_id) {
+        let server_scope = subsonic_server_scope(&base);
+        if !track_scope.eq_ignore_ascii_case(&server_scope) {
+            return Err(ProviderError::Http(
+                "Subsonic track belongs to a different server".to_string(),
+            ));
+        }
+    }
+    let raw_id = extract_subsonic_raw_song_id(song_id);
     if raw_id.is_empty() {
         return Err(ProviderError::Http("Empty Subsonic song ID".to_string()));
     }
@@ -1081,8 +1172,10 @@ mod tests {
         let env: SubsonicEnvelope = serde_json::from_str(sample).expect("parse subsonic json");
         let songs = env.response.search_result3.expect("searchResult3").song;
         assert_eq!(songs.len(), 1);
-        let track = map_subsonic_song(songs.into_iter().next().expect("song")).expect("map track");
-        assert_eq!(track.id, "subsonic:trk_99");
+        let scope = subsonic_server_scope("https://music.example.lan/");
+        let track =
+            map_subsonic_song(songs.into_iter().next().expect("song"), &scope).expect("map track");
+        assert_eq!(track.id, format!("subsonic:{scope}:trk_99"));
         assert_eq!(track.source, TrackSource::Subsonic);
         assert_eq!(track.codec, "FLAC");
         assert_eq!(track.sample_rate, 88_200);
@@ -1091,6 +1184,39 @@ mod tests {
         assert_eq!(track.duration_ms, 544_000);
         assert_eq!(track.isrc.as_deref(), Some("USQX91300103"));
         assert!(track.liked);
+    }
+
+    #[test]
+    fn subsonic_server_scoping_isolates_identical_ids_across_servers() {
+        let srv_a = subsonic_server_scope("https://nas-a.example.com/");
+        let srv_b = subsonic_server_scope("https://nas-b.example.com");
+        assert_ne!(srv_a, srv_b);
+        assert_eq!(srv_a.len(), 8);
+
+        let id_a = format!("subsonic:{srv_a}:song:42");
+        let id_b = format!("subsonic:{srv_b}:song:42");
+        assert_ne!(id_a, id_b);
+        assert_eq!(subsonic_track_server_scope(&id_a), Some(srv_a.as_str()));
+        assert_eq!(extract_subsonic_raw_song_id(&id_a), "song:42");
+        assert_eq!(subsonic_track_server_scope("subsonic:legacy_42"), None);
+        assert_eq!(
+            extract_subsonic_raw_song_id("subsonic:legacy_42"),
+            "legacy_42"
+        );
+
+        let creds_a = SubsonicCredentials {
+            base_url: "https://nas-a.example.com".to_string(),
+            username: "u".to_string(),
+            password: "p".to_string(),
+        };
+        let creds_b = SubsonicCredentials {
+            base_url: "https://nas-b.example.com".to_string(),
+            username: "u".to_string(),
+            password: "p".to_string(),
+        };
+        assert!(subsonic_stream_url(&creds_a, &id_a).is_ok());
+        assert!(subsonic_stream_url(&creds_b, &id_a).is_err());
+        assert!(subsonic_stream_url(&creds_b, "subsonic:legacy_42").is_ok());
     }
 
     #[test]

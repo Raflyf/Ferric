@@ -239,7 +239,11 @@ pub fn soft_limit(sample: f32) -> f32 {
     }
 }
 
-const UNITY_BIQUAD: Coefficients<f32> = Coefficients {
+fn coeffs_are_finite(c: &Coefficients<f64>) -> bool {
+    c.a1.is_finite() && c.a2.is_finite() && c.b0.is_finite() && c.b1.is_finite() && c.b2.is_finite()
+}
+
+const UNITY_BIQUAD_F64: Coefficients<f64> = Coefficients {
     a1: 0.0,
     a2: 0.0,
     b0: 1.0,
@@ -247,38 +251,97 @@ const UNITY_BIQUAD: Coefficients<f32> = Coefficients {
     b2: 0.0,
 };
 
-#[inline]
-fn coeffs_are_finite(c: &Coefficients<f32>) -> bool {
-    c.a1.is_finite() && c.a2.is_finite() && c.b0.is_finite() && c.b1.is_finite() && c.b2.is_finite()
+/// Stereo-linked transparent look-ahead-free peak limiter placed ahead of `soft_limit` so
+/// heavy EQ boosts or loud tracks smoothly ride down gain without harmonic saturation crunch.
+#[derive(Debug, Clone)]
+pub struct StereoPeakLimiter {
+    env_gain: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    threshold: f32,
 }
 
-/// Stereo parametric EQ processor built on click-minimized `DirectForm1` biquads with persistent
-/// per-band slots (unity bypass for 0 dB / disabled bands) and full `NaN`/`Inf` firewalling.
+impl StereoPeakLimiter {
+    pub fn new(sample_rate: f64) -> Self {
+        let mut limiter = Self {
+            env_gain: 1.0,
+            attack_coeff: 0.0,
+            release_coeff: 0.0,
+            threshold: 0.96,
+        };
+        limiter.set_sample_rate(sample_rate);
+        limiter
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f64) {
+        let sr = sample_rate.max(8_000.0);
+        // Fast ~0.4 ms attack, smooth ~85 ms release for musical transparency.
+        self.attack_coeff = (-1.0 / (0.0004 * sr)).exp() as f32;
+        self.release_coeff = (-1.0 / (0.085 * sr)).exp() as f32;
+    }
+
+    pub fn reset(&mut self) {
+        self.env_gain = 1.0;
+    }
+
+    #[inline]
+    pub fn process_pair(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let peak = l.abs().max(r.abs());
+        let desired = if peak > self.threshold && peak.is_finite() {
+            (self.threshold / peak).clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        let coeff = if desired < self.env_gain {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        self.env_gain = desired + coeff * (self.env_gain - desired);
+        if !self.env_gain.is_finite() {
+            self.env_gain = 1.0;
+        }
+        (soft_limit(l * self.env_gain), soft_limit(r * self.env_gain))
+    }
+}
+
+/// Stereo parametric EQ processor built on `DirectForm1<f64>` precision biquads with persistent
+/// per-band slots, active-band fast-skip (zero CPU for flat bands), smoothed preamp, and a
+/// stereo-linked protective peak limiter.
 pub struct StereoEqProcessor {
-    sample_rate: f32,
+    sample_rate: f64,
     enabled: bool,
     preamp_linear: f32,
-    left_filters: Vec<DirectForm1<f32>>,
-    right_filters: Vec<DirectForm1<f32>>,
+    preamp_current: f32,
+    left_filters: Vec<DirectForm1<f64>>,
+    right_filters: Vec<DirectForm1<f64>>,
+    active_bands: Vec<bool>,
+    limiter: StereoPeakLimiter,
 }
 
 impl StereoEqProcessor {
     pub fn new(sample_rate: u32, config: &EqConfig) -> Self {
+        let sr = f64::from(sample_rate.max(8_000));
+        let preamp_linear = db_to_linear(config.preamp_db);
         let mut proc = Self {
-            sample_rate: sample_rate.max(8_000) as f32,
+            sample_rate: sr,
             enabled: config.enabled,
-            preamp_linear: db_to_linear(config.preamp_db),
+            preamp_linear,
+            preamp_current: preamp_linear,
             left_filters: Vec::new(),
             right_filters: Vec::new(),
+            active_bands: Vec::new(),
+            limiter: StereoPeakLimiter::new(sr),
         };
         proc.apply_config(config);
         proc
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: u32, config: &EqConfig) {
-        let sr = sample_rate.max(8_000) as f32;
+        let sr = f64::from(sample_rate.max(8_000));
         if (sr - self.sample_rate).abs() > 1.0 {
             self.sample_rate = sr;
+            self.limiter.set_sample_rate(sr);
             self.apply_config(config);
         }
     }
@@ -297,6 +360,7 @@ impl StereoEqProcessor {
 
         let band_slice = &config.bands[..config.bands.len().min(MAX_EQ_BANDS)];
         let mut coeffs_list = Vec::with_capacity(band_slice.len());
+        let mut active_list = Vec::with_capacity(band_slice.len());
         for band in band_slice {
             if !band.enabled
                 || !band.gain_db.is_finite()
@@ -304,24 +368,34 @@ impl StereoEqProcessor {
                 || !band.q.is_finite()
                 || band.gain_db.abs() < 0.05
             {
-                coeffs_list.push(UNITY_BIQUAD);
+                coeffs_list.push(UNITY_BIQUAD_F64);
+                active_list.push(false);
                 continue;
             }
-            let gain_db = band.gain_db.clamp(-18.0, 18.0);
-            let fc = band.freq_hz.clamp(20.0, nyquist).hz();
-            let q = band.q.clamp(0.1, 18.0);
+            let gain_db = f64::from(band.gain_db.clamp(-18.0, 18.0));
+            let fc = f64::from(band.freq_hz).clamp(20.0, nyquist).hz();
+            let q = f64::from(band.q.clamp(0.1, 18.0));
             let ftype = match band.kind {
                 EqFilterKind::Peaking => Type::PeakingEQ(gain_db),
                 EqFilterKind::LowShelf => Type::LowShelf(gain_db),
                 EqFilterKind::HighShelf => Type::HighShelf(gain_db),
             };
-            let coeffs = Coefficients::<f32>::from_params(ftype, fs, fc, q)
+            let coeffs = Coefficients::<f64>::from_params(ftype, fs, fc, q)
                 .ok()
-                .filter(coeffs_are_finite)
-                .unwrap_or(UNITY_BIQUAD);
-            coeffs_list.push(coeffs);
+                .filter(coeffs_are_finite);
+            match coeffs {
+                Some(c) => {
+                    coeffs_list.push(c);
+                    active_list.push(true);
+                }
+                None => {
+                    coeffs_list.push(UNITY_BIQUAD_F64);
+                    active_list.push(false);
+                }
+            }
         }
 
+        self.active_bands = active_list;
         if self.left_filters.len() == coeffs_list.len() {
             for (idx, c) in coeffs_list.into_iter().enumerate() {
                 self.left_filters[idx].update_coefficients(c);
@@ -330,11 +404,11 @@ impl StereoEqProcessor {
         } else {
             self.left_filters = coeffs_list
                 .iter()
-                .map(|&c| DirectForm1::<f32>::new(c))
+                .map(|&c| DirectForm1::<f64>::new(c))
                 .collect();
             self.right_filters = coeffs_list
                 .iter()
-                .map(|&c| DirectForm1::<f32>::new(c))
+                .map(|&c| DirectForm1::<f64>::new(c))
                 .collect();
         }
     }
@@ -346,6 +420,8 @@ impl StereoEqProcessor {
         for f in &mut self.right_filters {
             f.reset_state();
         }
+        self.preamp_current = self.preamp_linear;
+        self.limiter.reset();
     }
 
     /// Process interleaved stereo `[L, R, L, R, ...]` samples in place with click-free volume smoothing.
@@ -363,34 +439,53 @@ impl StereoEqProcessor {
         if !current_vol.is_finite() {
             *current_vol = target;
         }
+        let target_preamp = if self.enabled {
+            self.preamp_linear
+        } else {
+            1.0
+        };
         for frame in samples.as_chunks_mut::<2>().0 {
             *current_vol += (target - *current_vol) * 0.004;
             if (target - *current_vol).abs() < 1e-4 {
                 *current_vol = target;
             }
+            self.preamp_current += (target_preamp - self.preamp_current) * 0.004;
+            if (target_preamp - self.preamp_current).abs() < 1e-4 {
+                self.preamp_current = target_preamp;
+            }
             let vol = *current_vol;
+            let preamp = f64::from(self.preamp_current);
             let mut l = sanitize_sample(frame[0]);
             let mut r = sanitize_sample(frame[1]);
             if self.enabled {
-                l *= self.preamp_linear;
-                r *= self.preamp_linear;
-                for flt in &mut self.left_filters {
-                    l = flt.run(l);
-                    if !l.is_finite() {
-                        flt.reset_state();
-                        l = 0.0;
+                let mut l64 = f64::from(l) * preamp;
+                let mut r64 = f64::from(r) * preamp;
+                for ((flt_l, flt_r), &active) in self
+                    .left_filters
+                    .iter_mut()
+                    .zip(self.right_filters.iter_mut())
+                    .zip(self.active_bands.iter())
+                {
+                    if !active {
+                        continue;
+                    }
+                    l64 = flt_l.run(l64);
+                    if !l64.is_finite() {
+                        flt_l.reset_state();
+                        l64 = 0.0;
+                    }
+                    r64 = flt_r.run(r64);
+                    if !r64.is_finite() {
+                        flt_r.reset_state();
+                        r64 = 0.0;
                     }
                 }
-                for flt in &mut self.right_filters {
-                    r = flt.run(r);
-                    if !r.is_finite() {
-                        flt.reset_state();
-                        r = 0.0;
-                    }
-                }
+                l = l64 as f32;
+                r = r64 as f32;
             }
-            frame[0] = soft_limit(l * vol);
-            frame[1] = soft_limit(r * vol);
+            let (out_l, out_r) = self.limiter.process_pair(l * vol, r * vol);
+            frame[0] = out_l;
+            frame[1] = out_r;
         }
     }
 
@@ -484,5 +579,24 @@ mod tests {
         assert!((soft_limit(0.97) - 0.97).abs() < 1e-6);
         assert!((soft_limit(0.86) - 0.86).abs() < 1e-6);
         assert!((soft_limit(-0.91) + 0.91).abs() < 1e-6);
+    }
+
+    #[test]
+    fn peak_limiter_tames_overdrive_without_clipping_and_preserves_unity() {
+        let mut limiter = StereoPeakLimiter::new(48_000.0);
+        // Unity signals under threshold (0.96) remain unattenuated.
+        let (ul, ur) = limiter.process_pair(0.75, -0.5);
+        assert!((ul - 0.75).abs() < 1e-6);
+        assert!((ur + 0.5).abs() < 1e-6);
+
+        // Hot transient (+8 dB) is smoothly ducked without exceeding 1.0 or going NaN.
+        let mut max_out = 0.0_f32;
+        for _ in 0..400 {
+            let (ol, or) = limiter.process_pair(2.5, -1.2);
+            assert!(ol.is_finite() && or.is_finite());
+            assert!(ol.abs() <= 1.0 && or.abs() <= 1.0);
+            max_out = max_out.max(ol.abs()).max(or.abs());
+        }
+        assert!(max_out <= 1.0);
     }
 }

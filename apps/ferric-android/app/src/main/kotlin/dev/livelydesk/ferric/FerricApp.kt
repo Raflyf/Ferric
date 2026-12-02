@@ -30,6 +30,7 @@ class FerricApp : Application(), SingletonImageLoader.Factory {
         Thread(
             {
                 runCatching {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
                     SingletonImageLoader.get(applicationContext).diskCache
                     dev.livelydesk.ferric.ui.theme.prewarmGlassShaders()
                 }
@@ -42,7 +43,7 @@ class FerricApp : Application(), SingletonImageLoader.Factory {
         ImageLoader.Builder(context)
             .memoryCache {
                 MemoryCache.Builder()
-                    .maxSizeBytes(36L * 1024L * 1024L)
+                    .maxSizeBytes(24L * 1024L * 1024L)
                     .build()
             }
             .diskCache {
@@ -57,6 +58,11 @@ class FerricApp : Application(), SingletonImageLoader.Factory {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            runCatching {
+                SingletonImageLoader.get(applicationContext).memoryCache?.clear()
+            }
+        }
         if (::store.isInitialized && level >= TRIM_MEMORY_BACKGROUND) {
             store.onTrimMemory()
         }
@@ -66,17 +72,15 @@ class FerricApp : Application(), SingletonImageLoader.Factory {
         Thread(
             {
                 runCatching {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                    Thread.sleep(3_000L)
                     // Prune legacy double-cached artwork_cache under cacheDir if migrated to coil_artwork.
                     pruneDirectoryIfOversized(File(ctx.cacheDir, "WebView"), maxKeepBytes = 2L * 1024L * 1024L)
                     val appWebView = ctx.getDir("webview", MODE_PRIVATE)
                     pruneDirectoryIfOversized(File(appWebView, "Default/Cache"), maxKeepBytes = 2L * 1024L * 1024L)
                     pruneDirectoryIfOversized(File(appWebView, "Default/Code Cache"), maxKeepBytes = 2L * 1024L * 1024L)
                     pruneDirectoryIfOversized(File(appWebView, "Default/GPUCache"), maxKeepBytes = 2L * 1024L * 1024L)
-                    val chromiumDir = File(ctx.applicationInfo.dataDir, "app_webview")
-                    pruneDirectoryIfOversized(File(chromiumDir, "Default/Cache"), maxKeepBytes = 2L * 1024L * 1024L)
-                    pruneDirectoryIfOversized(File(chromiumDir, "Default/Code Cache"), maxKeepBytes = 2L * 1024L * 1024L)
-                    pruneDirectoryIfOversized(File(chromiumDir, "Default/GPUCache"), maxKeepBytes = 2L * 1024L * 1024L)
-                    pruneDirectoryIfOversized(File(chromiumDir, "Default/Service Worker"), maxKeepBytes = 2L * 1024L * 1024L)
+                    pruneDirectoryIfOversized(File(appWebView, "Default/Service Worker"), maxKeepBytes = 2L * 1024L * 1024L)
                 }
             },
             "ferric-cache-hygiene",

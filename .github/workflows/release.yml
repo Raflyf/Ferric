@@ -1,4 +1,4 @@
-name: Ferric Tag Release (Manual Tag Push Only)
+name: Ferric Unified Tag Release (Desktop + Android)
 
 on:
   push:
@@ -8,10 +8,16 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  CARGO_NDK_VERSION: "4.1.2"
+
 jobs:
   build-windows:
-    name: Build, Verify & Package Windows MSI + Portable Release
+    name: Build, Verify & Package Windows MSI + Portable ZIP
     runs-on: windows-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -21,7 +27,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Validate release tag matches Cargo.toml version
+      - name: Validate release tag matches Cargo.toml and build.gradle.kts versions
         shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -36,6 +42,13 @@ jobs:
           }
           if ($Matches[1] -ne $tagVer) {
             throw "Tag version ($tagVer) does not match Cargo.toml ($($Matches[1]))"
+          }
+          $gradle = Get-Content -Raw apps/ferric-android/app/build.gradle.kts
+          if ($gradle -notmatch '(?m)versionName\s*=\s*"(\d+\.\d+\.\d+)"') {
+            throw "Numeric X.Y.Z versionName missing in build.gradle.kts"
+          }
+          if ($Matches[1] -ne $tagVer) {
+            throw "Tag version ($tagVer) does not match build.gradle.kts ($($Matches[1]))"
           }
 
       - name: Setup Rust stable (MSVC)
@@ -117,84 +130,398 @@ jobs:
           $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $exeHash = (Get-FileHash -LiteralPath "$stage/ferric.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           $sums = "$msiHash  $msiName`n$zipHash  $zipName`n$exeHash  ferric.exe`n"
-          [IO.File]::WriteAllText((Join-Path $PWD "dist\SHA256SUMS.txt"), $sums, [Text.Encoding]::ASCII)
+          [IO.File]::WriteAllText((Join-Path $PWD "dist\SHA256SUMS.windows.txt"), $sums, [Text.Encoding]::ASCII)
 
-          $repoUrl = "https://github.com/$($env:GITHUB_REPOSITORY)"
-          $runUrl = "$repoUrl/actions/runs/$($env:GITHUB_RUN_ID)"
-          $changelogRaw = Get-Content -Raw -Encoding UTF8 "CHANGELOG.md"
-          $escapedTag = [regex]::Escape($tag)
-          $sectionPattern = "(?ms)^##\s+$escapedTag\b[^\r\n]*\r?\n(.*?)(?=^---\s*\r?\n|^##\s+v\d|\z)"
-          $sectionBody = ""
-          if ($changelogRaw -match $sectionPattern) {
-            $sectionBody = $Matches[1].Trim()
-          } else {
-            throw "Missing '## $tag' section in CHANGELOG.md"
-          }
-
-          $prevTag = (& git tag --sort=-v:refname | Where-Object { $_ -ne $tag -and $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1)
-          $lines = @(
-            "## Ferric $tag",
-            "",
-            $sectionBody,
-            "",
-            "---",
-            "",
-            "### Download and verification",
-            "",
-            ('- [Windows x64 installer]({0}/releases/download/{1}/{2}) (`{2}`) - Per-user MSI installation' -f $repoUrl, $tag, $msiName),
-            ('- [Portable ZIP]({0}/releases/download/{1}/{2}) (`{2}`) - Native executable, Makepad resources, and docs' -f $repoUrl, $tag, $zipName),
-            ('- [SHA256SUMS.txt]({0}/releases/download/{1}/SHA256SUMS.txt)' -f $repoUrl, $tag),
-            ('- [GitHub Actions build]({0}): formatting, Clippy, unit tests, PE hardening verification, release compilation, and installer build passed.' -f $runUrl),
-            "",
-            ('**Installer SHA256:** `{0}`' -f $msiHash),
-            ('**Portable ZIP SHA256:** `{0}`' -f $zipHash),
-            "",
-            "### Installation notes",
-            "",
-            '- Unsigned build. Keep Windows security protections enabled and verify downloads against `SHA256SUMS.txt`.',
-            '- Local credentials and cookies are encrypted at rest with Windows DPAPI (`CryptProtectData`) and removed completely on full uninstall.',
-            '- Running or tray-minimized Ferric instances close automatically during MSI upgrade or uninstall for a clean file swap and full cleanup.'
-          )
-          if ($prevTag) {
-            $lines += ""
-            $lines += ('**Full Changelog:** [{0}...{1}]({2}/compare/{0}...{1})' -f $prevTag, $tag, $repoUrl)
-          }
-          $releaseNotes = ($lines -join "`n") + "`n"
-          [IO.File]::WriteAllText((Join-Path $PWD "dist\RELEASE_NOTES.md"), $releaseNotes, [Text.Encoding]::UTF8)
-
-      - name: Upload verified release payload
+      - name: Upload verified Windows release payload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-payload
+          name: windows-release-payload
           path: |
             dist/ferricsetup-${{ github.ref_name }}.msi
             dist/Ferric-${{ github.ref_name }}-windows-x86_64.zip
-            dist/SHA256SUMS.txt
-            dist/RELEASE_NOTES.md
+            dist/SHA256SUMS.windows.txt
+          retention-days: 5
+          if-no-files-found: error
+          compression-level: 0
+
+  build-android:
+    name: Build, Verify & Sign Android Dual APKs (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Validate release tag matches Cargo.toml and build.gradle.kts
+        id: meta
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${RELEASE_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "ERROR: Unified release tag '${RELEASE_TAG}' must match vX.Y.Z" >&2
+            exit 1
+          fi
+          TAG_VER="${BASH_REMATCH[1]}"
+          CARGO_VER="$(sed -n 's/^version = "\([0-9]\+\.[0-9]\+\.[0-9]\+\)"/\1/p' Cargo.toml | head -n 1)"
+          GRADLE_VER="$(sed -n 's/.*versionName = "\([0-9]\+\.[0-9]\+\.[0-9]\+\)".*/\1/p' apps/ferric-android/app/build.gradle.kts | head -n 1)"
+          if [ "${CARGO_VER}" != "${TAG_VER}" ] || [ "${GRADLE_VER}" != "${TAG_VER}" ]; then
+            echo "ERROR: Tag (${TAG_VER}), Cargo.toml (${CARGO_VER}), and build.gradle.kts (${GRADLE_VER}) do not match" >&2
+            exit 1
+          fi
+          echo "version=${TAG_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust stable with Android targets
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: cargo-ndk-${{ env.CARGO_NDK_VERSION }}
+
+      - name: Configure Java and Android SDK/NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${JAVA_HOME_21_X64:-}" ] && [ -d "${JAVA_HOME_21_X64}" ]; then
+            echo "JAVA_HOME=${JAVA_HOME_21_X64}" >> "$GITHUB_ENV"
+            echo "${JAVA_HOME_21_X64}/bin" >> "$GITHUB_PATH"
+          elif [ -n "${JAVA_HOME_17_X64:-}" ] && [ -d "${JAVA_HOME_17_X64}" ]; then
+            echo "JAVA_HOME=${JAVA_HOME_17_X64}" >> "$GITHUB_ENV"
+            echo "${JAVA_HOME_17_X64}/bin" >> "$GITHUB_PATH"
+          fi
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          { yes 2>/dev/null || true; } | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --sdk_root="${SDK_ROOT}" \
+            "platforms;android-36" \
+            "platforms;android-35" \
+            "build-tools;36.0.0" \
+            "build-tools;35.0.0" \
+            "ndk;28.2.13676358" >/dev/null
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Install cargo-ndk and Linux audio development libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-ndk >/dev/null 2>&1 || [ "$(cargo ndk --version 2>/dev/null || true)" != "cargo-ndk ${CARGO_NDK_VERSION}" ]; then
+            cargo install cargo-ndk --version "${CARGO_NDK_VERSION}" --locked --force
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - name: Check formatting, Clippy, and unit tests on shared Rust crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy -p ferric-core -p ferric-audio -p ferric-providers -p ferric-sync -p ferric-controller -p ferric-mobile-ffi --all-targets --locked -- -D warnings
+          cargo test -p ferric-core -p ferric-audio -p ferric-providers -p ferric-sync -p ferric-controller -p ferric-mobile-ffi --locked
+
+      - name: Build Android native libraries (arm64-v8a, armeabi-v7a, x86_64) with 16 KB ELF alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_HOME="${{ github.workspace }}/.cargo-ci-tmp"
+          export CARGO_ENCODED_RUSTFLAGS=$'-C\x1flink-arg=-Wl,-z,max-page-size=16384\x1f--remap-path-prefix='"${{ github.workspace }}"$'=.\x1f--remap-path-prefix='"${CARGO_HOME}"$'=cargo-home'
+          mkdir -p apps/ferric-android/app/src/main/jniLibs "${CARGO_HOME}"
+          cp -r "${HOME}/.cargo/." "${CARGO_HOME}/" 2>/dev/null || true
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            --platform 28 \
+            -o apps/ferric-android/app/src/main/jniLibs \
+            build --release -p ferric-mobile-ffi --locked
+          rm -rf "${CARGO_HOME}"
+
+      - name: Verify 16 KB ELF LOAD alignment on 64-bit native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for abi in arm64-v8a x86_64; do
+            SO="apps/ferric-android/app/src/main/jniLibs/${abi}/libferric_mobile_ffi.so"
+            test -f "${SO}"
+            python3 - "${SO}" "${READELF}" <<'PY'
+          import subprocess, sys
+          so, readelf = sys.argv[1], sys.argv[2]
+          out = subprocess.check_output([readelf, "-l", so], text=True)
+          found = 0
+          for line in out.splitlines():
+              parts = line.split()
+              if parts and parts[0] == "LOAD":
+                  found += 1
+                  align = int(parts[-1], 0)
+                  if align < 16384:
+                      sys.exit(f"ERROR: alignment < 16384 in {so}: {line}")
+          if found == 0:
+              sys.exit(f"ERROR: no LOAD segments found in {so}")
+          PY
+          done
+
+      - name: Generate UniFFI Kotlin bindings
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p ferric-mobile-ffi --locked
+          mkdir -p apps/ferric-android/app/build/generated/source/uniffi/kotlin
+          cargo run -p ferric-mobile-ffi --features bindgen-cli --bin uniffi-bindgen -- generate \
+            --library target/debug/libferric_mobile_ffi.so \
+            --language kotlin \
+            --out-dir apps/ferric-android/app/build/generated/source/uniffi/kotlin \
+            --no-format
+
+      - name: Decode Android release keystore from repository secrets
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.FERRIC_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64:-}" ]; then
+            echo "ERROR: FERRIC_KEYSTORE_BASE64 secret is required for release APK signing." >&2
+            exit 1
+          fi
+          KS_FILE="${RUNNER_TEMP}/ferric-release.jks"
+          printf '%s' "${KEYSTORE_B64}" | base64 -d > "${KS_FILE}"
+          chmod 600 "${KS_FILE}"
+          echo "FERRIC_KEYSTORE_PATH=${KS_FILE}" >> "$GITHUB_ENV"
+
+      - name: Run Android Gradle unit tests, lint, and dual-APK release build
+        shell: bash
+        working-directory: apps/ferric-android
+        env:
+          FERRIC_KEYSTORE_PASSWORD: ${{ secrets.FERRIC_KEYSTORE_PASSWORD }}
+          FERRIC_KEY_ALIAS: ${{ secrets.FERRIC_KEYSTORE_ALIAS }}
+          FERRIC_KEY_PASSWORD: ${{ secrets.FERRIC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon
+
+      - name: Remove temporary release keystore from runner
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/ferric-release.jks"
+
+      - name: Verify APK zipalign (16 KB), signatures, and merged 64-bit .so alignment
+        shell: bash
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ZIPALIGN="${ANDROID_HOME}/build-tools/35.0.0/zipalign"
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          ARM64_NAME="ferric-v${VER}-android-arm64-v8a.apk"
+          UNIV_NAME="ferric-v${VER}-android-universal.apk"
+          mkdir -p dist/android
+          cp apps/ferric-android/app/build/outputs/apk/release/app-arm64-v8a-release.apk "dist/android/${ARM64_NAME}"
+          cp apps/ferric-android/app/build/outputs/apk/release/app-universal-release.apk "dist/android/${UNIV_NAME}"
+
+          for apk in "dist/android/${ARM64_NAME}" "dist/android/${UNIV_NAME}"; do
+            "${ZIPALIGN}" -c -P 16 4 "${apk}"
+          done
+
+          python3 - "dist/android/${UNIV_NAME}" "${READELF}" <<'PY'
+          import os, subprocess, sys, tempfile, zipfile
+          univ_apk, readelf = sys.argv[1], sys.argv[2]
+          required = [
+              "lib/arm64-v8a/libferric_mobile_ffi.so",
+              "lib/armeabi-v7a/libferric_mobile_ffi.so",
+              "lib/x86_64/libferric_mobile_ffi.so",
+              "lib/arm64-v8a/libjnidispatch.so",
+              "lib/armeabi-v7a/libjnidispatch.so",
+              "lib/x86_64/libjnidispatch.so",
+          ]
+          with zipfile.ZipFile(univ_apk) as zf, tempfile.TemporaryDirectory() as tmp:
+              names = set(zf.namelist())
+              for entry in required:
+                  if entry not in names:
+                      sys.exit(f"ERROR: universal APK missing {entry}")
+              for entry in sorted(names):
+                  if entry.endswith(".so") and (entry.startswith("lib/arm64-v8a/") or entry.startswith("lib/x86_64/")):
+                      out_path = os.path.join(tmp, os.path.basename(entry))
+                      with zf.open(entry) as src, open(out_path, "wb") as dst:
+                          dst.write(src.read())
+                      out = subprocess.check_output([readelf, "-l", out_path], text=True)
+                      for line in out.splitlines():
+                          parts = line.split()
+                          if parts and parts[0] == "LOAD":
+                              align = int(parts[-1], 0)
+                              if align < 16384:
+                                  sys.exit(f"ERROR: APK bundled {entry} is <16 KB aligned: {line}")
+          print("OK: All APK-bundled 64-bit native libraries and zipalign (-P 16) verified")
+          PY
+
+          "${APKSIGNER}" verify --print-certs "dist/android/${ARM64_NAME}" > dist/android/arm64-certs.txt
+          "${APKSIGNER}" verify --print-certs "dist/android/${UNIV_NAME}" > dist/android/univ-certs.txt
+          SIGNER_SHA256="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' dist/android/arm64-certs.txt | head -n 1)"
+          SIGNER_DN="$(sed -n 's/^Signer #1 certificate DN: //p' dist/android/arm64-certs.txt | head -n 1)"
+          test -n "${SIGNER_SHA256}"
+          if grep -qi "Android Debug" dist/android/arm64-certs.txt dist/android/univ-certs.txt; then
+            echo "ERROR: APK is unexpectedly signed with debug certificate" >&2
+            exit 1
+          fi
+          rm -f dist/android/arm64-certs.txt dist/android/univ-certs.txt
+
+          (
+            cd dist/android
+            sha256sum "${ARM64_NAME}" "${UNIV_NAME}" > SHA256SUMS.android.txt
+          )
+          {
+            printf 'SIGNER_DN=%s\n' "${SIGNER_DN}"
+            printf 'SIGNER_SHA256=%s\n' "${SIGNER_SHA256}"
+          } > dist/android/android-signer.env
+
+      - name: Upload verified Android release payload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-release-payload
+          path: |
+            dist/android/ferric-v${{ steps.meta.outputs.version }}-android-arm64-v8a.apk
+            dist/android/ferric-v${{ steps.meta.outputs.version }}-android-universal.apk
+            dist/android/SHA256SUMS.android.txt
+            dist/android/android-signer.env
           retention-days: 5
           if-no-files-found: error
           compression-level: 0
 
   publish-release:
-    name: Publish GitHub Release
-    needs: build-windows
+    name: Publish Unified GitHub Release (Desktop + Android)
+    needs: [build-windows, build-android]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - name: Download verified release payload
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Download verified Windows payload
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-payload
+          name: windows-release-payload
           path: dist
 
-      - name: Publish GitHub Release
+      - name: Download verified Android payload
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: android-release-payload
+          path: dist/android
+
+      - name: Merge SHA256SUMS.txt and build unified RELEASE_NOTES.md
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO_URL: https://github.com/${{ github.repository }}
+          WIN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mv "dist/android/ferric-${RELEASE_TAG}-android-arm64-v8a.apk" dist/
+          mv "dist/android/ferric-${RELEASE_TAG}-android-universal.apk" dist/
+          tr -d '\r' < dist/SHA256SUMS.windows.txt > dist/SHA256SUMS.txt
+          tr -d '\r' < dist/android/SHA256SUMS.android.txt >> dist/SHA256SUMS.txt
+
+          python3 - "${RELEASE_TAG}" "${REPO_URL}" "${WIN_URL}" <<'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          tag, repo_url, run_url = sys.argv[1:4]
+          ver = tag.removeprefix("v")
+          msi_name = f"ferricsetup-{tag}.msi"
+          zip_name = f"Ferric-{tag}-windows-x86_64.zip"
+          arm64_name = f"ferric-{tag}-android-arm64-v8a.apk"
+          univ_name = f"ferric-{tag}-android-universal.apk"
+
+          sums_lines = Path("dist/SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
+          sums = {}
+          for line in sums_lines:
+              parts = line.split("  ", 1)
+              if len(parts) == 2:
+                  sums[parts[1].strip()] = parts[0].strip()
+          for req in (msi_name, zip_name, arm64_name, univ_name):
+              if req not in sums:
+                  sys.exit(f"Missing checksum for {req} in merged SHA256SUMS.txt")
+
+          signer_env = {}
+          for line in Path("dist/android/android-signer.env").read_text(encoding="utf-8").splitlines():
+              if "=" in line:
+                  k, v = line.split("=", 1)
+                  signer_env[k.strip()] = v.strip()
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pat = re.compile(
+              rf"^##\s+{re.escape(tag)}\b[^\r\n]*\r?\n(.*?)(?=^---\s*\r?\n|^##\s+v\d|\Z)",
+              re.M | re.S,
+          )
+          m = pat.search(changelog)
+          if not m:
+              sys.exit(f"Missing '## {tag}' section in CHANGELOG.md")
+          section_body = m.group(1).strip()
+
+          tags_raw = subprocess.check_output(["git", "tag", "--sort=-v:refname"], text=True).splitlines()
+          prev_tag = next((t.strip() for t in tags_raw if t.strip() != tag and re.match(r"^v\d+\.\d+\.\d+$", t.strip())), "")
+
+          lines = [
+              f"## Ferric {tag}",
+              "",
+              section_body,
+              "",
+              "---",
+              "",
+              "### Download and verification",
+              "",
+              f"- [Windows x64 Installer (MSI)]({repo_url}/releases/download/{tag}/{msi_name}) (`{msi_name}`)",
+              f"- [Windows x64 Portable (ZIP)]({repo_url}/releases/download/{tag}/{zip_name}) (`{zip_name}`)",
+              f"- [Android arm64-v8a APK]({repo_url}/releases/download/{tag}/{arm64_name}) (`{arm64_name}`) - Recommended",
+              f"- [Android Universal APK]({repo_url}/releases/download/{tag}/{univ_name}) (`{univ_name}`) - `arm64-v8a` + `armeabi-v7a` + `x86_64`",
+              f"- [SHA256SUMS.txt]({repo_url}/releases/download/{tag}/SHA256SUMS.txt)",
+              f"- [GitHub Actions unified build]({run_url}): Windows PE hardening + Rust suite + 3-ABI Android 16 KB ELF alignment + release APK signing passed.",
+              "",
+              f"**Windows MSI SHA256:** `{sums[msi_name]}`",
+              f"**Windows ZIP SHA256:** `{sums[zip_name]}`",
+              f"**Android arm64-v8a SHA256:** `{sums[arm64_name]}`",
+              f"**Android Universal SHA256:** `{sums[univ_name]}`",
+              f"**Android Signer DN:** `{signer_env.get('SIGNER_DN', '')}`",
+              f"**Android Certificate SHA256:** `{signer_env.get('SIGNER_SHA256', '')}`",
+              "",
+              "### Installation notes",
+              "",
+              "- Windows binary is currently unsigned; verify `SHA256SUMS.txt` and keep Windows protections enabled.",
+              "- Android APKs are signed with the official Ferric release keystore; enable Install unknown apps if sideloading.",
+          ]
+          if prev_tag:
+              lines.extend(["", f"**Full Changelog:** [{prev_tag}...{tag}]({repo_url}/compare/{prev_tag}...{tag})"])
+          Path("dist/RELEASE_NOTES.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Publish Unified GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: Ferric ${{ github.ref_name }}
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: false
+          make_latest: true
+          fail_on_unmatched_files: true
           files: |
             dist/ferricsetup-${{ github.ref_name }}.msi
             dist/Ferric-${{ github.ref_name }}-windows-x86_64.zip
+            dist/ferric-${{ github.ref_name }}-android-arm64-v8a.apk
+            dist/ferric-${{ github.ref_name }}-android-universal.apk
             dist/SHA256SUMS.txt

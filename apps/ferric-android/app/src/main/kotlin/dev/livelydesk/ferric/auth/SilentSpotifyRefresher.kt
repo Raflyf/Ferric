@@ -31,108 +31,142 @@ class SilentSpotifyRefresher(
     fun triggerRefresh() {
         if (!inFlight.compareAndSet(false, true)) return
         mainHandler.post {
-            val cm = CookieManager.getInstance()
-            val cookie = cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN).orEmpty()
-            val spDc = LoginHostAllowlist.extractSpDc(cookie)
-            if (spDc.isNullOrEmpty()) {
-                inFlight.set(false)
-                onFailed()
-                return@post
-            }
-
-            val finished = AtomicBoolean(false)
-            val wv = WebView(appContext).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                settings.setSupportMultipleWindows(false)
-                settings.userAgentString = settings.userAgentString
-                    ?.replace("; wv", "")
-                    ?.replace("Version/4.0 ", "")
-                    ?: settings.userAgentString
-            }
-            cm.setAcceptCookie(true)
-            cm.setAcceptThirdPartyCookies(wv, true)
-
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                WebViewCompat.addDocumentStartJavaScript(
-                    wv,
-                    LoginHostAllowlist.SPOTIFY_TOKEN_HOOK_JS,
-                    setOf(LoginHostAllowlist.SPOTIFY_ORIGIN),
-                )
-            }
-
-            lateinit var pollTask: Runnable
-            lateinit var timeoutRunnable: Runnable
-
-            fun teardown() {
-                mainHandler.post {
-                    mainHandler.removeCallbacks(pollTask)
-                    mainHandler.removeCallbacks(timeoutRunnable)
-                    runCatching {
-                        wv.stopLoading()
-                        wv.destroy()
-                    }
+            var wvRef: WebView? = null
+            try {
+                val cm = CookieManager.getInstance()
+                val cookie = cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN).orEmpty()
+                val spDc = LoginHostAllowlist.extractSpDc(cookie)
+                if (spDc.isNullOrEmpty()) {
                     inFlight.set(false)
-                }
-            }
-
-            timeoutRunnable = Runnable {
-                if (finished.compareAndSet(false, true)) {
-                    teardown()
                     onFailed()
+                    return@post
                 }
-            }
 
-            pollTask = object : Runnable {
-                override fun run() {
-                    if (finished.get()) return
-                    wv.evaluateJavascript("window.__ferricToken || null") { raw ->
-                        val token = LoginHostAllowlist.parseAccessTokenFromJson(raw)
-                        if (token != null && finished.compareAndSet(false, true)) {
-                            val latestCookie = cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN).orEmpty()
-                            val latestSpDc = LoginHostAllowlist.extractSpDc(latestCookie) ?: spDc
-                            teardown()
-                            onRefreshed(token, "sp_dc=$latestSpDc")
-                        } else if (!finished.get()) {
-                            mainHandler.postDelayed(this, 1_000L)
+                val finished = AtomicBoolean(false)
+                val wv = WebView(appContext).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    settings.setSupportMultipleWindows(false)
+                    settings.userAgentString = settings.userAgentString
+                        ?.replace("; wv", "")
+                        ?.replace("Version/4.0 ", "")
+                        ?: settings.userAgentString
+                }
+                wvRef = wv
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(wv, true)
+
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        wv,
+                        LoginHostAllowlist.SPOTIFY_TOKEN_HOOK_JS,
+                        setOf(LoginHostAllowlist.SPOTIFY_ORIGIN),
+                    )
+                }
+
+                lateinit var pollTask: Runnable
+                lateinit var timeoutRunnable: Runnable
+
+                fun teardown() {
+                    mainHandler.post {
+                        mainHandler.removeCallbacks(pollTask)
+                        mainHandler.removeCallbacks(timeoutRunnable)
+                        runCatching {
+                            wv.stopLoading()
+                            wv.destroy()
                         }
-                    }
-                }
-            }
-
-            wv.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                ): Boolean {
-                    val url = request?.url?.toString() ?: return true
-                    return !LoginHostAllowlist.isAllowedNavigationUrl(WebLoginTarget.SPOTIFY, url)
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    if (url?.startsWith(LoginHostAllowlist.SPOTIFY_ORIGIN) == true) {
-                        view?.evaluateJavascript(LoginHostAllowlist.SPOTIFY_TOKEN_HOOK_JS, null)
+                        inFlight.set(false)
                     }
                 }
 
-                override fun onRenderProcessGone(
-                    view: WebView?,
-                    detail: RenderProcessGoneDetail?,
-                ): Boolean {
+                timeoutRunnable = Runnable {
                     if (finished.compareAndSet(false, true)) {
                         teardown()
                         onFailed()
                     }
-                    return true
                 }
-            }
 
-            mainHandler.postDelayed(timeoutRunnable, 15_000L)
-            mainHandler.postDelayed(pollTask, 1_500L)
-            wv.loadUrl("${LoginHostAllowlist.SPOTIFY_ORIGIN}/")
+                pollTask = object : Runnable {
+                    override fun run() {
+                        if (finished.get()) return
+                        try {
+                            wv.evaluateJavascript("window.__ferricToken || null") { raw ->
+                                val token = LoginHostAllowlist.parseAccessTokenFromJson(raw)
+                                if (token != null && finished.compareAndSet(false, true)) {
+                                    val latestCookie = runCatching { cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN) }
+                                        .getOrNull()
+                                        .orEmpty()
+                                    val latestSpDc = LoginHostAllowlist.extractSpDc(latestCookie) ?: spDc
+                                    teardown()
+                                    onRefreshed(token, "sp_dc=$latestSpDc")
+                                } else if (!finished.get()) {
+                                    mainHandler.postDelayed(this, 1_000L)
+                                }
+                            }
+                        } catch (_: Throwable) {
+                            if (finished.compareAndSet(false, true)) {
+                                teardown()
+                                onFailed()
+                            }
+                        }
+                    }
+                }
+
+                wv.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): Boolean {
+                        val url = request?.url?.toString() ?: return true
+                        return !LoginHostAllowlist.isAllowedSilentSpotifyUrl(url)
+                    }
+
+                    override fun onPageStarted(
+                        view: WebView?,
+                        url: String?,
+                        favicon: android.graphics.Bitmap?,
+                    ) {
+                        if (LoginHostAllowlist.isExactOrigin(url, LoginHostAllowlist.SPOTIFY_ORIGIN)) {
+                            runCatching {
+                                view?.evaluateJavascript(LoginHostAllowlist.SPOTIFY_TOKEN_HOOK_JS, null)
+                            }
+                        }
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        if (LoginHostAllowlist.isExactOrigin(url, LoginHostAllowlist.SPOTIFY_ORIGIN)) {
+                            runCatching {
+                                view?.evaluateJavascript(LoginHostAllowlist.SPOTIFY_TOKEN_HOOK_JS, null)
+                            }
+                        }
+                    }
+
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: RenderProcessGoneDetail?,
+                    ): Boolean {
+                        if (finished.compareAndSet(false, true)) {
+                            teardown()
+                            onFailed()
+                        }
+                        return true
+                    }
+                }
+
+                mainHandler.postDelayed(timeoutRunnable, 15_000L)
+                mainHandler.postDelayed(pollTask, 1_500L)
+                wv.loadUrl("${LoginHostAllowlist.SPOTIFY_ORIGIN}/")
+            } catch (_: Throwable) {
+                runCatching {
+                    wvRef?.stopLoading()
+                    wvRef?.destroy()
+                }
+                inFlight.set(false)
+                onFailed()
+            }
         }
     }
 }

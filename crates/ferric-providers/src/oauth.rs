@@ -955,8 +955,30 @@ struct SpotifyArtist {
 }
 
 #[derive(Debug, Deserialize)]
+struct SpotifyImage {
+    url: String,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+fn pick_best_spotify_image(images: &[SpotifyImage]) -> Option<String> {
+    images
+        .iter()
+        .filter(|img| img.url.trim().starts_with("https://"))
+        .min_by_key(|img| {
+            let dim = img.height.or(img.width).unwrap_or(640);
+            dim.abs_diff(640)
+        })
+        .map(|img| img.url.trim().to_string())
+}
+
+#[derive(Debug, Deserialize)]
 struct SpotifyAlbum {
     name: String,
+    #[serde(default)]
+    images: Vec<SpotifyImage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -994,6 +1016,8 @@ struct SpotifyPlaylistSummary {
     name: String,
     description: Option<String>,
     snapshot_id: Option<String>,
+    #[serde(default)]
+    images: Vec<SpotifyImage>,
 }
 
 fn map_spotify_track(raw: SpotifyTrackObject, liked: bool) -> Option<Track> {
@@ -1022,11 +1046,19 @@ fn map_spotify_track(raw: SpotifyTrackObject, liked: bool) -> Option<Track> {
         artist.push_str("Unknown Artist");
     }
 
-    let album = raw
-        .album
-        .map(|a| a.name.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Spotify".to_string());
+    let (album, thumbnail_url) = match raw.album {
+        Some(a) => {
+            let cover = pick_best_spotify_image(&a.images);
+            let name = a.name.trim().to_string();
+            let final_name = if name.is_empty() {
+                "Spotify".to_string()
+            } else {
+                name
+            };
+            (final_name, cover)
+        }
+        None => ("Spotify".to_string(), None),
+    };
 
     let isrc = raw
         .external_ids
@@ -1049,7 +1081,7 @@ fn map_spotify_track(raw: SpotifyTrackObject, liked: bool) -> Option<Track> {
         isrc,
         spotify_id: Some(spotify_id),
         youtube_video_id: None,
-        thumbnail_url: None,
+        thumbnail_url,
         replay_gain_db: 0,
         liked,
     })
@@ -1285,7 +1317,7 @@ pub fn sync_spotify_catalog_with_snapshots(
                         .description
                         .map(|d| d.trim().to_string())
                         .unwrap_or_default(),
-                    thumbnail_url: None,
+                    thumbnail_url: pick_best_spotify_image(&pl.images),
                 };
                 playlists.push(SyncedPlaylistBundle {
                     playlist,
@@ -1559,7 +1591,7 @@ fn build_yt_track(
     } else {
         "YouTube".to_string()
     };
-    let thumb = Some(format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg"));
+    let thumb = Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
     Track {
         id: format!("ytmusic:{video_id}"),
         title: if cleaned.title.is_empty() {

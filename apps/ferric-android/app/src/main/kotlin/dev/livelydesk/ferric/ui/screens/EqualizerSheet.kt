@@ -245,14 +245,19 @@ fun EqualizerSheet(
                 val tabs = EqStudioTab.entries
                 val selectedIdx = tabs.indexOf(selectedTab).coerceAtLeast(0)
                 val segWidth = (maxWidth - 8.dp) / tabs.size.toFloat()
-                val pillOffset by animateDpAsState(
+                val pillOffsetState = animateDpAsState(
                     targetValue = 4.dp + segWidth * selectedIdx,
                     animationSpec = tween(durationMillis = 220, easing = FerricEaseOut),
                     label = "eqTabPillOffset",
                 )
                 Box(
                     modifier = Modifier
-                        .offset(x = pillOffset, y = 4.dp)
+                        .offset {
+                            androidx.compose.ui.unit.IntOffset(
+                                pillOffsetState.value.roundToPx(),
+                                4.dp.roundToPx(),
+                            )
+                        }
                         .width(segWidth)
                         .height(34.dp)
                         .clip(RoundedCornerShape(999.dp))

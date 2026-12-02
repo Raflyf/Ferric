@@ -21,3 +21,4 @@ cpal.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 oboe.workspace = true
+oboe-sys.workspace = true

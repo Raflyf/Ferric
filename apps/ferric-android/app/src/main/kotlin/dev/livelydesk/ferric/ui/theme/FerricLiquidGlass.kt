@@ -8,6 +8,7 @@ import android.graphics.Shader
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.ui.draw.drawBehind
 import androidx.activity.compose.BackHandler
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.Animatable
@@ -216,6 +217,7 @@ private class FerricBackdropTargetNode(
     var backdrop: FerricBackdropState?,
 ) : Modifier.Node(), DrawModifierNode, FerricBackdropObserver {
     private var subscribedTo: FerricBackdropState? = null
+    private var lastDrawnVersion: Long = -1L
 
     override fun onAttach() {
         syncSubscription()
@@ -224,6 +226,7 @@ private class FerricBackdropTargetNode(
     override fun onDetach() {
         subscribedTo?.detachObserver(this)
         subscribedTo = null
+        lastDrawnVersion = -1L
     }
 
     fun updateBackdrop(next: FerricBackdropState?) {
@@ -241,15 +244,18 @@ private class FerricBackdropTargetNode(
         prev?.detachObserver(this)
         next?.attachObserver(this)
         subscribedTo = next
+        lastDrawnVersion = -1L
     }
 
     override fun onBackdropUpdated() {
-        if (isAttached) {
+        val currentVersion = backdrop?.version ?: -1L
+        if (isAttached && currentVersion != lastDrawnVersion) {
             invalidateDraw()
         }
     }
 
     override fun ContentDrawScope.draw() {
+        lastDrawnVersion = backdrop?.version ?: -1L
         drawContent()
     }
 }
@@ -277,6 +283,8 @@ private class FerricBackdropTargetElement(
  * Captures the underlying scrollable surface at 1:1 screen resolution into [backdrop] so sibling
  * [HERO_LENS] overlays above it can render crisp single-pass optical Liquid Glass refraction.
  */
+private val activeBackdropRecordDepth = ThreadLocal.withInitial { 0 }
+
 fun Modifier.ferricBackdropSource(
     backdrop: FerricBackdropState,
     enabled: Boolean = true,
@@ -296,12 +304,14 @@ fun Modifier.ferricBackdropSource(
                     return@drawWithContent
                 }
             }
+            val recordDepth = activeBackdropRecordDepth.get() ?: 0
             if (enabled && freezeCapture && backdrop.hasRecorded) {
                 // During rapid 220ms full-screen crossfades, keep painting live UI directly without
                 // re-recording both fading layers into a full-screen FBO + 2x RenderEffect passes.
                 drawContent()
-            } else if (enabled && !backdrop.isRecordingSource && size.width >= 1f && size.height >= 1f) {
+            } else if (enabled && recordDepth == 0 && !backdrop.isRecordingSource && size.width >= 1f && size.height >= 1f) {
                 backdrop.isRecordingSource = true
+                activeBackdropRecordDepth.set(recordDepth + 1)
                 try {
                     backdrop.graphicsLayer.record {
                         this@drawWithContent.drawContent()
@@ -316,6 +326,7 @@ fun Modifier.ferricBackdropSource(
                         backdrop.hasRecorded = true
                     }
                 } finally {
+                    activeBackdropRecordDepth.set(recordDepth)
                     backdrop.isRecordingSource = false
                 }
                 drawLayer(backdrop.graphicsLayer)
@@ -357,11 +368,20 @@ float sdRoundedRect(float2 coord, float2 halfSize, float radius) {
     return outside + inside;
 }
 
+float2 safeSign(float2 v) {
+    return float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+float2 safeNormalize(float2 v) {
+    float lenSq = dot(v, v);
+    return lenSq > 1e-6 ? v * inversesqrt(lenSq) : float2(0.0);
+}
+
 float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius, float useSharpDiagonals) {
     float2 cornerCoord = abs(coord) - (halfSize - float2(radius));
-    float2 s = sign(coord);
+    float2 s = safeSign(coord);
     if (cornerCoord.x >= 0.0 || cornerCoord.y >= 0.0) {
-        return s * normalize(max(cornerCoord, 0.0) + float2(1e-4));
+        return s * safeNormalize(max(cornerCoord, 0.0) + float2(1e-4));
     } else if (useSharpDiagonals > 0.5) {
         float gradX = step(cornerCoord.y, cornerCoord.x);
         return s * float2(gradX, 1.0 - gradX);
@@ -370,7 +390,7 @@ float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius, float useS
         // while capsule pills (radius >= halfH) stay strictly in the upper branch and remain identical.
         float band = max(min(halfSize.x, halfSize.y) * 0.55, 28.0);
         float w = smoothstep(-band, band, cornerCoord.x - cornerCoord.y);
-        return s * normalize(float2(w, 1.0 - w) + float2(1e-4));
+        return s * safeNormalize(float2(w, 1.0 - w) + float2(1e-4));
     }
 }
 
@@ -408,11 +428,11 @@ half4 main(float2 coord) {
     // Symmetrical boundary normal: pills & Share Card facets keep pillGrad; cards/sheets smoothly eliminate diagonals.
     float gradRadius = min(radius * 1.25, minHalf);
     float2 gradBase = gradSdRoundedRect(centeredCoord, halfSize, gradRadius, sharpDiagonals);
-    float2 radialDir = dot(aspectCoord, aspectCoord) > 1e-5 ? normalize(aspectCoord) : float2(0.0);
-    float2 pillGrad = normalize(gradBase + radialDir * (0.28 * (1.0 - 0.35 * u)));
-    float2 boxGrad = normalize(mix(gradBase, radialDir, clamp(0.88 * (1.0 - edgeT * 0.65), 0.0, 1.0)));
+    float2 radialDir = safeNormalize(aspectCoord);
+    float2 pillGrad = safeNormalize(gradBase + radialDir * (0.28 * (1.0 - 0.35 * u)));
+    float2 boxGrad = safeNormalize(mix(gradBase, radialDir, clamp(0.88 * (1.0 - edgeT * 0.65), 0.0, 1.0)));
     float2 grad = depthEffect > 0.5
-        ? normalize(mix(pillGrad, boxGrad, boxRatio))
+        ? safeNormalize(mix(pillGrad, boxGrad, boxRatio))
         : gradBase;
 
     // Inward convex barrel dome + full-surface lens bend: normalize dome amplitude against large
@@ -458,11 +478,12 @@ uniform float4 bottomColor;
 
 float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius) {
     float2 cornerCoord = abs(coord) - (halfSize - float2(radius));
+    float2 s = float2(coord.x >= 0.0 ? 1.0 : -1.0, coord.y >= 0.0 ? 1.0 : -1.0);
     if (cornerCoord.x >= 0.0 || cornerCoord.y >= 0.0) {
-        return sign(coord) * normalize(max(cornerCoord, 0.0) + float2(1e-5));
+        return s * normalize(max(cornerCoord, 0.0) + float2(1e-5));
     } else {
         float gradX = step(cornerCoord.y, cornerCoord.x);
-        return sign(coord) * float2(gradX, 1.0 - gradX);
+        return s * float2(gradX, 1.0 - gradX);
     }
 }
 
@@ -471,7 +492,7 @@ half4 main(float2 coord) {
     float r = min(cornerRadius * 1.5, minHalf);
     float2 g = gradSdRoundedRect(centered, halfSize, r);
     float d = dot(g, lightDir);
-    float intensity = pow(abs(d), falloff);
+    float intensity = pow(max(abs(d), 1e-4), falloff);
     float4 rim = d >= 0.0 ? topColor : bottomColor;
     float a = clamp(rim.a * (0.14 + intensity * 0.86), 0.0, 1.0);
     return half4(rim.rgb * a, a);
@@ -564,8 +585,15 @@ private object GlassApi31Bridge {
         )
     }
 
+    fun isCrossWindowBlurEnabled(context: android.content.Context): Boolean = runCatching {
+        context.getSystemService(android.view.WindowManager::class.java)?.isCrossWindowBlurEnabled == true
+    }.getOrDefault(false)
+
     fun applyWindowBlur(window: android.view.Window, radiusPx: Int) {
         runCatching {
+            if (radiusPx > 0) {
+                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+            }
             window.setBackgroundBlurRadius(radiusPx)
         }
     }
@@ -590,7 +618,7 @@ private object GlassApi33Bridge {
         refractionAmountPx: Float,
         dispersion: Float,
         sharpDiagonals: Boolean,
-    ): androidx.compose.ui.graphics.RenderEffect {
+    ): androidx.compose.ui.graphics.RenderEffect = runCatching {
         val shader = (cache.refractionShader as? RuntimeShader)
             ?: RuntimeShader(REFRACTION_DISPERSION_AGSL).also { cache.refractionShader = it }
         val halfW = (widthPx * 0.5f).coerceAtLeast(1f)
@@ -609,7 +637,9 @@ private object GlassApi33Bridge {
         shader.setFloatUniform("chromaticAberration", dispersion.coerceIn(0f, 1.25f))
         shader.setFloatUniform("sharpDiagonals", if (sharpDiagonals) 1.0f else 0.0f)
         val lensEffect = RenderEffect.createRuntimeShaderEffect(shader, "content")
-        return RenderEffect.createChainEffect(lensEffect, baseBlur).asComposeRenderEffect()
+        RenderEffect.createChainEffect(lensEffect, baseBlur).asComposeRenderEffect()
+    }.getOrElse {
+        baseBlur.asComposeRenderEffect()
     }
 
     fun buildRimBrush(
@@ -618,7 +648,7 @@ private object GlassApi33Bridge {
         heightPx: Float,
         radiusPx: Float,
         isLight: Boolean,
-    ): ShaderBrush {
+    ): ShaderBrush? = runCatching {
         val shader = (cache.rimShader as? RuntimeShader)
             ?: RuntimeShader(SPECULAR_RIM_AGSL).also { cache.rimShader = it }
         val halfW = (widthPx * 0.5f).coerceAtLeast(1f)
@@ -636,8 +666,8 @@ private object GlassApi33Bridge {
             shader.setFloatUniform("topColor", 1.0f, 1.0f, 1.0f, 0.62f)
             shader.setFloatUniform("bottomColor", 0.90f, 0.94f, 1.0f, 0.34f)
         }
-        return ShaderBrush(shader).also { cache.cachedRimBrush = it }
-    }
+        ShaderBrush(shader).also { cache.cachedRimBrush = it }
+    }.getOrNull()
 
     fun prewarm() {
         runCatching {
@@ -941,6 +971,11 @@ fun Modifier.ferricLiquidGlass(
                     cache.lastDx = dx
                     cache.lastDy = dy
                     glassLayer.clip = true
+                    if (Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2) {
+                        // API 31-32 HWUI (notably emulator/GLES drivers) can cache stale blur FBOs
+                        // unless the RenderEffect reference is cleared before assigning and re-recording.
+                        glassLayer.renderEffect = null
+                    }
                     glassLayer.renderEffect = cache.cachedEffect
                     glassLayer.record(size = IntSize(paddedW, paddedH)) {
                         // Solid canvas anchor ensures blur & lens bezel sampling NEVER touch alpha=0 pixels.
@@ -1105,6 +1140,14 @@ fun FerricSheetPortalOverlay(
         }
     }
 
+    LegacyStaticBackdropBlurEffect(
+        backdrop = sheetBackdrop,
+        enabled = palette.isLiquidGlass,
+        debounceMs = 80L,
+        blurRadius = 9,
+        saturation = 1.38f,
+    )
+
     Box(modifier = Modifier.fillMaxSize()) {
         host.entries.forEach { entry ->
             key(entry) {
@@ -1219,19 +1262,10 @@ private fun FerricSheetWindowItem(
     val sheetCorner = 28.dp
     val solidShape = RoundedCornerShape(topStart = sheetCorner, topEnd = sheetCorner)
     val liquidShape = RoundedCornerShape(sheetCorner)
-    val opacityNorm = palette.glassOpacity.coerceIn(0.15f, 0.95f)
-    val sheetAnchorAlpha = (0.12f + opacityNorm * 0.14f).coerceIn(0.14f, 0.28f)
     val dismissInteraction = remember { MutableInteractionSource() }
     var sheetRestOffset by remember(entry) { mutableStateOf(Offset.Zero) }
     val legacySheetScrim = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) 0.42f else 0.26f
-
-    LegacyStaticBackdropBlurEffect(
-        backdrop = sheetBackdrop,
-        enabled = palette.isLiquidGlass,
-        debounceMs = 80L,
-        blurRadius = 9,
-        saturation = 1.38f,
-    )
+    val scrimMaxAlpha = if (palette.isLiquidGlass) legacySheetScrim else 0.48f
 
     Box(modifier = Modifier.fillMaxSize()) {
         // 1. Sharp unblurred underlying screen softly dimmed behind the optical glass lens
@@ -1239,7 +1273,9 @@ private fun FerricSheetWindowItem(
             modifier = Modifier
                 .fillMaxSize()
                 .blockUnderlyingTouches()
-                .background(Color.Black.copy(alpha = (if (palette.isLiquidGlass) legacySheetScrim else 0.48f) * scrimAlpha.value))
+                .drawBehind {
+                    drawRect(Color.Black.copy(alpha = scrimMaxAlpha * scrimAlpha.value))
+                }
                 .clickable(
                     interactionSource = dismissInteraction,
                     indication = null,
@@ -1403,7 +1439,10 @@ fun FerricModalBottomSheet(
     }
 
     val opacityNorm = palette.glassOpacity.coerceIn(0.15f, 0.95f)
-    val sheetBgAlpha = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val windowBlurActive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        GlassApi31Bridge.isCrossWindowBlurEnabled(context)
+    val sheetBgAlpha = if (!windowBlurActive) {
         (0.88f + opacityNorm * 0.08f).coerceIn(0.88f, 0.96f)
     } else {
         (0.26f + opacityNorm * 0.22f).coerceIn(0.24f, 0.52f)
@@ -1420,12 +1459,12 @@ fun FerricModalBottomSheet(
         modifier = modifier,
         sheetState = sheetState,
         containerColor = Color.Transparent,
-        scrimColor = Color.Black.copy(alpha = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) 0.42f else 0.14f),
+        scrimColor = Color.Black.copy(alpha = if (windowBlurActive) 0.14f else 0.42f),
         dragHandle = null,
     ) {
         val view = LocalView.current
         SideEffect {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (windowBlurActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val window = (view.parent as? DialogWindowProvider)?.window
                 if (window != null) {
                     GlassApi31Bridge.applyWindowBlur(window, 76)
@@ -1570,19 +1609,22 @@ fun FerricSlimSlider(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalFerricPalette.current
+    val density = LocalDensity.current
+    val thumbRPx = with(density) { 7.dp.toPx() }
     val currentOnChange by rememberUpdatedState(onValueChange)
     val currentOnFinished by rememberUpdatedState(onValueChangeFinished)
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1e-5f)
     val frac = ((value - valueRange.start) / span).coerceIn(0f, 1f)
     var trackWidthPx by remember { mutableIntStateOf(1) }
 
-    fun emitForX(x: Float) {
-        var f = (x / trackWidthPx.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+    fun computeForX(x: Float): Float {
+        val usable = (trackWidthPx.toFloat() - thumbRPx * 2f).coerceAtLeast(1f)
+        var f = ((x - thumbRPx) / usable).coerceIn(0f, 1f)
         if (steps > 0) {
             val segments = steps + 1
             f = kotlin.math.round(f * segments) / segments
         }
-        currentOnChange(valueRange.start + f * span)
+        return valueRange.start + f * span
     }
 
     val inactiveTrack = if (palette.isLiquidGlass && !palette.isLight) {
@@ -1596,11 +1638,12 @@ fun FerricSlimSlider(
             .fillMaxWidth()
             .height(28.dp)
             .onSizeChanged { trackWidthPx = it.width.coerceAtLeast(1) }
-            .pointerInput(valueRange, steps) {
+            .pointerInput(valueRange, steps, thumbRPx) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
-                    emitForX(down.position.x)
+                    var lastEmitted = computeForX(down.position.x)
+                    currentOnChange(lastEmitted)
                     while (true) {
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
@@ -1609,7 +1652,11 @@ fun FerricSlimSlider(
                             break
                         }
                         change.consume()
-                        emitForX(change.position.x)
+                        val out = computeForX(change.position.x)
+                        if (lastEmitted.isNaN() || abs(out - lastEmitted) > 1e-4f) {
+                            lastEmitted = out
+                            currentOnChange(out)
+                        }
                     }
                 }
             },

@@ -13,7 +13,9 @@ pub struct VideoViewportRect {
 }
 
 pub(crate) fn path_to_file_uri(path: &std::path::Path) -> String {
-    let norm = path.to_string_lossy().replace('\\', "/");
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let norm = stripped.replace('\\', "/");
     let mut out = String::from("file:///");
     for b in norm.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':') {

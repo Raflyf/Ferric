@@ -15,6 +15,7 @@ sha2.workspace = true
 chacha20poly1305.workspace = true
 tungstenite.workspace = true
 rustls.workspace = true
+ring.workspace = true
 webpki-roots.workspace = true
 fastrand.workspace = true
 ferric-core = { path = "../ferric-core" }

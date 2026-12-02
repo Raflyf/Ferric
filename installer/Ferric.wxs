@@ -44,7 +44,7 @@
          BEFORE InstallValidate so Windows Installer never shows "Files in Use" or leaves locked files. -->
     <CustomAction
         Id="SetForceCloseFerricCmd"
-        Property="ForceCloseFerric"
+        Property="WixQuietExec64CmdLine"
         Value="&quot;[System64Folder]cmd.exe&quot; /d /c &quot;taskkill /F /T /IM ferric.exe &gt;nul 2&gt;&amp;1 &amp;&amp; ping -n 2 127.0.0.1 &gt;nul&quot;" />
     <CustomAction
         Id="ForceCloseFerric"
@@ -60,13 +60,22 @@
         DllEntry="WixShellExec"
         Impersonate="yes" />
 
-    <!-- Clean Uninstall: wipe all Ferric caches, logs, WebView2/Spotify profiles, temp dirs,
-         updates & SQLite DB strictly on full Uninstall (NEVER during in-place MSI upgrade).
-         Removes parent %LOCALAPPDATA%\LivelyDesk only when empty so sibling LivelyDesk apps stay untouched. -->
+    <!-- Clean Uninstall: wipe ONLY Ferric-owned user data dirs (caches, logs, WebView2/Spotify profiles,
+         updates & SQLite DB) strictly on full Uninstall (NEVER during in-place MSI upgrade).
+         Never runs rd /s /q on custom INSTALLFOLDER (MSI RemoveFiles + RemoveFolder handle install tree safely).
+         Split across <255-char properties to keep CustomAction.Target ICE03-clean. -->
+    <CustomAction
+        Id="SetCleanCmd1"
+        Property="CleanCmd1"
+        Value="&quot;[System64Folder]cmd.exe&quot; /d /c &quot;taskkill /F /T /IM ferric.exe &gt;nul 2&gt;&amp;1 &amp; rd /s /q &quot;%LOCALAPPDATA%\LivelyDesk\Ferric&quot; 2&gt;nul &amp; rd &quot;%LOCALAPPDATA%\LivelyDesk&quot; 2&gt;nul" />
+    <CustomAction
+        Id="SetCleanCmd2"
+        Property="CleanCmd2"
+        Value=" &amp; rd /s /q &quot;%APPDATA%\LivelyDesk\Ferric&quot; 2&gt;nul &amp; rd &quot;%APPDATA%\LivelyDesk&quot; 2&gt;nul &amp; del /f /q &quot;%TEMP%\ferric_spotify_capture.txt&quot; 2&gt;nul&quot;" />
     <CustomAction
         Id="SetCleanUninstallCmd"
         Property="CleanUninstallUserData"
-        Value="&quot;[System64Folder]cmd.exe&quot; /d /c &quot;taskkill /F /T /IM ferric.exe &gt;nul 2&gt;&amp;1 &amp; if exist &quot;%LOCALAPPDATA%\LivelyDesk\Ferric&quot; rd /s /q &quot;%LOCALAPPDATA%\LivelyDesk\Ferric&quot; &amp; rd &quot;%LOCALAPPDATA%\LivelyDesk&quot; 2&gt;nul &amp; if exist &quot;%APPDATA%\LivelyDesk\Ferric&quot; rd /s /q &quot;%APPDATA%\LivelyDesk\Ferric&quot; &amp; rd &quot;%APPDATA%\LivelyDesk&quot; 2&gt;nul &amp; if exist &quot;[INSTALLFOLDER]&quot; rd /s /q &quot;[INSTALLFOLDER]&quot; &amp; if exist &quot;%LOCALAPPDATA%\Programs\Ferric&quot; rd /s /q &quot;%LOCALAPPDATA%\Programs\Ferric&quot; &amp; if exist &quot;%TEMP%\ferric_spotify_capture.txt&quot; del /f /q &quot;%TEMP%\ferric_spotify_capture.txt&quot; &amp; for /d %D in (&quot;%TEMP%\ferric-spotify-browser-*&quot;) do rd /s /q &quot;%D&quot;&quot;" />
+        Value="[CleanCmd1][CleanCmd2]" />
     <CustomAction
         Id="CleanUninstallUserData"
         BinaryKey="WixCA"
@@ -78,6 +87,8 @@
     <InstallExecuteSequence>
       <Custom Action="SetForceCloseFerricCmd" Before="ForceCloseFerric" />
       <Custom Action="ForceCloseFerric" Before="InstallValidate" />
+      <Custom Action="SetCleanCmd1" Before="SetCleanCmd2">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="SetCleanCmd2" Before="SetCleanUninstallCmd">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="SetCleanUninstallCmd" Before="CleanUninstallUserData">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="CleanUninstallUserData" After="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
     </InstallExecuteSequence>

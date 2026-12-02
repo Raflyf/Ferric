@@ -21,11 +21,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -33,6 +36,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -43,6 +47,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.WebViewCompat
@@ -65,11 +70,32 @@ object WebCookieCleaner {
                 val cm = CookieManager.getInstance()
                 for (origin in origins) {
                     val raw = cm.getCookie(origin) ?: continue
+                    val host = runCatching { java.net.URI(origin).host?.lowercase()?.trimEnd('.') }.getOrNull()
+                    val domains = buildList<String?> {
+                        add(null) // host-only
+                        if (!host.isNullOrBlank()) {
+                            add(host)
+                            add(".$host")
+                            val parts = host.split('.')
+                            if (parts.size >= 2) {
+                                add(".${parts.takeLast(2).joinToString(".")}")
+                            }
+                        }
+                    }.distinct()
                     for (pair in raw.split(';')) {
                         val name = pair.substringBefore('=').trim()
                         if (name.isEmpty()) continue
-                        cm.setCookie(origin, "$name=; Max-Age=0; Path=/; Secure")
-                        cm.setCookie(origin, "$name=; Max-Age=0; Path=/")
+                        for (dom in domains) {
+                            val domAttr = if (dom != null) "; Domain=$dom" else ""
+                            cm.setCookie(
+                                origin,
+                                "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/$domAttr; Secure",
+                            )
+                            cm.setCookie(
+                                origin,
+                                "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/$domAttr",
+                            )
+                        }
                     }
                     WebStorage.getInstance().deleteOrigin(origin)
                 }
@@ -133,6 +159,7 @@ class WebLoginActivity : ComponentActivity() {
     private var webViewRef: WebView? = null
     private var isLoadingState by mutableStateOf(true)
     private var statusHint by mutableStateOf("Sign in to link your account")
+    private var webViewError by mutableStateOf<String?>(null)
     private lateinit var target: WebLoginTarget
 
     private val pollRunnable = object : Runnable {
@@ -208,12 +235,48 @@ class WebLoginActivity : ComponentActivity() {
                             trackColor = ObsidianSurface,
                         )
                     }
-                    AndroidView(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        factory = { ctx -> createHardenedWebView(ctx) },
-                    )
+                    val errMsg = webViewError
+                    if (errMsg != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                Text(
+                                    text = errMsg,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextPrimary,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Button(onClick = { finish() }) {
+                                    Text("Close")
+                                }
+                            }
+                        }
+                    } else {
+                        AndroidView(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            factory = { ctx ->
+                                try {
+                                    createHardenedWebView(ctx)
+                                } catch (_: Throwable) {
+                                    isLoadingState = false
+                                    statusHint = "Android System WebView unavailable"
+                                    webViewError = "Android System WebView is unavailable or currently updating. Enable or update Android System WebView and try again."
+                                    android.view.View(ctx)
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -266,7 +329,7 @@ class WebLoginActivity : ComponentActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 isLoadingState = true
                 if (target == WebLoginTarget.SPOTIFY &&
-                    url?.startsWith(LoginHostAllowlist.SPOTIFY_ORIGIN) == true
+                    LoginHostAllowlist.isExactOrigin(url, LoginHostAllowlist.SPOTIFY_ORIGIN)
                 ) {
                     view?.evaluateJavascript(LoginHostAllowlist.SPOTIFY_TOKEN_HOOK_JS, null)
                 }
@@ -275,7 +338,7 @@ class WebLoginActivity : ComponentActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 isLoadingState = false
                 if (target == WebLoginTarget.SPOTIFY &&
-                    url?.startsWith(LoginHostAllowlist.SPOTIFY_ORIGIN) == true
+                    LoginHostAllowlist.isExactOrigin(url, LoginHostAllowlist.SPOTIFY_ORIGIN)
                 ) {
                     view?.evaluateJavascript(LoginHostAllowlist.SPOTIFY_TOKEN_HOOK_JS, null)
                 }
@@ -304,10 +367,10 @@ class WebLoginActivity : ComponentActivity() {
     private fun pollSessionCredentials() {
         val wv = webViewRef ?: return
         val currentUrl = wv.url.orEmpty()
-        val cm = CookieManager.getInstance()
+        val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
         when (target) {
             WebLoginTarget.YOUTUBE_MUSIC -> {
-                if (!currentUrl.startsWith(LoginHostAllowlist.YTM_ORIGIN)) return
+                if (!LoginHostAllowlist.isExactOrigin(currentUrl, LoginHostAllowlist.YTM_ORIGIN)) return
                 val cookie = cm.getCookie(LoginHostAllowlist.YTM_ORIGIN).orEmpty()
                 val sapisid = LoginHostAllowlist.extractSapisid(cookie) ?: return
                 if (completed.compareAndSet(false, true)) {
@@ -323,7 +386,7 @@ class WebLoginActivity : ComponentActivity() {
                 }
             }
             WebLoginTarget.SPOTIFY -> {
-                if (!currentUrl.startsWith(LoginHostAllowlist.SPOTIFY_ORIGIN)) return
+                if (!LoginHostAllowlist.isExactOrigin(currentUrl, LoginHostAllowlist.SPOTIFY_ORIGIN)) return
                 val cookie = cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN).orEmpty()
                 val spDc = LoginHostAllowlist.extractSpDc(cookie) ?: return
                 wv.evaluateJavascript("window.__ferricToken || null") { raw ->

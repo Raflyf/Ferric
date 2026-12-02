@@ -24,7 +24,9 @@ import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Speaker
 import androidx.compose.material3.Button
@@ -39,6 +41,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -64,7 +68,9 @@ import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
 import kotlin.math.roundToInt
 import uniffi.ferric_mobile_ffi.FfiConnectPeer
 import uniffi.ferric_mobile_ffi.FfiDeviceKind
+import uniffi.ferric_mobile_ffi.FfiPendingConnectPeer
 import uniffi.ferric_mobile_ffi.FfiQrCode
+import uniffi.ferric_mobile_ffi.FfiTrustedDevice
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,12 +78,17 @@ fun ConnectSheet(
     state: PlaybackUiState,
     onDismiss: () -> Unit,
     onSheetVisibilityChanged: (Boolean) -> Unit,
+    onSetConnectEnabled: (Boolean) -> Unit,
     onSwitchSpeaker: (String) -> Unit,
     onSetVolume: (String, Float) -> Unit,
     onOpenSystemOutputSwitcher: () -> Unit,
     onLoadQrCode: (Boolean) -> Unit,
     onCopyPairingUri: (String) -> Unit,
+    onScanQrCode: () -> Unit,
     onPairWithUri: (String) -> Unit,
+    onApprovePeer: (String) -> Unit,
+    onDenyPeer: (String) -> Unit,
+    onRevokeTrustedDevice: (String) -> Unit,
 ) {
     val palette = LocalFerricPalette.current
     val connect = state.connectState
@@ -143,14 +154,16 @@ fun ConnectSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text(
                         text = "Connect",
                         style = MaterialTheme.typography.headlineSmall,
                         color = palette.textPrimary,
                     )
                     Text(
-                        text = if (connect.isAccountReady) {
+                        text = if (!connect.enabled) {
+                            "Ferric Connect is off · Local playback and music accounts stay active"
+                        } else if (connect.isAccountReady) {
                             if (connect.relayConnected) {
                                 "Cloud E2EE + Wi-Fi Connect active (works across any network)"
                             } else {
@@ -163,8 +176,46 @@ fun ConnectSheet(
                         color = palette.textSecondary,
                     )
                 }
+                Switch(
+                    checked = connect.enabled,
+                    onCheckedChange = { enabled ->
+                        if (!enabled) showGuestQr = false
+                        onSetConnectEnabled(enabled)
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = if (palette.isLight) Color.White else Color.Black,
+                        checkedTrackColor = palette.accent,
+                        uncheckedThumbColor = palette.textSecondary,
+                        uncheckedTrackColor = palette.elevated,
+                        uncheckedBorderColor = palette.border,
+                    ),
+                )
             }
 
+            if (!connect.enabled) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = palette.elevated,
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Ferric Connect is turned off",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.textPrimary,
+                        )
+                        Text(
+                            text = "Cloud Relay, local Wi-Fi discovery, and remote device control are stopped. Turn the switch above back on anytime to auto-link with your Desktop PC.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary,
+                        )
+                    }
+                }
+            } else {
             // Active Speaker Highlight Card (Connect-style)
             Box(
                 modifier = Modifier
@@ -265,6 +316,22 @@ fun ConnectSheet(
                 }
             }
 
+            // Pending 1-click TOFU Device Approval requests
+            if (connect.pendingApprovals.isNotEmpty()) {
+                Text(
+                    text = "Approval needed",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.accent,
+                )
+                connect.pendingApprovals.forEach { pending ->
+                    PendingApprovalCard(
+                        pending = pending,
+                        onAllow = { onApprovePeer(pending.deviceId) },
+                        onDeny = { onDenyPeer(pending.deviceId) },
+                    )
+                }
+            }
+
             // Switch Output To: Device List
             Text(
                 text = "Switch output to",
@@ -281,7 +348,7 @@ fun ConnectSheet(
                 onClick = { onSwitchSpeaker(connect.localDeviceId) },
             )
 
-            if (connect.peers.isEmpty()) {
+            if (connect.peers.isEmpty() && connect.pendingApprovals.isEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = palette.elevated,
@@ -320,6 +387,22 @@ fun ConnectSheet(
                     )
                 }
             }
+            }
+
+            // Trusted Devices management (visible even while Connect is paused so devices can be revoked anytime)
+            if (connect.trustedDevices.isNotEmpty()) {
+                Text(
+                    text = "Trusted devices",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.textSecondary,
+                )
+                connect.trustedDevices.forEach { device ->
+                    TrustedDeviceRow(
+                        device = device,
+                        onRevoke = { onRevokeTrustedDevice(device.deviceId) },
+                    )
+                }
+            }
 
             // System Audio Output Switcher (Bluetooth / Wired / Phone Speaker)
             OutlinedButton(
@@ -332,7 +415,8 @@ fun ConnectSheet(
                 Text("System Audio Output (${state.activeOutputRoute})", color = palette.textPrimary)
             }
 
-            // Guest Mode QR / Pairing URI fallback
+            // Guest Mode QR / Pairing URI fallback (only when Connect is enabled)
+            if (connect.enabled) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -347,9 +431,22 @@ fun ConnectSheet(
                     Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = palette.accent)
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = if (showGuestQr) "Hide Guest QR Pairing" else "Pair another device (Guest Mode)",
+                        text = if (showGuestQr) "Hide QR Pairing" else "Guest QR Pairing",
                         color = palette.accent,
                     )
+                }
+                OutlinedButton(
+                    onClick = onScanQrCode,
+                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.55f)),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.QrCodeScanner,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Scan QR", color = palette.accent)
                 }
             }
 
@@ -358,6 +455,7 @@ fun ConnectSheet(
                     qrCode = state.connectQrCode,
                     manualUri = manualUri,
                     onManualUriChange = { manualUri = it },
+                    onScanQr = onScanQrCode,
                     onRegenerate = { onLoadQrCode(true) },
                     onCopyUri = onCopyPairingUri,
                     onPair = {
@@ -367,6 +465,7 @@ fun ConnectSheet(
                         }
                     },
                 )
+            }
             }
 
             Spacer(Modifier.height(20.dp))
@@ -441,6 +540,7 @@ private fun GuestQrSection(
     qrCode: FfiQrCode?,
     manualUri: String,
     onManualUriChange: (String) -> Unit,
+    onScanQr: () -> Unit,
     onRegenerate: () -> Unit,
     onCopyUri: (String) -> Unit,
     onPair: () -> Unit,
@@ -460,6 +560,23 @@ private fun GuestQrSection(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            Button(
+                onClick = onScanQr,
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.QrCodeScanner,
+                    contentDescription = null,
+                    tint = if (palette.isLight) Color.White else Color.Black,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Scan Desktop QR Code",
+                    color = if (palette.isLight) Color.White else Color.Black,
+                )
+            }
             if (qrCode != null && qrCode.size > 0u) {
                 val qrDim = qrCode.size.toInt()
                 Box(
@@ -513,6 +630,155 @@ private fun GuestQrSection(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("Pair Guest Device", color = if (palette.isLight) Color.White else Color.Black)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PendingApprovalCard(
+    pending: FfiPendingConnectPeer,
+    onAllow: () -> Unit,
+    onDeny: () -> Unit,
+) {
+    val palette = LocalFerricPalette.current
+    val transport = if (pending.viaRelay) "Cloud E2EE" else "Wi-Fi Direct"
+    val statusText = when {
+        pending.locallyApproved -> "Waiting for approval on ${pending.deviceName}..."
+        pending.peerAlreadyApproved -> "Approved on other device · Tap Allow to link"
+        else -> "$transport · Wants to connect to this phone"
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .ferricGlassSurface(
+                palette = palette,
+                cornerRadius = 14.dp,
+                accentGlow = palette.accent,
+                fallbackColor = palette.elevated,
+            ),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = if (pending.deviceKind == FfiDeviceKind.DESKTOP) {
+                        Icons.Rounded.Computer
+                    } else {
+                        Icons.Rounded.Smartphone
+                    },
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(24.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = pending.deviceName,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onAllow,
+                    enabled = !pending.locallyApproved,
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = if (pending.locallyApproved) "Waiting..." else "Allow",
+                        color = if (palette.isLight) Color.White else Color.Black,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onDeny,
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Deny", color = palette.textPrimary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrustedDeviceRow(
+    device: FfiTrustedDevice,
+    onRevoke: () -> Unit,
+) {
+    val palette = LocalFerricPalette.current
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = palette.surface,
+        border = BorderStroke(1.dp, palette.border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = if (device.deviceKind == FfiDeviceKind.DESKTOP) {
+                    Icons.Rounded.Computer
+                } else {
+                    Icons.Rounded.Smartphone
+                },
+                contentDescription = null,
+                tint = if (device.connected) palette.accent else palette.textSecondary,
+                modifier = Modifier.size(22.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = device.deviceName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = null,
+                        tint = palette.textSecondary,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = "#${device.fingerprint} · ${if (device.connected) "Online" else "Offline"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            TextButton(onClick = onRevoke) {
+                Text("Revoke", color = palette.textSecondary)
             }
         }
     }

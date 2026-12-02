@@ -5,9 +5,12 @@ pub mod relay;
 pub mod session;
 
 pub use crypto::{
-    AeadChannel, AeadReceiver, AeadSender, LocalRoomKeys, MatchedRoomSlot, RoomIdentity, RoomKey,
-    decode_room_tags_hex, derive_qr_room, derive_relay_topic, derive_spotify_room, derive_ytm_room,
-    encode_room_tags_hex, open_relay_packet, seal_relay_packet,
+    AeadChannel, AeadReceiver, AeadSender, EphemeralPairKey, LocalRoomKeys,
+    MAX_RELAY_CLOCK_SKEW_MS, MatchedRoomSlot, RoomIdentity, RoomKey, compute_pair_confirm_mac,
+    decode_room_tags_hex, derive_qr_room, derive_relay_topic, derive_spotify_room,
+    derive_spotify_room_with_secret, derive_ytm_room, derive_ytm_room_with_secret,
+    encode_room_tags_hex, hex_decode_32, hex_encode, open_relay_packet, open_relay_packet_at,
+    pair_key_fingerprint, seal_relay_packet, seal_relay_packet_at,
 };
 pub use lan::{
     DiscoveredPeer, FERRIC_LAN_UDP_PORT, LanDiscoveryBeacon, detect_local_lan_ip,
@@ -17,7 +20,7 @@ pub use qr::QrMatrix;
 pub use relay::{DEFAULT_RELAY_BROKERS, RelayClient, RelayEnvelope, RelayEvent, RelayRoomSpec};
 pub use session::{
     ConnectConfig, ConnectEngine, ConnectEvent, ConnectPeerInfo, ConnectSnapshot,
-    LocalPlaybackSnapshot,
+    LocalPlaybackSnapshot, PendingApprovalPeer, TrustedDeviceInfo, TrustedDeviceRecord,
 };
 
 use ferric_core::models::{RepeatMode, Track, TrackSource};
@@ -136,7 +139,11 @@ impl QueueEntry {
             duration_ms: self.duration_ms,
             path: None,
             source,
-            codec: "OPUS".to_string(),
+            codec: if source == TrackSource::Subsonic {
+                String::new()
+            } else {
+                "OPUS".to_string()
+            },
             sample_rate: 48_000,
             bit_depth: 16,
             bitrate_kbps: 128,
@@ -148,6 +155,34 @@ impl QueueEntry {
             liked: false,
         }
     }
+}
+
+/// Slice a remote `PlayQueue` payload up to `max_len` entries centered around `start_index`
+/// so selecting any track past index 200 always carries the selected track and surrounding context.
+#[must_use]
+pub fn slice_queue_window_around(
+    tracks: &[Track],
+    start_index: usize,
+    max_len: usize,
+) -> (Vec<QueueEntry>, usize) {
+    if tracks.is_empty() || max_len == 0 {
+        return (Vec::new(), 0);
+    }
+    let idx = start_index.min(tracks.len() - 1);
+    let start = if tracks.len() <= max_len {
+        0
+    } else {
+        idx.saturating_sub(25).min(tracks.len() - max_len)
+    };
+    let end = (start + max_len).min(tracks.len());
+    let entries: Vec<QueueEntry> = tracks[start..end]
+        .iter()
+        .map(QueueEntry::from_track)
+        .collect();
+    let adjusted = idx
+        .saturating_sub(start)
+        .min(entries.len().saturating_sub(1));
+    (entries, adjusted)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -186,6 +221,10 @@ pub enum RemoteAction {
     JumpToQueueIndex {
         index: usize,
     },
+    JumpToQueueTrack {
+        track_id: String,
+        index: usize,
+    },
     PlayQueue {
         tracks: Vec<QueueEntry>,
         start_index: usize,
@@ -212,6 +251,7 @@ pub enum RemoteAction {
     AppendQueueTrack(QueueEntry),
     RemoveQueueAt(usize),
     ClearUpNext,
+    RefreshQueue,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -264,6 +304,17 @@ pub enum SyncFrame {
     QueueMutation {
         revision: u64,
         op: QueueOp,
+    },
+    PairApproval {
+        pubkey: [u8; 32],
+        reply_to: Option<[u8; 32]>,
+        confirm_mac: Option<[u8; 32]>,
+    },
+    PairReject {
+        device_id: DeviceId,
+    },
+    PairRevoke {
+        device_id: DeviceId,
     },
 }
 
@@ -346,7 +397,7 @@ pub fn decode_frame_payload(payload: &[u8]) -> SyncResult<SyncFrame> {
     Ok(frame)
 }
 
-fn validate_frame(frame: &SyncFrame) -> SyncResult<()> {
+pub(crate) fn validate_frame(frame: &SyncFrame) -> SyncResult<()> {
     let valid_vol = |v: f32| v.is_finite() && (0.0..=1.5).contains(&v);
     match frame {
         SyncFrame::StateSnapshot(st) if !valid_vol(st.volume_norm) => Err(
@@ -373,6 +424,9 @@ fn validate_frame(frame: &SyncFrame) -> SyncResult<()> {
         }
         SyncFrame::QueueFull { tracks, .. } if tracks.len() > MAX_SYNC_QUEUE_TRACKS => {
             Err(SyncError::FrameTooLarge(tracks.len()))
+        }
+        SyncFrame::PairApproval { pubkey, .. } if *pubkey == [0u8; 32] => {
+            Err(SyncError::AuthFailed)
         }
         _ => Ok(()),
     }

@@ -1,5 +1,6 @@
 package dev.livelydesk.ferric.playback
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -19,8 +20,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import androidx.annotation.OptIn
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -47,6 +50,8 @@ import dev.livelydesk.ferric.R
 import dev.livelydesk.ferric.core.CoreStateStore
 import dev.livelydesk.ferric.core.activeDisplayIsPlaying
 import dev.livelydesk.ferric.core.activeDisplayTrack
+import dev.livelydesk.ferric.core.asStoppedDisplayState
+import dev.livelydesk.ferric.core.runCatchingCancelSafe
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,6 +67,27 @@ import kotlinx.coroutines.launch
  * entry point properly owns Android AudioFocus, handles phone-call delayed gain, and keeps
  * the foreground media notification alive.
  */
+internal fun isTrustedMediaController(
+    ownPackage: String,
+    myUid: Int,
+    controllerPackage: String,
+    controllerUid: Int,
+    isTrusted: Boolean,
+    isNotificationOrAuto: Boolean,
+): Boolean =
+    controllerPackage == ownPackage ||
+        controllerUid == myUid ||
+        controllerUid == Process.SYSTEM_UID ||
+        isTrusted ||
+        isNotificationOrAuto
+
+internal fun shouldForwardBridgePlayerCommand(suppressForTeardown: Boolean): Boolean = !suppressForTeardown
+
+internal fun resolveForegroundActiveAfterNotificationUpdate(
+    startInForegroundRequired: Boolean,
+    fgsStartBlocked: Boolean,
+): Boolean = startInForegroundRequired && !fgsStartBlocked
+
 object PlaybackFocusCoordinator {
     @Volatile
     private var initialized = false
@@ -87,26 +113,33 @@ object PlaybackFocusCoordinator {
                 resumeOnFocusGain = false
                 isDucked = false
                 storeRef.setDucking(false)
-                storeRef.pauseInternal()
+                storeRef.pauseLocalOnly()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 hasFocus = false
-                resumeOnFocusGain = storeRef.uiState.value.isPlaying
+                val isLocal = storeRef.uiState.value.connectState.isLocalActiveSpeaker
+                resumeOnFocusGain = isLocal && storeRef.uiState.value.isPlaying
                 isDucked = false
                 storeRef.setDucking(false)
-                storeRef.pauseInternal()
+                if (isLocal) {
+                    storeRef.pauseLocalOnly()
+                }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                isDucked = true
-                storeRef.setDucking(true)
+                if (storeRef.uiState.value.connectState.isLocalActiveSpeaker) {
+                    isDucked = true
+                    storeRef.setDucking(true)
+                }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasFocus = true
                 isDucked = false
                 storeRef.setDucking(false)
-                if (resumeOnFocusGain) {
+                if (resumeOnFocusGain && storeRef.uiState.value.connectState.isLocalActiveSpeaker) {
                     resumeOnFocusGain = false
                     storeRef.playInternal()
+                } else {
+                    resumeOnFocusGain = false
                 }
             }
         }
@@ -128,6 +161,20 @@ object PlaybackFocusCoordinator {
             .setOnAudioFocusChangeListener(focusChangeListener)
             .build()
         initialized = true
+    }
+
+    /**
+     * Ensures [FerricPlaybackService] is alive when mirroring active remote Desktop playback
+     * while Ferric is in the foreground, without acquiring local Android AudioFocus.
+     */
+    fun ensureServiceRunningForRemoteMirror() {
+        if (!initialized || FerricPlaybackService.isForegroundActive) return
+        runCatching {
+            ContextCompat.startForegroundService(
+                appContext,
+                Intent(appContext, FerricPlaybackService::class.java),
+            )
+        }
     }
 
     /**
@@ -220,12 +267,17 @@ class FerricPlaybackService : MediaSessionService() {
     private var lastArtUrl: String? = null
     private var cachedArtBytes: ByteArray? = null
     private var foregroundPromoted = false
+    @Volatile
+    private var fgsStartBlocked = false
+    private var tornDownForTaskRemoval = false
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                PlaybackFocusCoordinator.onExplicitPause()
-                store.pauseInternal()
+                if (store.uiState.value.connectState.isLocalActiveSpeaker) {
+                    PlaybackFocusCoordinator.onExplicitPause()
+                    store.pauseLocalOnly()
+                }
                 store.refreshOutputRoute()
             }
         }
@@ -233,9 +285,19 @@ class FerricPlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        tornDownForTaskRemoval = false
         store = (application as FerricApp).store
         PlaybackFocusCoordinator.ensureInitialized(this, store)
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        setListener(
+            object : MediaSessionService.Listener {
+                override fun onForegroundServiceStartNotAllowedException() {
+                    fgsStartBlocked = true
+                    foregroundPromoted = false
+                    isForegroundActive = false
+                }
+            },
+        )
         setMediaNotificationProvider(
             DefaultMediaNotificationProvider.Builder(this)
                 .setNotificationId(PLAYBACK_NOTIFICATION_ID)
@@ -272,10 +334,23 @@ class FerricPlaybackService : MediaSessionService() {
                 session: MediaSession,
                 controller: MediaSession.ControllerInfo,
             ): MediaSession.ConnectionResult {
+                val trusted = isTrustedMediaController(
+                    ownPackage = packageName,
+                    myUid = Process.myUid(),
+                    controllerPackage = controller.packageName,
+                    controllerUid = controller.uid,
+                    isTrusted = controller.isTrusted,
+                    isNotificationOrAuto = session.isMediaNotificationController(controller) ||
+                        session.isAutomotiveController(controller) ||
+                        session.isAutoCompanionController(controller),
+                )
+                if (!trusted) {
+                    return MediaSession.ConnectionResult.reject()
+                }
                 val playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
                     .buildUpon()
                     .build()
-                return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
                     .setAvailablePlayerCommands(playerCommands)
                     .build()
             }
@@ -362,17 +437,21 @@ class FerricPlaybackService : MediaSessionService() {
 
     private fun fetchArtworkForNotification(url: String, player: RustBridgePlayer) {
         serviceScope.launch(Dispatchers.IO) {
-            val bytes = runCatching {
+            val bytes = runCatchingCancelSafe {
                 val loader = SingletonImageLoader.get(applicationContext)
                 val req = ImageRequest.Builder(applicationContext)
-                    .data(url)
+                    .data(dev.livelydesk.ferric.util.ArtworkUrls.forTarget(url, 512))
                     .size(512, 512)
                     .allowHardware(false)
                     .build()
-                val bmp = (loader.execute(req) as? SuccessResult)?.image?.toBitmap() ?: return@runCatching null
-                ByteArrayOutputStream().use { out ->
-                    bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
-                    out.toByteArray()
+                val bmp = (loader.execute(req) as? SuccessResult)?.image?.toBitmap()
+                if (bmp == null) {
+                    null
+                } else {
+                    ByteArrayOutputStream().use { out ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                        out.toByteArray()
+                    }
                 }
             }.getOrNull()
             if (bytes != null) {
@@ -418,8 +497,53 @@ class FerricPlaybackService : MediaSessionService() {
     }.getOrDefault(false)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!hasActiveForegroundMediaNotification()) {
-            promoteToForegroundImmediately()
+        // Ignore OS START_STICKY restarts when nothing is actively playing so we never raise a
+        // phantom "Preparing playback" FGS notification (or crash with FGS-not-allowed on API 31+).
+        if (intent == null && (!::store.isInitialized || !store.uiState.value.activeDisplayIsPlaying())) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        val widgetAction = intent?.action?.takeIf {
+            it == dev.livelydesk.ferric.widget.ACTION_WIDGET_PLAY_PAUSE ||
+                it == dev.livelydesk.ferric.widget.ACTION_WIDGET_NEXT ||
+                it == dev.livelydesk.ferric.widget.ACTION_WIDGET_PREV
+        }
+        if (widgetAction != null) {
+            val suppliedToken = intent.getStringExtra(dev.livelydesk.ferric.widget.EXTRA_WIDGET_TOKEN)
+            if (!dev.livelydesk.ferric.widget.WidgetActionAuth.isValid(this, suppliedToken)) {
+                if (!foregroundPromoted && !hasActiveForegroundMediaNotification()) {
+                    stopSelf(startId)
+                }
+                return START_NOT_STICKY
+            }
+        }
+        if (!foregroundPromoted && !hasActiveForegroundMediaNotification() && !promoteToForegroundImmediately()) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (widgetAction != null) {
+            serviceScope.launch {
+                when (widgetAction) {
+                    dev.livelydesk.ferric.widget.ACTION_WIDGET_PLAY_PAUSE ->
+                        store.handleWidgetTogglePlayPauseSuspend()
+                    dev.livelydesk.ferric.widget.ACTION_WIDGET_NEXT ->
+                        store.handleWidgetNextSuspend()
+                    dev.livelydesk.ferric.widget.ACTION_WIDGET_PREV ->
+                        store.handleWidgetPrevSuspend()
+                }
+                // If cold-start widget resume failed (e.g. offline/focus denied/empty queue), demote
+                // so the placeholder "Preparing playback" FGS notification never stays stuck.
+                val after = store.uiState.value
+                if (!after.activeDisplayIsPlaying() && after.activeDisplayTrack() == null) {
+                    foregroundPromoted = false
+                    isForegroundActive = false
+                    ServiceCompat.stopForeground(
+                        this@FerricPlaybackService,
+                        ServiceCompat.STOP_FOREGROUND_REMOVE,
+                    )
+                    stopSelf(startId)
+                }
+            }
         }
         // Do not call triggerNotificationUpdate() here: Media3's MediaNotificationManager invokes
         // startForegroundService(this) inside onUpdateNotification() while playing, so calling
@@ -428,13 +552,17 @@ class FerricPlaybackService : MediaSessionService() {
     }
 
     override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
-        foregroundPromoted = true
-        isForegroundActive = true
+        fgsStartBlocked = false
         super.onUpdateNotification(session, startInForegroundRequired)
+        val active = resolveForegroundActiveAfterNotificationUpdate(
+            startInForegroundRequired = startInForegroundRequired,
+            fgsStartBlocked = fgsStartBlocked,
+        )
+        foregroundPromoted = active
+        isForegroundActive = active
     }
 
     private fun ensurePlaybackChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = getSystemService(NotificationManager::class.java) ?: return
         if (nm.getNotificationChannel(PLAYBACK_CHANNEL_ID) != null) return
         val channel = NotificationChannel(
@@ -448,7 +576,7 @@ class FerricPlaybackService : MediaSessionService() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun promoteToForegroundImmediately() {
+    private fun promoteToForegroundImmediately(): Boolean {
         ensurePlaybackChannel()
         val openAppPi = PendingIntent.getActivity(
             this,
@@ -481,10 +609,28 @@ class FerricPlaybackService : MediaSessionService() {
         } else {
             0
         }
-        runCatching {
+        return try {
             ServiceCompat.startForeground(this, PLAYBACK_NOTIFICATION_ID, notification, fgType)
             foregroundPromoted = true
             isForegroundActive = true
+            true
+        } catch (_: SecurityException) {
+            foregroundPromoted = false
+            isForegroundActive = false
+            false
+        } catch (e: IllegalStateException) {
+            foregroundPromoted = false
+            isForegroundActive = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ForegroundServiceApi31Bridge.isStartNotAllowed(e)
+            ) {
+                stopSelf()
+            }
+            false
+        } catch (_: Exception) {
+            foregroundPromoted = false
+            isForegroundActive = false
+            false
         }
     }
 
@@ -493,26 +639,31 @@ class FerricPlaybackService : MediaSessionService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Swiping the task out of Recent Apps always stops playback and tears down the service/app,
-        // while minimizing with Home/Back preserves background playback normally.
+        // Swiping the task out of Recent Apps always pauses local playback cleanly, resets widgets
+        // synchronously, tears down Connect + AudioEngine, and invokes Media3's pauseAllPlayersAndStopSelf().
+        tornDownForTaskRemoval = true
+        bridgePlayer?.suppressCommandsForTeardown = true
+        val stoppedUi = store.uiState.value.asStoppedDisplayState()
+        val lastProg = store.playbackProgress.value
         PlaybackFocusCoordinator.onExplicitPause()
-        store.pauseInternal()
+        store.pauseLocalOnlySync()
         PlaybackFocusCoordinator.abandonFocus()
-        val st = store.uiState.value
-        dev.livelydesk.ferric.widget.FerricWidgetUpdater.updateAll(
+        dev.livelydesk.ferric.widget.FerricWidgetUpdater.updateAllSync(
             applicationContext,
-            st.copy(isPlaying = false),
+            overrideState = stoppedUi,
+            overrideProgress = lastProg,
+            forceStopped = true,
         )
         foregroundPromoted = false
         isForegroundActive = false
+        pauseAllPlayersAndStopSelf()
         mediaSession?.let { session ->
             removeSession(session)
             session.release()
         }
         mediaSession = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        store.shutdown()
-        stopSelf()
+        store.shutdown(blocking = true)
         super.onTaskRemoved(rootIntent)
     }
 
@@ -527,6 +678,21 @@ class FerricPlaybackService : MediaSessionService() {
     override fun onDestroy() {
         foregroundPromoted = false
         isForegroundActive = false
+        if (!tornDownForTaskRemoval && ::store.isInitialized) {
+            val st = store.uiState.value
+            if (st.isPlaying && st.connectState.isLocalActiveSpeaker) {
+                store.pauseLocalOnlySync()
+            }
+            if (st.activeDisplayIsPlaying()) {
+                dev.livelydesk.ferric.widget.FerricWidgetUpdater.updateAllSync(
+                    applicationContext,
+                    overrideState = st.asStoppedDisplayState(),
+                    overrideProgress = store.playbackProgress.value,
+                    forceStopped = true,
+                )
+            }
+        }
+        clearListener()
         audioDeviceCallback?.let { cb ->
             runCatching { audioManager.unregisterAudioDeviceCallback(cb) }
         }
@@ -549,6 +715,9 @@ private class RustBridgePlayer(
     looper: Looper,
     private val store: CoreStateStore,
 ) : SimpleBasePlayer(looper) {
+    @Volatile
+    var suppressCommandsForTeardown: Boolean = false
+
     private var key: SessionStateKey = SessionStateKey(
         trackId = null,
         title = null,
@@ -640,6 +809,13 @@ private class RustBridgePlayer(
     }
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+        if (!shouldForwardBridgePlayerCommand(suppressCommandsForTeardown)) {
+            if (!playWhenReady && key.isPlaying) {
+                key = key.copy(isPlaying = false)
+                invalidateState()
+            }
+            return Futures.immediateVoidFuture()
+        }
         if (playWhenReady) {
             store.play()
         } else {
@@ -653,6 +829,9 @@ private class RustBridgePlayer(
         positionMs: Long,
         seekCommand: Int,
     ): ListenableFuture<*> {
+        if (!shouldForwardBridgePlayerCommand(suppressCommandsForTeardown)) {
+            return Futures.immediateVoidFuture()
+        }
         when (seekCommand) {
             Player.COMMAND_SEEK_TO_NEXT,
             Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> store.next()
@@ -666,4 +845,10 @@ private class RustBridgePlayer(
         }
         return Futures.immediateVoidFuture()
     }
+}
+
+@RequiresApi(Build.VERSION_CODES.S)
+private object ForegroundServiceApi31Bridge {
+    fun isStartNotAllowed(err: IllegalStateException): Boolean =
+        err is ForegroundServiceStartNotAllowedException
 }

@@ -91,7 +91,7 @@ object CoverShadeExtractor {
     suspend fun extract(context: Context, artworkUrl: String?): CoverShadeColors =
         withContext(Dispatchers.IO) {
             if (artworkUrl.isNullOrBlank()) return@withContext CoverShadeColors()
-            runCatching {
+            dev.livelydesk.ferric.core.runCatchingCancelSafe {
                 val loader = SingletonImageLoader.get(context)
                 val req = ImageRequest.Builder(context)
                     .data(artworkUrl)

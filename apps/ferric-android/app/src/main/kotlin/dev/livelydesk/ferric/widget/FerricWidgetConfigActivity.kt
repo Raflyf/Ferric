@@ -232,7 +232,17 @@ private fun WidgetSettingsScreen(
     val context = LocalContext.current
     var coverBmp by remember { mutableStateOf<Bitmap?>(null) }
     val snap = remember(state) {
-        FerricWidgetUpdater.resolveDisplaySnapshot(context, state, PlaybackProgress())
+        val progress = (context.applicationContext as? dev.livelydesk.ferric.FerricApp)
+            ?.store
+            ?.playbackProgress
+            ?.value
+            ?: PlaybackProgress()
+        FerricWidgetUpdater.resolveDisplaySnapshot(
+            context,
+            state,
+            progress,
+            persistToPrefs = false,
+        )
     }
     val artUrl = snap.thumbnailUrl
 

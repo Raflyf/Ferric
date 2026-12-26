@@ -256,6 +256,7 @@ data class PlaybackUiState(
     val updateInstallState: ApkInstallStatus = ApkInstallStatus.Idle,
     val statusMessage: String? = null,
     val isReady: Boolean = false,
+    val isStartingLocalPlayback: Boolean = false,
 )
 
 fun PlaybackUiState.activeDisplayTrack(): FfiTrack? {
@@ -316,7 +317,7 @@ fun PlaybackUiState.hasActiveRemoteSpeaker(): Boolean =
         connectState.peers.any { it.connected && it.deviceId == connectState.activeSpeakerId }
 
 fun PlaybackUiState.shouldPreserveSessionOnBack(): Boolean =
-    (isPlaying && connectState.isLocalActiveSpeaker) ||
+    ((isPlaying || isStartingLocalPlayback) && connectState.isLocalActiveSpeaker) ||
         hasActiveRemoteSpeaker() ||
         hasConnectedRemotePeer()
 
@@ -324,6 +325,7 @@ fun PlaybackUiState.asStoppedDisplayState(): PlaybackUiState =
     copy(
         isPlaying = false,
         isCrossfading = false,
+        isStartingLocalPlayback = false,
         connectState = connectState.copy(
             peers = connectState.peers.map { it.copy(isPlaying = false) },
         ),
@@ -594,6 +596,14 @@ class CoreStateStore(private val appContext: Context) {
     @Volatile
     private var extendAttemptUpNextSize: Int = -1
 
+    private val pendingExportTextRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+    fun setPendingExportText(text: String?) {
+        pendingExportTextRef.set(text)
+    }
+
+    fun consumePendingExportText(): String? = pendingExportTextRef.getAndSet(null)
+
     private val _uiState = MutableStateFlow(
         PlaybackUiState(
             activeOutputRoute = OutputRouteHelper.activeOutputLabel(appContext),
@@ -692,7 +702,14 @@ class CoreStateStore(private val appContext: Context) {
             val nextProg = PlaybackStateReducer.applyProgress(_playbackProgress.value, telemetry)
             _playbackProgress.value = nextProg
             // Low-frequency state only triggers _uiState emission when discrete values actually change.
-            _uiState.update { PlaybackStateReducer.applyLowFreqTelemetry(it, telemetry) }
+            _uiState.update { prev ->
+                val updated = PlaybackStateReducer.applyLowFreqTelemetry(prev, telemetry)
+                if (telemetry.isPlaying && updated.isStartingLocalPlayback) {
+                    updated.copy(isStartingLocalPlayback = false)
+                } else {
+                    updated
+                }
+            }
             if (!prevPlaying && telemetry.isPlaying && _uiState.value.connectState.isLocalActiveSpeaker) {
                 // Ensure Rust-initiated playback (e.g. Connect speaker takeover or remote Play)
                 // acquires Android AudioFocus and starts the foreground playback service.
@@ -1104,53 +1121,92 @@ class CoreStateStore(private val appContext: Context) {
     // --- Playback & Queue ---
 
     fun playTrack(trackId: String) {
-        if (_uiState.value.connectState.isLocalActiveSpeaker &&
-            !PlaybackFocusCoordinator.requestFocusForPlayback()
-        ) {
+        val isLocal = _uiState.value.connectState.isLocalActiveSpeaker
+        if (isLocal && !PlaybackFocusCoordinator.requestFocusForPlayback()) {
             return
         }
-        _uiState.update { it.copy(miniPlayerDismissed = false) }
+        _uiState.update {
+            it.copy(
+                miniPlayerDismissed = false,
+                isStartingLocalPlayback = isLocal,
+            )
+        }
         scope.launch(playbackControlDispatcher) {
-            val handle = getOrCreateCore() ?: return@launch
+            val handle = getOrCreateCore()
+            if (handle == null) {
+                _uiState.update { it.copy(isStartingLocalPlayback = false) }
+                return@launch
+            }
             runCatching { handle.playTrack(trackId) }
                 .onFailure { err ->
-                    _uiState.update { it.copy(statusMessage = humanizeUiError(err.message, context = "play this song")) }
+                    _uiState.update {
+                        it.copy(
+                            isStartingLocalPlayback = false,
+                            statusMessage = humanizeUiError(err.message, context = "play this song"),
+                        )
+                    }
                 }
         }
     }
 
     fun playQueue(tracks: List<FfiTrack>, startIndex: Int, context: String) {
         if (tracks.isEmpty()) return
-        if (_uiState.value.connectState.isLocalActiveSpeaker &&
-            !PlaybackFocusCoordinator.requestFocusForPlayback()
-        ) {
+        val isLocal = _uiState.value.connectState.isLocalActiveSpeaker
+        if (isLocal && !PlaybackFocusCoordinator.requestFocusForPlayback()) {
             return
         }
-        _uiState.update { it.copy(miniPlayerDismissed = false) }
+        _uiState.update {
+            it.copy(
+                miniPlayerDismissed = false,
+                isStartingLocalPlayback = isLocal,
+            )
+        }
         scope.launch(playbackControlDispatcher) {
-            val handle = getOrCreateCore() ?: return@launch
+            val handle = getOrCreateCore()
+            if (handle == null) {
+                _uiState.update { it.copy(isStartingLocalPlayback = false) }
+                return@launch
+            }
             val idx = startIndex.coerceIn(0, tracks.lastIndex).toUInt()
             runCatching { handle.playQueue(tracks, idx, context) }
                 .onFailure { err ->
-                    _uiState.update { it.copy(statusMessage = humanizeUiError(err.message, context = "play this song")) }
+                    _uiState.update {
+                        it.copy(
+                            isStartingLocalPlayback = false,
+                            statusMessage = humanizeUiError(err.message, context = "play this song"),
+                        )
+                    }
                 }
         }
     }
 
     fun shuffleQueue(tracks: List<FfiTrack>, context: String) {
         if (tracks.isEmpty()) return
-        if (_uiState.value.connectState.isLocalActiveSpeaker &&
-            !PlaybackFocusCoordinator.requestFocusForPlayback()
-        ) {
+        val isLocal = _uiState.value.connectState.isLocalActiveSpeaker
+        if (isLocal && !PlaybackFocusCoordinator.requestFocusForPlayback()) {
             return
         }
-        _uiState.update { it.copy(miniPlayerDismissed = false) }
+        _uiState.update {
+            it.copy(
+                miniPlayerDismissed = false,
+                isStartingLocalPlayback = isLocal,
+            )
+        }
         scope.launch(playbackControlDispatcher) {
-            val handle = getOrCreateCore() ?: return@launch
+            val handle = getOrCreateCore()
+            if (handle == null) {
+                _uiState.update { it.copy(isStartingLocalPlayback = false) }
+                return@launch
+            }
             val shuffled = tracks.shuffled()
             runCatching { handle.playQueue(shuffled, 0u, context) }
                 .onFailure { err ->
-                    _uiState.update { it.copy(statusMessage = humanizeUiError(err.message, context = "play this song")) }
+                    _uiState.update {
+                        it.copy(
+                            isStartingLocalPlayback = false,
+                            statusMessage = humanizeUiError(err.message, context = "play this song"),
+                        )
+                    }
                 }
         }
     }
@@ -1180,6 +1236,7 @@ class CoreStateStore(private val appContext: Context) {
             it.copy(
                 miniPlayerDismissed = true,
                 isPlaying = false,
+                isStartingLocalPlayback = false,
                 currentTrack = null,
                 queueHistory = emptyList(),
                 upNext = emptyList(),
@@ -1300,6 +1357,7 @@ class CoreStateStore(private val appContext: Context) {
         }
         if (remotePlaying) {
             PlaybackFocusCoordinator.onExplicitPause()
+            _uiState.update { it.copy(isStartingLocalPlayback = false) }
         } else if (state.connectState.isLocalActiveSpeaker) {
             if (!PlaybackFocusCoordinator.requestFocusForPlayback()) return
         }
@@ -1324,6 +1382,7 @@ class CoreStateStore(private val appContext: Context) {
 
     fun pause() {
         PlaybackFocusCoordinator.onExplicitPause()
+        _uiState.update { it.copy(isStartingLocalPlayback = false) }
         pauseInternal()
     }
 
@@ -1400,6 +1459,9 @@ class CoreStateStore(private val appContext: Context) {
                 if (tryPlayResumeCandidate(handle, candidates)) {
                     return@withContext true
                 }
+                // Empty local queue with no resume candidates: do not report playback dispatched
+                // so FerricPlaybackService cleanly demotes the placeholder FGS notification.
+                return@withContext false
             }
             val ok = runCatching { handle.togglePlayPause() }.isSuccess
             ok && !wasPlaying
@@ -1422,6 +1484,7 @@ class CoreStateStore(private val appContext: Context) {
                 if (tryPlayResumeCandidate(handle, candidates)) {
                     return@withContext true
                 }
+                return@withContext false
             }
             runCatching { handle.next() }.isSuccess
         }
@@ -1447,6 +1510,7 @@ class CoreStateStore(private val appContext: Context) {
                 if (tryPlayResumeCandidate(handle, candidates)) {
                     return@withContext true
                 }
+                return@withContext false
             }
             runCatching { handle.prev() }.isSuccess
         }
@@ -2270,8 +2334,18 @@ class CoreStateStore(private val appContext: Context) {
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             _uiState.update { it.copy(statusMessage = "Scanning local audio...") }
-            val entries = runCatching { LocalMediaScanner.scanMediaStore(appContext) }
-                .getOrDefault(emptyList())
+            val scanRes = runCatching { LocalMediaScanner.scanMediaStore(appContext) }
+            val entries = scanRes.getOrElse { err ->
+                _uiState.update {
+                    it.copy(
+                        statusMessage = humanizeUiError(
+                            err.message,
+                            context = "scan device audio library",
+                        ),
+                    )
+                }
+                return@launch
+            }
             if (entries.isEmpty()) {
                 _uiState.update { it.copy(statusMessage = "No local audio files found in MediaStore") }
                 return@launch
@@ -2285,8 +2359,18 @@ class CoreStateStore(private val appContext: Context) {
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             _uiState.update { it.copy(statusMessage = "Scanning selected music folder...") }
-            val entries = runCatching { LocalMediaScanner.scanSafTree(appContext, treeUri) }
-                .getOrDefault(emptyList())
+            val scanRes = runCatching { LocalMediaScanner.scanSafTree(appContext, treeUri) }
+            val entries = scanRes.getOrElse { err ->
+                _uiState.update {
+                    it.copy(
+                        statusMessage = humanizeUiError(
+                            err.message,
+                            context = "scan selected music folder",
+                        ),
+                    )
+                }
+                return@launch
+            }
             if (entries.isEmpty()) {
                 _uiState.update { it.copy(statusMessage = "No supported audio files found in folder") }
                 return@launch
@@ -2816,6 +2900,9 @@ class CoreStateStore(private val appContext: Context) {
         replaceJob(remoteProgressJob, null)
         replaceJob(updateDownloadJob, null)
         remoteTickerKey = ""
+        lastExtractedArtUrl = null
+        extendAttemptTrackId = null
+        extendAttemptUpNextSize = -1
         scope.coroutineContext.cancelChildren()
         registeredNetworkCallback?.let { cb ->
             runCatching { connectivityManager?.unregisterNetworkCallback(cb) }

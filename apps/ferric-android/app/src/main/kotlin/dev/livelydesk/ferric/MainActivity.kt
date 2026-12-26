@@ -437,7 +437,6 @@ private fun FerricMainShell(
     var newPlaylistName by rememberSaveable { mutableStateOf("") }
     var pendingTrackForPlaylist by remember { mutableStateOf<FfiTrack?>(null) }
     var pendingTrackForNewPlaylist by remember { mutableStateOf<FfiTrack?>(null) }
-    var pendingExportText by rememberSaveable { mutableStateOf<String?>(null) }
     var askedNotifPerm by rememberSaveable { mutableStateOf(false) }
 
     val currentListState: LazyListState = when {
@@ -698,8 +697,7 @@ private fun FerricMainShell(
     val exportDocLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*"),
     ) { uri ->
-        val content = pendingExportText
-        pendingExportText = null
+        val content = store.consumePendingExportText()
         if (uri != null && !content.isNullOrEmpty()) {
             ioScope.launch(Dispatchers.IO) {
                 runCatchingCancelSafe {
@@ -1140,7 +1138,7 @@ private fun FerricMainShell(
                             },
                             onExportCsv = {
                                 store.buildDetailCsv(detail) { csv ->
-                                    pendingExportText = csv
+                                    store.setPendingExportText(csv)
                                     exportDocLauncher.launch("${detail.title.replace(' ', '_')}.csv")
                                 }
                             },
@@ -1426,7 +1424,7 @@ private fun FerricMainShell(
             onImportApo = { importApoLauncher.launch(arrayOf("text/plain", "*/*")) },
             onExportApo = {
                 store.exportEqApo { apo ->
-                    pendingExportText = apo
+                    store.setPendingExportText(apo)
                     runCatching { exportDocLauncher.launch("ferric-eq.txt") }
                         .onFailure { store.postToast("Could not open file saver") }
                 }
@@ -1446,7 +1444,7 @@ private fun FerricMainShell(
             onImportThemeJson = { importThemeLauncher.launch(arrayOf("application/json", "*/*")) },
             onExportThemeJson = {
                 store.exportThemeJson { json ->
-                    pendingExportText = json
+                    store.setPendingExportText(json)
                     runCatching { exportDocLauncher.launch("ferric-android.ferric-theme.json") }
                         .onFailure { store.postToast("Could not open file saver") }
                 }

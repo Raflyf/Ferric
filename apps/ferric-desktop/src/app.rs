@@ -5792,6 +5792,7 @@ impl App {
                         bitrate_kbps: 0,
                         url: uri,
                         mime: "video/mp4".to_string(),
+                        user_agent: String::new(),
                     }];
                     self.video_streams_fetched_at = Some(std::time::Instant::now());
                     self.load_selected_video_quality(cx);
@@ -5909,6 +5910,25 @@ impl App {
         self.video_player = Some(NativeVideoPlayer::new(
             app_data_dir().join("webview2_video"),
         ));
+        // Clean up any orphaned `*.removing.*` profile folders left behind if a previous
+        // logout raced a locked WebView2/browser handle.
+        let sweep_root = app_data_dir();
+        let _ = thread::Builder::new()
+            .name("ferric-profile-sweep".to_string())
+            .spawn(move || {
+                if let Ok(entries) = std::fs::read_dir(&sweep_root) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.contains(".removing."))
+                        {
+                            let _ = std::fs::remove_dir_all(p);
+                        }
+                    }
+                }
+            });
         let db_path = app_data_dir().join("ferric.db");
         let mut db = LibraryDb::open(&db_path)
             .or_else(|_| LibraryDb::open_in_memory())
@@ -15087,11 +15107,18 @@ impl App {
                 .set_text(cx, "Ferric Connect is turned off");
             return;
         }
-        let (uri, port) = if let Some(engine) = &self.connect_engine {
-            (engine.regenerate_qr_uri(), engine.local_tcp_port())
-        } else {
-            (String::new(), 43821)
+        let Some(engine) = &self.connect_engine else {
+            self.pairing_uri.clear();
+            self.ui
+                .ferric_qr_view(id!(connect_qr_view))
+                .set_matrix(cx, 0, Vec::new());
+            self.ui.label(id!(connect_lan_ip_lbl)).set_text(
+                cx,
+                "Ferric Connect unavailable — toggle Connect off and on to retry",
+            );
+            return;
         };
+        let (uri, port) = (engine.regenerate_qr_uri(), engine.local_tcp_port());
         self.pairing_uri = uri;
         if let Ok(qr) = QrMatrix::encode(&self.pairing_uri) {
             self.ui
@@ -18474,18 +18501,28 @@ impl App {
             }
 
             // Keep native in-app video clip tightly synced to Ferric's Rust WASAPI audio clock
-            if self.video_open
-                && self
+            if self.video_open {
+                let vid_err = self
+                    .video_player
+                    .as_mut()
+                    .and_then(NativeVideoPlayer::take_error);
+                if let Some(err) = vid_err {
+                    self.ui
+                        .label(id!(vid_status_lbl))
+                        .set_text(cx, "Video stage unavailable (WebView2 runtime required)");
+                    self.ui.label(id!(vid_stage_hint_lbl)).set_text(cx, &err);
+                } else if self
                     .last_video_sync
                     .is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
-            {
-                self.last_video_sync = Some(Instant::now());
-                if let Some(vp) = &self.video_player
-                    && vp.is_open()
                 {
-                    vp.sync_playback(snap.position_ms as f64 / 1000.0, snap.is_playing);
+                    self.last_video_sync = Some(Instant::now());
+                    if let Some(vp) = &self.video_player
+                        && vp.is_open()
+                    {
+                        vp.sync_playback(snap.position_ms as f64 / 1000.0, snap.is_playing);
+                    }
+                    self.sync_video_bounds(cx);
                 }
-                self.sync_video_bounds(cx);
             }
 
             if let Some(smtc) = &mut self.smtc {
@@ -20435,8 +20472,9 @@ impl App {
                 let dur = snap.duration_ms;
                 if dur > 0 {
                     let target_ms = (pos_ratio * dur as f64) as u64;
+                    self.last_seek_override = Some((target_ms, Instant::now()));
                     audio.send(EngineCommand::SeekMs(target_ms));
-                    self.push_connect_playback_snapshot();
+                    self.push_connect_playback_snapshot_override(None, Some(target_ms));
                     if self.video_open
                         && let Some(vp) = &self.video_player
                         && vp.is_open()
@@ -20600,8 +20638,9 @@ impl App {
                 self.update_lyrics_display(cx, seek_ms);
             } else if let Some(audio) = &self.audio {
                 let playing = audio.telemetry().is_playing;
+                self.last_seek_override = Some((seek_ms, Instant::now()));
                 audio.send(EngineCommand::SeekMs(seek_ms));
-                self.push_connect_playback_snapshot();
+                self.push_connect_playback_snapshot_override(None, Some(seek_ms));
                 self.update_lyrics_display(cx, seek_ms);
                 if self.video_open
                     && let Some(vp) = &self.video_player
@@ -21276,6 +21315,7 @@ impl App {
             .changed(actions)
         {
             self.eq.preamp_db = pre as f32;
+            self.eq.preset_name = "Custom".to_string();
             self.ui
                 .label(id!(eq_preamp_lbl))
                 .set_text(cx, &format!("{pre:+.1} dB"));
@@ -21287,6 +21327,7 @@ impl App {
             .released(actions)
         {
             self.eq.preamp_db = pre as f32;
+            self.eq.preset_name = "Custom".to_string();
             self.ui
                 .label(id!(eq_preamp_lbl))
                 .set_text(cx, &format!("{pre:+.1} dB"));
@@ -22396,6 +22437,7 @@ impl AppMain for App {
                 }
                 self.mark_session_dirty();
                 self.sync_playback_controls_only(cx);
+                self.push_connect_playback_snapshot();
                 return;
             }
             if ke.modifiers.control && ke.key_code == KeyCode::ArrowDown {
@@ -22419,6 +22461,7 @@ impl AppMain for App {
                 }
                 self.mark_session_dirty();
                 self.sync_playback_controls_only(cx);
+                self.push_connect_playback_snapshot();
                 return;
             }
             let typing = self.is_text_input_focused(cx);
@@ -22433,6 +22476,11 @@ impl AppMain for App {
                         && let Some(engine) = &self.connect_engine
                     {
                         engine.send_remote_action(RemoteAction::TogglePlayPause);
+                        return;
+                    }
+                    if self.pending_stream_track_id.is_some() {
+                        self.pending_handoff_paused = !self.pending_handoff_paused;
+                        self.push_connect_playback_snapshot_override(Some(false), None);
                         return;
                     }
                     if let Some(audio) = &self.audio {
@@ -22540,6 +22588,7 @@ impl AppMain for App {
                     }
                     self.mark_session_dirty();
                     self.sync_playback_controls_only(cx);
+                    self.push_connect_playback_snapshot();
                     self.ui
                         .ferric_volume_btn(id!(vol_mute_btn))
                         .trigger_anim(cx);
@@ -22566,6 +22615,7 @@ impl AppMain for App {
                     self.mark_session_dirty();
                     self.sync_next_deck_to_engine();
                     self.sync_playback_controls_only(cx);
+                    self.push_connect_playback_snapshot();
                     self.trigger_icon_pulse(cx, id!(shuffle_btn), 0.0);
                     self.trigger_icon_pulse(cx, id!(fs_shuffle_btn), 0.0);
                     self.refresh_right_sidebar(cx);
@@ -22595,6 +22645,7 @@ impl AppMain for App {
                     self.mark_session_dirty();
                     self.sync_next_deck_to_engine();
                     self.sync_playback_controls_only(cx);
+                    self.push_connect_playback_snapshot();
                     self.ui.ferric_repeat_btn(id!(repeat_btn)).trigger_anim(cx);
                     self.ui
                         .ferric_repeat_btn(id!(fs_repeat_btn))

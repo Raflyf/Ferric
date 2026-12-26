@@ -173,10 +173,12 @@ impl FerricController {
         let tele = self.telemetry();
         let snap = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let is_playing = if st.awaiting_local_load {
+            let is_playing = if let Some(explicit) = is_playing_override {
+                explicit
+            } else if st.awaiting_local_load {
                 false
             } else {
-                is_playing_override.unwrap_or(tele.is_playing)
+                tele.is_playing
             };
             let position_ms = if st.awaiting_local_load {
                 pos_override_ms.or(st.pending_handoff_seek_ms).unwrap_or(0)
@@ -726,6 +728,7 @@ impl FerricController {
             !state.is_playing,
             Some(seek_target_ms),
             true,
+            Some(req_gen),
         ) {
             Ok(()) => {
                 if !state.is_playing {

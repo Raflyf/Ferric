@@ -783,7 +783,7 @@ pub fn parse_playlist_import_text(
     let first_line = trimmed.lines().next().unwrap_or("");
     if first_line.contains("Track Name") && first_line.contains(',') {
         // Exportify / Spotify CSV format
-        let headers: Vec<&str> = split_csv_line(first_line);
+        let headers: Vec<String> = split_csv_line(first_line);
         let idx_uri = headers
             .iter()
             .position(|h| h.eq_ignore_ascii_case("Track URI"));
@@ -808,7 +808,7 @@ pub fn parse_playlist_import_text(
             let cols = split_csv_line(row);
             let title = idx_title
                 .and_then(|i| cols.get(i))
-                .copied()
+                .map(String::as_str)
                 .unwrap_or("")
                 .trim();
             if title.is_empty() {
@@ -816,12 +816,12 @@ pub fn parse_playlist_import_text(
             }
             let artist = idx_artist
                 .and_then(|i| cols.get(i))
-                .copied()
+                .map(String::as_str)
                 .unwrap_or("Unknown Artist")
                 .replace(';', ", ");
             let album = idx_album
                 .and_then(|i| cols.get(i))
-                .copied()
+                .map(String::as_str)
                 .unwrap_or("Imported")
                 .to_string();
             let dur_ms = idx_dur
@@ -830,7 +830,7 @@ pub fn parse_playlist_import_text(
                 .unwrap_or(0);
             let uri = idx_uri
                 .and_then(|i| cols.get(i))
-                .copied()
+                .map(String::as_str)
                 .unwrap_or("")
                 .trim();
             let isrc = idx_isrc
@@ -1074,21 +1074,39 @@ fn sanitize_m3u_local_path(raw_line: &str, base_dir: Option<&std::path::Path>) -
     Some(resolved)
 }
 
-fn split_csv_line(line: &str) -> Vec<&str> {
+fn split_csv_line(line: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let bytes = line.as_bytes();
-    let mut start = 0usize;
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
     let mut in_quotes = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'"' {
-            in_quotes = !in_quotes;
-        } else if b == b',' && !in_quotes {
-            let slice = line[start..i].trim().trim_matches('"');
-            out.push(slice);
-            start = i + 1;
+    let mut field_started = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == ',' {
+            out.push(cur.trim().to_string());
+            cur.clear();
+            field_started = false;
+        } else if ch == '"' && !field_started {
+            in_quotes = true;
+            field_started = true;
+        } else {
+            if !ch.is_whitespace() {
+                field_started = true;
+            }
+            cur.push(ch);
         }
     }
-    out.push(line[start..].trim().trim_matches('"'));
+    out.push(cur.trim().to_string());
     out
 }
 
@@ -1138,5 +1156,15 @@ mod tests {
         assert_eq!(dsp.video_quality, VideoQuality::P720);
         assert!(!dsp.close_to_tray);
         assert_eq!(FadeCurve::all().len(), 3);
+    }
+
+    #[test]
+    fn parse_playlist_csv_unescapes_rfc4180_quotes() {
+        let csv = "Track Name,Artist Name(s),Album Name\n\"Song \"\"Live\"\"\",\"Artist, One\",\"Album \"\"Deluxe\"\"\"\n";
+        let (_, tracks) = parse_playlist_import_text("Test", csv, None);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "Song \"Live\"");
+        assert_eq!(tracks[0].artist, "Artist, One");
+        assert_eq!(tracks[0].album, "Album \"Deluxe\"");
     }
 }

@@ -30,6 +30,15 @@
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
     <Property Id="WixShellExecTarget" Value="[#FerricExe]" />
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch
+          Id="FindPreviousInstallFolder"
+          Root="HKCU"
+          Key="Software\Raflyf\Ferric\Install"
+          Name="InstallPath"
+          Type="raw"
+          Win64="yes" />
+    </Property>
 
     <util:CloseApplication
         Id="CloseFerric"

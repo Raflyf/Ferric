@@ -54,13 +54,13 @@ ferric/
 
 ---
 
-## 4. Kapabilitas Utama Produk (`v0.1.4`)
+## 4. Kapabilitas Utama Produk (`v0.1.5`)
 
 1. **Home, Search & Manajemen Pustaka Terpadu:** Rekomendasi *taste-driven*, Filter Mood, `Quick Picks`, stasiun radio algoritmis & Spotify Pathfinder, *instant local search*, impor URL publik Spotify/YouTube, impor `.m3u`/`.m3u8`/`.csv`, sinkronisasi dua arah Spotify & YouTube Music, integrasi OpenSubsonic/Navidrome, serta pemindai folder lokal + SAF `content://` pada Android.
 2. **Mesin Audio & EQ Presisi:** Dual-Deck *gapless album lock*, transisi `Bass-Swap 140 Hz` / `S-Curve Velvet` / `Equal-Power`, *ReplayGain* default-off (dengan opsi normalisasi aktif saat diaktifkan), EQ parametrik 10-band (`DirectForm1<f64>`), 24 profil **AutoEq**, impor/ekspor Equalizer APO `.txt`, `StereoPeakLimiter`, dan ekspor klip WAV untuk Share Studio.
 3. **Lirik Sinkron & Video Klip HD:** Waterfall 4 tahap (`.lrc` lokal -> embedded tag -> `LRCLIB` -> `Lyrics.ovh`) dengan filter polusi multi-bahasa & auto-heal cache, iluminasi penuh baris lirik, font fallback OS internasional (*zero-bloat* di Desktop), dan mode Video Klip tersinkron dengan audio engine.
 4. **Ferric Connect (E2EE + 1-Click TOFU + QR):** Discovery otomatis LAN (`UDP 43821` + mDNS/NSD) maupun lintas internet via *Cloud Relay* MQTT-over-WSS, persetujuan perangkat 1 klik (**Approval Needed**: `Allow`/`Deny`), pertukaran kunci privat per-pasangan via `ring::agreement::X25519` (`TrustedPair` topic terisolasi + daftar **Trusted Devices** dan tombol **Revoke**), toggle **Connect On/Off** persisten, serta **QR Scanner in-app** (Play Services Code Scanner) dan deep-link `ferric://pair` pada Android.
-5. **Android Eksklusif (`v0.1.4`):** **Share Studio** (*Photo*, *Video MP4*, *Poster* 9 efek dengan `Card Size 65%–105%` & ML Kit *Behind-Subject*), widget layar utama 3 ukuran terproteksi `WidgetActionAuth`, **Theme Studio** live, **Offline Downloads**, statistik putar `play_history`, dan pembaru APK langsung dalam aplikasi.
+5. **Android Eksklusif (`v0.1.5`):** **Share Studio** (*Photo*, *Video MP4*, *Poster* 9 efek dengan `Card Size 65%–105%` & ML Kit *Behind-Subject*), widget layar utama 3 ukuran terproteksi `WidgetActionAuth`, **Theme Studio** live, **Offline Downloads**, statistik putar `play_history`, dan pembaru APK langsung dalam aplikasi.
 
 ---
 
@@ -68,7 +68,7 @@ ferric/
 
 Mode: `WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, `journal_size_limit = 16 MiB`, `auto_vacuum = INCREMENTAL`.
 
-| Tabel | Fungsi Aktual (`v0.1.4`) |
+| Tabel | Fungsi Aktual (`v0.1.5`) |
 | :--- | :--- |
 | `tracks` | Metadata lagu lokal, unduhan, liked, dan playlist (codec, sample rate, bit depth, bitrate, ISRC, ID Spotify/YT, thumbnail, `replay_gain_db`, `liked`) |
 | `playlists` | Daftar putar lokal & hasil sinkron (`id`, `name`, `source`, `etag`, `description`, `thumbnail_url`, `created_at`, `updated_at`) |

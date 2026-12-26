@@ -344,7 +344,13 @@ object ShareVideoRenderer {
             }
 
             val outDir = File(context.cacheDir, "shared_cards").apply { mkdirs() }
-            val outFile = File(outDir, "ferric_video_card.mp4")
+            val staleCutoff = System.currentTimeMillis() - 120_000L
+            outDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("ferric_video_card") && f.name.endsWith(".mp4") && f.lastModified() < staleCutoff) {
+                    runCatching { f.delete() }
+                }
+            }
+            val outFile = File(outDir, "ferric_video_card_${System.currentTimeMillis()}.mp4")
             if (outFile.exists()) outFile.delete()
 
             val wavHeader = parseWavHeader(audioWavFile)
@@ -822,8 +828,9 @@ object ShareVideoRenderer {
                                         inputDone = true
                                     } else {
                                         inBuf.clear()
-                                        val toRead = minOf(inBuf.capacity(), tempBuf.size, remaining.toInt())
-                                        val read = raf.read(tempBuf, 0, toRead)
+                                        val rawToRead = minOf(inBuf.capacity(), tempBuf.size, remaining.toInt())
+                                        val alignedToRead = (rawToRead / bytesPerSampleFrame) * bytesPerSampleFrame
+                                        val read = if (alignedToRead > 0) raf.read(tempBuf, 0, alignedToRead) else 0
                                         if (read <= 0) {
                                             val ptsUs = (totalPcmFrames * 1_000_000L) / SAMPLE_RATE
                                             aEnc.queueInputBuffer(
@@ -835,11 +842,17 @@ object ShareVideoRenderer {
                                             )
                                             inputDone = true
                                         } else {
-                                            inBuf.put(tempBuf, 0, read)
-                                            val ptsUs = (totalPcmFrames * 1_000_000L) / SAMPLE_RATE
-                                            aEnc.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
-                                            bytesReadTotal += read
-                                            totalPcmFrames += (read / bytesPerSampleFrame)
+                                            val usableBytes = (read / bytesPerSampleFrame) * bytesPerSampleFrame
+                                            if (usableBytes > 0) {
+                                                inBuf.put(tempBuf, 0, usableBytes)
+                                                val ptsUs = (totalPcmFrames * 1_000_000L) / SAMPLE_RATE
+                                                aEnc.queueInputBuffer(inIdx, 0, usableBytes, ptsUs, 0)
+                                                bytesReadTotal += usableBytes
+                                                totalPcmFrames += (usableBytes / bytesPerSampleFrame)
+                                            }
+                                            if (usableBytes < read) {
+                                                raf.seek(raf.filePointer - (read - usableBytes))
+                                            }
                                         }
                                     }
                                 }
@@ -849,7 +862,14 @@ object ShareVideoRenderer {
                     }
                 } catch (t: Throwable) {
                     errorRef.compareAndSet(null, t)
-                    bothTracksReady.countDown()
+                } finally {
+                    if (audioTrackIdx < 0) {
+                        errorRef.compareAndSet(
+                            null,
+                            IllegalStateException("Audio encoder finished without track format"),
+                        )
+                        bothTracksReady.countDown()
+                    }
                 }
             }.apply { name = "ferric-mp4-audio" }
             audioThread = worker
@@ -880,6 +900,7 @@ object ShareVideoRenderer {
                 worker.interrupt()
                 bothTracksReady.countDown()
                 worker.join(3_000)
+                runCatching { outFile.delete() }
                 throw kotlinx.coroutines.CancellationException("Video export cancelled")
             }
             worker.join(15_000)
@@ -889,7 +910,13 @@ object ShareVideoRenderer {
                 bothTracksReady.countDown()
                 worker.join(2_000)
             }
-            errorRef.get()?.let { throw it }
+            errorRef.get()?.let { err ->
+                runCatching { outFile.delete() }
+                throw err
+            }
+        } catch (t: Throwable) {
+            runCatching { outFile.delete() }
+            throw t
         } finally {
             audioThread?.let { t ->
                 if (t.isAlive) {
@@ -906,10 +933,14 @@ object ShareVideoRenderer {
                 if (audioStarted) runCatching { audioEncoder?.stop() }
                 runCatching { audioEncoder?.release() }
             }
-            if (muxerStarted) {
-                runCatching { muxer?.stop() }
+            synchronized(muxerLock) {
+                val activeMuxer = muxer
+                muxer = null
+                if (muxerStarted) {
+                    runCatching { activeMuxer?.stop() }
+                }
+                runCatching { activeMuxer?.release() }
             }
-            runCatching { muxer?.release() }
         }
     }
 

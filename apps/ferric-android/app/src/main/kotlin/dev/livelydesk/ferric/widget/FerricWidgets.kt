@@ -1533,9 +1533,16 @@ object FerricWidgetUpdater {
     // Last elapsed-time Chronometer anchor pushed to the launcher. The Chronometer ticks every
     // second inside the launcher process on its own, so we only re-anchor on real drift
     // (seek, track change, play/pause, remote handoff) and never rely on app-side timers for seconds.
+    @Volatile
     private var lastChronoBaseMs: Long = Long.MIN_VALUE
+
+    @Volatile
     private var lastChronoPlaying: Boolean = false
+
+    @Volatile
     private var lastChronoTrackId: String? = null
+
+    private val chronoLock = Any()
 
     @Volatile
     private var cachedHasWidgets: Boolean? = null
@@ -1554,7 +1561,14 @@ object FerricWidgetUpdater {
 
     private fun formatWidgetClock(ms: Long): String {
         val totalSec = (ms / 1_000L).coerceAtLeast(0L)
-        return String.format(java.util.Locale.US, "%02d:%02d", totalSec / 60L, totalSec % 60L)
+        val hours = totalSec / 3_600L
+        val mins = (totalSec % 3_600L) / 60L
+        val secs = totalSec % 60L
+        return if (hours > 0L) {
+            String.format(java.util.Locale.US, "%d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+        }
     }
 
     data class WidgetDisplaySnapshot(
@@ -1737,16 +1751,19 @@ object FerricWidgetUpdater {
 
             val nowMono = SystemClock.elapsedRealtime()
             val expectedBase = nowMono - posMs
-            val needChrono = snap.isPlaying != lastChronoPlaying ||
-                snap.trackId != lastChronoTrackId ||
-                abs(expectedBase - lastChronoBaseMs) > 1_500L
             val interactive = (appCtx.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive != false
-            if (!needChrono && !interactive) return@launch
-            if (needChrono) {
-                lastChronoBaseMs = expectedBase
-                lastChronoPlaying = snap.isPlaying
-                lastChronoTrackId = snap.trackId
+            val needChrono = synchronized(chronoLock) {
+                val changed = snap.isPlaying != lastChronoPlaying ||
+                    snap.trackId != lastChronoTrackId ||
+                    abs(expectedBase - lastChronoBaseMs) > 1_500L
+                if (changed) {
+                    lastChronoBaseMs = expectedBase
+                    lastChronoPlaying = snap.isPlaying
+                    lastChronoTrackId = snap.trackId
+                }
+                changed
             }
+            if (!needChrono && !interactive) return@launch
 
             glassIds.forEach { widgetId ->
                 val cfg = FerricWidgetPrefs.load(appCtx, widgetId)
@@ -1872,6 +1889,7 @@ object FerricWidgetUpdater {
         val stripIds = manager.getAppWidgetIds(ComponentName(appCtx, CompactStripWidgetProvider::class.java))
         val squareIds = manager.getAppWidgetIds(ComponentName(appCtx, SquareCoverWidgetProvider::class.java))
         val glassIds = manager.getAppWidgetIds(ComponentName(appCtx, LiquidGlassWidgetProvider::class.java))
+        cachedGlassIds = glassIds
         val noWidgets = stripIds.isEmpty() && squareIds.isEmpty() && glassIds.isEmpty()
         cachedHasWidgets = !noWidgets
         cachedHasWidgetsMonoMs = SystemClock.elapsedRealtime()
@@ -2109,9 +2127,11 @@ object FerricWidgetUpdater {
                 if (cfg.showTime) {
                     val chronoBase = android.os.SystemClock.elapsedRealtime() - posMs
                     views.setChronometer(R.id.widget_time_elapsed, chronoBase, null, activePlaying)
-                    lastChronoBaseMs = chronoBase
-                    lastChronoPlaying = activePlaying
-                    lastChronoTrackId = snap.trackId
+                    synchronized(chronoLock) {
+                        lastChronoBaseMs = chronoBase
+                        lastChronoPlaying = activePlaying
+                        lastChronoTrackId = snap.trackId
+                    }
                     views.setTextViewText(R.id.widget_time_total, formatWidgetClock(durMs))
                     views.setTextColor(R.id.widget_time_elapsed, fgSecondary)
                     views.setTextColor(R.id.widget_time_total, fgSecondary)

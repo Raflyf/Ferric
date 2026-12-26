@@ -1024,7 +1024,7 @@ pub fn download_and_cache_subsonic_stream(
     let key = subsonic_cache_key(&base, raw_id);
     let hint_ext = sanitize_subsonic_ext(suffix_hint, None);
     let probe_exts = [
-        hint_ext, "flac", "mp3", "m4a", "ogg", "opus", "wav", "aac", "alac",
+        hint_ext, "flac", "mp3", "m4a", "ogg", "opus", "wav", "aiff", "aac", "alac",
     ];
     for ext in probe_exts {
         let candidate = cache_dir.join(format!("subsonic_{key}.{ext}"));
@@ -1105,10 +1105,33 @@ pub fn download_and_cache_subsonic_stream(
     let mut out = std::fs::File::create(&part_path)?;
     let mut buf = vec![0u8; 32 * 1024];
     let mut total: u64 = 0;
+    let mut header_checked = false;
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
+        }
+        if !header_checked {
+            header_checked = true;
+            let trimmed_head = buf[..n.min(64)]
+                .iter()
+                .copied()
+                .skip_while(|b| b.is_ascii_whitespace())
+                .take(24)
+                .map(|b| b.to_ascii_lowercase())
+                .collect::<Vec<u8>>();
+            if trimmed_head.starts_with(b"{\"subsonic-response\"")
+                || trimmed_head.starts_with(b"<subsonic-response")
+                || trimmed_head.starts_with(b"<?xml")
+                || trimmed_head.starts_with(b"<!doctype")
+                || trimmed_head.starts_with(b"<html")
+            {
+                drop(out);
+                return Err(ProviderError::Http(
+                    "Subsonic stream returned an API/HTML error payload instead of audio"
+                        .to_string(),
+                ));
+            }
         }
         total = total.saturating_add(n as u64);
         if total > MAX_SUBSONIC_STREAM_BYTES {

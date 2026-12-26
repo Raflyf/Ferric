@@ -274,10 +274,11 @@ fn parse_broker_url(raw: &str) -> Option<BrokerEndpoint> {
     }
     let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
         if let Some((h, tail)) = bracketed.split_once(']') {
-            let p = tail
-                .strip_prefix(':')
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(default_port);
+            let p = if tail.is_empty() {
+                default_port
+            } else {
+                tail.strip_prefix(':')?.parse::<u16>().ok()?
+            };
             (h.to_string(), p)
         } else {
             return None;
@@ -882,7 +883,11 @@ fn relay_worker_loop(
                             continue;
                         };
                         let seq = tx_seq;
-                        tx_seq = tx_seq.saturating_add(1);
+                        let Some(next_seq) = tx_seq.checked_add(1) else {
+                            // Fail closed before nonce reuse; reconnecting rotates `epoch_salt`.
+                            break 'session;
+                        };
+                        tx_seq = next_seq;
                         let Ok(sealed) =
                             seal_relay_packet(room_key.as_bytes(), &epoch_salt, seq, &plain)
                         else {

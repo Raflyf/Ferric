@@ -327,7 +327,7 @@ impl StereoEqProcessor {
             sample_rate: sr,
             enabled: config.enabled,
             preamp_linear,
-            preamp_current: preamp_linear,
+            preamp_current: if config.enabled { preamp_linear } else { 1.0 },
             left_filters: Vec::new(),
             right_filters: Vec::new(),
             active_bands: Vec::new(),
@@ -420,7 +420,11 @@ impl StereoEqProcessor {
         for f in &mut self.right_filters {
             f.reset_state();
         }
-        self.preamp_current = self.preamp_linear;
+        self.preamp_current = if self.enabled {
+            self.preamp_linear
+        } else {
+            1.0
+        };
         self.limiter.reset();
     }
 

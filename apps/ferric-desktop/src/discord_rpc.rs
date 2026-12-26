@@ -427,7 +427,51 @@ impl DiscordPipe {
             .map_err(|e| format!("IPC send error: {e}"))
     }
 
+    fn wait_pipe_readable(&self, timeout: Duration) -> Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn PeekNamedPipe(
+                h_named_pipe: *mut std::ffi::c_void,
+                lp_buffer: *mut std::ffi::c_void,
+                n_buffer_size: u32,
+                lp_bytes_read: *mut u32,
+                lp_total_bytes_avail: *mut u32,
+                lp_bytes_left_this_message: *mut u32,
+            ) -> i32;
+        }
+
+        let handle = self.file.as_raw_handle();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let mut avail: u32 = 0;
+            // SAFETY: Valid open Windows named-pipe handle with valid out-pointer `avail`.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &raw mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err("IPC pipe disconnected".to_string());
+            }
+            if avail > 0 {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("IPC read timed out".to_string());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     fn read_frame(&mut self) -> Result<(u32, Value), String> {
+        self.wait_pipe_readable(Duration::from_millis(2_500))?;
         let mut hdr = [0u8; 8];
         self.file
             .read_exact(&mut hdr)
@@ -439,6 +483,7 @@ impl DiscordPipe {
         }
         self.read_buf.resize(len, 0);
         if len > 0 {
+            self.wait_pipe_readable(Duration::from_millis(2_500))?;
             self.file
                 .read_exact(&mut self.read_buf)
                 .map_err(|e| format!("IPC read body error: {e}"))?;
@@ -522,38 +567,50 @@ fn worker_loop(rx: Receiver<RpcCommand>, mut cfg: DiscordRpcSettings, status: Ar
                 set_status(status, "Waiting for Discord desktop app...");
                 return;
             }
-            match p.read_frame() {
-                Ok((OP_PING, ping_val)) => {
-                    let _ = p.send_frame(OP_PONG, &ping_val);
-                }
-                Ok((OP_CLOSE, val)) => {
-                    *pipe_opt = None;
-                    let msg = val
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Disconnected from Discord");
-                    set_status(status, msg);
-                }
-                Ok((OP_FRAME, val)) => {
-                    if val.get("evt").and_then(Value::as_str) == Some("ERROR") {
-                        let msg = val
-                            .pointer("/data/message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Discord rejected activity update");
-                        set_status(status, msg);
-                    } else if snap.is_some_and(|s| s.is_playing || cfg.show_when_paused) {
-                        set_status(
-                            status,
-                            "Connected to Discord · Broadcasting Listening status",
-                        );
-                    } else {
-                        set_status(status, "Connected to Discord · Idle");
+            // Drain any interleaved OP_PING frames before consuming the SET_ACTIVITY response
+            // so the request/response pipe stream never shifts out of phase by 1 frame.
+            for _ in 0..4 {
+                match p.read_frame() {
+                    Ok((OP_PING, ping_val)) => {
+                        if p.send_frame(OP_PONG, &ping_val).is_err() {
+                            *pipe_opt = None;
+                            set_status(status, "Waiting for Discord desktop app...");
+                            break;
+                        }
+                        continue;
                     }
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    *pipe_opt = None;
-                    set_status(status, "Waiting for Discord desktop app...");
+                    Ok((OP_CLOSE, val)) => {
+                        *pipe_opt = None;
+                        let msg = val
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Disconnected from Discord");
+                        set_status(status, msg);
+                        break;
+                    }
+                    Ok((OP_FRAME, val)) => {
+                        if val.get("evt").and_then(Value::as_str) == Some("ERROR") {
+                            let msg = val
+                                .pointer("/data/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Discord rejected activity update");
+                            set_status(status, msg);
+                        } else if snap.is_some_and(|s| s.is_playing || cfg.show_when_paused) {
+                            set_status(
+                                status,
+                                "Connected to Discord · Broadcasting Listening status",
+                            );
+                        } else {
+                            set_status(status, "Connected to Discord · Idle");
+                        }
+                        break;
+                    }
+                    Ok(_) => break,
+                    Err(_) => {
+                        *pipe_opt = None;
+                        set_status(status, "Waiting for Discord desktop app...");
+                        break;
+                    }
                 }
             }
         }

@@ -154,6 +154,9 @@ impl PlayQueue {
         if offset == 0 {
             return false;
         }
+        let Some(pos) = self.cursor else {
+            return false;
+        };
         let Some(target) = self.resolve_upcoming_slot(offset) else {
             return false;
         };
@@ -163,7 +166,22 @@ impl PlayQueue {
         if target == prev {
             return false;
         }
+        // Under RepeatMode::All, never swap across the wrap boundary between post-cursor
+        // upcoming tracks and pre-cursor played history.
+        if (prev > pos) != (target > pos) {
+            return false;
+        }
         self.order.swap(prev, target);
+        // When promoting an auto-queued item into the manual Play-Next zone, expand the
+        // manual count by 1 so the displaced Play-Next track stays protected from auto-clear.
+        if prev > pos
+            && target > pos
+            && self.manual_up_next_count > 0
+            && offset == self.manual_up_next_count
+        {
+            let max_after = self.order.len().saturating_sub(pos + 1);
+            self.manual_up_next_count = self.manual_up_next_count.saturating_add(1).min(max_after);
+        }
         true
     }
 
@@ -347,8 +365,9 @@ impl PlayQueue {
         self.current()
     }
 
-    /// Jumps to a track by exact `track_id` (preferring upcoming entries after the cursor so
-    /// Relay-trimmed queue windows never jump to the wrong index), falling back to window index.
+    /// Jumps to a track by exact `track_id` (preferring the exact Connect window slot first so
+    /// duplicate tracks jump to the clicked occurrence, then upcoming entries after the cursor),
+    /// falling back to window index.
     pub fn jump_to_track_id_or_window_index(
         &mut self,
         track_id: &str,
@@ -359,6 +378,21 @@ impl PlayQueue {
         if !trimmed.is_empty() && !self.order.is_empty() {
             let len = self.order.len();
             let cur_pos = self.cursor.unwrap_or(0).min(len - 1);
+            if max_len > 0 {
+                let start = if len <= max_len {
+                    0
+                } else {
+                    cur_pos.saturating_sub(25).min(len - max_len)
+                };
+                if let Some(exact_pos) = start.checked_add(window_idx)
+                    && let Some(&track_idx) = self.order.get(exact_pos)
+                    && self.tracks.get(track_idx).is_some_and(|t| t.id == trimmed)
+                {
+                    self.cursor = Some(exact_pos);
+                    self.manual_up_next_count = 0;
+                    return self.current();
+                }
+            }
             if let Some(rel) = self.order[cur_pos + 1..]
                 .iter()
                 .position(|&idx| self.tracks.get(idx).is_some_and(|t| t.id == trimmed))
@@ -1052,5 +1086,56 @@ mod tests {
         });
         assert!(q.tracks()[0].path.is_some());
         assert!(q.tracks()[1].path.is_none());
+    }
+
+    #[test]
+    fn move_upcoming_up_preserves_manual_boundary_and_blocks_repeat_wrap_history_swap() {
+        let mut q = PlayQueue::new();
+        q.set_tracks(
+            vec![
+                dummy_track("h1", "H"),
+                dummy_track("cur", "C"),
+                dummy_track("auto1", "A1"),
+            ],
+            Some(1),
+        );
+        q.repeat = RepeatMode::All;
+        q.insert_play_next(dummy_track("m1", "M1"));
+        // Order: [h1, cur, m1, auto1]; upcoming = [m1, auto1, h1]
+        // Swapping across the RepeatMode::All wrap boundary (offset=2 -> h1 vs auto1) must be refused.
+        assert!(!q.move_upcoming_up(2));
+        assert_eq!(
+            q.peek_history(10)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h1"]
+        );
+        // Promoting auto1 above m1 must protect m1 inside the manual Play-Next zone.
+        assert!(q.move_upcoming_up(1));
+        q.clear_auto_up_next_preserving_history_and_manual();
+        assert_eq!(
+            q.peek_upcoming(10)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["auto1", "m1", "h1"]
+        );
+    }
+
+    #[test]
+    fn jump_to_track_id_prefers_exact_window_slot_for_duplicates() {
+        let mut q = PlayQueue::new();
+        q.set_tracks(
+            vec![
+                dummy_track("dup", "A"),
+                dummy_track("cur", "B"),
+                dummy_track("dup", "A"),
+            ],
+            Some(1),
+        );
+        let jumped = q.jump_to_track_id_or_window_index("dup", 0, 200);
+        assert_eq!(jumped.map(|t| t.id.as_str()), Some("dup"));
+        assert_eq!(q.cursor, Some(0));
     }
 }

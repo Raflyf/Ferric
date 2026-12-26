@@ -146,6 +146,7 @@ struct ControllerState {
     sleep_timer_end: Option<Instant>,
     last_tick_at: Option<Instant>,
     connect_sync_ticks: u8,
+    active_offline_downloads: HashSet<String>,
 }
 
 struct MonitorSync {
@@ -334,6 +335,7 @@ impl FerricController {
                 sleep_timer_end: None,
                 last_tick_at: None,
                 connect_sync_ticks: 0,
+                active_offline_downloads: HashSet::new(),
             }),
             audio: Mutex::new(None),
             audio_init_lock: Mutex::new(()),
@@ -584,7 +586,15 @@ impl FerricController {
         context: String,
         start_paused: bool,
     ) -> ControllerResult<()> {
-        self.play_queue_local_with_handoff(tracks, start_index, context, start_paused, None, false)
+        self.play_queue_local_with_handoff(
+            tracks,
+            start_index,
+            context,
+            start_paused,
+            None,
+            false,
+            None,
+        )
     }
 
     pub(crate) fn is_track_locally_available(db: &LibraryDb, track: &Track) -> bool {
@@ -657,6 +667,7 @@ impl FerricController {
         newly_logged
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn play_queue_local_with_handoff(
         self: &Arc<Self>,
         tracks: Vec<Track>,
@@ -665,6 +676,7 @@ impl FerricController {
         start_paused: bool,
         handoff_seek_ms: Option<u64>,
         preserve_order: bool,
+        expected_handoff_gen: Option<u64>,
     ) -> ControllerResult<()> {
         if tracks.is_empty() {
             return Err(ControllerError::State(
@@ -676,6 +688,11 @@ impl FerricController {
         let current_seq = self.telemetry().track_finished_seq;
         let (current, up_next, gen_id, should_auto_extend, library_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(req_gen) = expected_handoff_gen
+                && st.handoff_gen != req_gen
+            {
+                return Ok(());
+            }
             let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
             if preserve_order {
                 st.queue
@@ -789,11 +806,21 @@ impl FerricController {
         self.send_audio(EngineCommand::QueueNext(None));
         let this = Arc::clone(self);
         let track_clone = track.clone();
-        let _ = thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("ferric-stream-res".to_string())
             .spawn(move || {
                 this.resolve_online_track_worker(track_clone, gen_id);
-            });
+            })
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.resolve_gen == gen_id {
+                st.resolving_online_gen = None;
+                st.awaiting_local_load = false;
+            }
+            drop(st);
+            self.sink
+                .on_toast(format!("Could not start stream resolver thread: {err}"));
+        }
         Ok(false)
     }
 
@@ -1759,27 +1786,27 @@ impl FerricController {
             });
             return;
         }
-        let has_track = {
+        let (has_track, is_pending_online) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let cur = st.queue.current().cloned();
             if let Some(t) = cur {
-                let is_pending_online =
-                    st.awaiting_local_load && !Self::is_track_locally_available(&st.db, &t);
-                st.pending_handoff_seek_ms = if is_pending_online {
-                    Some(pos_ms)
-                } else {
-                    None
-                };
-                true
+                let pending_online = st.resolving_online_gen == Some(st.resolve_gen)
+                    || (st.awaiting_local_load && !Self::is_track_locally_available(&st.db, &t));
+                st.pending_handoff_seek_ms = if pending_online { Some(pos_ms) } else { None };
+                (true, pending_online)
             } else {
                 st.pending_handoff_seek_ms = None;
-                false
+                (false, false)
             }
         };
         if !has_track {
             return;
         }
-        self.send_audio(EngineCommand::SeekMs(pos_ms));
+        // While an online track is resolving, store `pending_handoff_seek_ms` without seeking
+        // the stale paused previous track sitting on Deck A.
+        if !is_pending_online {
+            self.send_audio(EngineCommand::SeekMs(pos_ms));
+        }
         self.push_connect_playback_snapshot_override(None, Some(pos_ms));
         self.wake_monitor();
     }
@@ -1985,7 +2012,7 @@ impl FerricController {
             .clone()
     }
 
-    pub fn set_dsp(&self, dsp: PlaybackDspSettings) -> ControllerResult<()> {
+    pub fn set_dsp(self: &Arc<Self>, dsp: PlaybackDspSettings) -> ControllerResult<()> {
         let sanitized = dsp.sanitized();
         let quality_changed = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1993,16 +2020,19 @@ impl FerricController {
             st.db.save_playback_dsp(&sanitized)?;
             st.dsp = sanitized.clone();
             if changed {
+                st.prefetch_gen = st.prefetch_gen.wrapping_add(1);
                 let cache_root = self.cfg.cache_dir.join("stream_cache");
                 st.queue
                     .clear_cached_stream_paths(|p| p.starts_with(&cache_root));
             }
             changed
         };
+        self.send_audio(EngineCommand::SetDspSettings(sanitized));
         if quality_changed {
             self.send_audio(EngineCommand::QueueNext(None));
+            self.queue_upcoming_deck_b();
+            self.prefetch_upcoming_online_track();
         }
-        self.send_audio(EngineCommand::SetDspSettings(sanitized));
         Ok(())
     }
 
@@ -2290,6 +2320,8 @@ impl FerricController {
                 let next_t = st.queue.next_track().cloned();
                 let display_t = next_t.clone().or_else(|| st.queue.current().cloned());
                 st.resolve_gen = st.resolve_gen.wrapping_add(1);
+                st.paused_while_resolving = false;
+                st.pending_handoff_seek_ms = None;
                 if next_t.is_some() && !snap.auto_transitioned {
                     st.awaiting_local_load = true;
                 }

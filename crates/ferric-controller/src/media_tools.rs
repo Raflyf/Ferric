@@ -204,7 +204,8 @@ impl FerricController {
         self.sink.on_lyrics_loaded(loading);
 
         let this = Arc::clone(self);
-        let _ = thread::Builder::new()
+        let err_track_id = track.id.clone();
+        if thread::Builder::new()
             .name("ferric-lyrics".to_string())
             .spawn(move || {
                 if let Some((parsed, raw_lrc)) = resolve_track_lyrics_uncached(&track) {
@@ -236,7 +237,24 @@ impl FerricController {
                     drop(st);
                     this.sink.on_lyrics_loaded(empty);
                 }
-            });
+            })
+            .is_err()
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.lyrics_gen == gen_id {
+                let empty = LyricsSnapshot {
+                    track_id: err_track_id,
+                    lines: Vec::new(),
+                    source_name: "Unavailable".to_string(),
+                    is_synced: false,
+                    offset_ms: st.lyrics_offset_ms,
+                    is_loading: false,
+                };
+                st.lyrics_cache = empty.clone();
+                drop(st);
+                self.sink.on_lyrics_loaded(empty);
+            }
+        }
     }
 
     /// Shift synced lyrics timing by `delta_ms` (e.g. `-500` or `+500`), clamped to `[-10s, +10s]`.
@@ -277,7 +295,8 @@ impl FerricController {
         });
 
         let this = Arc::clone(self);
-        let _ = thread::Builder::new()
+        let err_track_id = track.id.clone();
+        if thread::Builder::new()
             .name("ferric-video-res".to_string())
             .spawn(move || {
                 match resolve_music_video_streams(
@@ -308,6 +327,7 @@ impl FerricController {
                                         bitrate_kbps: o.bitrate_kbps,
                                         url: o.url,
                                         mime: o.mime,
+                                        user_agent: o.user_agent,
                                     })
                                     .collect(),
                                 is_loading: false,
@@ -334,7 +354,17 @@ impl FerricController {
                         }
                     }
                 }
+            })
+            .is_err()
+        {
+            self.sink.on_video_streams_loaded(VideoStreamsSnapshot {
+                track_id: err_track_id,
+                video_id: String::new(),
+                is_official_mv: false,
+                options: Vec::new(),
+                is_loading: false,
             });
+        }
     }
 
     // --- EQ, AutoEq & Equalizer APO ---

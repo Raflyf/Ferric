@@ -230,6 +230,16 @@ fn detect_image_ext(header: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn next_smtc_cover_slot() -> (&'static str, &'static str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SLOT: AtomicU64 = AtomicU64::new(0);
+    if SLOT.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
+        ("a", "b")
+    } else {
+        ("b", "a")
+    }
+}
+
 fn copy_cached_smtc_cover(
     cached_path: &std::path::Path,
     cache_dir: &std::path::Path,
@@ -241,16 +251,24 @@ fn copy_cached_smtc_cover(
     let ext = detect_image_ext(&hdr[..n])?;
     drop(f);
     let _ = std::fs::create_dir_all(cache_dir);
-    let dest = cache_dir.join(format!("smtc_now_playing.{ext}"));
+    let (slot, prev) = next_smtc_cover_slot();
+    let dest = cache_dir.join(format!("smtc_now_playing_{slot}.{ext}"));
     std::fs::copy(cached_path, &dest).ok()?;
+    for old_ext in ["jpg", "png"] {
+        let _ = std::fs::remove_file(cache_dir.join(format!("smtc_now_playing_{prev}.{old_ext}")));
+    }
     Some(dest)
 }
 
 fn write_smtc_cover_bytes(bytes: &[u8], cache_dir: &std::path::Path) -> Option<PathBuf> {
     let ext = detect_image_ext(bytes)?;
     let _ = std::fs::create_dir_all(cache_dir);
-    let dest = cache_dir.join(format!("smtc_now_playing.{ext}"));
+    let (slot, prev) = next_smtc_cover_slot();
+    let dest = cache_dir.join(format!("smtc_now_playing_{slot}.{ext}"));
     std::fs::write(&dest, bytes).ok()?;
+    for old_ext in ["jpg", "png"] {
+        let _ = std::fs::remove_file(cache_dir.join(format!("smtc_now_playing_{prev}.{old_ext}")));
+    }
     Some(dest)
 }
 
@@ -280,14 +298,20 @@ fn resolve_smtc_cover_url(track: &Track) -> (Option<String>, bool) {
         && let Some(cached_path) = cached_artwork_file(url, &cache_dir)
         && let Some(typed_path) = copy_cached_smtc_cover(&cached_path, &cache_dir)
     {
-        return (Some(format!("file://{}", typed_path.display())), true);
+        return (
+            Some(crate::video_player::path_to_file_uri(&typed_path)),
+            true,
+        );
     }
 
     if let Some(path) = track.path.as_ref().filter(|p| p.is_file())
         && let Some(bytes) = read_embedded_cover_bytes(path)
         && let Some(typed_path) = write_smtc_cover_bytes(&bytes, &cache_dir)
     {
-        return (Some(format!("file://{}", typed_path.display())), true);
+        return (
+            Some(crate::video_player::path_to_file_uri(&typed_path)),
+            true,
+        );
     }
 
     (remote_url, false)

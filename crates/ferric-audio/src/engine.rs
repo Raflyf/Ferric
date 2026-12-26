@@ -32,7 +32,9 @@ const ANDROID_DISCONNECT_GRACE_MS: u64 = 320;
 #[inline]
 fn monotonic_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    // Always return >= 1 so the very first disconnect never stores `0` and never bypasses
+    // the `lost_at != 0` guard for `ANDROID_DISCONNECT_GRACE_MS`.
+    (START.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
 }
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
@@ -78,6 +80,9 @@ pub struct AudioTelemetry {
     /// Set to `true` once paused/stopped playback has finished microfade + ring-buffer drain so
     /// the host WASAPI stream can pause at 0 Hz CPU until the next play command.
     pub(crate) idle_silent: AtomicBool,
+    /// `true` while `Deck A` has a loaded audio stream so `TogglePlayPause` only wakes a
+    /// suspended output device when actually transitioning from paused to playing.
+    pub(crate) has_deck: AtomicBool,
     /// Monotonic counter incremented when primary/crossfade deck open succeeds.
     pub load_ok_seq: AtomicU64,
     /// Monotonic counter incremented when primary/crossfade deck open fails.
@@ -649,10 +654,12 @@ fn poll_recovery_inner(
                 || telemetry.resume_on_recovery.swap(false, Ordering::AcqRel);
             if should_play {
                 if !want_play && new_stream.play().is_err() {
-                    telemetry.resume_on_recovery.store(true, Ordering::Release);
-                    telemetry.device_lost.store(true, Ordering::Release);
-                    slot.stream = Some(new_stream);
+                    // Never store an orphaned stream whose freshly built `new_producer` is dropped.
                     slot.stream_paused = true;
+                    drop(slot);
+                    drop(new_stream);
+                    telemetry.resume_on_recovery.store(true, Ordering::Release);
+                    telemetry.mark_device_lost();
                     return false;
                 }
                 telemetry.is_playing.store(true, Ordering::Release);
@@ -912,14 +919,13 @@ impl AudioEngine {
                         .swap(false, Ordering::AcqRel);
                 if should_play {
                     if !want_play && new_stream.play().is_err() {
+                        slot.stream_paused = true;
+                        drop(slot);
+                        drop(new_stream);
                         self.telemetry
                             .resume_on_recovery
                             .store(true, Ordering::Release);
-                        self.telemetry.device_lost.store(true, Ordering::Release);
-                        slot.stream = Some(new_stream);
-                        slot.stream_paused = true;
-                        drop(slot);
-                        self.wake_supervisor();
+                        self.telemetry.mark_device_lost();
                         return Err(AudioError::Device(
                             "Failed to start switched audio output stream".to_string(),
                         ));
@@ -994,10 +1000,14 @@ impl AudioEngine {
                 | EngineCommand::CrossfadeToTrack { .. }
                 | EngineCommand::Play
         );
-        let needs_audio_wake = explicit_play_start || matches!(cmd, EngineCommand::TogglePlayPause);
+        let needs_audio_wake = explicit_play_start
+            || (matches!(cmd, EngineCommand::TogglePlayPause)
+                && self.telemetry.has_deck.load(Ordering::Acquire)
+                && !self.telemetry.is_playing.load(Ordering::Acquire));
         let _ = self.cmd_tx.send(cmd);
         if needs_audio_wake {
             self.telemetry.idle_silent.store(false, Ordering::Release);
+            let mut wake_failed = false;
             {
                 let mut slot = self
                     .output_slot
@@ -1009,16 +1019,20 @@ impl AudioEngine {
                         && stream.play().is_err()
                     {
                         slot.stream_paused = true;
-                        if explicit_play_start {
-                            self.telemetry
-                                .resume_on_recovery
-                                .store(true, Ordering::Release);
-                        }
-                        self.telemetry.device_lost.store(true, Ordering::Release);
+                        wake_failed = true;
                     }
                 }
             }
-            self.wake_supervisor();
+            if wake_failed {
+                if explicit_play_start {
+                    self.telemetry
+                        .resume_on_recovery
+                        .store(true, Ordering::Release);
+                }
+                self.telemetry.mark_device_lost();
+            } else {
+                self.wake_supervisor();
+            }
         }
     }
 
@@ -1340,6 +1354,11 @@ impl ActiveDeck {
             .clone();
 
         let sample_rate = codec_params.sample_rate.unwrap_or(44_100);
+        if sample_rate == 0 {
+            return Err(AudioError::Decode(
+                "invalid audio sample rate (0 Hz)".to_string(),
+            ));
+        }
         let channels = codec_params
             .channels
             .as_ref()
@@ -2110,6 +2129,7 @@ fn promote_deck_b_to_a(
         telemetry.auto_transitioned.store(true, Ordering::Release);
         telemetry.track_finished_seq.fetch_add(1, Ordering::AcqRel);
     }
+    telemetry.has_deck.store(true, Ordering::Release);
     *deck_a = Some(next_deck);
     true
 }
@@ -2241,7 +2261,13 @@ impl DecodeRuntime {
     }
 
     fn apply_preloaded_result(&mut self, res: PreloadResult, out_rate: u32) -> bool {
-        if res.epoch != self.preload_gen || self.deck_b.is_some() {
+        if res.epoch != self.preload_gen {
+            return false;
+        }
+        // The in-flight request for the active preload generation has arrived; clear the
+        // marker so EOF promotion never blocks waiting on an already-delivered result.
+        self.preload_requested_gen = None;
+        if self.deck_b.is_some() {
             return false;
         }
         let matches = self
@@ -2421,11 +2447,13 @@ impl DecodeRuntime {
                 } else {
                     MicroFade::Steady(1.0)
                 };
+                telemetry.has_deck.store(true, Ordering::Release);
                 self.deck_a = Some(deck);
             }
             Err(err) => {
                 telemetry.bump_epoch();
                 telemetry.is_playing.store(false, Ordering::Release);
+                telemetry.has_deck.store(false, Ordering::Release);
                 telemetry.is_crossfading.store(false, Ordering::Relaxed);
                 telemetry.position_ms.store(0, Ordering::Relaxed);
                 telemetry.duration_ms.store(0, Ordering::Relaxed);
@@ -2515,6 +2543,7 @@ impl DecodeRuntime {
             Err(err) => {
                 telemetry.bump_epoch();
                 telemetry.is_playing.store(false, Ordering::Release);
+                telemetry.has_deck.store(false, Ordering::Release);
                 telemetry.is_crossfading.store(false, Ordering::Relaxed);
                 telemetry.position_ms.store(0, Ordering::Relaxed);
                 telemetry.duration_ms.store(0, Ordering::Relaxed);
@@ -2787,6 +2816,7 @@ fn decode_loop(
                 EngineCommand::Stop => {
                     telemetry.bump_epoch();
                     telemetry.is_playing.store(false, Ordering::Release);
+                    telemetry.has_deck.store(false, Ordering::Release);
                     telemetry.resume_on_recovery.store(false, Ordering::Release);
                     telemetry.is_crossfading.store(false, Ordering::Relaxed);
                     telemetry.auto_transitioned.store(false, Ordering::Release);
@@ -2831,6 +2861,7 @@ fn decode_loop(
                                         replay_gain_db: old_b.replay_gain_db,
                                         fallback_duration_ms: old_b.duration_ms,
                                     });
+                                    rt.bump_preload_gen();
                                 }
                                 telemetry.is_crossfading.store(false, Ordering::Relaxed);
                                 rt.bass_swap.reset();
@@ -3207,6 +3238,7 @@ fn decode_loop(
             rt.deck_a = None;
             rt.crossfade_state = None;
             telemetry.is_playing.store(false, Ordering::Release);
+            telemetry.has_deck.store(false, Ordering::Release);
             telemetry.auto_transitioned.store(false, Ordering::Release);
             telemetry.store_spectrum([0; 8]);
             telemetry.track_finished_seq.fetch_add(1, Ordering::AcqRel);

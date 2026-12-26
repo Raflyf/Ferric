@@ -45,6 +45,10 @@ class SilentSpotifyRefresher(
 
     @SuppressLint("SetJavaScriptEnabled")
     fun triggerRefresh() {
+        // Deduplicate concurrent 401 callbacks BEFORE consuming a backoff attempt so parallel
+        // Home/Library/Sync failures on the 1-hour token boundary never exhaust the retry window
+        // or show a false "session expired" toast while a refresh is actively running.
+        if (!inFlight.compareAndSet(false, true)) return
         val allowed = synchronized(backoffLock) {
             val now = SystemClock.elapsedRealtime()
             if (windowStartElapsedMs == 0L || now - windowStartElapsedMs >= BACKOFF_WINDOW_MS) {
@@ -59,10 +63,10 @@ class SilentSpotifyRefresher(
             }
         }
         if (!allowed) {
+            inFlight.set(false)
             onFailed()
             return
         }
-        if (!inFlight.compareAndSet(false, true)) return
         mainHandler.post {
             var wvRef: WebView? = null
             try {

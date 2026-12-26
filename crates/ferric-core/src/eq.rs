@@ -175,7 +175,7 @@ impl EqConfig {
                     continue;
                 };
                 let tokens: Vec<&str> = body.split_whitespace().collect();
-                if tokens.len() < 8 {
+                if tokens.len() < 4 {
                     continue;
                 }
                 let enabled = tokens[0].eq_ignore_ascii_case("ON");

@@ -1029,6 +1029,7 @@ impl FerricController {
                             .and_then(|p| p.to_str())
                             .is_some_and(|p| p == line)
                     }) {
+                        let _ = pending_meta.take();
                         matched_ids.push(existing.id.clone());
                     } else {
                         let (artist, title) = pending_meta.take().unwrap_or_else(|| {
@@ -1271,6 +1272,9 @@ impl FerricController {
     }
 
     pub fn move_queue_item_up(&self, offset: usize) -> bool {
+        if self.is_controlling_remote() {
+            return false;
+        }
         let (moved, up_next) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let ok = st.queue.move_upcoming_up(offset);
@@ -1280,6 +1284,7 @@ impl FerricController {
         if moved {
             self.queue_upcoming_deck_b();
             self.sink.on_queue_changed(up_next);
+            self.push_connect_playback_snapshot();
         }
         moved
     }

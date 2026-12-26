@@ -53,7 +53,7 @@ class ConnectNsdHelper(
         }
     }
 
-    private val activeInfoCallbacks = Collections.synchronizedSet(mutableSetOf<Any>())
+    private val activeInfoCallbacks = Collections.synchronizedMap(LinkedHashMap<String, Any>())
     private val legacyResolveQueue = ArrayDeque<NsdServiceInfo>()
     private var legacyResolving = false
 
@@ -192,27 +192,19 @@ class ConnectNsdHelper(
 
     @Synchronized
     fun shutdown() {
+        acceptingCallbacks.set(false)
         mainHandler.removeCallbacks(releaseBurstRunnable)
         boostPinned = false
         val mgr = nsdManager
         if (mgr != null) {
             unregisterServiceLocked(mgr)
             stopDiscoveryLocked(mgr)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val snapshot = synchronized(activeInfoCallbacks) {
-                    val copy = activeInfoCallbacks.toList()
-                    activeInfoCallbacks.clear()
-                    copy
-                }
-                NsdApi34Bridge.unregisterCallbacks(mgr, snapshot)
-            }
         }
         legacyResolveQueue.clear()
         legacyResolving = false
         lastRegisteredKey = null
         lastRegistrationParams = null
         releaseMulticastLock()
-        acceptingCallbacks.set(false)
     }
 
     private fun stopDiscoveryLocked(mgr: NsdManager) {
@@ -221,6 +213,16 @@ class ConnectNsdHelper(
         }
         discoveryListener = null
         isDiscoveryRunning = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val snapshot = synchronized(activeInfoCallbacks) {
+                val copy = activeInfoCallbacks.values.toList()
+                activeInfoCallbacks.clear()
+                copy
+            }
+            if (snapshot.isNotEmpty()) {
+                NsdApi34Bridge.unregisterCallbacks(mgr, snapshot)
+            }
+        }
     }
 
     private fun ensureDiscoveryStarted() {
@@ -393,40 +395,64 @@ class ConnectNsdHelper(
 
 @androidx.annotation.RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 private object NsdApi34Bridge {
+    private const val MAX_ACTIVE_INFO_CALLBACKS = 16
+
     fun registerResolveCallback(
         mgr: NsdManager,
         serviceInfo: NsdServiceInfo,
         executor: Executor,
-        activeCallbacks: MutableSet<Any>,
+        activeCallbacks: MutableMap<String, Any>,
         onResolved: (NsdServiceInfo) -> Unit,
     ) {
+        val key = serviceInfo.serviceName.orEmpty().ifBlank { serviceInfo.toString() }
         val cb = object : NsdManager.ServiceInfoCallback {
             override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
-                activeCallbacks.remove(this)
+                synchronized(activeCallbacks) {
+                    if (activeCallbacks[key] === this) activeCallbacks.remove(key)
+                }
             }
 
             override fun onServiceUpdated(resolved: NsdServiceInfo) {
                 if (resolved.hostAddresses.isNotEmpty()) {
                     onResolved(resolved)
-                    activeCallbacks.remove(this)
+                    synchronized(activeCallbacks) {
+                        if (activeCallbacks[key] === this) activeCallbacks.remove(key)
+                    }
                     runCatching { mgr.unregisterServiceInfoCallback(this) }
                 }
             }
 
             override fun onServiceLost() {
-                activeCallbacks.remove(this)
+                synchronized(activeCallbacks) {
+                    if (activeCallbacks[key] === this) activeCallbacks.remove(key)
+                }
                 runCatching { mgr.unregisterServiceInfoCallback(this) }
             }
 
             override fun onServiceInfoCallbackUnregistered() {
-                activeCallbacks.remove(this)
+                synchronized(activeCallbacks) {
+                    if (activeCallbacks[key] === this) activeCallbacks.remove(key)
+                }
             }
         }
-        activeCallbacks.add(cb)
+        val evicted = mutableListOf<Any>()
+        synchronized(activeCallbacks) {
+            activeCallbacks.put(key, cb)?.let { evicted.add(it) }
+            while (activeCallbacks.size > MAX_ACTIVE_INFO_CALLBACKS) {
+                val oldestKey = activeCallbacks.keys.firstOrNull() ?: break
+                if (oldestKey == key) break
+                activeCallbacks.remove(oldestKey)?.let { evicted.add(it) }
+            }
+        }
+        if (evicted.isNotEmpty()) {
+            unregisterCallbacks(mgr, evicted)
+        }
         runCatching {
             mgr.registerServiceInfoCallback(serviceInfo, executor, cb)
         }.onFailure {
-            activeCallbacks.remove(cb)
+            synchronized(activeCallbacks) {
+                if (activeCallbacks[key] === cb) activeCallbacks.remove(key)
+            }
         }
     }
 

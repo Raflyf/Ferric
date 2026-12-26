@@ -783,13 +783,16 @@ private fun VerticalEqFader(
     val currentOnStart by rememberUpdatedState(onStart)
     val currentOnChange by rememberUpdatedState(onChange)
     val currentOnCommit by rememberUpdatedState(onCommit)
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val padYPx = with(density) { 9.dp.toPx() }
     var heightPx by remember { mutableIntStateOf(1) }
     val clamped = gainDb.coerceIn(-12f, 12f)
     // +12 dB at top (frac = 0), -12 dB at bottom (frac = 1)
     val thumbFrac = ((12f - clamped) / 24f).coerceIn(0f, 1f)
 
     fun yToGain(y: Float): Float {
-        val frac = (y / heightPx.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+        val usableH = (heightPx.toFloat() - padYPx * 2f).coerceAtLeast(10f)
+        val frac = ((y - padYPx) / usableH).coerceIn(0f, 1f)
         val raw = 12f - frac * 24f
         return (raw * 10f).roundToInt() / 10f
     }

@@ -1255,7 +1255,7 @@ pub fn sync_spotify_catalog_with_snapshots(
                 for track_page in 0..20_usize {
                     let t_offset = track_page * 100;
                     let tracks_url = format!(
-                        "https://api.spotify.com/v1/playlists/{}/tracks?limit=100&offset={t_offset}&fields=items(track(id,name,duration_ms,artists(name),album(name),external_ids(isrc))),next",
+                        "https://api.spotify.com/v1/playlists/{}/tracks?limit=100&offset={t_offset}&fields=items(track(id,name,duration_ms,artists(name),album(name,images),external_ids(isrc))),next",
                         url_encode(&raw_id)
                     );
                     let tracks_page: SpotifyPaging<SpotifySavedTrackItem> =
@@ -1329,6 +1329,9 @@ pub fn sync_spotify_catalog_with_snapshots(
             }
             if pl_rate_limited || !has_more_playlists || total_items < 50 {
                 break;
+            }
+            if pl_page == 9 {
+                rate_limited_skipped += 1;
             }
         }
     }

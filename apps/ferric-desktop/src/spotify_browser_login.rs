@@ -43,6 +43,8 @@ where
         return;
     }
 
+    let on_done_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(on_done)));
+    let on_done_thread = std::sync::Arc::clone(&on_done_slot);
     let spawned = thread::Builder::new()
         .name("ferric-spotify-browser-login".to_string())
         .spawn(move || {
@@ -54,11 +56,26 @@ where
             }
             let _guard = Guard;
             let outcome = run(profile_dir, clear_existing_cookies);
-            on_done(outcome);
+            if let Some(cb) = on_done_thread
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                cb(outcome);
+            }
         });
 
-    if spawned.is_err() {
+    if let Err(err) = spawned {
         LOGIN_OPEN.store(false, Ordering::SeqCst);
+        if let Some(cb) = on_done_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            cb(SpotifyLoginOutcome::Failed(format!(
+                "Could not start browser login worker: {err}"
+            )));
+        }
     }
 }
 
@@ -181,8 +198,20 @@ fn run(profile_dir: PathBuf, clear_existing_cookies: bool) -> SpotifyLoginOutcom
 
     let outcome = drive(&mut child, port, clear_existing_cookies);
     if let Some(mut spawned) = child {
-        let _ = spawned.kill();
-        let _ = spawned.wait();
+        // Give Chrome/Edge a brief grace period after `Browser.close` to flush session cookies
+        // cleanly to disk before resorting to `kill()`.
+        let mut exited = false;
+        for _ in 0..8 {
+            if matches!(spawned.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        if !exited {
+            let _ = spawned.kill();
+            let _ = spawned.wait();
+        }
     }
     outcome
 }

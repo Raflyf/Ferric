@@ -53,7 +53,17 @@ fn fetch_text(url: &str) -> ProviderResult<String> {
         if matches!(status, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
         {
-            current = loc.trim().to_string();
+            let trimmed = loc.trim();
+            if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+                if let Some(rest) = current.strip_prefix("https://") {
+                    let origin = rest.split(['/', '?', '#']).next().unwrap_or("");
+                    current = format!("https://{origin}{trimmed}");
+                } else {
+                    current = trimmed.to_string();
+                }
+            } else {
+                current = trimmed.to_string();
+            }
             continue;
         }
         if !(200..300).contains(&status) {

@@ -262,6 +262,7 @@ private data class SessionStateKey(
 @OptIn(UnstableApi::class)
 class FerricPlaybackService : MediaSessionService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val latestWidgetStartId = java.util.concurrent.atomic.AtomicInteger(0)
     private lateinit var store: CoreStateStore
     private lateinit var audioManager: AudioManager
     private var mediaSession: MediaSession? = null
@@ -555,6 +556,7 @@ class FerricPlaybackService : MediaSessionService() {
             return START_NOT_STICKY
         }
         if (widgetAction != null) {
+            latestWidgetStartId.set(startId)
             serviceScope.launch {
                 val playbackDispatched = when (widgetAction) {
                     dev.livelydesk.ferric.widget.ACTION_WIDGET_PLAY_PAUSE ->
@@ -566,10 +568,11 @@ class FerricPlaybackService : MediaSessionService() {
                     else -> false
                 }
                 // Only demote when playback was NOT dispatched (e.g. AudioFocus denied/delayed,
-                // explicit pause, or empty queue) — never kill a cold-started FGS while an online
-                // track is actively downloading/buffering!
+                // explicit pause, or empty queue) AND no newer widget startId has superseded us —
+                // never tear down an active/newer FGS or a cold-started online buffering track.
                 val after = store.uiState.value
                 if (!playbackDispatched &&
+                    latestWidgetStartId.get() == startId &&
                     !after.activeDisplayIsPlaying() &&
                     (promotedPlaceholder || after.activeDisplayTrack() == null)
                 ) {

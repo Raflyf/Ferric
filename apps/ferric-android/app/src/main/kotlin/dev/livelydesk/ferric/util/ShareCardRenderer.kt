@@ -495,7 +495,13 @@ object ShareCardRenderer {
         }
         val bitmap = createBitmap(aspect.widthPx, aspect.heightPx, Bitmap.Config.ARGB_8888)
         val outDir = File(context.cacheDir, "shared_cards").apply { mkdirs() }
-        val outFile = File(outDir, "ferric_lyrics_card.png")
+        val staleCutoff = System.currentTimeMillis() - 120_000L
+        outDir.listFiles()?.forEach { f ->
+            if (f.name.startsWith("ferric_lyrics_card") && f.name.endsWith(".png") && f.lastModified() < staleCutoff) {
+                runCatching { f.delete() }
+            }
+        }
+        val outFile = File(outDir, "ferric_lyrics_card_${System.currentTimeMillis()}.png")
         val typeface = resolveCardTypeface(context, fontFamilyName, editorialMode)
         try {
             val canvas = Canvas(bitmap)
@@ -525,6 +531,10 @@ object ShareCardRenderer {
             }
         } finally {
             bitmap.recycle()
+            if (customBgBitmap != null && customBgBitmap !== artBitmap) {
+                runCatching { customBgBitmap.recycle() }
+            }
+            artBitmap?.let { runCatching { it.recycle() } }
         }
         return outFile
     }
@@ -605,13 +615,20 @@ object ShareCardRenderer {
         }
         val bitmap = createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val outDir = File(context.cacheDir, "shared_cards").apply { mkdirs() }
-        val outFile = File(outDir, "ferric_photo_cards.png")
+        val staleCutoff = System.currentTimeMillis() - 120_000L
+        outDir.listFiles()?.forEach { f ->
+            if (f.name.startsWith("ferric_photo_cards") && f.name.endsWith(".png") && f.lastModified() < staleCutoff) {
+                runCatching { f.delete() }
+            }
+        }
+        val outFile = File(outDir, "ferric_photo_cards_${System.currentTimeMillis()}.png")
         val typeface = resolveCardTypeface(context, fontFamilyName, editorialMode)
         val regularTypeface = Typeface.create(typeface, Typeface.NORMAL)
 
+        var backdropBmp: Bitmap? = null
         try {
             val canvas = Canvas(bitmap)
-            val backdropBmp = createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            backdropBmp = createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val bgCanvas = Canvas(backdropBmp)
             drawShareBackdrop(
                 canvas = bgCanvas,
@@ -662,6 +679,7 @@ object ShareCardRenderer {
                 val centerY = h * (0.5f + item.offsetYNorm)
 
                 val cardSurfaceBmp = createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+                try {
                 val cardCanvas = Canvas(cardSurfaceBmp)
                 val cardLocalRect = RectF(0f, 0f, baseW, baseH)
                 val clipPath = Path().apply { addRoundRect(cardLocalRect, corner, corner, Path.Direction.CW) }
@@ -669,28 +687,34 @@ object ShareCardRenderer {
                 if (isLiquidCard) {
                     val pad = 96
                     val localBg = createBitmap(cw + pad * 2, ch + pad * 2, Bitmap.Config.ARGB_8888)
-                    val localCanvas = Canvas(localBg)
-                    localCanvas.withSave {
-                        translate((cw + pad * 2) * 0.5f, (ch + pad * 2) * 0.5f)
-                        rotate(-item.rotationDeg)
-                        scale(1f / item.scale.coerceAtLeast(0.25f), 1f / item.scale.coerceAtLeast(0.25f))
-                        translate(-centerX, -centerY)
-                        drawBitmap(backdropBmp, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+                    val glassBmp = try {
+                        val localCanvas = Canvas(localBg)
+                        localCanvas.withSave {
+                            translate((cw + pad * 2) * 0.5f, (ch + pad * 2) * 0.5f)
+                            rotate(-item.rotationDeg)
+                            scale(1f / item.scale.coerceAtLeast(0.25f), 1f / item.scale.coerceAtLeast(0.25f))
+                            translate(-centerX, -centerY)
+                            drawBitmap(backdropBmp!!, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+                        }
+                        buildLiquidGlassCardBitmap(
+                            backdropBmp = localBg,
+                            cardRect = RectF(pad.toFloat(), pad.toFloat(), pad + baseW, pad + baseH),
+                            cornerRadius = corner,
+                            glassTintArgb = coverShade.glassTint.toArgb(),
+                            sharpDiagonals = false,
+                            blurRadius = 8,
+                        )
+                    } finally {
+                        localBg.recycle()
                     }
-                    val glassBmp = buildLiquidGlassCardBitmap(
-                        backdropBmp = localBg,
-                        cardRect = RectF(pad.toFloat(), pad.toFloat(), pad + baseW, pad + baseH),
-                        cornerRadius = corner,
-                        glassTintArgb = coverShade.glassTint.toArgb(),
-                        sharpDiagonals = false,
-                        blurRadius = 8,
-                    )
-                    localBg.recycle()
-                    cardCanvas.withSave {
-                        clipPath(clipPath)
-                        drawBitmap(glassBmp, null, cardLocalRect, Paint(Paint.FILTER_BITMAP_FLAG))
+                    try {
+                        cardCanvas.withSave {
+                            clipPath(clipPath)
+                            drawBitmap(glassBmp, null, cardLocalRect, Paint(Paint.FILTER_BITMAP_FLAG))
+                        }
+                    } finally {
+                        glassBmp.recycle()
                     }
-                    glassBmp.recycle()
                 } else {
                     val matteFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                         color = if (style == ShareCardStyle.AMOLED) {
@@ -759,7 +783,6 @@ object ShareCardRenderer {
 
                     drawBitmap(cardSurfaceBmp, -baseW * 0.5f, -baseH * 0.5f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
                 }
-                cardSurfaceBmp.recycle()
 
                 val cornerPts = floatArrayOf(baseW * 0.48f, -baseH * 0.48f)
                 val fullCornerMat = Matrix().apply {
@@ -770,6 +793,9 @@ object ShareCardRenderer {
                 }
                 fullCornerMat.mapPoints(cornerPts)
                 cardRimCorners.add(cornerPts[0] to cornerPts[1])
+                } finally {
+                    cardSurfaceBmp.recycle()
+                }
             }
 
             if (cutoutBmp != null) {
@@ -780,6 +806,7 @@ object ShareCardRenderer {
                 items.forEach(::renderSingleCardLayer)
             }
             backdropBmp.recycle()
+            backdropBmp = null
 
             drawPosterParticleEffects(
                 canvas = canvas,
@@ -803,11 +830,14 @@ object ShareCardRenderer {
                 bitmap.compress(Bitmap.CompressFormat.PNG, 96, fos)
             }
         } finally {
+            backdropBmp?.let { if (!it.isRecycled) it.recycle() }
             bitmap.recycle()
             cutoutBmp?.recycle()
             if (bgPhoto != null && bgPhoto !== rawBgPhoto) {
-                bgPhoto.recycle()
+                runCatching { bgPhoto.recycle() }
             }
+            rawBgPhoto?.let { runCatching { it.recycle() } }
+            artCache.values.forEach { bmp -> bmp?.let { runCatching { it.recycle() } } }
         }
         return outFile
     }

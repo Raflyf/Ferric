@@ -239,6 +239,7 @@ mod win_impl {
     static SINGLE_INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
     static ACTIVATE_MSG: AtomicU32 = AtomicU32::new(0);
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+    static EXPLORER_TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
     #[derive(Clone, Copy)]
@@ -1129,6 +1130,7 @@ mod win_impl {
         let ok = unsafe { SetWindowSubclass(hwnd, ferric_subclass_proc, SUBCLASS_ID, 0) };
         if ok != 0 {
             HOOK_INSTALLED.store(true, Ordering::Release);
+            let _ = explorer_taskbar_created_message_id();
             // Use overlapped top-level style (WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX |
             // WS_MAXIMIZEBOX | WS_SYSMENU, clearing WS_POPUP) so Windows 11 DWM delivers full
             // native minimize / maximize / restore animations, rounded corners, and Aero Snap.
@@ -1200,6 +1202,20 @@ mod win_impl {
         let id = unsafe { RegisterWindowMessageW(name.as_ptr()) };
         if id != 0 {
             TASKBAR_CREATED_MSG.store(id, Ordering::Release);
+        }
+        id
+    }
+
+    fn explorer_taskbar_created_message_id() -> u32 {
+        let cached = EXPLORER_TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+        if cached != 0 {
+            return cached;
+        }
+        let name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+        // SAFETY: Null-terminated UTF-16 broadcast message emitted whenever `explorer.exe` restarts.
+        let id = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+        if id != 0 {
+            EXPLORER_TASKBAR_CREATED_MSG.store(id, Ordering::Release);
         }
         id
     }
@@ -1833,6 +1849,17 @@ mod win_impl {
             }
             let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
             if tb_msg != 0 && msg == tb_msg {
+                init_taskbar_thumbbar(hwnd);
+                return LRESULT(0);
+            }
+            let explorer_tb_msg = EXPLORER_TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+            if explorer_tb_msg != 0 && msg == explorer_tb_msg {
+                // Explorer restarted: clear cached tray state and re-register the icon so
+                // tray-hidden users are never locked out of restoring Ferric.
+                TRAY_ADDED.store(false, Ordering::Release);
+                if CLOSE_TO_TRAY.load(Ordering::Acquire) || HIDDEN_IN_TRAY.load(Ordering::Acquire) {
+                    ensure_tray_icon(hwnd, "Ferric — Hi-Fi Music Player");
+                }
                 init_taskbar_thumbbar(hwnd);
                 return LRESULT(0);
             }

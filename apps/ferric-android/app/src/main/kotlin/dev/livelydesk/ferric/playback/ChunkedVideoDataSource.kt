@@ -8,6 +8,7 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import java.io.IOException
 import kotlin.math.min
 
@@ -26,15 +27,18 @@ internal class ChunkedVideoDataSource(
     private val upstream: DefaultHttpDataSource,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
-    class Factory : DataSource.Factory {
-        private val upstreamFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(VISIONOS_STREAM_USER_AGENT)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(15_000)
-
-        override fun createDataSource(): DataSource =
-            ChunkedVideoDataSource(upstreamFactory.createDataSource())
+    class Factory(
+        private val userAgentProvider: () -> String = { VISIONOS_STREAM_USER_AGENT },
+    ) : DataSource.Factory {
+        override fun createDataSource(): DataSource {
+            val ua = userAgentProvider().trim().ifEmpty { VISIONOS_STREAM_USER_AGENT }
+            val upstreamFactory = DefaultHttpDataSource.Factory()
+                .setUserAgent(ua)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(10_000)
+                .setReadTimeoutMs(15_000)
+            return ChunkedVideoDataSource(upstreamFactory.createDataSource())
+        }
     }
 
     private var rootSpec: DataSpec? = null
@@ -107,6 +111,18 @@ internal class ChunkedVideoDataSource(
         }
 
         chunkingActive = contentRangeHeader != null
+        // If a proxy/CDN ignored our Range header (HTTP 200 without Content-Range) on an open-ended
+        // request, re-open with the caller's unbounded baseSpec so DefaultHttpDataSource doesn't
+        // truncate playback at 2 MiB.
+        if (!chunkingActive && baseSpec.length == C.LENGTH_UNSET.toLong() && nextPosition == 0L) {
+            closeUpstreamQuietly()
+            val fullLen = upstream.open(baseSpec)
+            upstreamOpened = true
+            currentUri = upstream.uri ?: baseSpec.uri
+            lastResponseHeaders = upstream.responseHeaders
+            currentChunkBytesRemaining = fullLen
+            return fullLen
+        }
         currentChunkBytesRemaining = upstreamLen
 
         return if (baseSpec.length != C.LENGTH_UNSET.toLong()) {
@@ -139,7 +155,14 @@ internal class ChunkedVideoDataSource(
                 if (!hasMoreBytesToFetch()) {
                     return C.RESULT_END_OF_INPUT
                 }
-                openNextChunk(spec)
+                try {
+                    openNextChunk(spec)
+                } catch (e: HttpDataSource.InvalidResponseCodeException) {
+                    if (e.responseCode == 416 && knownTotalResourceSize == C.LENGTH_UNSET.toLong()) {
+                        return C.RESULT_END_OF_INPUT
+                    }
+                    throw e
+                }
                 if (currentChunkBytesRemaining == 0L) {
                     return C.RESULT_END_OF_INPUT
                 }

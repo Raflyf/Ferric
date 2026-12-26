@@ -194,9 +194,48 @@ impl FerricController {
             LocalFile(PathBuf),
         }
 
+        // Deduplicate concurrent downloads of the same track so two workers never race on
+        // `remove_file` + `rename` or overwrite each other's offline file.
+        struct ActiveDownloadGuard<'a> {
+            ctrl: &'a FerricController,
+            track_id: String,
+        }
+        impl Drop for ActiveDownloadGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.ctrl.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.active_offline_downloads.remove(&self.track_id);
+            }
+        }
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !st.active_offline_downloads.insert(track.id.clone()) {
+                return Err("Download already in progress for this song".to_string());
+            }
+        }
+        let _active_guard = ActiveDownloadGuard {
+            ctrl: self,
+            track_id: track.id.clone(),
+        };
+
         self.sink.on_download_progress(track.id.clone(), 5);
         let offline_dir = offline_dir_for(&self.cfg.data_dir);
         std::fs::create_dir_all(&offline_dir).map_err(|e| e.to_string())?;
+        // Prune orphaned `.part` files left by crashes (>30 min old).
+        if let Ok(entries) = std::fs::read_dir(&offline_dir) {
+            let now = std::time::SystemTime::now();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("part")
+                    && p.metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| now.duration_since(t).ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(1800))
+                {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
 
         // 1. Keep device files and content:// URIs strictly local; never substitute online streams
         // for missing local files or Android Scoped Storage URIs.
@@ -254,6 +293,10 @@ impl FerricController {
             }
         }
         let size_bytes = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+        if size_bytes == 0 {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("Downloaded audio file is empty (0 bytes)".to_string());
+        }
         if dest_path.exists() {
             let _ = std::fs::remove_file(&dest_path);
         }

@@ -1608,11 +1608,12 @@ impl LibraryDb {
     }
 
     pub fn save_theme(&self, theme: &ThemeConfig) -> CoreResult<()> {
-        self.set_setting("theme", theme)
+        self.set_setting("theme", &theme.sanitized())
     }
 
     pub fn load_theme(&self) -> CoreResult<ThemeConfig> {
-        Ok(self.get_setting("theme")?.unwrap_or_default())
+        let loaded: ThemeConfig = self.get_setting("theme")?.unwrap_or_default();
+        Ok(loaded.sanitized())
     }
 
     pub fn save_eq(&self, eq: &EqConfig) -> CoreResult<()> {
@@ -1790,18 +1791,31 @@ impl LibraryDb {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(rows.len());
+        let mut migrated_any = false;
         for (device_id, device_name, device_kind, enc_key, trusted_at_utc) in rows {
             let outcome = crate::secrets::unprotect_secret_checked(&enc_key);
-            if outcome.failed || outcome.plaintext.len() != 64 {
+            if outcome.failed
+                || outcome.plaintext.len() != 64
+                || !outcome.plaintext.bytes().all(|b| b.is_ascii_hexdigit())
+            {
                 continue;
             }
-            out.push(PairedDeviceRow {
+            let row = PairedDeviceRow {
                 device_id,
                 device_name,
                 device_kind,
                 pair_key_hex: outcome.plaintext,
                 trusted_at_utc,
-            });
+            };
+            if outcome.needs_migration && self.upsert_paired_device(&row).is_ok() {
+                migrated_any = true;
+            }
+            out.push(row);
+        }
+        if migrated_any {
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
         }
         Ok(out)
     }

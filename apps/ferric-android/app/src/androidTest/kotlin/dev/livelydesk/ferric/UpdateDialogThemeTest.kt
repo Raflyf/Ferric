@@ -138,7 +138,11 @@ class UpdateDialogThemeTest {
                     CompositionLocalProvider(LocalBackdropState provides backdrop) {
                         FerricUpdateDialogOverlay(
                             outcome = sampleUpdate,
-                            onUpdateNow = { url -> actionTaken = "update:$url" },
+                            installState = dev.livelydesk.ferric.core.ApkInstallStatus.Idle,
+                            onStartUpdate = { tag -> actionTaken = "update:$tag" },
+                            onInstallReady = { tag, path -> actionTaken = "install:$tag:$path" },
+                            onCancelDownload = { actionTaken = "cancel" },
+                            onOpenReleaseFallback = { url -> actionTaken = "fallback:$url" },
                             onLater = { actionTaken = "later" },
                             onSkipVersion = { tag -> actionTaken = "skip:$tag" },
                         )

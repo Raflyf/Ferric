@@ -1723,13 +1723,29 @@ fun ShareCardSheet(
                                     videoExportStage = "Preparing audio clip..."
                                     val clipKey = "${track.id}_${videoStartMs}_${videoDurationSec}_$previewReplayGainEnabled"
                                     val outDir = File(context.cacheDir, "shared_cards").apply { mkdirs() }
-                                    val audioTmp = File(outDir, "ferric_clip_audio.wav")
+                                    val audioTmp = File(outDir, "ferric_clip_audio_${System.currentTimeMillis()}.wav")
                                     var deleteTmpAfter = false
                                     try {
-                                        val wavToMux = if (preparedClipKey == clipKey && previewAudioFile.exists() && previewAudioFile.length() >= 44L) {
-                                            previewAudioFile
+                                        val copiedPreview = if (preparedClipKey == clipKey) {
+                                            withContext(Dispatchers.IO) {
+                                                synchronized(previewFileLock) {
+                                                    if (previewAudioFile.exists() && previewAudioFile.length() >= 44L) {
+                                                        runCatching {
+                                                            previewAudioFile.copyTo(audioTmp, overwrite = true)
+                                                            true
+                                                        }.getOrDefault(false)
+                                                    } else {
+                                                        false
+                                                    }
+                                                }
+                                            }
                                         } else {
-                                            deleteTmpAfter = true
+                                            false
+                                        }
+                                        deleteTmpAfter = true
+                                        val wavToMux = if (copiedPreview) {
+                                            audioTmp
+                                        } else {
                                             val audioRes = onExportAudioClipWav(
                                                 track,
                                                 videoStartMs,

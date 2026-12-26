@@ -316,14 +316,18 @@ fun ShareCollageEditor(
             if (rawPhoto != null && !rawPhoto.isRecycled) {
                 val targetW = 720
                 val targetH = if (aspect == ShareCardAspect.STORY_9_16) 1280 else 720
-                val cropped = SubjectCutoutHelper.cropCenterToTarget(
-                    src = rawPhoto,
-                    targetW = targetW,
-                    targetH = targetH,
-                    offsetX = effBgOx,
-                    offsetY = effBgOy,
-                    bgScale = effBgScale,
-                )
+                val cropped = try {
+                    SubjectCutoutHelper.cropCenterToTarget(
+                        src = rawPhoto,
+                        targetW = targetW,
+                        targetH = targetH,
+                        offsetX = effBgOx,
+                        offsetY = effBgOy,
+                        bgScale = effBgScale,
+                    )
+                } finally {
+                    rawPhoto.recycle()
+                }
                 try {
                     SubjectCutoutHelper.extractSubjectCutout(context, cropped, darkenFraction = 0f)
                 } finally {

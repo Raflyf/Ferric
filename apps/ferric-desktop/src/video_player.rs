@@ -203,6 +203,8 @@ mod imp {
     pub struct NativeVideoPlayer {
         cmd_tx: Option<Sender<VideoCmd>>,
         host_hwnd_raw: Arc<AtomicIsize>,
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        last_error: Arc<std::sync::Mutex<Option<String>>>,
         profile_dir: PathBuf,
     }
 
@@ -211,12 +213,27 @@ mod imp {
             Self {
                 cmd_tx: None,
                 host_hwnd_raw: Arc::new(AtomicIsize::new(0)),
+                alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                last_error: Arc::new(std::sync::Mutex::new(None)),
                 profile_dir,
             }
         }
 
         pub fn is_open(&self) -> bool {
-            self.cmd_tx.is_some()
+            self.cmd_tx.is_some() && self.alive.load(Ordering::Acquire)
+        }
+
+        pub fn take_error(&mut self) -> Option<String> {
+            let err = self
+                .last_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if err.is_some() && !self.alive.load(Ordering::Acquire) {
+                self.cmd_tx = None;
+                self.host_hwnd_raw.store(0, Ordering::Release);
+            }
+            err
         }
 
         pub fn open_or_load(
@@ -232,7 +249,9 @@ mod imp {
                 return;
             }
             let pos_sec = safe_pos_secs(pos_sec);
-            if let Some(tx) = &self.cmd_tx {
+            if self.alive.load(Ordering::Acquire)
+                && let Some(tx) = &self.cmd_tx
+            {
                 let sent = tx.send(VideoCmd::SetBounds(rect)).is_ok()
                     && tx.send(VideoCmd::SetVisible(initially_visible)).is_ok()
                     && tx
@@ -248,19 +267,27 @@ mod imp {
                 }
                 // Worker exited (e.g. WebView2 init error or closed window); clear dead handle and respawn.
                 self.cmd_tx = None;
+                self.alive.store(false, Ordering::Release);
+                self.host_hwnd_raw = Arc::new(AtomicIsize::new(0));
+            } else {
+                self.cmd_tx = None;
                 self.host_hwnd_raw = Arc::new(AtomicIsize::new(0));
             }
 
             let (tx, rx) = mpsc::channel::<VideoCmd>();
             let profile_dir = self.profile_dir.clone();
-            // Fresh per-session AtomicIsize prevents a closing previous worker from clobbering
-            // a newly spawned worker's active HWND.
+            // Fresh per-session AtomicIsize/AtomicBool/Mutex prevent a closing previous worker
+            // from clobbering a newly spawned worker's live state.
             let session_hwnd = Arc::new(AtomicIsize::new(0));
             let shared_hwnd = Arc::clone(&session_hwnd);
-            if thread::Builder::new()
+            let session_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let shared_alive = Arc::clone(&session_alive);
+            let session_err = Arc::new(std::sync::Mutex::new(None));
+            let shared_err = Arc::clone(&session_err);
+            match thread::Builder::new()
                 .name("ferric-video-stage".to_string())
                 .spawn(move || {
-                    let _ = run_video_sta(
+                    let res = run_video_sta(
                         owner_hwnd_raw,
                         rect,
                         profile_dir,
@@ -271,11 +298,21 @@ mod imp {
                         rx,
                         shared_hwnd,
                     );
-                })
-                .is_ok()
-            {
-                self.host_hwnd_raw = session_hwnd;
-                self.cmd_tx = Some(tx);
+                    if let Err(err) = res {
+                        *shared_err.lock().unwrap_or_else(|p| p.into_inner()) = Some(err);
+                    }
+                    shared_alive.store(false, Ordering::Release);
+                }) {
+                Ok(_) => {
+                    self.host_hwnd_raw = session_hwnd;
+                    self.alive = session_alive;
+                    self.last_error = session_err;
+                    self.cmd_tx = Some(tx);
+                }
+                Err(err) => {
+                    *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(format!("Could not start video player thread: {err}"));
+                }
             }
         }
 
@@ -308,6 +345,7 @@ mod imp {
                 let _ = tx.send(VideoCmd::Close);
                 self.wake_thread();
             }
+            self.alive.store(false, Ordering::Release);
             self.host_hwnd_raw.store(0, Ordering::Release);
         }
 
@@ -968,6 +1006,9 @@ mod imp {
         }
         pub fn is_open(&self) -> bool {
             false
+        }
+        pub fn take_error(&mut self) -> Option<String> {
+            None
         }
         pub fn open_or_load(
             &mut self,

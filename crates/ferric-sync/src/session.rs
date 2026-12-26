@@ -2225,10 +2225,13 @@ impl EngineRunner {
                         .pending_peers
                         .get(peer_id)
                         .and_then(|p| p.lan_writer.as_ref())
-                        && writer.try_send(confirm_frame)
                     {
-                        return false;
+                        let _ = writer.try_send(confirm_frame);
                     }
+                    // Duplicate retry of an already-finalized X25519 handshake (`peer_pk` matched
+                    // within `RECENT_CONFIRM_TTL`): absorb cleanly rather than falling through to
+                    // `handle_incoming_pair_approval` and popping a spurious "wants to re-link".
+                    return false;
                 }
                 let clean = sanitize_device_name(sender_name.unwrap_or("Ferric Device"));
                 let kind = sender_kind.unwrap_or(DeviceKind::Desktop);
@@ -2600,12 +2603,14 @@ impl EngineRunner {
         self.sync_relay_rooms(self.guest_relay_armed);
 
         // Immediately dial authenticated `TrustedPair` LAN TCP if LAN address is known.
-        let known_lan_addr = lan_addr_opt.or_else(|| {
-            self.discovered
-                .get(peer_id)
-                .and_then(|d| d.addr.parse::<SocketAddr>().ok())
-                .filter(|a| is_lan_or_loopback(a.ip()))
-        });
+        // Prefer the peer's advertised listening port from `self.discovered` over `lan_addr_opt`,
+        // because an inbound untrusted TCP connection records the remote client's ephemeral port.
+        let known_lan_addr = self
+            .discovered
+            .get(peer_id)
+            .and_then(|d| d.addr.parse::<SocketAddr>().ok())
+            .filter(|a| is_lan_or_loopback(a.ip()))
+            .or(lan_addr_opt);
         if self.enable_lan
             && let Some(addr) = known_lan_addr
         {

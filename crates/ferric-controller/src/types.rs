@@ -224,6 +224,7 @@ pub struct VideoStreamOptionSnapshot {
     pub bitrate_kbps: u32,
     pub url: String,
     pub mime: String,
+    pub user_agent: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

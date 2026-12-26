@@ -410,6 +410,7 @@ class WebLoginActivity : ComponentActivity() {
         mainHandler.removeCallbacks(pollRunnable)
         webViewRef?.apply {
             stopLoading()
+            (parent as? android.view.ViewGroup)?.removeView(this)
             destroy()
         }
         webViewRef = null

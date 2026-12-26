@@ -411,7 +411,7 @@ impl FerricController {
         };
 
         let this = Arc::clone(self);
-        let _ = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("ferric-home-load".to_string())
             .spawn(move || {
                 let ytm_res =
@@ -585,6 +585,21 @@ impl FerricController {
                     }
                 }
             });
+        if spawn_res.is_err() {
+            let fallback_snap = {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if st.home_gen == gen_id {
+                    st.home_cache.is_loading = false;
+                    st.home_cache.is_loading_more = false;
+                    Some(st.home_cache.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = fallback_snap {
+                self.sink.on_home_updated(snap);
+            }
+        }
     }
 
     /// Endless scroll continuation for Home: appends fresh YTM continuation shelves, personalized
@@ -1071,7 +1086,9 @@ impl FerricController {
         });
 
         let this = Arc::clone(self);
-        let _ = thread::Builder::new()
+        let q_err = q.clone();
+        let local_err = local_tracks.clone();
+        if thread::Builder::new()
             .name("ferric-search".to_string())
             .spawn(move || {
                 let (online_tracks, online_cards) = match fetch_rich_search(&session, &q, 24) {
@@ -1115,7 +1132,17 @@ impl FerricController {
                         is_loading: false,
                     });
                 }
+            })
+            .is_err()
+        {
+            self.sink.on_search_results(SearchSnapshot {
+                query: q_err,
+                local_tracks: local_err,
+                online_tracks: Vec::new(),
+                online_cards: Vec::new(),
+                is_loading: false,
             });
+        }
         Ok(())
     }
 
@@ -1174,7 +1201,9 @@ impl FerricController {
         });
 
         let this = Arc::clone(self);
-        let _ = thread::Builder::new()
+        let g_err = g.clone();
+        let local_err = local_tracks.clone();
+        if thread::Builder::new()
             .name("ferric-genre-browse".to_string())
             .spawn(move || {
                 let taste = build_home_taste_profile_from_parts(
@@ -1243,7 +1272,17 @@ impl FerricController {
                     online_cards,
                     is_loading: false,
                 });
+            })
+            .is_err()
+        {
+            self.sink.on_search_results(SearchSnapshot {
+                query: g_err,
+                local_tracks: local_err,
+                online_tracks: Vec::new(),
+                online_cards: Vec::new(),
+                is_loading: false,
             });
+        }
         Ok(())
     }
 

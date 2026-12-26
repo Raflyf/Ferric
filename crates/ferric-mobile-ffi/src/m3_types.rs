@@ -53,6 +53,7 @@ pub struct FfiVideoStreamOption {
     pub bitrate_kbps: u32,
     pub url: String,
     pub mime: String,
+    pub user_agent: String,
 }
 
 impl From<VideoStreamOptionSnapshot> for FfiVideoStreamOption {
@@ -65,6 +66,7 @@ impl From<VideoStreamOptionSnapshot> for FfiVideoStreamOption {
             bitrate_kbps: o.bitrate_kbps,
             url: o.url,
             mime: o.mime,
+            user_agent: o.user_agent,
         }
     }
 }

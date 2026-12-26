@@ -1501,10 +1501,13 @@ private fun DockedVideoStage(
     val latestStarted by rememberUpdatedState(isStarted)
     val latestSelectedOption by rememberUpdatedState(selectedOption)
     val latestTrackId by rememberUpdatedState(video.trackId)
+    val latestSeekSyncNonce by rememberUpdatedState(state.seekSyncNonce)
     val latestOnRetryVideo by rememberUpdatedState(onRetryVideo)
 
     val exoPlayer = remember(context) {
-        val mediaSourceFactory = ProgressiveMediaSource.Factory(ChunkedVideoDataSource.Factory())
+        val mediaSourceFactory = ProgressiveMediaSource.Factory(
+            ChunkedVideoDataSource.Factory { latestSelectedOption?.userAgent.orEmpty() },
+        )
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 /* minBufferMs = */ 4_000,
@@ -1537,6 +1540,7 @@ private fun DockedVideoStage(
                     videoPlaybackError = null
                     if (pendingInitialSeek) {
                         pendingInitialSeek = false
+                        lastHandledSeekNonce = latestSeekSyncNonce
                         val targetPos = progressFlow.value.positionMs.coerceAtLeast(0L)
                         if (abs(exoPlayer.currentPosition - targetPos) > 450L) {
                             lastSyncSeekUptimeMs = SystemClock.uptimeMillis()
@@ -1697,6 +1701,7 @@ private fun DockedVideoStage(
                         Spacer(Modifier.height(6.dp))
                         TextButton(
                             onClick = {
+                                autoRetriedTrackId = null
                                 videoPlaybackError = null
                                 onRetryVideo()
                             },

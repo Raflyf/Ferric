@@ -385,6 +385,9 @@ fn parse_android_release_object(
             })
         });
     let (parsed, is_android_tag) = if let Some(rest) = tag_raw.strip_prefix("android-v") {
+        if !has_apk_asset {
+            return Err(());
+        }
         (parse_version(rest).ok_or(())?, true)
     } else if let Some(rest) = tag_raw.strip_prefix('v') {
         if !has_apk_asset {
@@ -704,7 +707,7 @@ fn open_verified_github_response(
                 .get("location")
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| "Invalid update redirect header".to_string())?;
-            current_url = location.to_owned();
+            current_url = location.trim().to_owned();
             continue;
         }
         if status == 404 {
@@ -918,15 +921,21 @@ pub fn download_verified_android_apk(
     fs::create_dir_all(updates_dir)
         .map_err(|e| format!("Could not prepare updates folder: {e}"))?;
     if let Ok(entries) = fs::read_dir(updates_dir) {
+        let now = std::time::SystemTime::now();
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_stale = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| {
-                    name != apk_name && (name.ends_with(".apk") || name.ends_with(".part"))
-                });
-            if is_stale {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_old_apk = name != apk_name && name.ends_with(".apk");
+            let is_stale_part = name.ends_with(".part")
+                && path
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age > Duration::from_secs(600));
+            if is_old_apk || is_stale_part {
                 let _ = fs::remove_file(path);
             }
         }

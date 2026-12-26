@@ -558,11 +558,20 @@ mod imp {
             return;
         }
 
+        let on_done_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(on_done)));
+        let on_done_thread = std::sync::Arc::clone(&on_done_slot);
         let spawn_res = thread::Builder::new()
             .name(target.thread_name().to_string())
             .spawn(move || {
                 let _open_guard = OpenFlagGuard;
-                let done_cb: DoneSlot = Rc::new(RefCell::new(Some(on_done)));
+                let Some(cb) = on_done_thread
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                else {
+                    return;
+                };
+                let done_cb: DoneSlot = Rc::new(RefCell::new(Some(cb)));
                 if let Err(err) = run_login_window(
                     &profile_dir,
                     clear_existing_cookies,
@@ -577,7 +586,15 @@ mod imp {
 
         if let Err(err) = spawn_res {
             LOGIN_WINDOW_OPEN.store(false, Ordering::SeqCst);
-            let _ = err;
+            if let Some(cb) = on_done_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                cb(LoginPayload::Failed(format!(
+                    "Could not start sign-in window: {err}"
+                )));
+            }
         }
     }
 
@@ -865,7 +882,7 @@ mod imp {
                     && let Some(wv) = sender
                 {
                     try_capture_ytm_cookies(
-                        hwnd, &wv, &nav_done, &nav_flag, &nav_dead, &nav_ticks, target,
+                        hwnd, &wv, &nav_done, &nav_flag, &nav_dead, &nav_ticks, target, false,
                     );
                 }
                 Ok(())
@@ -880,7 +897,7 @@ mod imp {
                 && let Some(wv) = sender
             {
                 try_capture_ytm_cookies(
-                    hwnd, &wv, &src_done, &src_flag, &src_dead, &src_ticks, target,
+                    hwnd, &wv, &src_done, &src_flag, &src_dead, &src_ticks, target, false,
                 );
             }
             Ok(())
@@ -936,6 +953,7 @@ mod imp {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_capture_ytm_cookies(
         hwnd: HWND,
         webview: &ICoreWebView2,
@@ -944,6 +962,7 @@ mod imp {
         destroyed: &Rc<Cell<bool>>,
         token_poll_ticks: &Rc<Cell<u32>>,
         target: LoginTarget,
+        is_timer_tick: bool,
     ) {
         if destroyed.get() || capture_in_flight.get() || done_cb.borrow().is_none() {
             return;
@@ -957,6 +976,8 @@ mod imp {
             take_pwstr(src_pwstr)
         };
         if !is_exact_https_host(&current_url, target.cookie_host()) {
+            // Reset poll timeout while user is still authenticating on accounts.spotify.com/google.com.
+            token_poll_ticks.set(0);
             return;
         }
 
@@ -1060,6 +1081,9 @@ mod imp {
                                             LPARAM(0),
                                         );
                                     }
+                                    return Ok(());
+                                }
+                                if !is_timer_tick {
                                     return Ok(());
                                 }
                                 let ticks = ticks_inner.get().saturating_add(1);
@@ -1166,6 +1190,7 @@ mod imp {
                             &state.destroyed,
                             &state.token_poll_ticks,
                             state.target,
+                            true,
                         );
                     }
                     LRESULT(0)

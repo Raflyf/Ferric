@@ -111,6 +111,10 @@ class LifecycleAndWidgetPolicyTest {
     fun preserveSessionOnBackCoversLocalPlaybackAndActiveOrLinkedConnect() {
         assertFalse(PlaybackUiState(isPlaying = false).shouldPreserveSessionOnBack())
         assertTrue(PlaybackUiState(isPlaying = true).shouldPreserveSessionOnBack())
+        assertTrue(
+            PlaybackUiState(isPlaying = false, isStartingLocalPlayback = true)
+                .shouldPreserveSessionOnBack(),
+        )
 
         val remotePausedButLinked = makeRemotePlayingState(
             localPlaying = false,

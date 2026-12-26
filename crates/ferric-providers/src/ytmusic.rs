@@ -276,6 +276,7 @@ pub struct VideoStreamOption {
     pub bitrate_kbps: u32,
     pub url: String,
     pub mime: String,
+    pub user_agent: String,
 }
 
 #[derive(Debug, Clone)]
@@ -466,11 +467,13 @@ pub fn download_artwork_bytes(url: &str, cache_dir: &Path) -> ProviderResult<Vec
     fs::create_dir_all(cache_dir)?;
     let key = sha1_hex(normalized.as_bytes());
     let dest = cache_dir.join(format!("{key}.img"));
-    if let Ok(existing) = fs::read(&dest)
-        && is_supported_image_bytes(&existing)
-    {
-        touch_cache_mtime(&dest);
-        return Ok(existing);
+    if let Ok(existing) = fs::read(&dest) {
+        if is_supported_image_bytes(&existing) {
+            touch_cache_mtime(&dest);
+            return Ok(existing);
+        }
+        // Purge corrupt/truncated cached artwork so a rename failure later cannot leave it stuck.
+        let _ = fs::remove_file(&dest);
     }
 
     let agent = crate::shared_http_agent();
@@ -4965,29 +4968,37 @@ pub fn fetch_account_library(session: &YtmSession) -> ProviderResult<YtmAccountL
     let mut liked_tracks = Vec::new();
     let mut seen_liked = HashSet::new();
     let mut liked_fetched_ok = false;
+    let mut liked_had_err = false;
     for liked_browse_id in ["VLLM", "FEmusic_liked_videos"] {
         let b = json!({
             "browseId": liked_browse_id,
             "context": web_remix_context(&auth_sess),
         });
-        if let Ok(r) = post_ytm_json("browse", &b, &auth_sess) {
-            liked_fetched_ok = true;
-            collect_music_items(
-                &r,
-                "Liked Music",
-                LIKED_TRACK_CAP,
-                &mut seen_liked,
-                &mut liked_tracks,
-            );
-            if !liked_tracks.is_empty() {
-                break;
+        match post_ytm_json("browse", &b, &auth_sess) {
+            Ok(r) => {
+                liked_fetched_ok = true;
+                collect_music_items(
+                    &r,
+                    "Liked Music",
+                    LIKED_TRACK_CAP,
+                    &mut seen_liked,
+                    &mut liked_tracks,
+                );
+                if !liked_tracks.is_empty() {
+                    break;
+                }
+            }
+            Err(_) => {
+                liked_had_err = true;
             }
         }
     }
     for t in &mut liked_tracks {
         t.liked = true;
     }
-    let liked_complete = liked_fetched_ok && liked_tracks.len() < LIKED_TRACK_CAP;
+    let liked_complete = liked_fetched_ok
+        && (!liked_tracks.is_empty() || !liked_had_err)
+        && liked_tracks.len() < LIKED_TRACK_CAP;
 
     // 2. User Playlists (FEmusic_liked_playlists)
     let mut playlists = Vec::new();
@@ -5025,6 +5036,10 @@ pub fn fetch_account_library(session: &YtmSession) -> ProviderResult<YtmAccountL
                             thumbnail_url: pl_thumb,
                         };
                         playlists.push((pl, pl_tracks));
+                    } else {
+                        // Do not destructively prune local YTM playlists when a playlist is empty
+                        // or returned no parsed items (protects newly created empty playlists).
+                        all_playlists_fetched = false;
                     }
                 }
                 Err(_) => {
@@ -5406,10 +5421,6 @@ fn fetch_player_root_with_client(
             }
         }
     }
-}
-
-fn fetch_player_root(video_id: &str, session: &YtmSession) -> ProviderResult<Value> {
-    fetch_player_root_with_client(video_id, session).map(|(root, _)| root)
 }
 
 fn fetch_player_root_once(
@@ -6017,70 +6028,85 @@ fn search_official_music_video_candidates(
     scored.into_iter().take(3).map(|(_, c)| c).collect()
 }
 
-fn extract_video_streams_from_player(root: &Value) -> ProviderResult<Vec<VideoStreamOption>> {
-    let Some(formats) = root
+fn extract_video_streams_from_player(
+    root: &Value,
+    stream_ua: &str,
+) -> ProviderResult<Vec<VideoStreamOption>> {
+    let adaptive = root
         .pointer("/streamingData/adaptiveFormats")
-        .and_then(Value::as_array)
-    else {
+        .and_then(Value::as_array);
+    let progressive = root
+        .pointer("/streamingData/formats")
+        .and_then(Value::as_array);
+    if adaptive.is_none() && progressive.is_none() {
         return Err(ProviderError::Metadata(
             "No adaptive video streams available".to_string(),
         ));
-    };
-
-    let mut best_by_tier: Vec<(VideoQuality, u32, VideoStreamOption)> = Vec::new();
-    for fmt in formats {
-        let Some(url) = fmt.get("url").and_then(Value::as_str) else {
-            continue;
-        };
-        if !is_allowed_stream_url(url) {
-            continue;
-        }
-        let mime = fmt.get("mimeType").and_then(Value::as_str).unwrap_or("");
-        if !mime.starts_with("video/") {
-            continue;
-        }
-        let height = fmt.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let width = fmt.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let bitrate = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let tier = match height {
-            320..=400 => VideoQuality::P360,
-            401..=540 => VideoQuality::P480,
-            541..=800 => VideoQuality::P720,
-            801..=1200 => VideoQuality::P1080,
-            _ => continue,
-        };
-        // Strongly prefer H.264 MP4 (`avc1`) for universal DXVA hardware decode in WebView2,
-        // falling back to VP9 WebM if unavailable.
-        let codec_rank = if mime.contains("avc1") {
-            3_000_000_u32
-        } else if mime.starts_with("video/mp4") && !mime.contains("av01") {
-            2_000_000_u32
-        } else if mime.contains("vp9") {
-            1_000_000_u32
-        } else {
-            250_000_u32
-        };
-        let score = codec_rank.saturating_add(bitrate / 1_000);
-        let opt = VideoStreamOption {
-            quality: tier,
-            label: tier.label().to_string(),
-            width,
-            height,
-            bitrate_kbps: bitrate / 1_000,
-            url: url.to_string(),
-            mime: mime.to_string(),
-        };
-        if let Some(slot) = best_by_tier.iter_mut().find(|(q, _, _)| *q == tier) {
-            if score > slot.1 {
-                *slot = (tier, score, opt);
-            }
-        } else {
-            best_by_tier.push((tier, score, opt));
-        }
     }
 
-    best_by_tier.sort_by_key(|(q, _, _)| q.target_height());
-    let out: Vec<VideoStreamOption> = best_by_tier.into_iter().map(|(_, _, o)| o).collect();
+    let collect_from = |formats: &[Value]| -> Vec<VideoStreamOption> {
+        let mut best_by_tier: Vec<(VideoQuality, u32, VideoStreamOption)> = Vec::new();
+        for fmt in formats {
+            let Some(url) = fmt.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            if !is_allowed_stream_url(url) {
+                continue;
+            }
+            let mime = fmt.get("mimeType").and_then(Value::as_str).unwrap_or("");
+            if !mime.starts_with("video/") {
+                continue;
+            }
+            let height = fmt.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let width = fmt.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let bitrate = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let tier = match height {
+                320..=400 => VideoQuality::P360,
+                401..=540 => VideoQuality::P480,
+                541..=800 => VideoQuality::P720,
+                801..=1200 => VideoQuality::P1080,
+                _ => continue,
+            };
+            // Strongly prefer H.264 MP4 (`avc1`) for universal DXVA hardware decode in WebView2,
+            // falling back to VP9 WebM if unavailable.
+            let codec_rank = if mime.contains("avc1") {
+                3_000_000_u32
+            } else if mime.starts_with("video/mp4") && !mime.contains("av01") {
+                2_000_000_u32
+            } else if mime.contains("vp9") {
+                1_000_000_u32
+            } else {
+                250_000_u32
+            };
+            let score = codec_rank.saturating_add(bitrate / 1_000);
+            let opt = VideoStreamOption {
+                quality: tier,
+                label: tier.label().to_string(),
+                width,
+                height,
+                bitrate_kbps: bitrate / 1_000,
+                url: url.to_string(),
+                mime: mime.to_string(),
+                user_agent: stream_ua.to_string(),
+            };
+            if let Some(slot) = best_by_tier.iter_mut().find(|(q, _, _)| *q == tier) {
+                if score > slot.1 {
+                    *slot = (tier, score, opt);
+                }
+            } else {
+                best_by_tier.push((tier, score, opt));
+            }
+        }
+        best_by_tier.sort_by_key(|(q, _, _)| q.target_height());
+        best_by_tier.into_iter().map(|(_, _, o)| o).collect()
+    };
+
+    let mut out = adaptive.map(|f| collect_from(f)).unwrap_or_default();
+    if out.is_empty()
+        && let Some(prog) = progressive
+    {
+        out = collect_from(prog);
+    }
     if out.is_empty() {
         return Err(ProviderError::Metadata(
             "No compatible video streams found".to_string(),
@@ -6102,8 +6128,8 @@ pub fn resolve_music_video_streams(
 
     let mut fallback_art: Option<ResolvedVideoStreams> = None;
     if let Some(vid) = valid_existing
-        && let Ok(root) = fetch_player_root(vid, session)
-        && let Ok(streams) = extract_video_streams_from_player(&root)
+        && let Ok((root, stream_ua)) = fetch_player_root_with_client(vid, session)
+        && let Ok(streams) = extract_video_streams_from_player(&root, stream_ua)
     {
         if !is_static_art_track(&root, &streams) {
             return Ok(ResolvedVideoStreams {
@@ -6127,8 +6153,8 @@ pub fn resolve_music_video_streams(
         valid_existing,
     );
     for cand in candidates.into_iter().take(2) {
-        if let Ok(root) = fetch_player_root(&cand.video_id, session)
-            && let Ok(streams) = extract_video_streams_from_player(&root)
+        if let Ok((root, stream_ua)) = fetch_player_root_with_client(&cand.video_id, session)
+            && let Ok(streams) = extract_video_streams_from_player(&root, stream_ua)
             && !is_static_art_track(&root, &streams)
         {
             if fallback_art.is_some() && track_duration_ms > 0 {
@@ -6160,8 +6186,8 @@ pub fn resolve_music_video_streams(
 
     let vid = resolve_best_video_id_for_track(session, artist, title)?
         .ok_or_else(|| ProviderError::Metadata("No music video found for this song".to_string()))?;
-    let root = fetch_player_root(&vid, session)?;
-    let streams = extract_video_streams_from_player(&root)?;
+    let (root, stream_ua) = fetch_player_root_with_client(&vid, session)?;
+    let streams = extract_video_streams_from_player(&root, stream_ua)?;
     let is_official_mv = !is_static_art_track(&root, &streams);
     Ok(ResolvedVideoStreams {
         video_id: vid,
@@ -6176,8 +6202,8 @@ pub fn fetch_video_streams(
     video_id: &str,
     session: &YtmSession,
 ) -> ProviderResult<Vec<VideoStreamOption>> {
-    let root = fetch_player_root(video_id, session)?;
-    extract_video_streams_from_player(&root)
+    let (root, stream_ua) = fetch_player_root_with_client(video_id, session)?;
+    extract_video_streams_from_player(&root, stream_ua)
 }
 
 struct SelectedStreamFormat {
@@ -6247,7 +6273,7 @@ fn select_audio_format_for_quality(
 ) -> Option<SelectedStreamFormat> {
     let formats = root
         .pointer("/streamingData/adaptiveFormats")
-        .and_then(Value::as_array)?;
+        .and_then(Value::as_array);
 
     let video_details_dur_ms = root
         .pointer("/videoDetails/lengthSeconds")
@@ -6260,7 +6286,7 @@ fn select_audio_format_for_quality(
         .unwrap_or(0);
 
     let mut best: Option<(u32, SelectedStreamFormat)> = None;
-    for fmt in formats {
+    for fmt in formats.into_iter().flatten() {
         let Some(url) = fmt.get("url").and_then(Value::as_str) else {
             continue;
         };
@@ -6378,7 +6404,49 @@ fn select_audio_format_for_quality(
             best = Some((score, candidate));
         }
     }
-    best.map(|(_, f)| f)
+    if let Some((_, f)) = best {
+        return Some(f);
+    }
+
+    // Fallback: if adaptiveFormats had no direct-URL audio track, accept a progressive MP4
+    // container carrying AAC audio (`itag 18` etc.) which Symphonia demuxes natively.
+    if let Some(prog_formats) = root
+        .pointer("/streamingData/formats")
+        .and_then(Value::as_array)
+    {
+        for fmt in prog_formats {
+            let Some(url) = fmt.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            if !is_allowed_stream_url(url) {
+                continue;
+            }
+            let mime = fmt.get("mimeType").and_then(Value::as_str).unwrap_or("");
+            if !mime.starts_with("video/mp4") || !mime.contains("mp4a") {
+                continue;
+            }
+            let content_length = fmt
+                .get("contentLength")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let duration_ms = fmt
+                .get("approxDurationMs")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&d| d > 0)
+                .unwrap_or(video_details_dur_ms);
+            return Some(SelectedStreamFormat {
+                url: url.to_string(),
+                ext: "m4a",
+                codec: "AAC",
+                bitrate_kbps: 128,
+                content_length,
+                duration_ms,
+            });
+        }
+    }
+    None
 }
 
 fn open_verified_stream_get(
@@ -6495,16 +6563,24 @@ fn download_ranged_parallel(
     while idx < ranges.len() {
         let batch_end = (idx + STREAM_CONCURRENCY).min(ranges.len());
         let batch = &ranges[idx..batch_end];
+        let abort_batch = std::sync::atomic::AtomicBool::new(false);
         let results: Vec<ProviderResult<ChunkOutcome>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(batch.len());
             for &(s, e) in batch {
+                let abort_ref = &abort_batch;
                 handles.push(scope.spawn(move || {
                     let expected_len = e - s + 1;
                     let range_hdr = format!("bytes={s}-{e}");
                     let mut last_err = None;
                     for attempt in 0..3 {
+                        if abort_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         if attempt > 0 {
                             std::thread::sleep(Duration::from_millis(150 * attempt as u64));
+                            if abort_ref.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
                         }
                         let (st, body) =
                             match open_verified_stream_get(url, Some(&range_hdr), user_agent, 25) {
@@ -6515,7 +6591,8 @@ fn download_ranged_parallel(
                                 }
                             };
                         if st == 200 {
-                            // Server ignored Range header; do NOT concatenate full body N times!
+                            // Server ignored Range header; abort sibling chunks and stream full body once.
+                            abort_ref.store(true, std::sync::atomic::Ordering::Release);
                             return Ok(ChunkOutcome::Full200Fallback);
                         }
                         if st != 206 {
@@ -6525,6 +6602,9 @@ fn download_ranged_parallel(
                             if st >= 500 || st == 429 {
                                 continue;
                             }
+                            // Non-retryable (e.g. HTTP 403): abort sibling workers immediately so
+                            // outer client/visitorData rotation runs without sleeping on siblings.
+                            abort_ref.store(true, std::sync::atomic::Ordering::Release);
                             break;
                         }
                         let expected_max = expected_len.min(4 * 1024 * 1024);

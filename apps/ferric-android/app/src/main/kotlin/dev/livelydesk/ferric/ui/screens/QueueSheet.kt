@@ -297,6 +297,7 @@ fun QueueSheet(
                             }
                         }
                         QueueNowPlayingSlider(
+                            trackId = cur.id,
                             progressFlow = progressFlow,
                             onSeek = onSeek,
                         )
@@ -641,14 +642,15 @@ fun QueueSheet(
 
 @Composable
 private fun QueueNowPlayingSlider(
+    trackId: String,
     progressFlow: StateFlow<PlaybackProgress>,
     onSeek: (Long) -> Unit,
 ) {
     val palette = LocalFerricPalette.current
     val progress by progressFlow.collectAsStateWithLifecycle()
     val maxDur = progress.durationMs.coerceAtLeast(1L).toFloat()
-    var isDragging by remember { mutableStateOf(false) }
-    var draftPos by remember { mutableFloatStateOf(progress.positionMs.toFloat()) }
+    var isDragging by remember(trackId) { mutableStateOf(false) }
+    var draftPos by remember(trackId) { mutableFloatStateOf(progress.positionMs.toFloat()) }
     val shownPos = if (isDragging) draftPos else progress.positionMs.toFloat()
 
     FerricSlimSlider(

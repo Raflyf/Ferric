@@ -556,18 +556,21 @@ class FerricPlaybackService : MediaSessionService() {
         }
         if (widgetAction != null) {
             serviceScope.launch {
-                when (widgetAction) {
+                val playbackDispatched = when (widgetAction) {
                     dev.livelydesk.ferric.widget.ACTION_WIDGET_PLAY_PAUSE ->
                         store.handleWidgetTogglePlayPauseSuspend()
                     dev.livelydesk.ferric.widget.ACTION_WIDGET_NEXT ->
                         store.handleWidgetNextSuspend()
                     dev.livelydesk.ferric.widget.ACTION_WIDGET_PREV ->
                         store.handleWidgetPrevSuspend()
+                    else -> false
                 }
-                // If widget command did not result in active playback (e.g. offline/focus denied/empty queue
-                // or paused track failed to resume), demote the bare placeholder FGS notification cleanly.
+                // Only demote when playback was NOT dispatched (e.g. AudioFocus denied/delayed,
+                // explicit pause, or empty queue) — never kill a cold-started FGS while an online
+                // track is actively downloading/buffering!
                 val after = store.uiState.value
-                if (!after.activeDisplayIsPlaying() &&
+                if (!playbackDispatched &&
+                    !after.activeDisplayIsPlaying() &&
                     (promotedPlaceholder || after.activeDisplayTrack() == null)
                 ) {
                     foregroundPromoted = false

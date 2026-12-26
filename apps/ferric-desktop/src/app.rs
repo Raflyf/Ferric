@@ -4470,6 +4470,8 @@ pub struct App {
     #[rust]
     video_streams: Vec<VideoStreamOption>,
     #[rust]
+    video_streams_fetched_at: Option<std::time::Instant>,
+    #[rust]
     video_is_official_mv: bool,
     #[rust]
     icon_pulses: Vec<(&'static [LiveId], f32, f32)>,
@@ -5757,8 +5759,13 @@ impl App {
             live! { draw_bg: { active: 1.0 }, draw_icon: { color: (accent) } },
         );
 
-        // Reuse already loaded streams for the same track
-        if self.video_track_id.as_deref() == Some(cur.id.as_str()) && !self.video_streams.is_empty()
+        // Reuse already loaded streams for the same track while signed CDN URLs remain fresh (<2h).
+        let video_urls_fresh = self
+            .video_streams_fetched_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2 * 60 * 60));
+        if self.video_track_id.as_deref() == Some(cur.id.as_str())
+            && !self.video_streams.is_empty()
+            && video_urls_fresh
         {
             self.load_selected_video_quality(cx);
             self.last_video_sync = None;
@@ -5786,6 +5793,7 @@ impl App {
                         url: uri,
                         mime: "video/mp4".to_string(),
                     }];
+                    self.video_streams_fetched_at = Some(std::time::Instant::now());
                     self.load_selected_video_quality(cx);
                     self.ui.redraw(cx);
                     return;
@@ -5796,6 +5804,7 @@ impl App {
         self.video_track_id = Some(cur.id.clone());
         self.video_is_official_mv = false;
         self.video_streams.clear();
+        self.video_streams_fetched_at = None;
         self.ui
             .label(id!(vid_status_lbl))
             .set_text(cx, "Searching for Official Music Video...");
@@ -12087,7 +12096,11 @@ impl App {
             self.queue.peek_upcoming(1).into_iter().next()
         };
         if let Some(next_track) = next_opt {
-            let valid_path = next_track.path.as_ref().filter(|p| p.is_file()).cloned();
+            let valid_path = next_track
+                .path
+                .as_ref()
+                .filter(|p| self.is_track_path_usable_for_quality(next_track, p))
+                .cloned();
             // Lock 0ms gapless transition for RepeatMode::One and consecutive Local album tracks.
             let same_album = self.queue.repeat == RepeatMode::One
                 || self.queue.current().is_some_and(|cur| {
@@ -12118,7 +12131,11 @@ impl App {
         let Some(next_track) = self.queue.peek_upcoming(1).into_iter().next().cloned() else {
             return;
         };
-        if next_track.path.as_ref().is_some_and(|p| p.is_file()) {
+        if next_track
+            .path
+            .as_ref()
+            .is_some_and(|p| self.is_track_path_usable_for_quality(&next_track, p))
+        {
             return;
         }
         if self.prefetch_stream_track_id.as_deref() == Some(next_track.id.as_str())
@@ -17996,6 +18013,7 @@ impl App {
                     {
                         self.video_is_official_mv = is_official_mv;
                         self.video_streams = streams;
+                        self.video_streams_fetched_at = Some(std::time::Instant::now());
                         self.load_selected_video_quality(cx);
                     }
                 }

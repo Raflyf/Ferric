@@ -5096,24 +5096,14 @@ impl PlayerClientKind {
     }
 
     fn client_json(self, visitor_data: &str) -> Value {
+        // Keep VISIONOS client payloads minimal (clientName + clientVersion + hl + visitorData):
+        // adding extra deviceMake/deviceModel/osVersion fields causes YouTube `/player` to reject
+        // `/visitor_id` tokens with HTTP 400 FAILED_PRECONDITION.
         let mut client = match self {
-            Self::VisionOsLegacy => json!({
+            Self::VisionOsLegacy | Self::VisionOsModern => json!({
                 "clientName": self.client_name(),
                 "clientVersion": self.client_version(),
-                "hl": "en",
-                "deviceMake": "Apple",
-                "deviceModel": "RealityDevice14,1",
-                "osName": "visionOS",
-                "osVersion": "1.3.21O771"
-            }),
-            Self::VisionOsModern => json!({
-                "clientName": self.client_name(),
-                "clientVersion": self.client_version(),
-                "hl": "en",
-                "deviceMake": "Apple",
-                "deviceModel": "RealityDevice17,1",
-                "osName": "visionOS",
-                "osVersion": "26.5.23O471"
+                "hl": "en"
             }),
             Self::AndroidKids => json!({
                 "clientName": self.client_name(),
@@ -8762,6 +8752,10 @@ mod tests {
             ferric_core::secrets::csprng_hex(4)
         ));
         let guest_with_stale_vd = YtmSession::guest("CgtzdGFsZV90YWludGVkX3Zk".to_string());
+        let (_, chosen_ua) = fetch_player_root_with_client("RBumgq5yVrA", &guest_with_stale_vd)
+            .expect("bare VISIONOS 0.1 must resolve on first pass without HTTP 400");
+        assert_eq!(chosen_ua, VISIONOS_UA);
+
         let let_her_go = resolve_and_cache_audio_stream_with_quality(
             "RBumgq5yVrA",
             &guest_with_stale_vd,

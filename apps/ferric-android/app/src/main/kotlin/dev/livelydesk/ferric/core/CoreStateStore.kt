@@ -1110,7 +1110,7 @@ class CoreStateStore(private val appContext: Context) {
             return
         }
         _uiState.update { it.copy(miniPlayerDismissed = false) }
-        scope.launch {
+        scope.launch(playbackControlDispatcher) {
             val handle = getOrCreateCore() ?: return@launch
             runCatching { handle.playTrack(trackId) }
                 .onFailure { err ->
@@ -1127,7 +1127,7 @@ class CoreStateStore(private val appContext: Context) {
             return
         }
         _uiState.update { it.copy(miniPlayerDismissed = false) }
-        scope.launch {
+        scope.launch(playbackControlDispatcher) {
             val handle = getOrCreateCore() ?: return@launch
             val idx = startIndex.coerceIn(0, tracks.lastIndex).toUInt()
             runCatching { handle.playQueue(tracks, idx, context) }
@@ -1145,7 +1145,7 @@ class CoreStateStore(private val appContext: Context) {
             return
         }
         _uiState.update { it.copy(miniPlayerDismissed = false) }
-        scope.launch {
+        scope.launch(playbackControlDispatcher) {
             val handle = getOrCreateCore() ?: return@launch
             val shuffled = tracks.shuffled()
             runCatching { handle.playQueue(shuffled, 0u, context) }
@@ -1189,7 +1189,7 @@ class CoreStateStore(private val appContext: Context) {
         }
         _playbackProgress.update { PlaybackProgress() }
         FerricWidgetUpdater.updateAll(appContext, _uiState.value)
-        scope.launch {
+        scope.launch(playbackControlDispatcher) {
             runCatching { getOrCreateCore()?.stopPlayback() }
         }
     }
@@ -1303,7 +1303,7 @@ class CoreStateStore(private val appContext: Context) {
         } else if (state.connectState.isLocalActiveSpeaker) {
             if (!PlaybackFocusCoordinator.requestFocusForPlayback()) return
         }
-        scope.launch {
+        scope.launch(playbackControlDispatcher) {
             val handle = getOrCreateCore() ?: return@launch
             val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
             if (shouldResumeLocalTrackOnPlay(state.connectState.isLocalActiveSpeaker, liveCurrentId)) {
@@ -1380,56 +1380,62 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
-    suspend fun handleWidgetTogglePlayPauseSuspend() {
-        withContext(Dispatchers.IO) {
-            val handle = getOrCreateCore() ?: return@withContext
+    suspend fun handleWidgetTogglePlayPauseSuspend(): Boolean =
+        withContext(playbackControlDispatcher) {
+            val handle = getOrCreateCore() ?: return@withContext false
             hydrateWidgetCoreMinimalSync(handle)
             val state = _uiState.value
             val isLocal = state.connectState.isLocalActiveSpeaker
-            if (state.activeDisplayIsPlaying()) {
+            val wasPlaying = state.activeDisplayIsPlaying()
+            if (wasPlaying) {
                 PlaybackFocusCoordinator.onExplicitPause()
             } else if (isLocal) {
-                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) return@withContext
+                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) {
+                    return@withContext false
+                }
             }
             val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
             if (shouldResumeLocalTrackOnPlay(isLocal, liveCurrentId)) {
                 val candidates = buildResumeCandidates(state)
                 if (tryPlayResumeCandidate(handle, candidates)) {
-                    return@withContext
+                    return@withContext true
                 }
             }
-            runCatching { handle.togglePlayPause() }
+            val ok = runCatching { handle.togglePlayPause() }.isSuccess
+            ok && !wasPlaying
         }
-    }
 
-    suspend fun handleWidgetNextSuspend() {
-        withContext(Dispatchers.IO) {
-            val handle = getOrCreateCore() ?: return@withContext
+    suspend fun handleWidgetNextSuspend(): Boolean =
+        withContext(playbackControlDispatcher) {
+            val handle = getOrCreateCore() ?: return@withContext false
             hydrateWidgetCoreMinimalSync(handle)
             val state = _uiState.value
             val isLocal = state.connectState.isLocalActiveSpeaker
             if (isLocal) {
-                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) return@withContext
+                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) {
+                    return@withContext false
+                }
             }
             val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
             if (shouldResumeLocalTrackOnPlay(isLocal, liveCurrentId)) {
                 val candidates = buildResumeCandidates(state)
                 if (tryPlayResumeCandidate(handle, candidates)) {
-                    return@withContext
+                    return@withContext true
                 }
             }
-            runCatching { handle.next() }
+            runCatching { handle.next() }.isSuccess
         }
-    }
 
-    suspend fun handleWidgetPrevSuspend() {
-        withContext(Dispatchers.IO) {
-            val handle = getOrCreateCore() ?: return@withContext
+    suspend fun handleWidgetPrevSuspend(): Boolean =
+        withContext(playbackControlDispatcher) {
+            val handle = getOrCreateCore() ?: return@withContext false
             hydrateWidgetCoreMinimalSync(handle)
             val state = _uiState.value
             val isLocal = state.connectState.isLocalActiveSpeaker
             if (isLocal) {
-                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) return@withContext
+                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) {
+                    return@withContext false
+                }
                 if (_playbackProgress.value.positionMs > 3_500L) {
                     _playbackProgress.update { it.copy(positionMs = 0L) }
                     _uiState.update { it.copy(seekSyncNonce = it.seekSyncNonce + 1L) }
@@ -1439,12 +1445,11 @@ class CoreStateStore(private val appContext: Context) {
             if (shouldResumeLocalTrackOnPlay(isLocal, liveCurrentId)) {
                 val candidates = buildResumeCandidates(state)
                 if (tryPlayResumeCandidate(handle, candidates)) {
-                    return@withContext
+                    return@withContext true
                 }
             }
-            runCatching { handle.prev() }
+            runCatching { handle.prev() }.isSuccess
         }
-    }
 
     suspend fun handleWidgetLikeSuspend(fallbackTrackId: String?) {
         withContext(Dispatchers.IO) {

@@ -53,6 +53,8 @@ import androidx.compose.ui.unit.dp
 import dev.livelydesk.ferric.BuildConfig
 import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.ui.theme.GlassTier
+import dev.livelydesk.ferric.ui.components.ambientEffectLabel
+import dev.livelydesk.ferric.ui.components.effectiveAmbientEffect
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.displayUiFontName
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
@@ -225,10 +227,11 @@ fun YouScreen(
                     onClick = onOpenEqualizer,
                 )
                 HorizontalDivider(color = dividerColor, modifier = Modifier.padding(horizontal = 16.dp))
+                val ambLabel = ambientEffectLabel(effectiveAmbientEffect(state.themeConfig?.ambientEffect))
                 HubActionRow(
                     icon = Icons.Rounded.Palette,
                     title = "Theme Studio",
-                    subtitle = "${state.themeConfig?.name ?: "Liquid Glass"} · ${displayUiFontName(state.themeConfig?.fontFamily)}",
+                    subtitle = "${state.themeConfig?.name ?: "Liquid Glass"} · $ambLabel · ${displayUiFontName(state.themeConfig?.fontFamily)}",
                     onClick = onOpenThemeStudio,
                 )
             }

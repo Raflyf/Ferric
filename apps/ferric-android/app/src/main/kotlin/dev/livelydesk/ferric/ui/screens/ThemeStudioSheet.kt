@@ -49,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
+import dev.livelydesk.ferric.ui.components.SeasonalAmbientOverlay
 import dev.livelydesk.ferric.ui.components.ambientEffectLabel
 import dev.livelydesk.ferric.ui.components.currentCalendarMonth1To12
 import dev.livelydesk.ferric.ui.components.resolveSeasonalAmbientEffect
@@ -223,6 +224,116 @@ fun ThemeStudioSheet(
             }
 
             if (themeConfig != null) {
+                // Seasonal Ambient Effects placed right below Theme Presets for immediate visibility & live preview
+                val seasonKey = remember { resolveSeasonalAmbientEffect(currentCalendarMonth1To12()) }
+                val activeAmbLabel = if (themeConfig.ambientEffect == "auto") {
+                    "Auto · ${ambientEffectLabel(seasonKey)}"
+                } else {
+                    ambientEffectLabel(themeConfig.ambientEffect)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Seasonal Ambient Effects", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                    Text(activeAmbLabel, color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(AMBIENT_EFFECTS, key = { it.first }) { (key, label) ->
+                        FerricChoicePill(
+                            label = label,
+                            selected = themeConfig.ambientEffect == key,
+                            onClick = { onUpdateTheme(themeConfig.copy(ambientEffect = key)) },
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(74.dp)
+                        .clip(RoundedCornerShape(palette.cornerRadiusDp))
+                        .background(palette.canvas)
+                        .ferricGlassSurface(
+                            palette = palette,
+                            cornerRadius = palette.cornerRadiusDp,
+                            fallbackColor = palette.elevated,
+                        ),
+                ) {
+                    SeasonalAmbientOverlay(
+                        effectSetting = themeConfig.ambientEffect,
+                        intensity = draftAmbIntensity,
+                        speed = draftAmbSpeed,
+                        isLightSurface = palette.isLight,
+                        accentColor = palette.accent,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .align(Alignment.Center)
+                            .padding(horizontal = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column {
+                            Text("Live Seasonal Preview", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                            Text(
+                                text = "$activeAmbLabel · ${(draftAmbIntensity * 100).toInt()}% · %.1fx".format(draftAmbSpeed),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textSecondary,
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Particle Intensity", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                    Text("${(draftAmbIntensity * 100).toInt()}%", color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                }
+                FerricSlimSlider(
+                    value = draftAmbIntensity,
+                    onValueChange = { next ->
+                        draggingAmbInt = true
+                        draftAmbIntensity = next
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastPreviewEmitMs >= 120L) {
+                            lastPreviewEmitMs = now
+                            onPreviewTheme(themeConfig.copy(ambientIntensity = next))
+                        }
+                    },
+                    onValueChangeFinished = {
+                        draggingAmbInt = false
+                        onUpdateTheme(themeConfig.copy(ambientIntensity = draftAmbIntensity))
+                    },
+                    valueRange = 0.15f..1.0f,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Particle Speed", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                    Text("%.1fx".format(draftAmbSpeed), color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                }
+                FerricSlimSlider(
+                    value = draftAmbSpeed,
+                    onValueChange = { next ->
+                        draggingAmbSpd = true
+                        draftAmbSpeed = next
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastPreviewEmitMs >= 120L) {
+                            lastPreviewEmitMs = now
+                            onPreviewTheme(themeConfig.copy(ambientSpeed = next))
+                        }
+                    },
+                    onValueChangeFinished = {
+                        draggingAmbSpd = false
+                        onUpdateTheme(themeConfig.copy(ambientSpeed = draftAmbSpeed))
+                    },
+                    valueRange = 0.4f..1.8f,
+                )
+
                 Text("Full Player Layout", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(PLAYER_LAYOUTS, key = { it.first }) { (key, label) ->
@@ -306,79 +417,6 @@ fun ThemeStudioSheet(
                         onUpdateTheme(themeConfig.copy(cornerRadiusPx = draftRadius))
                     },
                     valueRange = 0f..28f,
-                )
-
-                // Seasonal ambient background particles (rendered outside Liquid Glass backdrop FBO)
-                val seasonKey = remember { resolveSeasonalAmbientEffect(currentCalendarMonth1To12()) }
-                val activeAmbLabel = if (themeConfig.ambientEffect == "auto") {
-                    "Auto · ${ambientEffectLabel(seasonKey)}"
-                } else {
-                    ambientEffectLabel(themeConfig.ambientEffect)
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Seasonal Ambient Effects", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                    Text(activeAmbLabel, color = palette.accent, style = MaterialTheme.typography.labelSmall)
-                }
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(AMBIENT_EFFECTS, key = { it.first }) { (key, label) ->
-                        FerricChoicePill(
-                            label = label,
-                            selected = themeConfig.ambientEffect == key,
-                            onClick = { onUpdateTheme(themeConfig.copy(ambientEffect = key)) },
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("Particle Intensity", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                    Text("${(draftAmbIntensity * 100).toInt()}%", color = palette.accent, style = MaterialTheme.typography.labelSmall)
-                }
-                FerricSlimSlider(
-                    value = draftAmbIntensity,
-                    onValueChange = { next ->
-                        draggingAmbInt = true
-                        draftAmbIntensity = next
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastPreviewEmitMs >= 120L) {
-                            lastPreviewEmitMs = now
-                            onPreviewTheme(themeConfig.copy(ambientIntensity = next))
-                        }
-                    },
-                    onValueChangeFinished = {
-                        draggingAmbInt = false
-                        onUpdateTheme(themeConfig.copy(ambientIntensity = draftAmbIntensity))
-                    },
-                    valueRange = 0.15f..1.0f,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("Particle Speed", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                    Text("%.1fx".format(draftAmbSpeed), color = palette.accent, style = MaterialTheme.typography.labelSmall)
-                }
-                FerricSlimSlider(
-                    value = draftAmbSpeed,
-                    onValueChange = { next ->
-                        draggingAmbSpd = true
-                        draftAmbSpeed = next
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastPreviewEmitMs >= 120L) {
-                            lastPreviewEmitMs = now
-                            onPreviewTheme(themeConfig.copy(ambientSpeed = next))
-                        }
-                    },
-                    onValueChangeFinished = {
-                        draggingAmbSpd = false
-                        onUpdateTheme(themeConfig.copy(ambientSpeed = draftAmbSpeed))
-                    },
-                    valueRange = 0.4f..1.8f,
                 )
 
                 // Live tactile preview reflecting active Font, Corner Radius, Accent, and Frost Opacity

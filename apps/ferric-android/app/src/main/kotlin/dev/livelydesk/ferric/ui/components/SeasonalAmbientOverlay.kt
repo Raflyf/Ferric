@@ -1,6 +1,5 @@
 package dev.livelydesk.ferric.ui.components
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.os.PowerManager
 import androidx.compose.foundation.Canvas
@@ -22,6 +21,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.platform.LocalContext
@@ -98,7 +98,7 @@ private class AmbientParticlePool(capacity: Int, seed: Long) {
  * Lightweight, click-through seasonal particle overlay mounted OUTSIDE `ferricBackdropSource`
  * so Liquid Glass RenderEffect FBO captures are never invalidated per frame.
  * Zero per-frame heap allocations, zero recompositions, ~28 fps frame throttle,
- * respects `RESUMED`, reduced motion, and Power Saver mode.
+ * pauses completely when backgrounded (`!RESUMED`), and halves density under Power Saver.
  */
 @Composable
 fun SeasonalAmbientOverlay(
@@ -132,26 +132,23 @@ fun SeasonalAmbientOverlay(
     }
     val clampedIntensity = intensity.coerceIn(0f, 1f)
     val latestSpeed by rememberUpdatedState(speed.coerceIn(0.4f, 1.8f))
-    if (resolved == "off" || clampedIntensity <= 0.01f) return
+    if (resolved == "off" || clampedIntensity <= 0.01f || !isResumed) return
 
-    val animatorsEnabled = remember(isResumed) {
-        runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
-    }
     val powerSave = remember(isResumed) {
         runCatching {
             val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
             pm?.isPowerSaveMode == true
         }.getOrDefault(false)
     }
-    if (!isResumed || !animatorsEnabled) return
 
     val capacity = when (resolved) {
-        "snow", "rain" -> 42
-        "sakura", "autumn_maple" -> 22
-        "shooting_stars" -> 28
-        "fireflies" -> 20
-        "bokeh" -> 12
-        else -> 24
+        "snow" -> 52
+        "rain" -> 48
+        "sakura", "autumn_maple" -> 28
+        "shooting_stars" -> 34
+        "fireflies" -> 24
+        "bokeh" -> 14
+        else -> 28
     }
     val pool = remember(resolved, capacity) { AmbientParticlePool(capacity, resolved.hashCode().toLong()) }
     val petalPath = remember { Path() }
@@ -176,10 +173,10 @@ fun SeasonalAmbientOverlay(
     val frameTick = remember { mutableLongStateOf(0L) }
     val elapsedState = remember { floatArrayOf(0f) }
 
-    LaunchedEffect(resolved, isResumed, animatorsEnabled) {
+    LaunchedEffect(resolved, isResumed, powerSave) {
         var lastNanos = 0L
         var accumNanos = 0L
-        val targetStepNanos = 35_000_000L // ~28 fps cap for cool battery & zero jank
+        val targetStepNanos = if (powerSave) 50_000_000L else 34_000_000L // ~20-29 fps cap
         while (true) {
             withFrameNanos { now ->
                 if (lastNanos == 0L) {
@@ -200,7 +197,7 @@ fun SeasonalAmbientOverlay(
         }
     }
 
-    val activeCount = if (powerSave) (capacity / 2).coerceAtLeast(4) else capacity
+    val activeCount = if (powerSave) (capacity / 2).coerceAtLeast(6) else capacity
 
     Canvas(modifier = modifier.fillMaxSize()) {
         // Observe tick strictly inside draw scope -> zero recomposition overhead
@@ -227,28 +224,28 @@ private fun advancePool(pool: AmbientParticlePool, effect: String, dt: Float) {
     for (i in 0 until n) {
         when (effect) {
             "snow" -> {
-                pool.y[i] += dt * (0.048f * pool.speed[i])
-                pool.x[i] += dt * (0.012f * pool.drift[i])
+                pool.y[i] += dt * (0.056f * pool.speed[i])
+                pool.x[i] += dt * (0.015f * pool.drift[i])
                 if (pool.y[i] > 1.04f) pool.y[i] = -0.04f
                 if (pool.x[i] < -0.04f) pool.x[i] = 1.04f
                 if (pool.x[i] > 1.04f) pool.x[i] = -0.04f
             }
             "sakura", "autumn_maple" -> {
-                pool.y[i] += dt * (0.055f * pool.speed[i])
-                pool.x[i] -= dt * (0.024f * pool.speed[i])
+                pool.y[i] += dt * (0.062f * pool.speed[i])
+                pool.x[i] -= dt * (0.028f * pool.speed[i])
                 if (pool.y[i] > 1.06f) pool.y[i] = -0.06f
                 if (pool.x[i] < -0.06f) pool.x[i] = 1.06f
             }
             "rain" -> {
-                pool.y[i] += dt * (0.62f * pool.speed[i])
-                pool.x[i] -= dt * (0.14f * pool.speed[i])
+                pool.y[i] += dt * (0.68f * pool.speed[i])
+                pool.x[i] -= dt * (0.15f * pool.speed[i])
                 if (pool.y[i] > 1.08f) {
                     pool.y[i] -= 1.16f
                     pool.x[i] = (pool.x[i] + 1.18f) % 1.0f
                 }
             }
             "bokeh" -> {
-                pool.y[i] -= dt * (0.014f * pool.speed[i])
+                pool.y[i] -= dt * (0.018f * pool.speed[i])
                 if (pool.y[i] < -0.18f) pool.y[i] = 1.18f
             }
             else -> {
@@ -267,14 +264,17 @@ private fun DrawScope.drawSnow(
     intensity: Float,
     isLight: Boolean,
 ) {
-    val base = if (isLight) Color(0xFF5A7396) else Color(0xFFF0F6FF)
+    val base = if (isLight) Color(0xFF47638A) else Color(0xFFF4F8FF)
     for (i in 0 until count) {
-        val sway = sin(t * (0.7f + pool.variant[i] * 0.6f) + pool.phase[i]) * 14f
+        val sway = sin(t * (0.75f + pool.variant[i] * 0.6f) + pool.phase[i]) * 18f
         val px = pool.x[i] * w + sway
         val py = pool.y[i] * h
-        val r = (1.6f + pool.size[i] * 2.8f) * density * 0.55f
-        val a = (0.18f + 0.34f * pool.variant[i]) * intensity
-        drawCircle(color = base.copy(alpha = a), radius = r, center = Offset(px, py))
+        val r = (2.2f + pool.size[i] * 3.4f) * density * 0.65f
+        val twinkle = 0.78f + 0.22f * sin(t * 1.6f + pool.phase[i])
+        val a = ((0.38f + 0.44f * pool.variant[i]) * intensity * twinkle).coerceIn(0f, 0.90f)
+        val center = Offset(px, py)
+        drawCircle(color = base.copy(alpha = a * 0.26f), radius = r * 2.1f, center = center)
+        drawCircle(color = base.copy(alpha = a), radius = r, center = center)
     }
 }
 
@@ -288,24 +288,25 @@ private fun DrawScope.drawSakura(
     isLight: Boolean,
     path: Path,
 ) {
-    val c1 = if (isLight) Color(0xFFD66A8E) else Color(0xFFFFC2D6)
-    val c2 = if (isLight) Color(0xFFC24C74) else Color(0xFFFF9EC0)
+    val c1 = if (isLight) Color(0xFFD95984) else Color(0xFFFFC9DD)
+    val c2 = if (isLight) Color(0xFFC23D6B) else Color(0xFFFF98BE)
     for (i in 0 until count) {
-        val sway = sin(t * 0.9f + pool.phase[i]) * 20f
+        val sway = sin(t * 0.95f + pool.phase[i]) * 24f
         val px = pool.x[i] * w + sway
         val py = pool.y[i] * h
-        val r = (3.8f + pool.size[i] * 4.4f) * density * 0.55f
-        val angle = (t * (28f + pool.variant[i] * 40f) + pool.phase[i] * 57f) % 360f
-        val tumble = (0.45f + 0.55f * kotlin.math.abs(sin(t * 1.2f + pool.phase[i])))
+        val r = (5.4f + pool.size[i] * 5.8f) * density * 0.65f
+        val angle = (t * (30f + pool.variant[i] * 42f) + pool.phase[i] * 57f) % 360f
+        val tumble = (0.48f + 0.52f * kotlin.math.abs(sin(t * 1.25f + pool.phase[i])))
         val col = if (pool.variant[i] > 0.5f) c1 else c2
         path.reset()
         path.moveTo(0f, -r)
-        path.cubicTo(r * 0.95f * tumble, -r * 0.6f, r * 0.85f * tumble, r * 0.55f, 0f, r)
-        path.cubicTo(-r * 0.85f * tumble, r * 0.55f, -r * 0.95f * tumble, -r * 0.6f, 0f, -r)
+        path.cubicTo(r * 0.98f * tumble, -r * 0.62f, r * 0.88f * tumble, r * 0.55f, 0f, r)
+        path.cubicTo(-r * 0.88f * tumble, r * 0.55f, -r * 0.98f * tumble, -r * 0.62f, 0f, -r)
         path.close()
+        val alpha = ((0.54f + 0.28f * pool.variant[i]) * intensity).coerceIn(0f, 0.88f)
         translate(left = px, top = py) {
             rotate(degrees = angle, pivot = Offset.Zero) {
-                drawPath(path = path, color = col.copy(alpha = 0.42f * intensity))
+                drawPath(path = path, color = col.copy(alpha = alpha))
             }
         }
     }
@@ -320,25 +321,26 @@ private fun DrawScope.drawMaple(
     intensity: Float,
     mapleTemplate: Path,
 ) {
-    val gold = Color(0xFFF2B03E)
-    val amber = Color(0xFFE86A2C)
-    val crimson = Color(0xFFC93B2B)
+    val gold = Color(0xFFF6BA42)
+    val amber = Color(0xFFEF7130)
+    val crimson = Color(0xFFD6402E)
     for (i in 0 until count) {
-        val sway = sin(t * 0.85f + pool.phase[i]) * 24f
+        val sway = sin(t * 0.85f + pool.phase[i]) * 28f
         val px = pool.x[i] * w + sway
         val py = pool.y[i] * h
-        val s = (4.8f + pool.size[i] * 4.6f) * density * 0.55f
-        val angle = (t * (22f + pool.variant[i] * 35f) + pool.phase[i] * 57f) % 360f
+        val s = (6.6f + pool.size[i] * 5.8f) * density * 0.65f
+        val angle = (t * (24f + pool.variant[i] * 36f) + pool.phase[i] * 57f) % 360f
         val col = when {
             pool.variant[i] < 0.33f -> gold
             pool.variant[i] < 0.66f -> amber
             else -> crimson
         }
+        val alpha = ((0.56f + 0.28f * pool.variant[i]) * intensity).coerceIn(0f, 0.88f)
         translate(left = px, top = py) {
             rotate(degrees = angle, pivot = Offset.Zero) {
                 drawContext.canvas.save()
                 drawContext.canvas.scale(s, s)
-                drawPath(path = mapleTemplate, color = col.copy(alpha = 0.44f * intensity))
+                drawPath(path = mapleTemplate, color = col.copy(alpha = alpha))
                 drawContext.canvas.restore()
             }
         }
@@ -354,36 +356,42 @@ private fun DrawScope.drawShootingStars(
     intensity: Float,
     isLight: Boolean,
 ) {
-    val starCol = if (isLight) Color(0xFF5D5794) else Color(0xFFEBF2FF)
+    val starCol = if (isLight) Color(0xFF4D468A) else Color(0xFFF2F6FF)
     for (i in 0 until count) {
-        val tw = 0.35f + 0.65f * (0.5f + 0.5f * sin(t * (1.2f + pool.variant[i] * 1.8f) + pool.phase[i]))
-        val r = (0.9f + pool.size[i] * 1.1f) * density * 0.55f
+        val tw = 0.38f + 0.62f * (0.5f + 0.5f * sin(t * (1.3f + pool.variant[i] * 1.9f) + pool.phase[i]))
+        val r = (1.3f + pool.size[i] * 1.5f) * density * 0.62f
+        val c = Offset(pool.x[i] * w, pool.y[i] * h * 0.78f)
         drawCircle(
-            color = starCol.copy(alpha = 0.24f * tw * intensity),
+            color = starCol.copy(alpha = (0.48f * tw * intensity).coerceIn(0f, 0.82f)),
             radius = r,
-            center = Offset(pool.x[i] * w, pool.y[i] * h * 0.72f),
+            center = c,
         )
     }
     for (m in 0 until 3) {
-        val cycle = ((t * 0.20f + m * 0.37f) % 1.0f)
-        if (cycle > 0.46f) continue
-        val fade = sin((cycle / 0.46f) * PI.toFloat()).coerceIn(0f, 1f)
-        val sx = w * (0.25f + 0.28f * m + ((t * 0.20f + m * 0.37f).toInt() % 3) * 0.11f)
-        val sy = h * (0.04f + 0.12f * m)
-        val travel = w * 0.42f * (cycle / 0.46f)
+        val cycle = ((t * 0.22f + m * 0.37f) % 1.0f)
+        if (cycle > 0.52f) continue
+        val fade = sin((cycle / 0.52f) * PI.toFloat()).coerceIn(0f, 1f)
+        val sx = w * (0.28f + 0.26f * m + ((t * 0.22f + m * 0.37f).toInt() % 3) * 0.10f)
+        val sy = h * (0.05f + 0.14f * m)
+        val travel = w * 0.46f * (cycle / 0.52f)
         val hx = sx - travel
         val hy = sy + travel * 0.58f
-        val tail = w * 0.12f
+        val tail = w * 0.16f
         drawLine(
-            color = starCol.copy(alpha = 0.52f * fade * intensity),
+            color = starCol.copy(alpha = (0.76f * fade * intensity).coerceIn(0f, 0.92f)),
             start = Offset(hx + tail, hy - tail * 0.58f),
             end = Offset(hx, hy),
-            strokeWidth = 1.6f * density * 0.55f,
+            strokeWidth = 2.2f * density * 0.62f,
             cap = StrokeCap.Round,
         )
         drawCircle(
-            color = starCol.copy(alpha = 0.70f * fade * intensity),
-            radius = 2.2f * density * 0.55f,
+            color = starCol.copy(alpha = (0.34f * fade * intensity).coerceIn(0f, 0.55f)),
+            radius = 5.4f * density * 0.62f,
+            center = Offset(hx, hy),
+        )
+        drawCircle(
+            color = starCol.copy(alpha = (0.92f * fade * intensity).coerceIn(0f, 0.98f)),
+            radius = 2.8f * density * 0.62f,
             center = Offset(hx, hy),
         )
     }
@@ -398,16 +406,17 @@ private fun DrawScope.drawFireflies(
     intensity: Float,
     isLight: Boolean,
 ) {
-    val core = if (isLight) Color(0xFFD69014) else Color(0xFFFFE985)
+    val core = if (isLight) Color(0xFFD6890A) else Color(0xFFFFED8A)
     for (i in 0 until count) {
-        val px = pool.x[i] * w + sin(t * (0.38f + pool.variant[i] * 0.3f) + pool.phase[i]) * 28f
-        val py = pool.y[i] * h + cos(t * (0.31f + pool.speed[i] * 0.2f) + pool.phase[i]) * 22f
-        val pulse = (0.5f + 0.5f * sin(t * (1.0f + pool.variant[i] * 1.4f) + pool.phase[i])).pow(2.4f)
-        val a = pulse * intensity
-        if (a < 0.03f) continue
-        val r = (2.2f + pool.size[i] * 2.2f) * density * 0.55f
-        drawCircle(color = core.copy(alpha = 0.16f * a), radius = r * 2.8f, center = Offset(px, py))
-        drawCircle(color = core.copy(alpha = 0.56f * a), radius = r, center = Offset(px, py))
+        val px = pool.x[i] * w + sin(t * (0.40f + pool.variant[i] * 0.3f) + pool.phase[i]) * 30f
+        val py = pool.y[i] * h + cos(t * (0.32f + pool.speed[i] * 0.2f) + pool.phase[i]) * 24f
+        val pulse = (0.5f + 0.5f * sin(t * (1.0f + pool.variant[i] * 1.4f) + pool.phase[i])).pow(2.0f)
+        val a = (pulse * intensity).coerceIn(0f, 1f)
+        if (a < 0.04f) continue
+        val r = (2.8f + pool.size[i] * 2.8f) * density * 0.65f
+        val center = Offset(px, py)
+        drawCircle(color = core.copy(alpha = (0.28f * a).coerceIn(0f, 0.45f)), radius = r * 3.2f, center = center)
+        drawCircle(color = core.copy(alpha = (0.86f * a).coerceIn(0f, 0.95f)), radius = r, center = center)
     }
 }
 
@@ -419,13 +428,13 @@ private fun DrawScope.drawRain(
     intensity: Float,
     isLight: Boolean,
 ) {
-    val col = if (isLight) Color(0xFF47648C) else Color(0xFFC2DAFA)
-    val len = 18f * density * 0.6f
-    val stroke = 1.0f * density * 0.55f
+    val col = if (isLight) Color(0xFF3E5B85) else Color(0xFFCEE3FF)
+    val len = 24f * density * 0.68f
+    val stroke = 1.35f * density * 0.62f
     for (i in 0 until count) {
         val x = pool.x[i] * w
         val y = pool.y[i] * h
-        val a = (0.14f + 0.18f * pool.variant[i]) * intensity
+        val a = ((0.28f + 0.32f * pool.variant[i]) * intensity).coerceIn(0f, 0.68f)
         drawLine(
             color = col.copy(alpha = a),
             start = Offset(x + len * 0.22f, y - len),
@@ -445,16 +454,24 @@ private fun DrawScope.drawBokeh(
     intensity: Float,
     accent: Color,
 ) {
+    val rimStroke = Stroke(width = 1.2f * density * 0.6f)
     for (i in 0 until count) {
-        val driftX = sin(t * 0.16f + pool.phase[i]) * 26f
+        val driftX = sin(t * 0.18f + pool.phase[i]) * 28f
         val px = pool.x[i] * w + driftX
         val py = pool.y[i] * h
-        val r = (28f + pool.size[i] * 38f) * density * 0.55f
-        val col = if (pool.variant[i] > 0.5f) accent else Color(0xFFF5EFE6)
+        val r = (30f + pool.size[i] * 42f) * density * 0.62f
+        val col = if (pool.variant[i] > 0.5f) accent else Color(0xFFF6EFE6)
+        val center = Offset(px, py)
         drawCircle(
-            color = col.copy(alpha = 0.085f * intensity),
+            color = col.copy(alpha = (0.16f * intensity).coerceIn(0f, 0.28f)),
             radius = r,
-            center = Offset(px, py),
+            center = center,
+        )
+        drawCircle(
+            color = col.copy(alpha = (0.24f * intensity).coerceIn(0f, 0.38f)),
+            radius = r,
+            center = center,
+            style = rimStroke,
         )
     }
 }

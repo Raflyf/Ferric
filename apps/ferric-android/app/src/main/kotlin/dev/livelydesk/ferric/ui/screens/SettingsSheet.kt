@@ -47,6 +47,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import dev.livelydesk.ferric.core.PlaybackUiState
+import dev.livelydesk.ferric.ui.components.ambientEffectLabel
+import dev.livelydesk.ferric.ui.components.effectiveAmbientEffect
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.displayUiFontName
@@ -146,11 +148,12 @@ fun SettingsSheet(
                 )
             }
 
-            if (matches("theme", "liquid glass", "amoled", "font", "editorial", "covershade", "visual", "appearance")) {
+            if (matches("theme", "liquid glass", "amoled", "font", "editorial", "covershade", "visual", "appearance", "seasonal", "ambient", "snow", "sakura", "maple", "stars", "rain", "fireflies", "bokeh")) {
+                val ambLabel = ambientEffectLabel(effectiveAmbientEffect(state.themeConfig?.ambientEffect))
                 SettingsRowCard(
                     icon = Icons.Rounded.Palette,
                     title = "Visual & Theme Studio",
-                    subtitle = "${state.themeConfig?.name ?: "Liquid Glass"} · Font: ${displayUiFontName(state.themeConfig?.fontFamily)}",
+                    subtitle = "${state.themeConfig?.name ?: "Liquid Glass"} · $ambLabel · ${displayUiFontName(state.themeConfig?.fontFamily)}",
                     onClick = {
                         onDismiss()
                         onOpenThemeStudio()

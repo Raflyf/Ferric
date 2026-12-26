@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD): Ferric Native Rust Music Player
 
-- **Versi Dokumen:** 3.0.0 (`v0.1.4` Terpadu Desktop + Android)
-- **Tanggal Pembaruan:** 2 Desember 2026
-- **Status Proyek:** **Rilis Produksi `v0.1.4` Terpublikasi** (`versionCode = 5` Android, tag `v0.1.4` pada commit `13d4c53`) — cakupan fitur, audit keamanan, PE hardening Windows, 16 KB ELF page alignment Android, penandatanganan keystore rilis Android, serta pipeline CI/CD terpadu (`release.yml`) sudah aktif dan lulus penuh.
+- **Versi Dokumen:** 3.1.0 (`v0.1.5` Terpadu Desktop + Android)
+- **Tanggal Pembaruan:** 26 Desember 2026
+- **Status Proyek:** **Rilis Produksi `v0.1.5`** (`versionCode = 6` Android, tag `v0.1.5`) — cakupan fitur, audit keamanan, ketahanan streaming YouTube `VISIONOS 0.1` + rotasi 403 otomatis, PE hardening Windows, 16 KB ELF page alignment Android, penandatanganan keystore rilis Android, serta pipeline CI/CD terpadu (`release.yml`).
 - **Target Platform:**
   - **Windows Desktop:** Windows 10/11 (`x86_64`, MSI per-user & Portable ZIP), UI native Rust (`makepad-widgets 1.0.0`, DX11 + DirectComposition), audio `WASAPI` (`cpal 0.18.2`).
   - **Android Mobile:** Android 9.0–16 (`minSdk = 28`, `targetSdk = 35`, `compileSdk = 36`), ABI `arm64-v8a` / `armeabi-v7a` / `x86_64` (`16 KB` ELF page-aligned), UI Jetpack Compose + shader AGSL (`RenderEffect` pada API 33+), audio native `oboe = "=0.6.1"` (`AAudio` / `OpenSL ES`).
@@ -18,9 +18,9 @@ Ferric merupakan bagian dari keluarga visual **LivelyDesk**, memakai default tem
 
 ---
 
-## 2. Profil Rilis, Keamanan & Ketahanan Terverifikasi (`v0.1.4`)
+## 2. Profil Rilis, Keamanan & Ketahanan Terverifikasi (`v0.1.5`)
 
-| Aspek | Windows Desktop | Android (`v0.1.4`, `versionCode = 5`) |
+| Aspek | Windows Desktop | Android (`v0.1.5`, `versionCode = 6`) |
 | :--- | :--- | :--- |
 | **Runtime UI & Grafis** | `makepad-widgets 1.0.0` + patch DX11 / DirectComposition hemat-RAM (prioritas iGPU) | Jetpack Compose + Coil 3 + AGSL `RuntimeShader`/`RenderEffect` (API 33+) & `LegacyFrostBlur` (API 28–30) |
 | **Mesin Audio** | Dual-Deck `Deck A + Deck B`, `rubato` 256-tap Blackman-Harris sinc, TPDF dither, `DirectForm1<f64>` EQ, `cpal` WASAPI | Mesin Rust yang sama via `oboe = "=0.6.1"` (`SampleRateConversionQuality::Best`), `ContentOpener` FD (`content://`), `SpatializationBehavior::Auto` (AAudio) |
@@ -34,7 +34,7 @@ Ferric merupakan bagian dari keluarga visual **LivelyDesk**, memakai default tem
 
 ```text
 ferric/
-├── Cargo.toml                  # Workspace v0.1.4 (Edition 2024, lto="fat", codegen-units=1, strip="symbols", panic="abort")
+├── Cargo.toml                  # Workspace v0.1.5 (Edition 2024, lto="fat", codegen-units=1, strip="symbols", panic="abort")
 ├── crates/
 │   ├── ferric-core/            # db.rs (SQLite WAL), collections.rs, eq.rs, errors.rs, models.rs, queue.rs, secrets.rs, text.rs, theme.rs
 │   ├── ferric-audio/           # engine.rs (Dual-Deck A+B + WAV clip export), dsp.rs (f64 EQ, StereoPeakLimiter, soft_limit, BassSwap), content.rs, android_oboe.rs, demo_synth.rs

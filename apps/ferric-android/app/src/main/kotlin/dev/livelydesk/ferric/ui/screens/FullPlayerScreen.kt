@@ -122,6 +122,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
@@ -1491,8 +1492,16 @@ private fun DockedVideoStage(
     var lastHandledSeekNonce by remember { mutableLongStateOf(state.seekSyncNonce) }
     var appliedRateMultiplier by remember { mutableFloatStateOf(1.0f) }
     var pendingInitialSeek by remember(selectedOption?.url) { mutableStateOf(true) }
+    var videoPlaybackError by remember(selectedOption?.url) { mutableStateOf<String?>(null) }
+    var autoRetriedTrackId by remember(video.trackId) { mutableStateOf<String?>(null) }
+    var isStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
     val latestPlaying by rememberUpdatedState(effectivePlaying)
+    val latestStarted by rememberUpdatedState(isStarted)
     val latestSelectedOption by rememberUpdatedState(selectedOption)
+    val latestTrackId by rememberUpdatedState(video.trackId)
+    val latestOnRetryVideo by rememberUpdatedState(onRetryVideo)
 
     val exoPlayer = remember(context) {
         val mediaSourceFactory = ProgressiveMediaSource.Factory(ChunkedVideoDataSource.Factory())
@@ -1524,14 +1533,28 @@ private fun DockedVideoStage(
     DisposableEffect(exoPlayer) {
         val playerListener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_READY && pendingInitialSeek) {
-                    pendingInitialSeek = false
-                    val targetPos = progressFlow.value.positionMs.coerceAtLeast(0L)
-                    if (abs(exoPlayer.currentPosition - targetPos) > 450L) {
-                        lastSyncSeekUptimeMs = SystemClock.uptimeMillis()
-                        exoPlayer.seekTo(targetPos)
+                if (playbackState == Player.STATE_READY) {
+                    videoPlaybackError = null
+                    if (pendingInitialSeek) {
+                        pendingInitialSeek = false
+                        val targetPos = progressFlow.value.positionMs.coerceAtLeast(0L)
+                        if (abs(exoPlayer.currentPosition - targetPos) > 450L) {
+                            lastSyncSeekUptimeMs = SystemClock.uptimeMillis()
+                            exoPlayer.seekTo(targetPos)
+                        }
+                        exoPlayer.playWhenReady = latestPlaying && latestStarted
                     }
-                    exoPlayer.playWhenReady = latestPlaying
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val trackId = latestTrackId
+                if (!trackId.isNullOrBlank() && autoRetriedTrackId != trackId) {
+                    autoRetriedTrackId = trackId
+                    videoPlaybackError = "Reconnecting video stream..."
+                    latestOnRetryVideo()
+                } else {
+                    videoPlaybackError = "Video stream interrupted. Tap Retry to reload."
                 }
             }
         }
@@ -1540,10 +1563,6 @@ private fun DockedVideoStage(
             exoPlayer.removeListener(playerListener)
             exoPlayer.release()
         }
-    }
-
-    var isStarted by remember(lifecycleOwner) {
-        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
     }
 
     DisposableEffect(exoPlayer, lifecycleOwner) {
@@ -1555,7 +1574,7 @@ private fun DockedVideoStage(
                 }
                 Lifecycle.Event.ON_START -> {
                     isStarted = true
-                    if (latestSelectedOption != null) {
+                    if (latestSelectedOption != null && videoPlaybackError == null) {
                         exoPlayer.playWhenReady = latestPlaying
                     }
                 }
@@ -1578,6 +1597,7 @@ private fun DockedVideoStage(
     LaunchedEffect(selectedOption?.url) {
         val url = selectedOption?.url
         if (!url.isNullOrBlank()) {
+            videoPlaybackError = null
             pendingInitialSeek = true
             appliedRateMultiplier = 1.0f
             val startPosMs = progressFlow.value.positionMs.coerceAtLeast(0L)
@@ -1590,8 +1610,8 @@ private fun DockedVideoStage(
         }
     }
 
-    LaunchedEffect(effectivePlaying, isStarted, selectedOption?.url) {
-        if (selectedOption != null) {
+    LaunchedEffect(effectivePlaying, isStarted, selectedOption?.url, videoPlaybackError) {
+        if (selectedOption != null && videoPlaybackError == null) {
             exoPlayer.playWhenReady = effectivePlaying && isStarted
         }
     }
@@ -1601,19 +1621,29 @@ private fun DockedVideoStage(
         if (selectedOption == null) return@LaunchedEffect
         progressFlow.collect { progress ->
             val playingNow = latestPlaying && isStarted
-            exoPlayer.playWhenReady = playingNow
-            if (!isStarted) return@collect
-            if (exoPlayer.playbackState == Player.STATE_READY && !pendingInitialSeek) {
+            if (videoPlaybackError == null) {
+                exoPlayer.playWhenReady = playingNow
+            }
+            if (!isStarted || videoPlaybackError != null) return@collect
+            val pState = exoPlayer.playbackState
+            if ((pState == Player.STATE_READY || pState == Player.STATE_ENDED) && !pendingInitialSeek) {
                 val now = SystemClock.uptimeMillis()
                 val explicitSeek = state.seekSyncNonce != lastHandledSeekNonce
-                val signedDrift = progress.positionMs - exoPlayer.currentPosition
+                val targetPos = progress.positionMs.coerceAtLeast(0L)
+                val signedDrift = targetPos - exoPlayer.currentPosition
                 val absDrift = abs(signedDrift)
-                if (explicitSeek || (absDrift > 1_800L && (now - lastSyncSeekUptimeMs) > 4_500L)) {
+                val restartedAfterEnd = pState == Player.STATE_ENDED &&
+                    (explicitSeek || targetPos + 1_500L < exoPlayer.currentPosition)
+                if (restartedAfterEnd ||
+                    explicitSeek ||
+                    (pState == Player.STATE_READY && absDrift > 1_800L && (now - lastSyncSeekUptimeMs) > 4_500L)
+                ) {
                     lastHandledSeekNonce = state.seekSyncNonce
                     lastSyncSeekUptimeMs = now
                     appliedRateMultiplier = 1.0f
-                    exoPlayer.seekTo(progress.positionMs.coerceAtLeast(0L))
-                } else if (playingNow) {
+                    exoPlayer.seekTo(targetPos)
+                    exoPlayer.playWhenReady = playingNow
+                } else if (playingNow && pState == Player.STATE_READY) {
                     appliedRateMultiplier = when {
                         signedDrift > 260L -> 1.06f
                         signedDrift > 110L -> 1.025f
@@ -1650,7 +1680,7 @@ private fun DockedVideoStage(
                     }
                 }
             }
-            selectedOption == null -> {
+            selectedOption == null || videoPlaybackError != null -> {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1660,9 +1690,17 @@ private fun DockedVideoStage(
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("No music video stream available.", color = videoTextColor.copy(alpha = 0.72f))
+                        Text(
+                            videoPlaybackError ?: "No music video stream available.",
+                            color = videoTextColor.copy(alpha = 0.72f),
+                        )
                         Spacer(Modifier.height(6.dp))
-                        TextButton(onClick = onRetryVideo) { Text("Retry Video", color = palette.accent) }
+                        TextButton(
+                            onClick = {
+                                videoPlaybackError = null
+                                onRetryVideo()
+                            },
+                        ) { Text("Retry Video", color = palette.accent) }
                     }
                 }
             }

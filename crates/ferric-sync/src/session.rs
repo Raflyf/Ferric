@@ -2027,7 +2027,22 @@ impl EngineRunner {
         frame: SyncFrame,
     ) -> bool {
         if !self.is_channel_trusted(peer_id, slot, None) {
-            return self.handle_untrusted_frame(peer_id, None, None, None, frame);
+            let known_meta = self
+                .pending_peers
+                .get(peer_id)
+                .map(|p| (p.device_name.clone(), p.device_kind))
+                .or_else(|| {
+                    self.trusted_peers
+                        .get(peer_id)
+                        .map(|p| (p.device_name.clone(), p.device_kind))
+                });
+            return self.handle_untrusted_frame(
+                peer_id,
+                known_meta.as_ref().map(|(name, _)| name.as_str()),
+                known_meta.as_ref().map(|(_, kind)| *kind),
+                None,
+                frame,
+            );
         }
         if matches!(frame, SyncFrame::PairRevoke { .. }) {
             return self.handle_incoming_revoke(peer_id);
@@ -2183,26 +2198,37 @@ impl EngineRunner {
                 if let Some(cached) = self.recent_pair_confirms.get(peer_id)
                     && cached.created_at.elapsed() < RECENT_CONFIRM_TTL
                     && ct_eq(&cached.peer_pk, &pubkey)
-                    && let Some(slot) = relay_slot
-                    && let Some((key, _)) = self.keys.key_and_tag_for_slot(slot)
                 {
-                    let topic = derive_relay_topic(key.as_bytes());
-                    self.relay_client.publish_envelope(
-                        &topic,
-                        key,
-                        RelayEnvelope {
-                            sender_id: self.local_device_id.clone(),
-                            sender_name: self.local_device_name.clone(),
-                            sender_kind: self.local_device_kind,
-                            target_id: Some(peer_id.to_string()),
-                            frame: SyncFrame::PairApproval {
-                                pubkey: cached.local_pk,
-                                reply_to: Some(cached.peer_pk),
-                                confirm_mac: Some(cached.confirm_mac),
+                    let confirm_frame = SyncFrame::PairApproval {
+                        pubkey: cached.local_pk,
+                        reply_to: Some(cached.peer_pk),
+                        confirm_mac: Some(cached.confirm_mac),
+                    };
+                    if let Some(slot) = relay_slot
+                        && let Some((key, _)) = self.keys.key_and_tag_for_slot(slot)
+                    {
+                        let topic = derive_relay_topic(key.as_bytes());
+                        self.relay_client.publish_envelope(
+                            &topic,
+                            key,
+                            RelayEnvelope {
+                                sender_id: self.local_device_id.clone(),
+                                sender_name: self.local_device_name.clone(),
+                                sender_kind: self.local_device_kind,
+                                target_id: Some(peer_id.to_string()),
+                                frame: confirm_frame,
                             },
-                        },
-                    );
-                    return false;
+                        );
+                        return false;
+                    }
+                    if let Some(writer) = self
+                        .pending_peers
+                        .get(peer_id)
+                        .and_then(|p| p.lan_writer.as_ref())
+                        && writer.try_send(confirm_frame)
+                    {
+                        return false;
+                    }
                 }
                 let clean = sanitize_device_name(sender_name.unwrap_or("Ferric Device"));
                 let kind = sender_kind.unwrap_or(DeviceKind::Desktop);
@@ -2286,11 +2312,17 @@ impl EngineRunner {
     ) -> bool {
         if let Some(existing) = self.pending_peers.get_mut(peer_id) {
             let mut changed = false;
-            if !clean_name.is_empty() && existing.device_name != clean_name {
+            let incoming_generic = clean_name.is_empty() || clean_name == "Ferric Device";
+            let existing_specific =
+                !existing.device_name.is_empty() && existing.device_name != "Ferric Device";
+            if !clean_name.is_empty()
+                && !(incoming_generic && existing_specific)
+                && existing.device_name != clean_name
+            {
                 existing.device_name = clean_name.to_string();
                 changed = true;
             }
-            if existing.device_kind != device_kind {
+            if !(incoming_generic && existing_specific) && existing.device_kind != device_kind {
                 existing.device_kind = device_kind;
                 changed = true;
             }

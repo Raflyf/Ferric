@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-audio"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "biquad",
  "cpal",
@@ -860,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-controller"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fastrand",
  "ferric-audio",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "directories",
  "fastrand",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-desktop"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fastrand",
  "ferric-audio",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-mobile-ffi"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fastrand",
  "ferric-audio",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-providers"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aho-corasick",
  "fastrand",
@@ -938,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-sync"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chacha20poly1305",
  "fastrand",

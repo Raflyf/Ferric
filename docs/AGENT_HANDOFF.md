@@ -1,9 +1,9 @@
-# Panduan Handoff & Pemeliharaan (`AGENT_HANDOFF.md`) - Ferric (`v0.1.4`)
+# Panduan Handoff & Pemeliharaan (`AGENT_HANDOFF.md`) - Ferric (`v0.1.5`)
 
-- **Versi Dokumen:** 3.0.0 (`v0.1.4` Terpadu Desktop + Android)
-- **Tanggal Pembaruan:** 2 Desember 2026
+- **Versi Dokumen:** 3.1.0 (`v0.1.5` Terpadu Desktop + Android)
+- **Tanggal Pembaruan:** 26 Desember 2026
 - **Repositori:** `https://github.com/Raflyf/Ferric.git` (branch `main`)
-- **Rilis Terakhir:** `v0.1.4` (`versionCode = 5`, tag `v0.1.4`, commit `13d4c53`)
+- **Rilis Terakhir:** `v0.1.5` (`versionCode = 6`, tag `v0.1.5`)
 - **Lokasi Data Runtime:**
   - Windows Binary: `%LOCALAPPDATA%\Programs\Ferric\ferric.exe`
   - Windows DB & Cache: `%LOCALAPPDATA%\LivelyDesk\Ferric\data\ferric.db`
@@ -13,7 +13,7 @@
 
 ## 1. Status Proyek Saat Ini
 
-Ferric `v0.1.4` telah dirilis melalui pipeline terpadu GitHub Actions (`.github/workflows/release.yml`), menghasilkan paket Windows (`ferricsetup-v0.1.4.msi`, `Ferric-v0.1.4-windows-x86_64.zip`), dua varian APK Android ter-sign keystore produksi (`ferric-v0.1.4-android-arm64-v8a.apk`, `ferric-v0.1.4-android-universal.apk`), dan manifes `SHA256SUMS.txt` terpadu.
+Ferric `v0.1.5` siap dirilis melalui pipeline terpadu GitHub Actions (`.github/workflows/release.yml`), menghasilkan paket Windows (`ferricsetup-v0.1.5.msi`, `Ferric-v0.1.5-windows-x86_64.zip`), dua varian APK Android ter-sign keystore produksi (`ferric-v0.1.5-android-arm64-v8a.apk`, `ferric-v0.1.5-android-universal.apk`), dan manifes `SHA256SUMS.txt` terpadu.
 
 ---
 
@@ -21,7 +21,7 @@ Ferric `v0.1.4` telah dirilis melalui pipeline terpadu GitHub Actions (`.github/
 
 ### Dokumen Hidup
 - [README.md](../README.md) — ringkasan fitur, arsitektur monorepo, tautan rilis, dan perintah build.
-- [CHANGELOG.md](../CHANGELOG.md) — catatan rilis `v0.1.0` hingga `v0.1.4`.
+- [CHANGELOG.md](../CHANGELOG.md) — catatan rilis `v0.1.0` hingga `v0.1.5`.
 - [PRD.md](./PRD.md) — cakupan fitur lintas platform, skema SQLite (11 tabel), dan jaminan keamanan.
 - [DESIGN.md](./DESIGN.md) — sistem tema 4 preset, WCAG adaptive contrast, Desktop Makepad UI, Android Liquid Glass / Share Studio, dan shortcut keyboard.
 - [SYNC_AND_AUDIO_SPEC.md](./SYNC_AND_AUDIO_SPEC.md) — spesifikasi mesin audio (`ferric-audio`), providers (`ferric-providers`), controller (`ferric-controller`), security, dan `ferric-sync` (TOFU X25519 + Relay + QR).

@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.4"><img src="https://img.shields.io/badge/release-v0.1.4-E86A2C?style=flat-square" alt="Ferric v0.1.4 unified release"></a>
-  <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.4"><img src="https://img.shields.io/badge/desktop%20%2B%20android-v0.1.4-3DDC84?style=flat-square" alt="Desktop and Android v0.1.4"></a>
+  <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.5"><img src="https://img.shields.io/badge/release-v0.1.5-E86A2C?style=flat-square" alt="Ferric v0.1.5 unified release"></a>
+  <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.5"><img src="https://img.shields.io/badge/desktop%20%2B%20android-v0.1.5-3DDC84?style=flat-square" alt="Desktop and Android v0.1.5"></a>
   <a href="https://github.com/Raflyf/Ferric/actions/workflows/ci-desktop.yml"><img src="https://img.shields.io/github/actions/workflow/status/Raflyf/Ferric/ci-desktop.yml?branch=main&style=flat-square&label=desktop%20CI" alt="Desktop CI"></a>
   <a href="https://github.com/Raflyf/Ferric/actions/workflows/ci-android.yml"><img src="https://img.shields.io/github/actions/workflow/status/Raflyf/Ferric/ci-android.yml?branch=main&style=flat-square&label=android%20CI" alt="Android CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-586575?style=flat-square" alt="MIT license"></a>
@@ -31,7 +31,7 @@
 
 Ferric pairs a native DirectX 11 desktop client (`makepad-widgets`) and a Jetpack Compose Android client (`Oboe` + AGSL shaders) on top of a single shared Rust engine handling audio decoding, studio DSP, library indexing, streaming sync, and encrypted cross-device playback handoff.
 
-## Desktop Workspace (`v0.1.4`)
+## Desktop Workspace (`v0.1.5`)
 
 <p align="center">
   <img src="assets/screenshots/ferric-home-v0.1.1.png" width="1100" alt="Ferric Windows desktop workspace showing synced playlists, Quick Picks, Up Next queue, and adaptive theme chrome">
@@ -124,12 +124,12 @@ Ferric isolates platform rendering from core audio, networking, and persistence 
 
 | Platform | Release | Package | Notes |
 | :--- | :--- | :--- | :--- |
-| **Windows Installer** | `v0.1.4` | [ferricsetup-v0.1.4.msi](<https://github.com/Raflyf/Ferric/releases/download/v0.1.4/ferricsetup-v0.1.4.msi>) | Per-user MSI installer (no admin required) |
-| **Windows Portable** | `v0.1.4` | [Ferric-v0.1.4-windows-x86_64.zip](<https://github.com/Raflyf/Ferric/releases/download/v0.1.4/Ferric-v0.1.4-windows-x86_64.zip>) | Standalone portable archive |
-| **Android (`arm64-v8a`)** | `v0.1.4` | [ferric-v0.1.4-android-arm64-v8a.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.4/ferric-v0.1.4-android-arm64-v8a.apk>) | Recommended for modern 64-bit ARM devices |
-| **Android (Universal)** | `v0.1.4` | [ferric-v0.1.4-android-universal.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.4/ferric-v0.1.4-android-universal.apk>) | Bundles `arm64-v8a`, `armeabi-v7a`, and `x86_64` |
+| **Windows Installer** | `v0.1.5` | [ferricsetup-v0.1.5.msi](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/ferricsetup-v0.1.5.msi>) | Per-user MSI installer (no admin required) |
+| **Windows Portable** | `v0.1.5` | [Ferric-v0.1.5-windows-x86_64.zip](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/Ferric-v0.1.5-windows-x86_64.zip>) | Standalone portable archive |
+| **Android (`arm64-v8a`)** | `v0.1.5` | [ferric-v0.1.5-android-arm64-v8a.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/ferric-v0.1.5-android-arm64-v8a.apk>) | Recommended for modern 64-bit ARM devices |
+| **Android (Universal)** | `v0.1.5` | [ferric-v0.1.5-android-universal.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/ferric-v0.1.5-android-universal.apk>) | Bundles `arm64-v8a`, `armeabi-v7a`, and `x86_64` |
 
-Every release includes a unified CI-generated `SHA256SUMS.txt` manifest: [Ferric v0.1.4](<https://github.com/Raflyf/Ferric/releases/tag/v0.1.4>) &middot; [All Releases](<https://github.com/Raflyf/Ferric/releases>) &middot; [Issue Tracker](<https://github.com/Raflyf/Ferric/issues>).
+Every release includes a unified CI-generated `SHA256SUMS.txt` manifest: [Ferric v0.1.5](<https://github.com/Raflyf/Ferric/releases/tag/v0.1.5>) &middot; [All Releases](<https://github.com/Raflyf/Ferric/releases>) &middot; [Issue Tracker](<https://github.com/Raflyf/Ferric/issues>).
 
 ## Minimum Requirements
 
@@ -146,7 +146,7 @@ Every release includes a unified CI-generated `SHA256SUMS.txt` manifest: [Ferric
 ## Privacy &amp; Signing Notes
 
 - **Local-First, Zero Analytics:** Ferric sends no telemetry or usage analytics to developer servers. Library databases, caches, and credentials remain strictly on-device (`DPAPI` on Windows, Android `Keystore` on Android).
-- **Reproducible CI Releases &amp; Signing:** Release binaries for both Windows Desktop and Android are built in parallel under a single unified tag in [release.yml](.github/workflows/release.yml) with merged `SHA256SUMS.txt` manifests. Android release APKs are release-signed; Windows `v0.1.4` binaries are currently unsigned (SmartScreen may show an unknown-publisher notice on first launch).
+- **Reproducible CI Releases &amp; Signing:** Release binaries for both Windows Desktop and Android are built in parallel under a single unified tag in [release.yml](.github/workflows/release.yml) with merged `SHA256SUMS.txt` manifests. Android release APKs are release-signed; Windows `v0.1.5` binaries are currently unsigned (SmartScreen may show an unknown-publisher notice on first launch).
 
 ## Build from Source
 

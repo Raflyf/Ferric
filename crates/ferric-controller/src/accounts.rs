@@ -342,7 +342,7 @@ impl FerricController {
                         } else {
                             let _ = st.db.delete_demo_tracks();
                             let _ = st.db.upsert_tracks(&lib.liked_tracks);
-                            if !lib.liked_tracks.is_empty() {
+                            if lib.liked_complete && !lib.liked_tracks.is_empty() {
                                 let active_yt_vids: std::collections::HashSet<&str> = lib
                                     .liked_tracks
                                     .iter()
@@ -364,7 +364,7 @@ impl FerricController {
                                     }
                                 }
                             }
-                            if !lib.playlists.is_empty() {
+                            if lib.playlists_complete && !lib.playlists.is_empty() {
                                 let active_ytm_pls: std::collections::HashSet<&str> =
                                     lib.playlists.iter().map(|(pl, _)| pl.id.as_str()).collect();
                                 if let Ok(existing_pls) = st.db.list_playlists() {

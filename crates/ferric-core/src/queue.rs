@@ -33,6 +33,21 @@ impl PlayQueue {
         self.rebuild_order(start_index);
     }
 
+    /// Replace the queue with an already-ordered window (e.g. from Ferric Connect speaker handoff),
+    /// preserving the exact track sequence and played history `0..current_index` without re-shuffling
+    /// even when `self.shuffle` is enabled.
+    pub fn set_tracks_preserving_order(
+        &mut self,
+        tracks: Vec<Track>,
+        current_index: Option<usize>,
+    ) {
+        let n = tracks.len();
+        self.tracks = tracks;
+        self.order = (0..n).collect();
+        self.cursor = current_index.filter(|&idx| idx < n);
+        self.manual_up_next_count = 0;
+    }
+
     /// Append tracks to the end of the active queue (skipping duplicates by ID).
     pub fn append_tracks(&mut self, extra: Vec<Track>) -> usize {
         if extra.is_empty() {
@@ -362,6 +377,19 @@ impl PlayQueue {
             }
         }
         self.jump_to_connect_window_index(window_idx, max_len)
+    }
+
+    /// Clear cached ephemeral `path` entries matching `pred` (e.g. when Audio Quality changes)
+    /// so subsequent plays re-resolve streams at the newly selected quality tier.
+    pub fn clear_cached_stream_paths<F>(&mut self, pred: F)
+    where
+        F: Fn(&std::path::Path) -> bool,
+    {
+        for track in &mut self.tracks {
+            if track.path.as_deref().is_some_and(&pred) {
+                track.path = None;
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -974,5 +1002,55 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["m2"]
         );
+    }
+
+    #[test]
+    fn set_tracks_preserving_order_keeps_shuffled_window_and_history() {
+        let mut q = PlayQueue::new();
+        q.set_shuffle(true);
+        q.set_tracks_preserving_order(
+            vec![
+                dummy_track("h1", "A"),
+                dummy_track("h2", "B"),
+                dummy_track("cur", "C"),
+                dummy_track("u1", "D"),
+                dummy_track("u2", "E"),
+            ],
+            Some(2),
+        );
+        assert!(q.shuffle);
+        assert_eq!(q.current().map(|t| t.id.as_str()), Some("cur"));
+        assert_eq!(
+            q.peek_history(10)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h1", "h2"]
+        );
+        assert_eq!(
+            q.peek_upcoming(10)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1", "u2"]
+        );
+    }
+
+    #[test]
+    fn clear_cached_stream_paths_only_clears_matching_entries() {
+        let mut q = PlayQueue::new();
+        let mut local = dummy_track("loc", "A");
+        local.path = Some(std::path::PathBuf::from("D:/Music/song.flac"));
+        let mut cached = dummy_track("yt1", "B");
+        cached.path = Some(std::path::PathBuf::from(
+            "C:/cache/stream_cache/abc_high.webm",
+        ));
+        q.set_tracks(vec![local, cached], Some(0));
+        q.clear_cached_stream_paths(|p| {
+            p.components()
+                .any(|c| matches!(c, std::path::Component::Normal(s) if s == "stream_cache"))
+        });
+        assert!(q.tracks()[0].path.is_some());
+        assert!(q.tracks()[1].path.is_none());
     }
 }

@@ -132,7 +132,9 @@ impl FerricController {
             (cached, persisted)
         };
 
-        if let Some(raw) = cached_lrc {
+        if let Some(raw) = cached_lrc
+            && !ferric_providers::lyrics::is_polluted_multilingual_lrc(&raw)
+        {
             let parsed = SyncedLyrics::parse_with_context(&raw, track.duration_ms, "Cached");
             if !parsed.lines.is_empty() {
                 return to_lyrics_snapshot(track.id.clone(), parsed, persisted_offset_ms);
@@ -172,7 +174,9 @@ impl FerricController {
             (st.lyrics_gen, cached, persisted)
         };
 
-        if let Some(raw) = cached_lrc {
+        if let Some(raw) = cached_lrc
+            && !ferric_providers::lyrics::is_polluted_multilingual_lrc(&raw)
+        {
             let parsed = SyncedLyrics::parse_with_context(&raw, track.duration_ms, "Cached");
             if !parsed.lines.is_empty() {
                 let snap = to_lyrics_snapshot(track.id, parsed, persisted_offset_ms);

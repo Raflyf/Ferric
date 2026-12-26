@@ -12,7 +12,7 @@ import java.io.IOException
 import kotlin.math.min
 
 private const val VISIONOS_STREAM_USER_AGENT =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 private const val VIDEO_RANGE_CHUNK_BYTES = 2L * 1024L * 1024L
 
 /**

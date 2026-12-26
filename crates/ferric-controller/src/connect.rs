@@ -725,6 +725,7 @@ impl FerricController {
             "Ferric Connect".to_string(),
             !state.is_playing,
             Some(seek_target_ms),
+            true,
         ) {
             Ok(()) => {
                 if !state.is_playing {

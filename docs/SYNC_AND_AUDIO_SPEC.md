@@ -1,7 +1,7 @@
 # Spesifikasi Teknis Implementasi: Audio, Radio, Keamanan & Ferric Connect (`SYNC_AND_AUDIO_SPEC.md`)
 
-- **Versi Dokumen:** 3.0.0 (`v0.1.4`)
-- **Tanggal Pembaruan:** 2 Desember 2026
+- **Versi Dokumen:** 3.1.0 (`v0.1.5`)
+- **Tanggal Pembaruan:** 26 Desember 2026
 
 Dokumen ini mencatat kontrak teknis aktual di `ferric-core`, `ferric-audio`, `ferric-providers`, `ferric-sync`, `ferric-controller`, `ferric-mobile-ffi`, `apps/ferric-desktop`, dan `apps/ferric-android`.
 

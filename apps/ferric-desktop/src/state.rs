@@ -307,8 +307,14 @@ pub enum BgMessage {
         error: String,
     },
     GoogleLoginResult(GoogleLoginOutcome),
-    YtmAccountSynced(Box<YtmAccountLibrary>),
-    YtmAccountSyncFailed(String),
+    YtmAccountSynced {
+        auth_gen: u64,
+        lib: Box<YtmAccountLibrary>,
+    },
+    YtmAccountSyncFailed {
+        auth_gen: u64,
+        error: String,
+    },
     StreamReady(Box<StreamReadyPayload>),
     StreamFailed {
         track_id: String,
@@ -354,10 +360,14 @@ pub enum BgMessage {
         event: DownloadEvent,
     },
     SpotifyCatalogSynced {
+        auth_gen: u64,
         web_session: bool,
         report: Box<ferric_providers::oauth::CloudSyncReport>,
     },
-    SpotifySyncFailed(String),
+    SpotifySyncFailed {
+        auth_gen: u64,
+        error: String,
+    },
     SpotifyWebLoginResult {
         sp_dc: String,
         token_json: String,

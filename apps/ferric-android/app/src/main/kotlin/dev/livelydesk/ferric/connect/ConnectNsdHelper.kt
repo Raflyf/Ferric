@@ -62,7 +62,16 @@ class ConnectNsdHelper(
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var lastRegisteredKey: String? = null
     private var localDeviceId: String = ""
+    private data class RegistrationParams(
+        val deviceId: String,
+        val deviceName: String,
+        val tcpPort: Int,
+        val roomTagsHex: String,
+    )
+
+    @Volatile
     private var isDiscoveryRunning = false
+    private var lastRegistrationParams: RegistrationParams? = null
     private var boostPinned = false
     private var isForeground = true
 
@@ -83,8 +92,10 @@ class ConnectNsdHelper(
         val mgr = nsdManager ?: return
         if (tcpPort < 1024 || deviceId.isBlank()) return
         localDeviceId = deviceId
+        val params = RegistrationParams(deviceId, deviceName, tcpPort, roomTagsHex)
+        lastRegistrationParams = params
         val key = "$deviceId|$deviceName|$tcpPort|$roomTagsHex"
-        if (key == lastRegisteredKey) {
+        if (key == lastRegisteredKey && registrationListener != null) {
             if (isForeground) ensureDiscoveryStarted()
             return
         }
@@ -102,13 +113,23 @@ class ConnectNsdHelper(
         }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
-            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                synchronized(this@ConnectNsdHelper) {
+                    if (registrationListener === this) {
+                        registrationListener = null
+                        lastRegisteredKey = null
+                    }
+                }
+            }
             override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
         }
         registrationListener = listener
         runCatching {
             mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+        }.onFailure {
+            registrationListener = null
+            lastRegisteredKey = null
         }
         if (isForeground) {
             ensureDiscoveryStarted()
@@ -122,7 +143,15 @@ class ConnectNsdHelper(
         val mgr = nsdManager ?: return
         if (foreground) {
             acceptingCallbacks.set(true)
-            if (lastRegisteredKey != null) {
+            val pendingParams = lastRegistrationParams
+            if (lastRegisteredKey == null && pendingParams != null) {
+                syncRegistration(
+                    pendingParams.deviceId,
+                    pendingParams.deviceName,
+                    pendingParams.tcpPort,
+                    pendingParams.roomTagsHex,
+                )
+            } else if (lastRegisteredKey != null) {
                 ensureDiscoveryStarted()
             }
         } else {
@@ -137,8 +166,13 @@ class ConnectNsdHelper(
     @Synchronized
     fun restartDiscoveryOnNetworkChange() {
         val mgr = nsdManager ?: return
-        if (isForeground && lastRegisteredKey != null) {
-            acceptingCallbacks.set(true)
+        val params = lastRegistrationParams ?: return
+        acceptingCallbacks.set(true)
+        if (lastRegisteredKey == null || registrationListener == null) {
+            syncRegistration(params.deviceId, params.deviceName, params.tcpPort, params.roomTagsHex)
+            return
+        }
+        if (isForeground) {
             stopDiscoveryLocked(mgr)
             ensureDiscoveryStarted()
         }
@@ -176,6 +210,7 @@ class ConnectNsdHelper(
         legacyResolveQueue.clear()
         legacyResolving = false
         lastRegisteredKey = null
+        lastRegistrationParams = null
         releaseMulticastLock()
         acceptingCallbacks.set(false)
     }
@@ -190,10 +225,14 @@ class ConnectNsdHelper(
 
     private fun ensureDiscoveryStarted() {
         val mgr = nsdManager ?: return
-        if (isDiscoveryRunning) return
+        if (isDiscoveryRunning || discoveryListener != null) return
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {
-                isDiscoveryRunning = true
+                synchronized(this@ConnectNsdHelper) {
+                    if (discoveryListener === this) {
+                        isDiscoveryRunning = true
+                    }
+                }
             }
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
@@ -204,18 +243,31 @@ class ConnectNsdHelper(
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
 
             override fun onDiscoveryStopped(serviceType: String) {
-                isDiscoveryRunning = false
+                synchronized(this@ConnectNsdHelper) {
+                    if (discoveryListener === this) {
+                        isDiscoveryRunning = false
+                        discoveryListener = null
+                    }
+                }
             }
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                 // Never call stopServiceDiscovery when start failed; Android throws IllegalArgumentException.
-                isDiscoveryRunning = false
-                discoveryListener = null
+                synchronized(this@ConnectNsdHelper) {
+                    if (discoveryListener === this) {
+                        isDiscoveryRunning = false
+                        discoveryListener = null
+                    }
+                }
             }
 
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-                isDiscoveryRunning = false
-                discoveryListener = null
+                synchronized(this@ConnectNsdHelper) {
+                    if (discoveryListener === this) {
+                        isDiscoveryRunning = false
+                        discoveryListener = null
+                    }
+                }
             }
         }
         discoveryListener = listener

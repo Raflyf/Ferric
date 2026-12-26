@@ -948,6 +948,7 @@ pub fn sync_spotify_web_catalog_with_prefix(
 
     let mut liked_tracks = Vec::new();
     let mut liked_ids = HashSet::new();
+    let mut rate_limited_skipped = 0usize;
     for page in 0..40_usize {
         thread::sleep(Duration::from_millis(140));
         let offset = page * 50;
@@ -962,7 +963,11 @@ pub fn sync_spotify_web_catalog_with_prefix(
             Ok(v) => v,
             Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
             Err(err) if page == 0 => return Err(err),
-            Err(_) => break,
+            Err(_) => {
+                // Mark sync incomplete so callers do not destructively prune Liked Songs beyond page 1.
+                rate_limited_skipped += 1;
+                break;
+            }
         };
         let (batch, total_count) = parse_library_tracks_page(&liked_val);
         let batch_len = batch.len();
@@ -972,10 +977,13 @@ pub fn sync_spotify_web_catalog_with_prefix(
             }
             liked_tracks.push(track);
         }
-        if batch_len < 50
-            || liked_tracks.len() >= 2_000
-            || total_count.is_some_and(|tot| offset + batch_len >= tot)
-        {
+        if liked_tracks.len() >= 2_000 {
+            if total_count.is_none_or(|tot| liked_tracks.len() < tot) {
+                rate_limited_skipped += 1;
+            }
+            break;
+        }
+        if batch_len < 50 || total_count.is_some_and(|tot| offset + batch_len >= tot) {
             break;
         }
     }
@@ -1007,7 +1015,11 @@ pub fn sync_spotify_web_catalog_with_prefix(
             Ok(v) => v,
             Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
             Err(err) if page == 0 => return Err(err),
-            Err(_) => break,
+            Err(_) => {
+                // Mark sync incomplete so callers do not delete playlists beyond page 1.
+                rate_limited_skipped += 1;
+                break;
+            }
         };
         let raw_len = library_val
             .pointer("/data/me/libraryV3/items")
@@ -1022,6 +1034,9 @@ pub fn sync_spotify_web_catalog_with_prefix(
                 stubs.push(stub);
             }
         }
+        if page == 9 && raw_len == 50 && total_lib.is_none_or(|tot| offset + raw_len < tot) {
+            rate_limited_skipped += 1;
+        }
         if raw_len < 50 || total_lib.is_some_and(|tot| offset + raw_len >= tot) {
             break;
         }
@@ -1030,7 +1045,6 @@ pub fn sync_spotify_web_catalog_with_prefix(
     let mut playlists = Vec::with_capacity(stubs.len());
     let mut active_playlist_ids = Vec::with_capacity(stubs.len());
     let mut etag_skipped = 0usize;
-    let mut rate_limited_skipped = 0usize;
     let total_stubs = stubs.len();
 
     for (idx, stub) in stubs.into_iter().enumerate() {
@@ -1064,7 +1078,10 @@ pub fn sync_spotify_web_catalog_with_prefix(
                 rate_limited_skipped += total_stubs.saturating_sub(idx);
                 break;
             }
-            Err(_) => continue,
+            Err(_) => {
+                rate_limited_skipped += 1;
+                continue;
+            }
         };
         let mut bundle = parse_playlist_v2_bundle(&stub, &pl_val, &liked_ids);
         bundle.playlist.id = local_key;

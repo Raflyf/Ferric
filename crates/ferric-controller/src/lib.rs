@@ -109,6 +109,7 @@ struct ControllerState {
     was_playing_last_tick: bool,
     play_tracker: Option<ActivePlayTracker>,
     resolve_gen: u64,
+    resolving_online_gen: Option<u64>,
     handoff_gen: u64,
     connect_enabled: bool,
     pending_advance_after_extend: bool,
@@ -296,6 +297,7 @@ impl FerricController {
                 was_playing_last_tick: false,
                 play_tracker: None,
                 resolve_gen: 0,
+                resolving_online_gen: None,
                 handoff_gen: 0,
                 connect_enabled,
                 pending_advance_after_extend: false,
@@ -582,7 +584,7 @@ impl FerricController {
         context: String,
         start_paused: bool,
     ) -> ControllerResult<()> {
-        self.play_queue_local_with_handoff(tracks, start_index, context, start_paused, None)
+        self.play_queue_local_with_handoff(tracks, start_index, context, start_paused, None, false)
     }
 
     pub(crate) fn is_track_locally_available(db: &LibraryDb, track: &Track) -> bool {
@@ -662,6 +664,7 @@ impl FerricController {
         context: String,
         start_paused: bool,
         handoff_seek_ms: Option<u64>,
+        preserve_order: bool,
     ) -> ControllerResult<()> {
         if tracks.is_empty() {
             return Err(ControllerError::State(
@@ -674,7 +677,12 @@ impl FerricController {
         let (current, up_next, gen_id, should_auto_extend, library_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
-            st.queue.set_tracks(tracks, Some(clamped_idx));
+            if preserve_order {
+                st.queue
+                    .set_tracks_preserving_order(tracks, Some(clamped_idx));
+            } else {
+                st.queue.set_tracks(tracks, Some(clamped_idx));
+            }
             st.queue_context = context;
             st.last_finished_seq = current_seq;
             st.awaiting_local_load = true;
@@ -742,6 +750,7 @@ impl FerricController {
         if let Some(path) = local_path {
             let (immediate_seek, start_paused) = {
                 let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.resolving_online_gen = None;
                 (st.pending_handoff_seek_ms.take(), st.paused_while_resolving)
             };
             if start_paused {
@@ -770,6 +779,12 @@ impl FerricController {
 
         // Online streaming track: pause stale Deck A and clear Deck B before resolving off-thread
         // so an old track cannot finish or crossfade mid-download and hijack the queue.
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.resolve_gen == gen_id {
+                st.resolving_online_gen = Some(gen_id);
+            }
+        }
         self.send_audio(EngineCommand::Pause);
         self.send_audio(EngineCommand::QueueNext(None));
         let this = Arc::clone(self);
@@ -978,6 +993,9 @@ impl FerricController {
                     );
                     let current = st.resolve_gen == gen_id
                         && !self.monitor_sync.shutdown_flag.load(Ordering::Acquire);
+                    if st.resolving_online_gen == Some(gen_id) {
+                        st.resolving_online_gen = None;
+                    }
                     let seek = if current {
                         st.pending_handoff_seek_ms.take()
                     } else {
@@ -1033,6 +1051,9 @@ impl FerricController {
                 let is_still_current = {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     if st.resolve_gen == gen_id {
+                        if st.resolving_online_gen == Some(gen_id) {
+                            st.resolving_online_gen = None;
+                        }
                         st.pending_handoff_seek_ms = None;
                         st.paused_while_resolving = false;
                         st.awaiting_local_load = false;
@@ -1216,12 +1237,20 @@ impl FerricController {
     pub(crate) fn toggle_play_pause_local_only(&self) -> ControllerResult<()> {
         self.ensure_audio_started()?;
         let currently_playing = self.telemetry().is_playing;
-        {
+        let (resolving_online, desired_playing) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.paused_while_resolving = currently_playing;
+            if st.resolving_online_gen == Some(st.resolve_gen) {
+                st.paused_while_resolving = !st.paused_while_resolving;
+                (true, !st.paused_while_resolving)
+            } else {
+                st.paused_while_resolving = currently_playing;
+                (false, !currently_playing)
+            }
+        };
+        if !resolving_online {
+            self.send_audio(EngineCommand::TogglePlayPause);
         }
-        self.send_audio(EngineCommand::TogglePlayPause);
-        self.push_connect_playback_snapshot_override(Some(!currently_playing), None);
+        self.push_connect_playback_snapshot_override(Some(desired_playing), None);
         self.wake_monitor();
         Ok(())
     }
@@ -1236,11 +1265,14 @@ impl FerricController {
 
     pub(crate) fn play_local_only(&self) -> ControllerResult<()> {
         self.ensure_audio_started()?;
-        {
+        let resolving_online = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.paused_while_resolving = false;
+            st.resolving_online_gen == Some(st.resolve_gen)
+        };
+        if !resolving_online {
+            self.send_audio(EngineCommand::Play);
         }
-        self.send_audio(EngineCommand::Play);
         self.push_connect_playback_snapshot_override(Some(true), None);
         self.wake_monitor();
         Ok(())
@@ -1362,6 +1394,7 @@ impl FerricController {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
             st.resolve_gen = st.resolve_gen.wrapping_add(1);
+            st.resolving_online_gen = None;
             st.prefetch_gen = st.prefetch_gen.wrapping_add(1);
             st.extend_queue_gen = st.extend_queue_gen.wrapping_add(1);
             st.is_extending_queue = false;
@@ -1954,10 +1987,20 @@ impl FerricController {
 
     pub fn set_dsp(&self, dsp: PlaybackDspSettings) -> ControllerResult<()> {
         let sanitized = dsp.sanitized();
-        {
+        let quality_changed = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let changed = st.dsp.audio_quality != sanitized.audio_quality;
             st.db.save_playback_dsp(&sanitized)?;
             st.dsp = sanitized.clone();
+            if changed {
+                let cache_root = self.cfg.cache_dir.join("stream_cache");
+                st.queue
+                    .clear_cached_stream_paths(|p| p.starts_with(&cache_root));
+            }
+            changed
+        };
+        if quality_changed {
+            self.send_audio(EngineCommand::QueueNext(None));
         }
         self.send_audio(EngineCommand::SetDspSettings(sanitized));
         Ok(())
@@ -2111,6 +2154,7 @@ impl FerricController {
         {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.resolve_gen = st.resolve_gen.wrapping_add(1);
+            st.resolving_online_gen = None;
             st.prefetch_gen = st.prefetch_gen.wrapping_add(1);
             st.extend_queue_gen = st.extend_queue_gen.wrapping_add(1);
             st.handoff_gen = st.handoff_gen.wrapping_add(1);

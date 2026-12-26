@@ -541,6 +541,9 @@ class CoreStateStore(private val appContext: Context) {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> },
     )
+    // Strict FIFO single-thread lane for AudioFocus/ducking/play/pause commands so rapid focus
+    // transitions (e.g. CAN_DUCK -> GAIN) never reorder across Dispatchers.IO threads.
+    private val playbackControlDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val coreLock = Any()
 
     @Volatile
@@ -608,7 +611,12 @@ class CoreStateStore(private val appContext: Context) {
     private val silentSpotifyRefresher = SilentSpotifyRefresher(
         appContext = appContext,
         onRefreshed = { token, cookie ->
-            completeSpotifyLogin(accessToken = token, cookie = cookie, triggerSync = true)
+            completeSpotifyLogin(
+                accessToken = token,
+                cookie = cookie,
+                triggerSync = true,
+                fromSilentRefresh = true,
+            )
         },
         onFailed = {
             _uiState.update {
@@ -1096,7 +1104,11 @@ class CoreStateStore(private val appContext: Context) {
     // --- Playback & Queue ---
 
     fun playTrack(trackId: String) {
-        if (!PlaybackFocusCoordinator.requestFocusForPlayback()) return
+        if (_uiState.value.connectState.isLocalActiveSpeaker &&
+            !PlaybackFocusCoordinator.requestFocusForPlayback()
+        ) {
+            return
+        }
         _uiState.update { it.copy(miniPlayerDismissed = false) }
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
@@ -1109,7 +1121,11 @@ class CoreStateStore(private val appContext: Context) {
 
     fun playQueue(tracks: List<FfiTrack>, startIndex: Int, context: String) {
         if (tracks.isEmpty()) return
-        if (!PlaybackFocusCoordinator.requestFocusForPlayback()) return
+        if (_uiState.value.connectState.isLocalActiveSpeaker &&
+            !PlaybackFocusCoordinator.requestFocusForPlayback()
+        ) {
+            return
+        }
         _uiState.update { it.copy(miniPlayerDismissed = false) }
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
@@ -1123,7 +1139,11 @@ class CoreStateStore(private val appContext: Context) {
 
     fun shuffleQueue(tracks: List<FfiTrack>, context: String) {
         if (tracks.isEmpty()) return
-        if (!PlaybackFocusCoordinator.requestFocusForPlayback()) return
+        if (_uiState.value.connectState.isLocalActiveSpeaker &&
+            !PlaybackFocusCoordinator.requestFocusForPlayback()
+        ) {
+            return
+        }
         _uiState.update { it.copy(miniPlayerDismissed = false) }
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
@@ -1137,6 +1157,7 @@ class CoreStateStore(private val appContext: Context) {
 
     fun stopAndDismissMiniPlayer() {
         PlaybackFocusCoordinator.onExplicitPause()
+        PlaybackFocusCoordinator.abandonFocus()
         val prevState = _uiState.value
         val prevProgress = _playbackProgress.value
         prevState.activeDisplayTrack()?.let { prev ->
@@ -1307,7 +1328,7 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     internal fun playInternal() {
-        scope.launch {
+        scope.launch(playbackControlDispatcher) {
             val handle = getOrCreateCore() ?: return@launch
             val state = _uiState.value
             val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
@@ -1322,12 +1343,12 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     internal fun pauseInternal() {
-        scope.launch { core?.pause() }
+        scope.launch(playbackControlDispatcher) { core?.pause() }
     }
 
     internal fun pauseLocalOnly() {
         if (!_uiState.value.connectState.isLocalActiveSpeaker) return
-        scope.launch { core?.pause() }
+        scope.launch(playbackControlDispatcher) { core?.pause() }
     }
 
     internal fun pauseLocalOnlySync() {
@@ -1458,10 +1479,12 @@ class CoreStateStore(private val appContext: Context) {
 
     fun next() {
         val state = _uiState.value
-        if (state.connectState.isLocalActiveSpeaker) {
-            PlaybackFocusCoordinator.requestFocusForPlayback()
+        if (state.connectState.isLocalActiveSpeaker &&
+            !PlaybackFocusCoordinator.requestFocusForPlayback()
+        ) {
+            return
         }
-        scope.launch {
+        scope.launch(playbackControlDispatcher) {
             val handle = getOrCreateCore() ?: return@launch
             val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
             if (shouldResumeLocalTrackOnPlay(state.connectState.isLocalActiveSpeaker, liveCurrentId)) {
@@ -1477,13 +1500,13 @@ class CoreStateStore(private val appContext: Context) {
     fun prev() {
         val state = _uiState.value
         if (state.connectState.isLocalActiveSpeaker) {
-            PlaybackFocusCoordinator.requestFocusForPlayback()
+            if (!PlaybackFocusCoordinator.requestFocusForPlayback()) return
             if (_playbackProgress.value.positionMs > 3_500L) {
                 _playbackProgress.update { it.copy(positionMs = 0L) }
                 _uiState.update { it.copy(seekSyncNonce = it.seekSyncNonce + 1L) }
             }
         }
-        scope.launch {
+        scope.launch(playbackControlDispatcher) {
             val handle = getOrCreateCore() ?: return@launch
             val liveCurrentId = runCatching { handle.getCurrentTrack()?.id }.getOrNull()
             if (shouldResumeLocalTrackOnPlay(state.connectState.isLocalActiveSpeaker, liveCurrentId)) {
@@ -1511,7 +1534,7 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun setDucking(duck: Boolean) {
-        scope.launch { core?.setDucking(duck) }
+        scope.launch(playbackControlDispatcher) { core?.setDucking(duck) }
     }
 
     fun setSleepTimerMinutes(minutes: Int) {
@@ -1648,18 +1671,22 @@ class CoreStateStore(private val appContext: Context) {
 
     fun jumpToUpcoming(offset: Int) {
         if (offset < 0) return
-        if (_uiState.value.connectState.isLocalActiveSpeaker) {
-            PlaybackFocusCoordinator.requestFocusForPlayback()
+        if (_uiState.value.connectState.isLocalActiveSpeaker &&
+            !PlaybackFocusCoordinator.requestFocusForPlayback()
+        ) {
+            return
         }
-        scope.launch { runCatching { getOrCreateCore()?.jumpToUpcoming(offset.toUInt()) } }
+        scope.launch(playbackControlDispatcher) { runCatching { getOrCreateCore()?.jumpToUpcoming(offset.toUInt()) } }
     }
 
     fun jumpToQueueHistory(index: Int) {
         if (index < 0) return
-        if (_uiState.value.connectState.isLocalActiveSpeaker) {
-            PlaybackFocusCoordinator.requestFocusForPlayback()
+        if (_uiState.value.connectState.isLocalActiveSpeaker &&
+            !PlaybackFocusCoordinator.requestFocusForPlayback()
+        ) {
+            return
         }
-        scope.launch { runCatching { getOrCreateCore()?.jumpToHistory(index.toUInt()) } }
+        scope.launch(playbackControlDispatcher) { runCatching { getOrCreateCore()?.jumpToHistory(index.toUInt()) } }
     }
 
     fun moveQueueItemUp(offset: Int) {
@@ -2301,7 +2328,15 @@ class CoreStateStore(private val appContext: Context) {
 
     // --- Accounts ---
 
-    fun completeSpotifyLogin(accessToken: String, cookie: String, triggerSync: Boolean) {
+    fun completeSpotifyLogin(
+        accessToken: String,
+        cookie: String,
+        triggerSync: Boolean,
+        fromSilentRefresh: Boolean = false,
+    ) {
+        if (!fromSilentRefresh) {
+            silentSpotifyRefresher.resetBackoff()
+        }
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             runCatching {
@@ -2323,6 +2358,7 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun logoutSpotify() {
+        silentSpotifyRefresher.resetBackoff()
         scope.launch {
             WebCookieCleaner.clearSpotifyCookies()
             runCatching { getOrCreateCore()?.logoutSpotify() }

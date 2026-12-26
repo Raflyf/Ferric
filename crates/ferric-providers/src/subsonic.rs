@@ -764,7 +764,7 @@ fn prune_subsonic_cache_lru(cache_dir: &std::path::Path, max_bytes: u64, keep: &
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.starts_with("subsonic_") || name.ends_with(".part") {
+        if !name.starts_with("subsonic_") {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -773,8 +773,17 @@ fn prune_subsonic_cache_lru(cache_dir: &std::path::Path, max_bytes: u64, keep: &
         if !meta.is_file() {
             continue;
         }
-        let size = meta.len();
         let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if name.ends_with(".part") {
+            if std::time::SystemTime::now()
+                .duration_since(mtime)
+                .is_ok_and(|age| age > std::time::Duration::from_secs(30 * 60))
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        let size = meta.len();
         total = total.saturating_add(size);
         files.push((path, size, mtime));
     }
@@ -1014,18 +1023,23 @@ pub fn download_and_cache_subsonic_stream(
     std::fs::create_dir_all(cache_dir)?;
     let key = subsonic_cache_key(&base, raw_id);
     let hint_ext = sanitize_subsonic_ext(suffix_hint, None);
-    let candidate = cache_dir.join(format!("subsonic_{key}.{hint_ext}"));
-    if let Ok(meta) = std::fs::metadata(&candidate)
-        && meta.is_file()
-        && meta.len() >= 1024
-    {
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&candidate) {
-            let _ = f.set_modified(std::time::SystemTime::now());
+    let probe_exts = [
+        hint_ext, "flac", "mp3", "m4a", "ogg", "opus", "wav", "aac", "alac",
+    ];
+    for ext in probe_exts {
+        let candidate = cache_dir.join(format!("subsonic_{key}.{ext}"));
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+            && meta.len() >= 1024
+        {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&candidate) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+            return Ok(CachedSubsonicStream {
+                path: candidate,
+                codec: ext.to_ascii_uppercase(),
+            });
         }
-        return Ok(CachedSubsonicStream {
-            path: candidate,
-            codec: hint_ext.to_ascii_uppercase(),
-        });
     }
 
     let url = format!(
@@ -1071,6 +1085,22 @@ pub fn download_and_cache_subsonic_stream(
     let dest_path = cache_dir.join(format!("subsonic_{key}.{final_ext}"));
     let part_path = cache_dir.join(format!("subsonic_{key}_{}.part", fastrand::u64(..)));
 
+    struct PartCleanupGuard<'a> {
+        path: &'a std::path::Path,
+        armed: bool,
+    }
+    impl Drop for PartCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+    let mut part_guard = PartCleanupGuard {
+        path: &part_path,
+        armed: true,
+    };
+
     let mut reader = resp.into_body().into_reader();
     let mut out = std::fs::File::create(&part_path)?;
     let mut buf = vec![0u8; 32 * 1024];
@@ -1083,7 +1113,6 @@ pub fn download_and_cache_subsonic_stream(
         total = total.saturating_add(n as u64);
         if total > MAX_SUBSONIC_STREAM_BYTES {
             drop(out);
-            let _ = std::fs::remove_file(&part_path);
             return Err(ProviderError::Http(
                 "Subsonic audio stream exceeded 512 MiB safety cap".to_string(),
             ));
@@ -1094,7 +1123,6 @@ pub fn download_and_cache_subsonic_stream(
     drop(out);
 
     if total < 256 {
-        let _ = std::fs::remove_file(&part_path);
         return Err(ProviderError::Http(
             "Subsonic stream returned empty/truncated audio".to_string(),
         ));
@@ -1104,6 +1132,7 @@ pub fn download_and_cache_subsonic_stream(
         let _ = std::fs::remove_file(&dest_path);
         std::fs::rename(&part_path, &dest_path).map_err(|_| err)?;
     }
+    part_guard.armed = false;
 
     prune_subsonic_cache_lru(cache_dir, MAX_SUBSONIC_CACHE_BYTES, &dest_path);
 

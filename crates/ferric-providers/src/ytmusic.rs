@@ -16,8 +16,14 @@ const YTM_ORIGIN: &str = "https://music.youtube.com";
 const YT_ORIGIN: &str = "https://www.youtube.com";
 const WEB_REMIX_VERSION: &str = "1.20260707.12.00";
 const WEB_REMIX_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
-const VISIONOS_VERSION: &str = "1.02";
-const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const VISIONOS_VERSION: &str = "0.1";
+pub const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+const VISIONOS_MODERN_VERSION: &str = "1.02";
+const VISIONOS_MODERN_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const ANDROID_KIDS_VERSION: &str = "7.36.1";
+const ANDROID_KIDS_UA: &str =
+    "com.google.android.apps.youtube.kids/7.36.1 (Linux; U; Android 13) gzip";
+const PO_TOKEN_EXPERIMENT_ID: &str = "52227522";
 const STREAM_CHUNK_BYTES: u64 = 512 * 1024;
 const STREAM_CONCURRENCY: usize = 3;
 const MAX_SINGLE_STREAM_BYTES: u64 = 256 * 1024 * 1024;
@@ -248,6 +254,8 @@ pub struct YtmAccountLibrary {
     pub liked_tracks: Vec<Track>,
     pub playlists: Vec<(Playlist, Vec<Track>)>,
     pub home_tracks: Vec<Track>,
+    pub liked_complete: bool,
+    pub playlists_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4952,15 +4960,25 @@ pub fn fetch_account_library(session: &YtmSession) -> ProviderResult<YtmAccountL
     auth_sess.visitor_data = visitor_data.clone();
 
     // 1. Liked Songs (VLLM / FEmusic_liked_videos)
+    const LIKED_TRACK_CAP: usize = 100;
+    const PLAYLIST_CAP: usize = 50;
     let mut liked_tracks = Vec::new();
     let mut seen_liked = HashSet::new();
+    let mut liked_fetched_ok = false;
     for liked_browse_id in ["VLLM", "FEmusic_liked_videos"] {
         let b = json!({
             "browseId": liked_browse_id,
             "context": web_remix_context(&auth_sess),
         });
         if let Ok(r) = post_ytm_json("browse", &b, &auth_sess) {
-            collect_music_items(&r, "Liked Music", 100, &mut seen_liked, &mut liked_tracks);
+            liked_fetched_ok = true;
+            collect_music_items(
+                &r,
+                "Liked Music",
+                LIKED_TRACK_CAP,
+                &mut seen_liked,
+                &mut liked_tracks,
+            );
             if !liked_tracks.is_empty() {
                 break;
             }
@@ -4969,41 +4987,54 @@ pub fn fetch_account_library(session: &YtmSession) -> ProviderResult<YtmAccountL
     for t in &mut liked_tracks {
         t.liked = true;
     }
+    let liked_complete = liked_fetched_ok && liked_tracks.len() < LIKED_TRACK_CAP;
 
     // 2. User Playlists (FEmusic_liked_playlists)
     let mut playlists = Vec::new();
+    let mut playlist_list_ok = false;
+    let mut all_playlists_fetched = true;
+    let mut discovered_len = 0usize;
     let pl_body = json!({
         "browseId": "FEmusic_liked_playlists",
         "context": web_remix_context(&auth_sess),
     });
     if let Ok(pl_root) = post_ytm_json("browse", &pl_body, &auth_sess) {
+        playlist_list_ok = true;
         let mut discovered = Vec::new();
-        collect_playlist_refs(&pl_root, 8, &mut discovered);
+        collect_playlist_refs(&pl_root, PLAYLIST_CAP, &mut discovered);
+        discovered_len = discovered.len();
         for (browse_id, name) in discovered {
             let item_body = json!({
                 "browseId": browse_id,
                 "context": web_remix_context(&auth_sess),
             });
-            if let Ok(item_root) = post_ytm_json("browse", &item_body, &auth_sess) {
-                let mut pl_tracks = Vec::new();
-                let mut seen_pl = HashSet::new();
-                collect_music_items(&item_root, &name, 100, &mut seen_pl, &mut pl_tracks);
-                if !pl_tracks.is_empty() {
-                    let pl_thumb = pl_tracks.first().and_then(|t| t.thumbnail_url.clone());
-                    let pl = Playlist {
-                        id: format!("ytm:pl:{browse_id}"),
-                        name,
-                        source: TrackSource::YouTubeMusic,
-                        etag: None,
-                        track_count: pl_tracks.len(),
-                        description: "Synced from YouTube Music account".to_string(),
-                        thumbnail_url: pl_thumb,
-                    };
-                    playlists.push((pl, pl_tracks));
+            match post_ytm_json("browse", &item_body, &auth_sess) {
+                Ok(item_root) => {
+                    let mut pl_tracks = Vec::new();
+                    let mut seen_pl = HashSet::new();
+                    collect_music_items(&item_root, &name, 100, &mut seen_pl, &mut pl_tracks);
+                    if !pl_tracks.is_empty() {
+                        let pl_thumb = pl_tracks.first().and_then(|t| t.thumbnail_url.clone());
+                        let pl = Playlist {
+                            id: format!("ytm:pl:{browse_id}"),
+                            name,
+                            source: TrackSource::YouTubeMusic,
+                            etag: None,
+                            track_count: pl_tracks.len(),
+                            description: "Synced from YouTube Music account".to_string(),
+                            thumbnail_url: pl_thumb,
+                        };
+                        playlists.push((pl, pl_tracks));
+                    }
+                }
+                Err(_) => {
+                    all_playlists_fetched = false;
                 }
             }
         }
     }
+    let playlists_complete =
+        playlist_list_ok && all_playlists_fetched && discovered_len < PLAYLIST_CAP;
 
     // 3. Personalized Home Recommendations
     let home_tracks = fetch_home_feed(&auth_sess)
@@ -5017,7 +5048,187 @@ pub fn fetch_account_library(session: &YtmSession) -> ProviderResult<YtmAccountL
         liked_tracks,
         playlists,
         home_tracks,
+        liked_complete,
+        playlists_complete,
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayerClientKind {
+    VisionOsLegacy,
+    VisionOsModern,
+    AndroidKids,
+}
+
+impl PlayerClientKind {
+    const fn client_name(self) -> &'static str {
+        match self {
+            Self::VisionOsLegacy | Self::VisionOsModern => "VISIONOS",
+            Self::AndroidKids => "ANDROID_KIDS",
+        }
+    }
+
+    const fn client_version(self) -> &'static str {
+        match self {
+            Self::VisionOsLegacy => VISIONOS_VERSION,
+            Self::VisionOsModern => VISIONOS_MODERN_VERSION,
+            Self::AndroidKids => ANDROID_KIDS_VERSION,
+        }
+    }
+
+    const fn client_id_header(self) -> &'static str {
+        match self {
+            Self::VisionOsLegacy | Self::VisionOsModern => "101",
+            Self::AndroidKids => "61",
+        }
+    }
+
+    const fn user_agent(self) -> &'static str {
+        match self {
+            Self::VisionOsLegacy => VISIONOS_UA,
+            Self::VisionOsModern => VISIONOS_MODERN_UA,
+            Self::AndroidKids => ANDROID_KIDS_UA,
+        }
+    }
+
+    const fn supports_auth(self) -> bool {
+        matches!(self, Self::VisionOsLegacy | Self::VisionOsModern)
+    }
+
+    fn client_json(self, visitor_data: &str) -> Value {
+        let mut client = match self {
+            Self::VisionOsLegacy => json!({
+                "clientName": self.client_name(),
+                "clientVersion": self.client_version(),
+                "hl": "en",
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice14,1",
+                "osName": "visionOS",
+                "osVersion": "1.3.21O771"
+            }),
+            Self::VisionOsModern => json!({
+                "clientName": self.client_name(),
+                "clientVersion": self.client_version(),
+                "hl": "en",
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice17,1",
+                "osName": "visionOS",
+                "osVersion": "26.5.23O471"
+            }),
+            Self::AndroidKids => json!({
+                "clientName": self.client_name(),
+                "clientVersion": self.client_version(),
+                "hl": "en",
+                "androidSdkVersion": 33
+            }),
+        };
+        if !visitor_data.is_empty() {
+            client["visitorData"] = json!(visitor_data);
+        }
+        client
+    }
+}
+
+/// Detect GoogleVideo URLs gated by YouTube's `spc=` + `fexp=52227522` PO-token A/B experiment,
+/// which serve ~1 MiB and reject deeper byte ranges with HTTP 403 unless a GVS PO token is sent.
+pub(crate) fn stream_url_requires_po_token_gate(url: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    let mut has_spc = false;
+    let mut has_exp_52227522 = false;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == "spc" && !v.is_empty() {
+            has_spc = true;
+        } else if k == "fexp" {
+            for token in v.split(',') {
+                for sub in token.split("%2C").flat_map(|s| s.split("%2c")) {
+                    if sub == PO_TOKEN_EXPERIMENT_ID {
+                        has_exp_52227522 = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    has_spc && has_exp_52227522
+}
+
+pub(crate) fn player_root_has_tainted_streams(root: &Value) -> bool {
+    let Some(formats) = root
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    formats.iter().any(|fmt| {
+        fmt.get("url")
+            .and_then(Value::as_str)
+            .is_some_and(stream_url_requires_po_token_gate)
+    })
+}
+
+fn invalidate_guest_visitor_cache() {
+    let lock = GUEST_VISITOR_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    *guard = None;
+}
+
+fn mint_guest_visitor_data_via_visitor_id() -> Option<String> {
+    let url = format!("{YT_ORIGIN}/youtubei/v1/visitor_id?prettyPrint=false");
+    let body = json!({
+        "context": {
+            "client": PlayerClientKind::VisionOsLegacy.client_json("")
+        }
+    });
+    let payload = serde_json::to_string(&body).ok()?;
+    for attempt in 0..2 {
+        let agent = shared_http_agent(attempt >= 1);
+        let mut req = agent
+            .post(&url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .header("Content-Type", "application/json")
+            .header("User-Agent", PlayerClientKind::VisionOsLegacy.user_agent())
+            .header("Origin", YT_ORIGIN)
+            .header(
+                "X-YouTube-Client-Name",
+                PlayerClientKind::VisionOsLegacy.client_id_header(),
+            )
+            .header(
+                "X-YouTube-Client-Version",
+                PlayerClientKind::VisionOsLegacy.client_version(),
+            );
+        if attempt >= 1 {
+            req = req.header("Connection", "close");
+        }
+        let Ok(resp) = req.send(&payload) else {
+            continue;
+        };
+        if !(200..300).contains(&resp.status().as_u16()) {
+            return None;
+        }
+        let Ok(raw) = resp
+            .into_body()
+            .into_with_config()
+            .limit(256 * 1024)
+            .read_to_string()
+        else {
+            continue;
+        };
+        if let Ok(root) = serde_json::from_str::<Value>(&raw) {
+            let vd = extract_visitor_data(&root, "");
+            if !vd.is_empty() {
+                return Some(vd);
+            }
+        }
+        return None;
+    }
+    None
 }
 
 fn cached_guest_visitor_data(force_refresh: bool) -> String {
@@ -5031,14 +5242,16 @@ fn cached_guest_visitor_data(force_refresh: bool) -> String {
             return vd.clone();
         }
     }
-    let guest = YtmSession::guest(String::new());
-    let prime_body = json!({
-        "browseId": "FEmusic_home",
-        "context": web_remix_context(&guest),
+    let vd = mint_guest_visitor_data_via_visitor_id().unwrap_or_else(|| {
+        let guest = YtmSession::guest(String::new());
+        let prime_body = json!({
+            "browseId": "FEmusic_home",
+            "context": web_remix_context(&guest),
+        });
+        post_ytm_json("browse", &prime_body, &guest)
+            .map(|r| extract_visitor_data(&r, ""))
+            .unwrap_or_default()
     });
-    let vd = post_ytm_json("browse", &prime_body, &guest)
-        .map(|r| extract_visitor_data(&r, ""))
-        .unwrap_or_default();
     if !vd.is_empty() {
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         *guard = Some((vd.clone(), Instant::now()));
@@ -5046,17 +5259,94 @@ fn cached_guest_visitor_data(force_refresh: bool) -> String {
     vd
 }
 
-fn fetch_player_root_as_clean_guest(video_id: &str) -> ProviderResult<Value> {
-    let vd = cached_guest_visitor_data(false);
-    let guest = YtmSession::guest(vd);
-    match fetch_player_root_once(video_id, &guest, false) {
-        Ok(root) => Ok(root),
-        Err(first_err) => {
-            let fresh_vd = cached_guest_visitor_data(true);
-            let fresh_guest = YtmSession::guest(fresh_vd);
-            fetch_player_root_once(video_id, &fresh_guest, false).map_err(|_| first_err)
+fn is_player_auth_rejection(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Http(msg) => {
+            msg.contains("HTTP 400") || msg.contains("HTTP 401") || msg.contains("HTTP 403")
+        }
+        ProviderError::Metadata(msg) => msg.contains("LOGIN_REQUIRED") || msg.contains("UNKNOWN"),
+        _ => false,
+    }
+}
+
+fn is_player_unplayable_kids_candidate(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Metadata(msg) => {
+            msg.contains("Stream unavailable (UNPLAYABLE)")
+                || msg.contains("Stream unavailable (ERROR)")
+        }
+        _ => false,
+    }
+}
+
+fn fetch_player_root_as_clean_guest_with_client(
+    video_id: &str,
+    prefer_modern: bool,
+) -> ProviderResult<(Value, &'static str)> {
+    let mut last_err: Option<ProviderError> = None;
+    let mut saw_unplayable = false;
+    let client_order: &[(PlayerClientKind, usize)] = if prefer_modern {
+        &[
+            (PlayerClientKind::VisionOsModern, 3),
+            (PlayerClientKind::VisionOsLegacy, 2),
+        ]
+    } else {
+        &[
+            (PlayerClientKind::VisionOsLegacy, 3),
+            (PlayerClientKind::VisionOsModern, 3),
+        ]
+    };
+
+    for (client_idx, &(client_kind, max_tries)) in client_order.iter().enumerate() {
+        for attempt in 0..max_tries {
+            let force_fresh = attempt > 0 || (prefer_modern && client_idx == 0);
+            let vd = cached_guest_visitor_data(force_fresh);
+            let guest = YtmSession::guest(vd);
+            match fetch_player_root_once(video_id, &guest, client_kind, false) {
+                Ok(root) => {
+                    if !player_root_has_tainted_streams(&root) {
+                        return Ok((root, client_kind.user_agent()));
+                    }
+                    // This visitorData landed in the `spc` + `fexp=52227522` 1 MiB 403 gate;
+                    // rotate to a fresh visitorData before downloading.
+                    invalidate_guest_visitor_cache();
+                    last_err = Some(ProviderError::Http(
+                        "YouTube stream gated by PO-token experiment".to_string(),
+                    ));
+                }
+                Err(err) => {
+                    if is_player_unplayable_kids_candidate(&err) {
+                        saw_unplayable = true;
+                        last_err.get_or_insert(err);
+                        break;
+                    }
+                    let can_rotate = is_player_auth_rejection(&err);
+                    last_err.get_or_insert(err);
+                    if !can_rotate {
+                        break;
+                    }
+                    invalidate_guest_visitor_cache();
+                }
+            }
+        }
+        if saw_unplayable {
+            break;
         }
     }
+
+    // Made-for-Kids tracks return `UNPLAYABLE` on VISIONOS; fall back cleanly to ANDROID_KIDS.
+    if saw_unplayable {
+        let vd = cached_guest_visitor_data(false);
+        let guest = YtmSession::guest(vd);
+        if let Ok(root) =
+            fetch_player_root_once(video_id, &guest, PlayerClientKind::AndroidKids, false)
+        {
+            return Ok((root, PlayerClientKind::AndroidKids.user_agent()));
+        }
+    }
+
+    Err(last_err
+        .unwrap_or_else(|| ProviderError::Http("YouTube player resolution failed".to_string())))
 }
 
 /// Reset the VisionOS auth-rejection cooldown when the user signs in again or signs out.
@@ -5071,51 +5361,71 @@ fn now_epoch_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Resolve the player response. A stale/mismatched stored `visitorData` or account cookie makes
-/// InnerTube answer HTTP 400 / `LOGIN_REQUIRED`; in that case retry once as a clean guest session
-/// with freshly primed `visitorData` and apply a bounded 10-minute cooldown before retrying auth.
-fn fetch_player_root(video_id: &str, session: &YtmSession) -> ProviderResult<Value> {
+/// Resolve the player response and its matching CDN User-Agent.
+/// Guest sessions always use `VISIONOS 0.1` + self-healing clean guest `visitorData` (never
+/// poisoned by stale/tainted SQLite `visitorData`). Signed-in sessions try `VISIONOS 0.1` with
+/// account auth first and only trip the 10-minute auth cooldown when an actual auth rejection is
+/// confirmed by a succeeding clean-guest fallback (never on transient offline/socket errors).
+fn fetch_player_root_with_client(
+    video_id: &str,
+    session: &YtmSession,
+) -> ProviderResult<(Value, &'static str)> {
+    if !session.is_signed_in() {
+        return fetch_player_root_as_clean_guest_with_client(video_id, false);
+    }
+
     let rejected_ts = VISIONOS_AUTH_REJECTED_TS.load(Ordering::Relaxed);
-    if session.is_signed_in()
-        && rejected_ts != 0
+    if rejected_ts != 0
         && now_epoch_secs().saturating_sub(rejected_ts) < VISIONOS_AUTH_COOLDOWN_SECS
     {
-        return fetch_player_root_as_clean_guest(video_id);
+        return fetch_player_root_as_clean_guest_with_client(video_id, false);
     }
-    match fetch_player_root_once(video_id, session, false) {
-        Ok(root) => {
+
+    match fetch_player_root_once(video_id, session, PlayerClientKind::VisionOsLegacy, false) {
+        Ok(root) if !player_root_has_tainted_streams(&root) => {
             if rejected_ts != 0 {
                 VISIONOS_AUTH_REJECTED_TS.store(0, Ordering::Relaxed);
             }
-            Ok(root)
+            Ok((root, PlayerClientKind::VisionOsLegacy.user_agent()))
+        }
+        Ok(_) => {
+            // Signed-in session hit `spc` + `52227522`; fall back to clean guest without tripping auth ban.
+            fetch_player_root_as_clean_guest_with_client(video_id, false)
         }
         Err(first_err) => {
-            let retryable = match &first_err {
-                ProviderError::Http(msg) => {
-                    msg.contains("HTTP 400")
-                        || msg.contains("HTTP 401")
-                        || msg.contains("HTTP 403")
-                        || msg.contains("player request failed")
+            if is_player_unplayable_kids_candidate(&first_err) {
+                let vd = cached_guest_visitor_data(false);
+                let guest = YtmSession::guest(vd);
+                if let Ok(root) =
+                    fetch_player_root_once(video_id, &guest, PlayerClientKind::AndroidKids, false)
+                {
+                    return Ok((root, PlayerClientKind::AndroidKids.user_agent()));
                 }
-                ProviderError::Metadata(msg) => {
-                    msg.contains("LOGIN_REQUIRED") || msg.contains("UNKNOWN")
-                }
-                _ => false,
-            };
-            if !retryable {
                 return Err(first_err);
             }
-            if session.is_signed_in() {
-                VISIONOS_AUTH_REJECTED_TS.store(now_epoch_secs(), Ordering::Relaxed);
+            if !is_player_auth_rejection(&first_err) {
+                // Pure network/timeout failure: do NOT poison authenticated mode for 10 minutes.
+                return Err(first_err);
             }
-            fetch_player_root_as_clean_guest(video_id).map_err(|_| first_err)
+            match fetch_player_root_as_clean_guest_with_client(video_id, false) {
+                Ok(guest_res) => {
+                    VISIONOS_AUTH_REJECTED_TS.store(now_epoch_secs(), Ordering::Relaxed);
+                    Ok(guest_res)
+                }
+                Err(_) => Err(first_err),
+            }
         }
     }
+}
+
+fn fetch_player_root(video_id: &str, session: &YtmSession) -> ProviderResult<Value> {
+    fetch_player_root_with_client(video_id, session).map(|(root, _)| root)
 }
 
 fn fetch_player_root_once(
     video_id: &str,
     session: &YtmSession,
+    client_kind: PlayerClientKind,
     force_fresh_visitor: bool,
 ) -> ProviderResult<Value> {
     if !is_valid_video_id(video_id) {
@@ -5124,69 +5434,88 @@ fn fetch_player_root_once(
         ));
     }
 
-    // Ensure fresh visitorData (required by VISIONOS 1.02)
+    // Ensure fresh visitorData (required by VISIONOS clients)
     let mut visitor_data = if force_fresh_visitor {
         String::new()
     } else {
         session.visitor_data.clone()
     };
     if visitor_data.is_empty() {
-        let prime_body = json!({
-            "browseId": "FEmusic_home",
-            "context": web_remix_context(session),
-        });
-        if let Ok(r) = post_ytm_json("browse", &prime_body, session) {
-            visitor_data = extract_visitor_data(&r, "");
-        }
+        visitor_data = cached_guest_visitor_data(force_fresh_visitor);
     }
 
-    let mut client = json!({
-        "clientName": "VISIONOS",
-        "clientVersion": VISIONOS_VERSION,
-        "hl": "en"
-    });
-    if !visitor_data.is_empty() {
-        client["visitorData"] = json!(visitor_data);
-    }
+    let client = client_kind.client_json(&visitor_data);
     let player_body = json!({
         "videoId": video_id,
         "context": { "client": client },
         "contentCheckOk": true,
         "racyCheckOk": true,
     });
-
-    let agent = shared_http_agent(false);
-    let mut req = agent
-        .post(&format!("{YT_ORIGIN}/youtubei/v1/player?prettyPrint=false"))
-        .header("Content-Type", "application/json")
-        .header("User-Agent", VISIONOS_UA)
-        .header("Origin", YT_ORIGIN)
-        .header("X-YouTube-Client-Name", "101")
-        .header("X-YouTube-Client-Version", VISIONOS_VERSION);
-    if !visitor_data.is_empty() {
-        req = req.header("X-Goog-Visitor-Id", &visitor_data);
-    }
-    if session.is_signed_in() {
-        let auth = build_sapisidhash_header(&session.sapisid, YT_ORIGIN, unix_timestamp_secs());
-        req = req
-            .header("Cookie", &session.cookie)
-            .header("Authorization", &auth)
-            .header("X-Origin", YT_ORIGIN)
-            .header("X-Goog-AuthUser", "0");
-    }
-
     let body_str = serde_json::to_string(&player_body)
         .map_err(|e| ProviderError::Metadata(format!("Player request JSON failed: {e}")))?;
-    let resp = req
-        .send(&body_str)
-        .map_err(|e| ProviderError::Http(format!("YouTube player request failed: {e}")))?;
-    let status = resp.status().as_u16();
-    let raw_json = resp
-        .into_body()
-        .into_with_config()
-        .limit(8 * 1024 * 1024)
-        .read_to_string()
-        .map_err(|e| ProviderError::Http(format!("YouTube player read failed: {e}")))?;
+
+    let mut last_transport_err: Option<ProviderError> = None;
+    let mut resp_pair: Option<(u16, String)> = None;
+    for attempt in 0..2 {
+        let agent = shared_http_agent(attempt >= 1);
+        let mut req = agent
+            .post(&format!("{YT_ORIGIN}/youtubei/v1/player?prettyPrint=false"))
+            .header("Content-Type", "application/json")
+            .header("User-Agent", client_kind.user_agent())
+            .header("Origin", YT_ORIGIN)
+            .header("X-YouTube-Client-Name", client_kind.client_id_header())
+            .header("X-YouTube-Client-Version", client_kind.client_version());
+        if attempt >= 1 {
+            req = req.header("Connection", "close");
+        }
+        if !visitor_data.is_empty() {
+            req = req.header("X-Goog-Visitor-Id", &visitor_data);
+        }
+        if client_kind.supports_auth() && session.is_signed_in() {
+            let auth = build_sapisidhash_header(&session.sapisid, YT_ORIGIN, unix_timestamp_secs());
+            req = req
+                .header("Cookie", &session.cookie)
+                .header("Authorization", &auth)
+                .header("X-Origin", YT_ORIGIN)
+                .header("X-Goog-AuthUser", "0");
+        }
+
+        let resp = match req.send(&body_str) {
+            Ok(r) => r,
+            Err(e) => {
+                last_transport_err = Some(ProviderError::Http(format!(
+                    "YouTube player request failed: {e}"
+                )));
+                continue;
+            }
+        };
+        let status = resp.status().as_u16();
+        let raw_json = match resp
+            .into_body()
+            .into_with_config()
+            .limit(8 * 1024 * 1024)
+            .read_to_string()
+        {
+            Ok(s) => s,
+            Err(e) => {
+                last_transport_err = Some(ProviderError::Http(format!(
+                    "YouTube player read failed: {e}"
+                )));
+                continue;
+            }
+        };
+        resp_pair = Some((status, raw_json));
+        break;
+    }
+
+    let (status, raw_json) = match resp_pair {
+        Some(pair) => pair,
+        None => {
+            return Err(last_transport_err.unwrap_or_else(|| {
+                ProviderError::Http("YouTube player request failed".to_string())
+            }));
+        }
+    };
     if !(200..300).contains(&status) {
         return Err(ProviderError::Http(format!(
             "YouTube player returned HTTP {status}"
@@ -5307,47 +5636,84 @@ pub fn resolve_and_cache_audio_stream_with_quality(
         }
     }
 
-    let root = fetch_player_root(video_id, session)?;
-    let selected = select_audio_format_for_quality(&root, quality).ok_or_else(|| {
-        ProviderError::Metadata("No playable audio format found in stream response".to_string())
-    })?;
-    let replay_gain_db = extract_player_replay_gain_db(&root);
+    let mut last_download_err: Option<ProviderError> = None;
+    for resolve_attempt in 0..3 {
+        let (root, stream_ua) = match resolve_attempt {
+            0 => fetch_player_root_with_client(video_id, session)?,
+            1 => {
+                invalidate_guest_visitor_cache();
+                match fetch_player_root_as_clean_guest_with_client(video_id, false) {
+                    Ok(pair) => pair,
+                    Err(e) => return Err(last_download_err.unwrap_or(e)),
+                }
+            }
+            _ => {
+                invalidate_guest_visitor_cache();
+                match fetch_player_root_as_clean_guest_with_client(video_id, true) {
+                    Ok(pair) => pair,
+                    Err(e) => return Err(last_download_err.unwrap_or(e)),
+                }
+            }
+        };
+        let selected = select_audio_format_for_quality(&root, quality).ok_or_else(|| {
+            ProviderError::Metadata("No playable audio format found in stream response".to_string())
+        })?;
+        let replay_gain_db = extract_player_replay_gain_db(&root);
 
-    let dest_path = cache_dir.join(format!("{video_id}_{suffix}.{}", selected.ext));
-    let nonce = ferric_core::secrets::csprng_hex(6);
-    let part_path = cache_dir.join(format!(
-        "{video_id}_{suffix}.{}.{nonce}.part",
-        std::process::id()
-    ));
-    if let Err(err) = download_ranged_parallel(&selected.url, selected.content_length, &part_path) {
-        let _ = fs::remove_file(&part_path);
-        return Err(err);
-    }
-    if !is_valid_audio_container_header(&part_path, selected.ext) {
-        let _ = fs::remove_file(&part_path);
-        return Err(ProviderError::Metadata(
-            "Downloaded audio stream failed container header validation".to_string(),
+        let dest_path = cache_dir.join(format!("{video_id}_{suffix}.{}", selected.ext));
+        let nonce = ferric_core::secrets::csprng_hex(6);
+        let part_path = cache_dir.join(format!(
+            "{video_id}_{suffix}.{}.{nonce}.part",
+            std::process::id()
         ));
-    }
-    if let Err(err) = fs::rename(&part_path, &dest_path) {
-        let _ = fs::remove_file(&part_path);
-        // Another concurrent prefetch/play worker may have already finalized `dest_path`.
-        if !fs::metadata(&dest_path).is_ok_and(|m| m.len() > 16_384)
-            || !is_valid_audio_container_header(&dest_path, selected.ext)
-        {
-            return Err(err.into());
+        if let Err(err) = download_ranged_parallel(
+            &selected.url,
+            selected.content_length,
+            stream_ua,
+            &part_path,
+        ) {
+            let _ = fs::remove_file(&part_path);
+            let is_cdn_403 = matches!(&err, ProviderError::Http(msg) if msg.contains("HTTP 403"));
+            if is_cdn_403 && resolve_attempt < 2 {
+                invalidate_guest_visitor_cache();
+                if resolve_attempt == 0 && session.is_signed_in() {
+                    VISIONOS_AUTH_REJECTED_TS.store(now_epoch_secs(), Ordering::Relaxed);
+                }
+                last_download_err = Some(err);
+                continue;
+            }
+            return Err(err);
         }
-    }
-    write_rg_sidecar(&dest_path, replay_gain_db);
-    prune_cache_dir_lru(cache_dir, MAX_STREAM_CACHE_BYTES, Some(&dest_path));
+        if !is_valid_audio_container_header(&part_path, selected.ext) {
+            let _ = fs::remove_file(&part_path);
+            return Err(ProviderError::Metadata(
+                "Downloaded audio stream failed container header validation".to_string(),
+            ));
+        }
+        if let Err(err) = fs::rename(&part_path, &dest_path) {
+            let _ = fs::remove_file(&part_path);
+            // Another concurrent prefetch/play worker may have already finalized `dest_path`.
+            if !fs::metadata(&dest_path).is_ok_and(|m| m.len() > 16_384)
+                || !is_valid_audio_container_header(&dest_path, selected.ext)
+            {
+                return Err(err.into());
+            }
+        }
+        write_rg_sidecar(&dest_path, replay_gain_db);
+        prune_cache_dir_lru(cache_dir, MAX_STREAM_CACHE_BYTES, Some(&dest_path));
 
-    Ok(CachedAudioStream {
-        path: dest_path,
-        codec: selected.codec.to_string(),
-        bitrate_kbps: selected.bitrate_kbps,
-        duration_ms: selected.duration_ms,
-        replay_gain_db,
-    })
+        return Ok(CachedAudioStream {
+            path: dest_path,
+            codec: selected.codec.to_string(),
+            bitrate_kbps: selected.bitrate_kbps,
+            duration_ms: selected.duration_ms,
+            replay_gain_db,
+        });
+    }
+
+    Err(last_download_err.unwrap_or_else(|| {
+        ProviderError::Http("Audio chunk download failed after stream rotation".to_string())
+    }))
 }
 
 /// Convenience wrapper using default High audio quality.
@@ -6028,6 +6394,7 @@ fn select_audio_format_for_quality(
 fn open_verified_stream_get(
     initial_url: &str,
     range_hdr: Option<&str>,
+    user_agent: &str,
     timeout_secs: u64,
 ) -> ProviderResult<(u16, ureq::Body)> {
     let mut current_url = initial_url.to_string();
@@ -6044,7 +6411,7 @@ fn open_verified_stream_get(
             .config()
             .timeout_global(Some(Duration::from_secs(timeout_s)))
             .build()
-            .header("User-Agent", VISIONOS_UA);
+            .header("User-Agent", user_agent);
         if let Some(range) = range_hdr {
             req = req.header("Range", range);
         }
@@ -6068,8 +6435,13 @@ fn open_verified_stream_get(
     ))
 }
 
-fn download_single_stream(url: &str, expected_len: u64, dest: &Path) -> ProviderResult<()> {
-    let (status, body) = open_verified_stream_get(url, None, 45)?;
+fn download_single_stream(
+    url: &str,
+    expected_len: u64,
+    user_agent: &str,
+    dest: &Path,
+) -> ProviderResult<()> {
+    let (status, body) = open_verified_stream_get(url, None, user_agent, 45)?;
     if !(200..300).contains(&status) {
         return Err(ProviderError::Http(format!("Audio CDN HTTP {status}")));
     }
@@ -6094,7 +6466,12 @@ fn download_single_stream(url: &str, expected_len: u64, dest: &Path) -> Provider
     Ok(())
 }
 
-fn download_ranged_parallel(url: &str, content_length: u64, dest: &Path) -> ProviderResult<()> {
+fn download_ranged_parallel(
+    url: &str,
+    content_length: u64,
+    user_agent: &str,
+    dest: &Path,
+) -> ProviderResult<()> {
     if !is_allowed_stream_url(url) {
         return Err(ProviderError::Http(
             "Refused untrusted audio stream URL".to_string(),
@@ -6106,7 +6483,7 @@ fn download_ranged_parallel(url: &str, content_length: u64, dest: &Path) -> Prov
         ));
     }
     if content_length == 0 {
-        return download_single_stream(url, 0, dest);
+        return download_single_stream(url, 0, user_agent, dest);
     }
 
     let mut ranges = Vec::new();
@@ -6139,13 +6516,14 @@ fn download_ranged_parallel(url: &str, content_length: u64, dest: &Path) -> Prov
                         if attempt > 0 {
                             std::thread::sleep(Duration::from_millis(150 * attempt as u64));
                         }
-                        let (st, body) = match open_verified_stream_get(url, Some(&range_hdr), 25) {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                last_err = Some(err);
-                                continue;
-                            }
-                        };
+                        let (st, body) =
+                            match open_verified_stream_get(url, Some(&range_hdr), user_agent, 25) {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    last_err = Some(err);
+                                    continue;
+                                }
+                            };
                         if st == 200 {
                             // Server ignored Range header; do NOT concatenate full body N times!
                             return Ok(ChunkOutcome::Full200Fallback);
@@ -6201,7 +6579,7 @@ fn download_ranged_parallel(url: &str, content_length: u64, dest: &Path) -> Prov
                 }
                 ChunkOutcome::Full200Fallback => {
                     drop(file);
-                    return download_single_stream(url, content_length, dest);
+                    return download_single_stream(url, content_length, user_agent, dest);
                 }
             }
         }
@@ -8342,5 +8720,68 @@ mod tests {
         let high_fallback = select_audio_format_for_quality(&no_high_opus, AudioQuality::High)
             .expect("High fallback must select 128k AAC");
         assert!(high_fallback.url.contains("id=aac128"));
+    }
+
+    #[test]
+    fn po_token_gate_detection_identifies_spc_plus_fexp_52227522() {
+        let tainted_raw = "https://rr2---sn.googlevideo.com/videoplayback?c=VISIONOS&spc=abc123&fexp=51565115,52227522&itag=251";
+        let tainted_encoded = "https://rr2---sn.googlevideo.com/videoplayback?c=VISIONOS&spc=abc123&fexp=51565116%2C52227522&itag=251";
+        let clean_v01 = "https://rr2---sn.googlevideo.com/videoplayback?c=VISIONOS&fexp=51565115,52227522&itag=251";
+        let clean_v102 = "https://rr2---sn.googlevideo.com/videoplayback?c=VISIONOS&spc=abc123&fexp=51565116,52227521&itag=251";
+
+        assert!(stream_url_requires_po_token_gate(tainted_raw));
+        assert!(stream_url_requires_po_token_gate(tainted_encoded));
+        assert!(!stream_url_requires_po_token_gate(clean_v01));
+        assert!(!stream_url_requires_po_token_gate(clean_v102));
+
+        let tainted_root = json!({
+            "streamingData": {
+                "adaptiveFormats": [{ "url": tainted_encoded }]
+            }
+        });
+        let clean_root = json!({
+            "streamingData": {
+                "adaptiveFormats": [{ "url": clean_v01 }]
+            }
+        });
+        assert!(player_root_has_tainted_streams(&tainted_root));
+        assert!(!player_root_has_tainted_streams(&clean_root));
+        assert!(!is_player_auth_rejection(&ProviderError::Http(
+            "YouTube player request failed: connection reset".to_string()
+        )));
+        assert!(is_player_auth_rejection(&ProviderError::Http(
+            "YouTube player returned HTTP 403".to_string()
+        )));
+    }
+
+    #[test]
+    #[ignore = "requires live YouTube network access"]
+    fn live_resolves_standard_and_kids_audio_without_403() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferric_live_ytm_test_{}",
+            ferric_core::secrets::csprng_hex(4)
+        ));
+        let guest_with_stale_vd = YtmSession::guest("CgtzdGFsZV90YWludGVkX3Zk".to_string());
+        let let_her_go = resolve_and_cache_audio_stream_with_quality(
+            "RBumgq5yVrA",
+            &guest_with_stale_vd,
+            &dir,
+            AudioQuality::High,
+        )
+        .expect("standard track Let Her Go must download completely without HTTP 403");
+        assert!(let_her_go.path.is_file());
+        assert!(fs::metadata(&let_her_go.path).unwrap().len() > 1_500_000);
+
+        let baby_shark = resolve_and_cache_audio_stream_with_quality(
+            "XqZsoesa55w",
+            &guest_with_stale_vd,
+            &dir,
+            AudioQuality::High,
+        )
+        .expect("Made-for-Kids track must download via ANDROID_KIDS fallback without HTTP 403");
+        assert!(baby_shark.path.is_file());
+        assert!(fs::metadata(&baby_shark.path).unwrap().len() > 500_000);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

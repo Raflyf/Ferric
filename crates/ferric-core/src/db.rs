@@ -842,11 +842,17 @@ impl LibraryDb {
     pub fn delete_account_synced_playlists(&mut self) -> CoreResult<usize> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "DELETE FROM playlist_tracks WHERE playlist_id LIKE 'ytm:pl:%' OR playlist_id = 'ytm:home:discover'",
+            "DELETE FROM playlist_tracks WHERE playlist_id IN (\
+                SELECT id FROM playlists \
+                WHERE (id LIKE 'ytm:pl:%' OR id = 'ytm:home:discover') \
+                  AND COALESCE(description, '') NOT LIKE 'Imported %'\
+             )",
             [],
         )?;
         let removed = tx.execute(
-            "DELETE FROM playlists WHERE id LIKE 'ytm:pl:%' OR id = 'ytm:home:discover'",
+            "DELETE FROM playlists \
+             WHERE (id LIKE 'ytm:pl:%' OR id = 'ytm:home:discover') \
+               AND COALESCE(description, '') NOT LIKE 'Imported %'",
             [],
         )?;
         tx.commit()?;
@@ -856,11 +862,17 @@ impl LibraryDb {
     pub fn delete_spotify_synced_playlists(&mut self) -> CoreResult<usize> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "DELETE FROM playlist_tracks WHERE playlist_id LIKE 'spotify:playlist:%' OR playlist_id LIKE 'spotify:premium:playlist:%'",
+            "DELETE FROM playlist_tracks WHERE playlist_id IN (\
+                SELECT id FROM playlists \
+                WHERE (id LIKE 'spotify:playlist:%' OR id LIKE 'spotify:premium:playlist:%') \
+                  AND COALESCE(description, '') NOT LIKE 'Imported %'\
+             )",
             [],
         )?;
         let removed = tx.execute(
-            "DELETE FROM playlists WHERE id LIKE 'spotify:playlist:%' OR id LIKE 'spotify:premium:playlist:%'",
+            "DELETE FROM playlists \
+             WHERE (id LIKE 'spotify:playlist:%' OR id LIKE 'spotify:premium:playlist:%') \
+               AND COALESCE(description, '') NOT LIKE 'Imported %'",
             [],
         )?;
         tx.commit()?;
@@ -870,11 +882,17 @@ impl LibraryDb {
     pub fn delete_spotify_web_synced_playlists(&mut self) -> CoreResult<usize> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "DELETE FROM playlist_tracks WHERE playlist_id LIKE 'spotify:playlist:%'",
+            "DELETE FROM playlist_tracks WHERE playlist_id IN (\
+                SELECT id FROM playlists \
+                WHERE id LIKE 'spotify:playlist:%' \
+                  AND COALESCE(description, '') NOT LIKE 'Imported %'\
+             )",
             [],
         )?;
         let removed = tx.execute(
-            "DELETE FROM playlists WHERE id LIKE 'spotify:playlist:%'",
+            "DELETE FROM playlists \
+             WHERE id LIKE 'spotify:playlist:%' \
+               AND COALESCE(description, '') NOT LIKE 'Imported %'",
             [],
         )?;
         tx.commit()?;
@@ -884,11 +902,17 @@ impl LibraryDb {
     pub fn delete_spotify_premium_synced_playlists(&mut self) -> CoreResult<usize> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "DELETE FROM playlist_tracks WHERE playlist_id LIKE 'spotify:premium:playlist:%'",
+            "DELETE FROM playlist_tracks WHERE playlist_id IN (\
+                SELECT id FROM playlists \
+                WHERE id LIKE 'spotify:premium:playlist:%' \
+                  AND COALESCE(description, '') NOT LIKE 'Imported %'\
+             )",
             [],
         )?;
         let removed = tx.execute(
-            "DELETE FROM playlists WHERE id LIKE 'spotify:premium:playlist:%'",
+            "DELETE FROM playlists \
+             WHERE id LIKE 'spotify:premium:playlist:%' \
+               AND COALESCE(description, '') NOT LIKE 'Imported %'",
             [],
         )?;
         tx.commit()?;
@@ -2483,9 +2507,20 @@ mod tests {
             description: String::new(),
             thumbnail_url: None,
         };
+        let pl_imported = Playlist {
+            id: "spotify:playlist:imported1".to_string(),
+            name: "Public Imported".to_string(),
+            source: TrackSource::Spotify,
+            etag: None,
+            track_count: 0,
+            description: "Imported via Spotify Public Link".to_string(),
+            thumbnail_url: None,
+        };
         db.upsert_playlist(&pl_web, &[]).expect("upsert web");
         db.upsert_playlist(&pl_prem, &[]).expect("upsert prem");
         db.upsert_playlist(&pl_yt, &[]).expect("upsert yt");
+        db.upsert_playlist(&pl_imported, &[])
+            .expect("upsert imported");
 
         let removed_prem = db
             .delete_spotify_premium_synced_playlists()
@@ -2499,6 +2534,7 @@ mod tests {
             .collect();
         assert!(ids_after_prem.contains(&pl_web.id));
         assert!(ids_after_prem.contains(&pl_yt.id));
+        assert!(ids_after_prem.contains(&pl_imported.id));
         assert!(!ids_after_prem.contains(&pl_prem.id));
 
         let removed_web = db
@@ -2511,7 +2547,9 @@ mod tests {
             .into_iter()
             .map(|p| p.id)
             .collect();
-        assert_eq!(ids_after_web, vec![pl_yt.id]);
+        assert!(ids_after_web.contains(&pl_yt.id));
+        assert!(ids_after_web.contains(&pl_imported.id));
+        assert_eq!(ids_after_web.len(), 2);
     }
 
     #[test]

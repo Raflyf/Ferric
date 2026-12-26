@@ -185,7 +185,38 @@ object PlaybackFocusCoordinator {
      */
     fun requestFocusForPlayback(startService: Boolean = true): Boolean {
         if (!initialized) return true
-        if (startService && !FerricPlaybackService.isForegroundActive) {
+        val granted = if (hasFocus) {
+            if (isDucked) {
+                isDucked = false
+                storeRef.setDucking(false)
+            }
+            true
+        } else {
+            when (audioManager.requestAudioFocus(focusRequest)) {
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                    hasFocus = true
+                    resumeOnFocusGain = false
+                    if (isDucked) {
+                        isDucked = false
+                    }
+                    storeRef.setDucking(false)
+                    true
+                }
+                AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                    hasFocus = false
+                    resumeOnFocusGain = true
+                    false
+                }
+                else -> {
+                    hasFocus = false
+                    resumeOnFocusGain = false
+                    false
+                }
+            }
+        }
+        // Only start the foreground service after AudioFocus is granted so denied/delayed focus
+        // (e.g. during an active phone call) never strands a buttonless ongoing FGS notification.
+        if (granted && startService && !FerricPlaybackService.isForegroundActive) {
             runCatching {
                 ContextCompat.startForegroundService(
                     appContext,
@@ -193,34 +224,7 @@ object PlaybackFocusCoordinator {
                 )
             }
         }
-        if (hasFocus) {
-            if (isDucked) {
-                isDucked = false
-                storeRef.setDucking(false)
-            }
-            return true
-        }
-        return when (audioManager.requestAudioFocus(focusRequest)) {
-            AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
-                hasFocus = true
-                resumeOnFocusGain = false
-                if (isDucked) {
-                    isDucked = false
-                }
-                storeRef.setDucking(false)
-                true
-            }
-            AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
-                hasFocus = false
-                resumeOnFocusGain = true
-                false
-            }
-            else -> {
-                hasFocus = false
-                resumeOnFocusGain = false
-                false
-            }
-        }
+        return granted
     }
 
     fun onExplicitPause() {
@@ -375,11 +379,39 @@ class FerricPlaybackService : MediaSessionService() {
         noisyRegistered = true
 
         val devCb = object : AudioDeviceCallback() {
+            private fun isExternalMediaOutputSink(dev: AudioDeviceInfo): Boolean {
+                if (!dev.isSink) return false
+                val type = dev.type
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+                ) {
+                    return true
+                }
+                return type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    type == AudioDeviceInfo.TYPE_HEARING_AID
+            }
+
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
                 store.refreshOutputRoute()
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                val removedExternal = removedDevices?.any(::isExternalMediaOutputSink) == true
+                if (removedExternal) {
+                    val remainingExternal = runCatching {
+                        audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                            .any(::isExternalMediaOutputSink)
+                    }.getOrDefault(false)
+                    val ui = store.uiState.value
+                    if (!remainingExternal && ui.connectState.isLocalActiveSpeaker && ui.isPlaying) {
+                        PlaybackFocusCoordinator.onExplicitPause()
+                        store.pauseLocalOnly()
+                    }
+                }
                 store.refreshOutputRoute()
             }
         }
@@ -517,7 +549,8 @@ class FerricPlaybackService : MediaSessionService() {
                 return START_NOT_STICKY
             }
         }
-        if (!foregroundPromoted && !hasActiveForegroundMediaNotification() && !promoteToForegroundImmediately()) {
+        val promotedPlaceholder = !foregroundPromoted && !hasActiveForegroundMediaNotification()
+        if (promotedPlaceholder && !promoteToForegroundImmediately()) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -531,10 +564,12 @@ class FerricPlaybackService : MediaSessionService() {
                     dev.livelydesk.ferric.widget.ACTION_WIDGET_PREV ->
                         store.handleWidgetPrevSuspend()
                 }
-                // If cold-start widget resume failed (e.g. offline/focus denied/empty queue), demote
-                // so the placeholder "Preparing playback" FGS notification never stays stuck.
+                // If widget command did not result in active playback (e.g. offline/focus denied/empty queue
+                // or paused track failed to resume), demote the bare placeholder FGS notification cleanly.
                 val after = store.uiState.value
-                if (!after.activeDisplayIsPlaying() && after.activeDisplayTrack() == null) {
+                if (!after.activeDisplayIsPlaying() &&
+                    (promotedPlaceholder || after.activeDisplayTrack() == null)
+                ) {
                     foregroundPromoted = false
                     isForegroundActive = false
                     ServiceCompat.stopForeground(

@@ -11,11 +11,29 @@ use rubato::{
     Adjustable, Async, FixedAsync, Indexing, Resampler, SincInterpolationParameters, WindowFunction,
 };
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "android")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
+#[cfg(target_os = "android")]
+use std::time::Instant;
+
+/// Grace window on Android between Oboe `on_error_after_close` and reopening the default output
+/// stream when playback was active. Gives `ACTION_AUDIO_BECOMING_NOISY` / `AudioDeviceCallback`
+/// time to pause on headset/Bluetooth unplug so audio never blasts briefly out of the phone speaker,
+/// while still auto-resuming smoothly when headphones/Bluetooth connect.
+#[cfg(target_os = "android")]
+const ANDROID_DISCONNECT_GRACE_MS: u64 = 320;
+
+#[cfg(target_os = "android")]
+#[inline]
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::{Limit, Tier};
@@ -50,6 +68,9 @@ pub struct AudioTelemetry {
     pub(crate) active_epoch: AtomicU32,
     /// Set to `true` when WASAPI/cpal reports a stream disconnect or device stall.
     pub(crate) device_lost: AtomicBool,
+    /// Monotonic timestamp (ms) when `mark_device_lost()` fired on Android.
+    #[cfg(target_os = "android")]
+    pub(crate) device_lost_at_ms: AtomicU64,
     /// Preserves intent to resume playback once a disconnected audio output recovers.
     pub(crate) resume_on_recovery: AtomicBool,
     /// Incremented by the audio output callback on every render burst to detect silent stalls.
@@ -132,6 +153,9 @@ impl AudioTelemetry {
         if self.is_playing.swap(false, Ordering::AcqRel) {
             self.resume_on_recovery.store(true, Ordering::Release);
         }
+        #[cfg(target_os = "android")]
+        self.device_lost_at_ms
+            .store(monotonic_ms(), Ordering::Release);
         self.device_lost.store(true, Ordering::Release);
         self.wake_supervisor();
     }
@@ -585,6 +609,14 @@ fn poll_recovery_inner(
         if !telemetry.device_lost.load(Ordering::Acquire) {
             return false;
         }
+        #[cfg(target_os = "android")]
+        if telemetry.resume_on_recovery.load(Ordering::Acquire) {
+            let lost_at = telemetry.device_lost_at_ms.load(Ordering::Acquire);
+            if lost_at != 0 && monotonic_ms().saturating_sub(lost_at) < ANDROID_DISCONNECT_GRACE_MS
+            {
+                return false;
+            }
+        }
         let now = std::time::Instant::now();
         if let Some(prev) = slot.last_recovery_attempt
             && now.duration_since(prev) < Duration::from_millis(1_500)
@@ -616,6 +648,13 @@ fn poll_recovery_inner(
             let should_play = telemetry.is_playing.load(Ordering::Acquire)
                 || telemetry.resume_on_recovery.swap(false, Ordering::AcqRel);
             if should_play {
+                if !want_play && new_stream.play().is_err() {
+                    telemetry.resume_on_recovery.store(true, Ordering::Release);
+                    telemetry.device_lost.store(true, Ordering::Release);
+                    slot.stream = Some(new_stream);
+                    slot.stream_paused = true;
+                    return false;
+                }
                 telemetry.is_playing.store(true, Ordering::Release);
             } else if want_play {
                 let _ = new_stream.pause();
@@ -732,8 +771,9 @@ impl AudioEngine {
                     let (wake_lock, wake_cv) = &sup_tel.supervisor_wake;
                     while !sup_stop.load(Ordering::Acquire) {
                         poll_recovery_inner(&sup_slot, &sup_tel, &sup_tx);
+                        let dev_lost = sup_tel.device_lost.load(Ordering::Acquire);
                         let active = sup_tel.is_playing.load(Ordering::Acquire)
-                            || sup_tel.device_lost.load(Ordering::Acquire)
+                            || dev_lost
                             || !sup_tel.idle_silent.load(Ordering::Acquire);
                         let mut guard = wake_lock.lock().unwrap_or_else(|p| p.into_inner());
                         if sup_stop.load(Ordering::Acquire) {
@@ -744,8 +784,9 @@ impl AudioEngine {
                             continue;
                         }
                         if active {
+                            let wait_ms = if dev_lost { 100 } else { 450 };
                             let (g, _) = wake_cv
-                                .wait_timeout(guard, Duration::from_millis(450))
+                                .wait_timeout(guard, Duration::from_millis(wait_ms))
                                 .unwrap_or_else(|p| p.into_inner());
                             let mut g = g;
                             *g = false;
@@ -870,6 +911,19 @@ impl AudioEngine {
                         .resume_on_recovery
                         .swap(false, Ordering::AcqRel);
                 if should_play {
+                    if !want_play && new_stream.play().is_err() {
+                        self.telemetry
+                            .resume_on_recovery
+                            .store(true, Ordering::Release);
+                        self.telemetry.device_lost.store(true, Ordering::Release);
+                        slot.stream = Some(new_stream);
+                        slot.stream_paused = true;
+                        drop(slot);
+                        self.wake_supervisor();
+                        return Err(AudioError::Device(
+                            "Failed to start switched audio output stream".to_string(),
+                        ));
+                    }
                     self.telemetry.is_playing.store(true, Ordering::Release);
                     self.telemetry.idle_silent.store(false, Ordering::Release);
                 } else if want_play {
@@ -926,14 +980,22 @@ impl AudioEngine {
     }
 
     pub fn send(&self, cmd: EngineCommand) {
-        let needs_audio_wake = matches!(
+        if matches!(cmd, EngineCommand::Pause | EngineCommand::Stop) {
+            // Immediately cancel any pending disconnect-recovery auto-resume (e.g. Android
+            // ACTION_AUDIO_BECOMING_NOISY arriving during the route-change grace window).
+            self.telemetry
+                .resume_on_recovery
+                .store(false, Ordering::Release);
+        }
+        let explicit_play_start = matches!(
             cmd,
             EngineCommand::LoadAndPlay(_)
                 | EngineCommand::LoadAndPlayTrack { .. }
                 | EngineCommand::CrossfadeToTrack { .. }
                 | EngineCommand::Play
-                | EngineCommand::TogglePlayPause
         );
+        let needs_audio_wake = explicit_play_start || matches!(cmd, EngineCommand::TogglePlayPause);
+        let _ = self.cmd_tx.send(cmd);
         if needs_audio_wake {
             self.telemetry.idle_silent.store(false, Ordering::Release);
             {
@@ -947,13 +1009,17 @@ impl AudioEngine {
                         && stream.play().is_err()
                     {
                         slot.stream_paused = true;
+                        if explicit_play_start {
+                            self.telemetry
+                                .resume_on_recovery
+                                .store(true, Ordering::Release);
+                        }
                         self.telemetry.device_lost.store(true, Ordering::Release);
                     }
                 }
             }
             self.wake_supervisor();
         }
-        let _ = self.cmd_tx.send(cmd);
     }
 
     #[inline]

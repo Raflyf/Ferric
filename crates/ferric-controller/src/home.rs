@@ -637,11 +637,11 @@ impl FerricController {
 
                 let final_snap = {
                     let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                    st.is_loading_more_home = false;
-                    st.home_cache.is_loading_more = false;
                     if st.home_gen != gen_id {
                         return;
                     }
+                    st.is_loading_more_home = false;
+                    st.home_cache.is_loading_more = false;
 
                     match res {
                         Ok(more) => {

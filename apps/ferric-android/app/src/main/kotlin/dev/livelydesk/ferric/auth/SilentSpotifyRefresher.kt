@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
@@ -26,9 +27,41 @@ class SilentSpotifyRefresher(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val inFlight = AtomicBoolean(false)
+    private val backoffLock = Any()
+    private var windowStartElapsedMs = 0L
+    private var attemptsInWindow = 0
+
+    companion object {
+        private const val BACKOFF_WINDOW_MS = 5 * 60 * 1000L
+        private const val MAX_ATTEMPTS_PER_WINDOW = 2
+    }
+
+    fun resetBackoff() {
+        synchronized(backoffLock) {
+            windowStartElapsedMs = 0L
+            attemptsInWindow = 0
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     fun triggerRefresh() {
+        val allowed = synchronized(backoffLock) {
+            val now = SystemClock.elapsedRealtime()
+            if (windowStartElapsedMs == 0L || now - windowStartElapsedMs >= BACKOFF_WINDOW_MS) {
+                windowStartElapsedMs = now
+                attemptsInWindow = 0
+            }
+            if (attemptsInWindow >= MAX_ATTEMPTS_PER_WINDOW) {
+                false
+            } else {
+                attemptsInWindow += 1
+                true
+            }
+        }
+        if (!allowed) {
+            onFailed()
+            return
+        }
         if (!inFlight.compareAndSet(false, true)) return
         mainHandler.post {
             var wvRef: WebView? = null

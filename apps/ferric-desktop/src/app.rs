@@ -3217,7 +3217,7 @@ live_design! {
                                                 <View> {
                                                     width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 10,
                                                     lbl_t_ab_name = <Label> { draw_text: { color: #F4F4F7, text_style: <THEME_FONT_DISPLAY> { font_size: 14.5 } }, text: "Ferric" }
-                                                    about_version_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 9.2 } }, text: "v0.1.4 · Windows x64" }
+                                                    about_version_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 9.2 } }, text: "v0.1.5 · Windows x64" }
                                                 }
                                                 lbl_m_ab_tagline = <Label> {
                                                     width: Fill,
@@ -4421,6 +4421,10 @@ pub struct App {
     radio_loading: bool,
     #[rust]
     spotify_sync_in_flight: bool,
+    #[rust]
+    ytm_auth_gen: u64,
+    #[rust]
+    spotify_auth_gen: u64,
     #[rust]
     theme: ThemeConfig,
     #[rust]
@@ -13270,7 +13274,11 @@ impl App {
                 let artist = t.artist.replace(['\r', '\n'], " ");
                 let title = t.title.replace(['\r', '\n'], " ");
                 let _ = writeln!(out, "#EXTINF:{secs},{artist} - {title}");
-                if let Some(p) = &t.path {
+                if let Some(p) = t
+                    .path
+                    .as_deref()
+                    .filter(|p| !Self::is_ephemeral_stream_cache_path(p))
+                {
                     let path_line = p.to_string_lossy().replace(['\r', '\n'], "");
                     if !path_line.is_empty() {
                         let _ = writeln!(out, "{path_line}");
@@ -13512,6 +13520,53 @@ impl App {
     /// Dispatches local playback or async online/Subsonic resolution.
     /// Returns:
     /// - `Some(true)`: local file dispatched directly to audio engine
+    fn is_ephemeral_stream_cache_path(path: &std::path::Path) -> bool {
+        path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(s) if s.eq_ignore_ascii_case("stream_cache")
+            )
+        })
+    }
+
+    fn is_track_path_usable_for_quality(&self, track: &Track, path: &std::path::Path) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        if !Self::is_ephemeral_stream_cache_path(path) {
+            return true;
+        }
+        if track.source == TrackSource::Subsonic {
+            return true;
+        }
+        let suffix = self.dsp.audio_quality.cache_suffix();
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.ends_with(&format!("_{suffix}")))
+    }
+
+    fn remove_profile_dir_race_free(profile_dir: PathBuf) {
+        if !profile_dir.exists() {
+            return;
+        }
+        let nonce = ferric_core::secrets::csprng_hex(6);
+        let staged = profile_dir.with_file_name(format!(
+            "{}.removing.{nonce}",
+            profile_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("profile")
+        ));
+        let target = if std::fs::rename(&profile_dir, &staged).is_ok() {
+            staged
+        } else {
+            profile_dir
+        };
+        thread::spawn(move || {
+            let _ = std::fs::remove_dir_all(target);
+        });
+    }
+
     /// - `Some(false)`: async online/Subsonic stream download started (buffering, not yet playing)
     /// - `None`: unplayable track or missing account credentials
     fn play_track_inner_with_handoff(
@@ -13534,7 +13589,12 @@ impl App {
         if !is_hidden && let Some(cache) = &mut self.artwork {
             cache.pin_active_track(Some(&track));
         }
-        if let Some(path) = track.path.as_ref().filter(|p| p.is_file()).cloned() {
+        if let Some(path) = track
+            .path
+            .as_ref()
+            .filter(|p| self.is_track_path_usable_for_quality(&track, p))
+            .cloned()
+        {
             self.pending_stream_track_id = None;
             self.pending_stream_track = None;
             self.pending_handoff_seek_ms = None;
@@ -14704,15 +14764,22 @@ impl App {
         let Some(tx) = self.bg_tx.clone() else {
             return;
         };
+        let auth_gen = self.ytm_auth_gen;
         self.ui
             .label(id!(oauth_status_lbl))
             .set_text(cx, "Syncing your YouTube Music library...");
         thread::spawn(move || match fetch_account_library(&session) {
             Ok(lib) => {
-                let _ = tx.send(BgMessage::YtmAccountSynced(Box::new(lib)));
+                let _ = tx.send(BgMessage::YtmAccountSynced {
+                    auth_gen,
+                    lib: Box::new(lib),
+                });
             }
             Err(err) => {
-                let _ = tx.send(BgMessage::YtmAccountSyncFailed(err.to_string()));
+                let _ = tx.send(BgMessage::YtmAccountSyncFailed {
+                    auth_gen,
+                    error: err.to_string(),
+                });
             }
         });
     }
@@ -14823,6 +14890,7 @@ impl App {
                     .map(|snap| (pl.id.clone(), snap.to_string()))
             })
             .collect();
+        let auth_gen = self.spotify_auth_gen;
         self.spotify_sync_in_flight = true;
         self.ui.label(status_lbl).set_text(
             cx,
@@ -14840,10 +14908,14 @@ impl App {
                 match sync_spotify_catalog_with_snapshots(&token, &existing_snapshots, web_session)
                 {
                     Ok(report) => BgMessage::SpotifyCatalogSynced {
+                        auth_gen,
                         web_session,
                         report: Box::new(report),
                     },
-                    Err(err) => BgMessage::SpotifySyncFailed(err.to_string()),
+                    Err(err) => BgMessage::SpotifySyncFailed {
+                        auth_gen,
+                        error: err.to_string(),
+                    },
                 };
             let _ = tx.send(msg);
         });
@@ -16068,7 +16140,7 @@ impl App {
                     self.queue.set_shuffle(state.shuffle_enabled);
                     self.session_state.repeat = state.repeat_mode;
                     self.session_state.shuffle = state.shuffle_enabled;
-                    self.queue.set_tracks(tracks, Some(idx));
+                    self.queue.set_tracks_preserving_order(tracks, Some(idx));
                     let now_utc = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)
@@ -16403,6 +16475,9 @@ impl App {
         self.ui
             .label(id!(update_popup_notes))
             .set_text(cx, &info.summary);
+        self.ui
+            .button(id!(update_now_btn))
+            .set_text(cx, "Download & Install");
         self.sync_video_bounds(cx);
         self.start_motion(cx);
         self.ui.redraw(cx);
@@ -16715,6 +16790,9 @@ impl App {
                         if let Some(engine) = &self.connect_engine {
                             engine.send_remote_action(RemoteAction::TogglePlayPause);
                         }
+                    } else if self.pending_stream_track_id.is_some() {
+                        self.pending_handoff_paused = !self.pending_handoff_paused;
+                        self.push_connect_playback_snapshot_override(Some(false), None);
                     } else if let Some(a) = &self.audio {
                         let was_playing = a.telemetry().is_playing;
                         a.send(EngineCommand::TogglePlayPause);
@@ -17302,6 +17380,8 @@ impl App {
                 }
                 BgMessage::GoogleLoginResult(outcome) => match outcome {
                     GoogleLoginOutcome::SignedIn { cookie, sapisid } => {
+                        self.ytm_auth_gen = self.ytm_auth_gen.wrapping_add(1);
+                        ferric_providers::ytmusic::reset_visionos_auth_flag();
                         self.ytm_signed_out_recently = false;
                         self.accounts.youtube_connected = true;
                         self.accounts.youtube_cookie = cookie;
@@ -17326,7 +17406,14 @@ impl App {
                         self.ui.label(id!(oauth_status_lbl)).set_text(cx, &clean);
                     }
                 },
-                BgMessage::YtmAccountSynced(lib) => {
+                BgMessage::YtmAccountSynced { auth_gen, lib } => {
+                    if auth_gen != self.ytm_auth_gen
+                        || !self.accounts.youtube_connected
+                        || self.accounts.youtube_cookie.trim().is_empty()
+                        || self.accounts.youtube_sapisid.trim().is_empty()
+                    {
+                        continue;
+                    }
                     let lib = *lib;
                     self.accounts.youtube_connected = true;
                     self.accounts.youtube_channel_name = lib.display_name.clone();
@@ -17364,14 +17451,21 @@ impl App {
                     self.spawn_ytm_rich_home(cx, 0, None, false);
                     self.spawn_recommended_stations(cx, false);
                 }
-                BgMessage::YtmAccountSyncFailed(err) => {
-                    let clean = friendly_error_context(&err, "sync YouTube Music");
+                BgMessage::YtmAccountSyncFailed { auth_gen, error } => {
+                    if auth_gen != self.ytm_auth_gen || !self.accounts.youtube_connected {
+                        continue;
+                    }
+                    let clean = friendly_error_context(&error, "sync YouTube Music");
                     self.ui.label(id!(oauth_status_lbl)).set_text(cx, &clean);
                 }
                 BgMessage::SpotifyCatalogSynced {
+                    auth_gen,
                     web_session,
                     report,
                 } => {
+                    if auth_gen != self.spotify_auth_gen {
+                        continue;
+                    }
                     self.spotify_sync_in_flight = false;
                     let active_token = if web_session {
                         self.accounts.spotify_web_access_token.trim()
@@ -17460,7 +17554,10 @@ impl App {
                         },
                     );
                 }
-                BgMessage::SpotifySyncFailed(error) => {
+                BgMessage::SpotifySyncFailed { auth_gen, error } => {
+                    if auth_gen != self.spotify_auth_gen {
+                        continue;
+                    }
                     self.spotify_sync_in_flight = false;
                     let clean = friendly_error_context(&error, "sync Spotify");
                     self.ui
@@ -17470,6 +17567,8 @@ impl App {
                 BgMessage::SpotifyWebLoginResult { sp_dc, token_json } => {
                     match ferric_providers::spotify_web::parse_web_token_json(&token_json) {
                         Ok(token) => {
+                            self.spotify_auth_gen = self.spotify_auth_gen.wrapping_add(1);
+                            self.spotify_sync_in_flight = false;
                             self.accounts.spotify_web_cookie = sp_dc;
                             self.accounts.spotify_web_access_token = token;
                             self.accounts.spotify_web_connected = true;
@@ -17673,7 +17772,17 @@ impl App {
                     let mut updated_track: Option<Track> = None;
                     for t in &mut self.all_tracks {
                         if t.id == track_id {
-                            t.path = Some(stream.path.clone());
+                            // Never persist ephemeral `stream_cache` paths into SQLite `tracks.file_path`
+                            // so Audio Quality changes take effect immediately and M3U8 exports stay portable.
+                            if !Self::is_ephemeral_stream_cache_path(&stream.path) {
+                                t.path = Some(stream.path.clone());
+                            } else if t
+                                .path
+                                .as_deref()
+                                .is_some_and(Self::is_ephemeral_stream_cache_path)
+                            {
+                                t.path = None;
+                            }
                             if !video_id.is_empty() {
                                 t.youtube_video_id = Some(video_id.clone());
                             }
@@ -18067,6 +18176,8 @@ impl App {
                 SmtcCommand::Play => {
                     if let Some(engine) = remote_engine {
                         engine.send_remote_action(RemoteAction::Play);
+                    } else if self.pending_stream_track_id.is_some() {
+                        self.pending_handoff_paused = false;
                     } else if let Some(a) = &self.audio {
                         a.send(EngineCommand::Play);
                     }
@@ -18074,6 +18185,11 @@ impl App {
                 SmtcCommand::Pause => {
                     if let Some(engine) = remote_engine {
                         engine.send_remote_action(RemoteAction::Pause);
+                    } else if self.pending_stream_track_id.is_some() {
+                        self.pending_handoff_paused = true;
+                        if let Some(a) = &self.audio {
+                            a.send(EngineCommand::Pause);
+                        }
                     } else if let Some(a) = &self.audio {
                         a.send(EngineCommand::Pause);
                     }
@@ -18081,6 +18197,8 @@ impl App {
                 SmtcCommand::Toggle => {
                     if let Some(engine) = remote_engine {
                         engine.send_remote_action(RemoteAction::TogglePlayPause);
+                    } else if self.pending_stream_track_id.is_some() {
+                        self.pending_handoff_paused = !self.pending_handoff_paused;
                     } else if let Some(a) = &self.audio {
                         a.send(EngineCommand::TogglePlayPause);
                     }
@@ -20144,6 +20262,9 @@ impl App {
                 && let Some(engine) = &self.connect_engine
             {
                 engine.send_remote_action(RemoteAction::TogglePlayPause);
+            } else if self.pending_stream_track_id.is_some() {
+                self.pending_handoff_paused = !self.pending_handoff_paused;
+                self.push_connect_playback_snapshot_override(Some(false), None);
             } else if let Some(audio) = &self.audio {
                 let snap = audio.telemetry();
                 if !snap.is_playing && self.queue.current().is_none() {
@@ -20651,6 +20772,8 @@ impl App {
             self.spawn_ytm_rich_home(cx, 0, None, true);
         }
         if self.ui.button(id!(yt_logout_btn)).clicked(actions) {
+            self.ytm_auth_gen = self.ytm_auth_gen.wrapping_add(1);
+            ferric_providers::ytmusic::reset_visionos_auth_flag();
             self.ytm_signed_out_recently = true;
             self.accounts.zeroize_youtube_secrets();
             self.accounts.youtube_connected = false;
@@ -20659,18 +20782,17 @@ impl App {
             self.accounts.youtube_visitor_data.clear();
             self.accounts.youtube_playlist_count = 0;
             self.sync_connect_accounts();
-            // Offload WebView2 login profile removal to a background thread so UI stays responsive.
-            let profile_dir = app_data_dir().join("webview2_profile");
-            thread::spawn(move || {
-                let _ = std::fs::remove_dir_all(profile_dir);
-            });
+            // Rename profile dir synchronously before background removal so immediate re-login never races.
+            Self::remove_profile_dir_race_free(app_data_dir().join("webview2_profile"));
             if let Some(db) = &mut self.db {
                 let _ = db.save_accounts(&self.accounts);
                 let _ = db.delete_account_synced_playlists();
                 self.playlists = db.list_playlists().unwrap_or_default();
             } else {
-                self.playlists
-                    .retain(|pl| !pl.id.starts_with("ytm:pl:") && pl.id != "ytm:home:discover");
+                self.playlists.retain(|pl| {
+                    pl.description.starts_with("Imported ")
+                        || (!pl.id.starts_with("ytm:pl:") && pl.id != "ytm:home:discover")
+                });
             }
             self.ui.label(id!(oauth_status_lbl)).set_text(
                 cx,
@@ -20697,6 +20819,8 @@ impl App {
                     .label(id!(spotify_web_status_lbl))
                     .set_text(cx, "Spotify is not signed in.");
             } else {
+                self.spotify_auth_gen = self.spotify_auth_gen.wrapping_add(1);
+                self.spotify_sync_in_flight = false;
                 self.accounts.zeroize_spotify_web_secrets();
                 self.accounts.zeroize_spotify_direct_secrets();
                 self.accounts.spotify_web_connected = false;
@@ -20707,11 +20831,10 @@ impl App {
                 self.accounts.spotify_playlist_count = 0;
                 self.accounts.spotify_liked_count = 0;
                 self.sync_connect_accounts();
-                // Clean up Spotify Web browser profile and any legacy capture file off the UI thread.
-                let sp_profile_dir = app_data_dir().join("spotify_web_profile");
+                // Rename profile dir synchronously before background removal so immediate re-login never races.
+                Self::remove_profile_dir_race_free(app_data_dir().join("spotify_web_profile"));
                 let legacy_capture = std::env::temp_dir().join("ferric_spotify_capture.txt");
                 thread::spawn(move || {
-                    let _ = std::fs::remove_dir_all(sp_profile_dir);
                     let _ = std::fs::remove_file(legacy_capture);
                 });
                 if let Some(db) = &mut self.db {
@@ -20721,8 +20844,9 @@ impl App {
                     self.playlists = db.list_playlists().unwrap_or_default();
                 } else {
                     self.playlists.retain(|pl| {
-                        !pl.id.starts_with("spotify:playlist:")
-                            && !pl.id.starts_with("spotify:premium:playlist:")
+                        pl.description.starts_with("Imported ")
+                            || (!pl.id.starts_with("spotify:playlist:")
+                                && !pl.id.starts_with("spotify:premium:playlist:"))
                     });
                 }
                 self.ui.label(id!(spotify_web_status_lbl)).set_text(
@@ -20985,6 +21109,17 @@ impl App {
         ] {
             if self.ui.button(btn).clicked(actions) {
                 self.dsp.audio_quality = aq;
+                self.queue
+                    .clear_cached_stream_paths(Self::is_ephemeral_stream_cache_path);
+                for t in &mut self.all_tracks {
+                    if t.path
+                        .as_deref()
+                        .is_some_and(Self::is_ephemeral_stream_cache_path)
+                    {
+                        t.path = None;
+                    }
+                }
+                self.sync_next_deck_to_engine();
                 self.sync_controls_from_state(cx);
                 self.apply_dsp_live(cx);
                 self.show_toast(cx, &format!("Audio quality: {}", aq.label()));

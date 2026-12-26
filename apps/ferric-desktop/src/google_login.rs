@@ -230,52 +230,36 @@ mod imp {
 })();
 "#;
 
-    /// Reads the token the player fetched for itself. Keeps a short diagnostic payload when the
-    /// capture is empty so the failure can be inspected from the status label and the temp dump.
+    /// Synchronously polls the token captured by `SPOTIFY_TOKEN_HOOK_JS` (since WebView2
+    /// `ExecuteScript` does not await JS Promises and returns `"{}"` for async IIFEs).
+    /// When no token is captured yet, kicks off a single background `/get_access_token` fetch
+    /// that writes into `window.__ferricToken` for the next 900 ms timer tick to read.
     const SPOTIFY_TOKEN_READ_JS: &str = r#"
-(async () => {
-  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  for (let i = 0; i < 20; i += 1) {
-    if (window.__ferricToken) return window.__ferricToken;
-    await wait(500);
-  }
-  const info = { hook: Boolean(window.__ferricTokenHook), href: String(location.href) };
-  try {
-    info.resources = performance.getEntriesByType('resource')
-      .map((e) => e.name)
-      .filter((u) => /token|access/i.test(u))
-      .slice(0, 6);
-  } catch (e) {}
-  try {
-    info.storage = Object.keys(localStorage)
-      .filter((k) => /token|cred|session|auth/i.test(k))
-      .slice(0, 8);
-  } catch (e) {}
-  let body = '';
-  try {
-    const res = await fetch('/get_access_token?reason=transport&productType=web_player', {
+(() => {
+  if (window.__ferricToken) return window.__ferricToken;
+  if (!window.__ferricTokenFetching) {
+    window.__ferricTokenFetching = true;
+    fetch('/get_access_token?reason=transport&productType=web_player', {
       credentials: 'include',
       headers: { 'app-platform': 'WebPlayer' },
-    });
-    info.status = res.status;
-    info.contentType = res.headers.get('content-type');
-    body = await res.text();
-    if (body && body.indexOf('accessToken') !== -1) {
-      try {
-        const parsed = JSON.parse(body);
-        if (parsed && parsed.accessToken && parsed.isAnonymous !== true) return body;
-      } catch (e) {}
-    }
-  } catch (e) {
-    info.fetchError = String(e);
+    })
+      .then((res) => res.text())
+      .then((body) => {
+        if (body && body.indexOf('accessToken') !== -1) {
+          try {
+            const parsed = JSON.parse(body);
+            if (parsed && parsed.accessToken && parsed.isAnonymous !== true) {
+              window.__ferricToken = body;
+            }
+          } catch (e) {}
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        window.__ferricTokenFetching = false;
+      });
   }
-  for (let i = 0; i < 20; i += 1) {
-    if (window.__ferricToken) return window.__ferricToken;
-    await wait(500);
-  }
-  if (window.__ferricToken) return window.__ferricToken;
-  info.bodyHead = String(body).slice(0, 500);
-  return 'ERR:' + JSON.stringify(info);
+  return null;
 })()
 "#;
 
@@ -341,6 +325,7 @@ mod imp {
         done_cb: DoneSlot,
         capture_in_flight: Rc<Cell<bool>>,
         destroyed: Rc<Cell<bool>>,
+        token_poll_ticks: Rc<Cell<u32>>,
         target: LoginTarget,
     }
 
@@ -872,12 +857,16 @@ mod imp {
         let nav_done = Rc::clone(&done_cb);
         let nav_flag = Rc::clone(&capture_in_flight);
         let nav_dead = Rc::clone(&destroyed);
+        let token_poll_ticks = Rc::new(Cell::new(0_u32));
+        let nav_ticks = Rc::clone(&token_poll_ticks);
         let nav_handler =
             NavigationCompletedEventHandler::create(Box::new(move |sender, _args| {
                 if !nav_dead.get()
                     && let Some(wv) = sender
                 {
-                    try_capture_ytm_cookies(hwnd, &wv, &nav_done, &nav_flag, &nav_dead, target);
+                    try_capture_ytm_cookies(
+                        hwnd, &wv, &nav_done, &nav_flag, &nav_dead, &nav_ticks, target,
+                    );
                 }
                 Ok(())
             }));
@@ -885,11 +874,14 @@ mod imp {
         let src_done = Rc::clone(&done_cb);
         let src_flag = Rc::clone(&capture_in_flight);
         let src_dead = Rc::clone(&destroyed);
+        let src_ticks = Rc::clone(&token_poll_ticks);
         let src_handler = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
             if !src_dead.get()
                 && let Some(wv) = sender
             {
-                try_capture_ytm_cookies(hwnd, &wv, &src_done, &src_flag, &src_dead, target);
+                try_capture_ytm_cookies(
+                    hwnd, &wv, &src_done, &src_flag, &src_dead, &src_ticks, target,
+                );
             }
             Ok(())
         }));
@@ -916,6 +908,7 @@ mod imp {
                 done_cb,
                 capture_in_flight,
                 destroyed,
+                token_poll_ticks,
                 target,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(state) as isize);
@@ -949,6 +942,7 @@ mod imp {
         done_cb: &DoneSlot,
         capture_in_flight: &Rc<Cell<bool>>,
         destroyed: &Rc<Cell<bool>>,
+        token_poll_ticks: &Rc<Cell<u32>>,
         target: LoginTarget,
     ) {
         if destroyed.get() || capture_in_flight.get() || done_cb.borrow().is_none() {
@@ -978,6 +972,7 @@ mod imp {
         let done_slot = Rc::clone(done_cb);
         let flag_slot = Rc::clone(capture_in_flight);
         let dead_slot = Rc::clone(destroyed);
+        let ticks_slot = Rc::clone(token_poll_ticks);
         let wv_for_capture = webview.clone();
 
         let handler = GetCookiesCompletedHandler::create(Box::new(move |status, list_opt| {
@@ -1034,10 +1029,11 @@ mod imp {
                 match target {
                     LoginTarget::Spotify => {
                         // Keep `flag_slot` set while `ExecuteScript` runs so timer/navigation ticks
-                        // cannot pile up concurrent JS token fetches.
+                        // cannot pile up concurrent JS token polls.
                         let done_inner = Rc::clone(&done_slot);
                         let dead_inner = Rc::clone(&dead_slot);
                         let flag_inner = Rc::clone(&flag_slot);
+                        let ticks_inner = Rc::clone(&ticks_slot);
                         let wv_inner = wv_for_capture.clone();
                         let exec = ExecuteScriptCompletedHandler::create(Box::new(
                             move |status, result| {
@@ -1045,17 +1041,48 @@ mod imp {
                                 if status.is_err() || dead_inner.get() {
                                     return Ok(());
                                 }
-                                emit_once(
-                                    &done_inner,
-                                    LoginPayload::SpotifySession {
-                                        cookie: cookie_header.clone(),
-                                        token_json: result,
-                                    },
-                                );
-                                // SAFETY: Close the login window once the session payload is out.
-                                unsafe {
-                                    let _ =
-                                        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                                if ferric_providers::spotify_web::parse_web_token_json(&result)
+                                    .is_ok()
+                                {
+                                    emit_once(
+                                        &done_inner,
+                                        LoginPayload::SpotifySession {
+                                            cookie: cookie_header.clone(),
+                                            token_json: result,
+                                        },
+                                    );
+                                    // SAFETY: Close the login window once a valid access token is captured.
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(hwnd),
+                                            WM_CLOSE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    return Ok(());
+                                }
+                                let ticks = ticks_inner.get().saturating_add(1);
+                                ticks_inner.set(ticks);
+                                if ticks >= 25 {
+                                    emit_once(
+                                        &done_inner,
+                                        LoginPayload::SpotifySession {
+                                            cookie: cookie_header.clone(),
+                                            token_json:
+                                                "ERR:Timed out waiting for Spotify access token"
+                                                    .to_string(),
+                                        },
+                                    );
+                                    // SAFETY: Close the login window after bounded token poll timeout.
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(hwnd),
+                                            WM_CLOSE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
                                 }
                                 Ok(())
                             },
@@ -1137,6 +1164,7 @@ mod imp {
                             &state.done_cb,
                             &state.capture_in_flight,
                             &state.destroyed,
+                            &state.token_poll_ticks,
                             state.target,
                         );
                     }

@@ -392,6 +392,16 @@ pub enum BgMessage {
         skipped_tracks: usize,
     },
     CloudPlaylistMutationNotice(String),
+    CloudHistorySynced {
+        manual: bool,
+        result: Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                ferric_providers::cloud_sync::CloudSyncOutcome,
+            )>,
+            String,
+        >,
+    },
     Connect(Box<ferric_sync::ConnectEvent>),
 }
 

@@ -1,0 +1,4 @@
+project_id = "glycwcshkeujrfaqxzrj"
+
+[functions.ferric-recap-sync]
+verify_jwt = false

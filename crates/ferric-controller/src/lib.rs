@@ -152,6 +152,8 @@ struct ControllerState {
     last_history_sync_at: HashMap<String, Instant>,
     history_sync_pages: HashMap<String, u32>,
     history_sync_last_since: HashMap<String, i64>,
+    cloud_sync_session: Option<ferric_providers::cloud_sync::CloudSyncSession>,
+    last_cloud_sync_at: Option<Instant>,
 }
 
 struct MonitorSync {
@@ -182,6 +184,7 @@ pub struct FerricController {
     monitor_handle: Mutex<Option<thread::JoinHandle<()>>>,
     update_download_cancel: Mutex<Option<Arc<AtomicBool>>>,
     spectrum_enabled: AtomicBool,
+    cloud_sync_in_flight: AtomicBool,
 }
 
 struct MonitorTrackChange {
@@ -349,6 +352,8 @@ impl FerricController {
                 last_history_sync_at: HashMap::new(),
                 history_sync_pages: HashMap::new(),
                 history_sync_last_since: HashMap::new(),
+                cloud_sync_session: None,
+                last_cloud_sync_at: None,
             }),
             audio: Mutex::new(None),
             audio_init_lock: Mutex::new(()),
@@ -361,6 +366,7 @@ impl FerricController {
             monitor_handle: Mutex::new(None),
             update_download_cancel: Mutex::new(None),
             spectrum_enabled: AtomicBool::new(true),
+            cloud_sync_in_flight: AtomicBool::new(false),
         });
 
         {
@@ -401,6 +407,7 @@ impl FerricController {
                     if need_sp {
                         c.sync_spotify_account();
                     }
+                    c.trigger_cloud_history_sync(false, false);
                 });
         }
 
@@ -769,6 +776,7 @@ impl FerricController {
 
         if library_changed {
             self.sink.on_library_changed();
+            self.trigger_cloud_history_sync(false, false);
         }
         self.sink.on_now_playing(current.clone());
         self.sink.on_queue_changed(up_next);
@@ -1428,6 +1436,7 @@ impl FerricController {
         };
         if library_changed {
             self.sink.on_library_changed();
+            self.trigger_cloud_history_sync(false, false);
         }
         if end_of_queue_refresh {
             if !self.extend_queue_up_next() {
@@ -1457,7 +1466,7 @@ impl FerricController {
     }
 
     /// Halt playback, clear the active queue & session tracker, and dismiss Now Playing UI.
-    pub fn stop_playback(&self) {
+    pub fn stop_playback(self: &Arc<Self>) {
         self.send_audio(EngineCommand::Stop);
         self.send_audio(EngineCommand::QueueNext(None));
         let library_changed = {
@@ -1480,6 +1489,7 @@ impl FerricController {
         };
         if library_changed {
             self.sink.on_library_changed();
+            self.trigger_cloud_history_sync(false, false);
         }
         self.sink.on_now_playing(None);
         self.sink.on_queue_changed(Vec::new());
@@ -1814,6 +1824,7 @@ impl FerricController {
         };
         if library_changed {
             self.sink.on_library_changed();
+            self.trigger_cloud_history_sync(false, false);
         }
         self.sink.on_now_playing(Some(prev_track.clone()));
         self.sink.on_queue_changed(up_next);
@@ -2500,6 +2511,7 @@ impl FerricController {
 
         if library_changed {
             self.sink.on_library_changed();
+            self.trigger_cloud_history_sync(false, false);
         }
 
         if load_error_fired {

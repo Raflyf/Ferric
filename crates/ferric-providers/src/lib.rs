@@ -1,4 +1,5 @@
 pub mod autoeq;
+pub mod cloud_sync;
 pub mod local_scanner;
 pub mod lyrics;
 pub mod oauth;

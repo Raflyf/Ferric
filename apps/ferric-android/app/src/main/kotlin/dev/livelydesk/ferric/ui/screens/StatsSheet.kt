@@ -72,7 +72,7 @@ fun StatsSheet(
         ) {
             Text("Listening Stats & Streak", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
             Text(
-                text = "Stored locally in SQLite play_history & synced P2P via Ferric Connect.",
+                text = "Synced automatically to Ferric Cloud (Spotify, YTM & Guest) and P2P via Ferric Connect.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.textSecondary,
             )

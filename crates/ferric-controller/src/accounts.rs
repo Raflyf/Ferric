@@ -213,6 +213,7 @@ impl FerricController {
                         this.sink.on_accounts_changed(status);
                         this.sync_connect_accounts();
                         this.sink.on_library_changed();
+                        this.trigger_cloud_history_sync(true, false);
                         this.sink.on_toast(format!(
                             "Spotify synced: {} playlists, {} liked songs",
                             report.playlists.len() + report.etag_skipped,
@@ -263,6 +264,7 @@ impl FerricController {
             st.accounts.spotify_user_id.clear();
             st.accounts.spotify_playlist_count = 0;
             st.accounts.spotify_liked_count = 0;
+            st.cloud_sync_session = None;
             let _ = st.db.delete_spotify_synced_playlists();
             st.db.save_accounts(&st.accounts)?;
             account_status_from_settings(&st.accounts)
@@ -418,6 +420,7 @@ impl FerricController {
                         this.sink.on_accounts_changed(status);
                         this.sync_connect_accounts();
                         this.sink.on_library_changed();
+                        this.trigger_cloud_history_sync(true, false);
                         this.sink.on_toast(format!(
                             "YouTube Music synced: {pl_count} playlists, {liked_count} liked songs"
                         ));
@@ -448,6 +451,7 @@ impl FerricController {
             st.accounts.youtube_channel_name.clear();
             st.accounts.youtube_account_id.clear();
             st.accounts.youtube_playlist_count = 0;
+            st.cloud_sync_session = None;
             let _ = st.db.delete_account_synced_playlists();
             st.db.save_accounts(&st.accounts)?;
             account_status_from_settings(&st.accounts)
@@ -548,6 +552,7 @@ impl FerricController {
                         this.sink.on_accounts_changed(status);
                         this.sync_connect_accounts();
                         this.sink.on_library_changed();
+                        this.trigger_cloud_history_sync(true, false);
                         this.sink.on_toast(format!(
                             "Subsonic synced: {song_count} songs, {pl_count} playlists"
                         ));

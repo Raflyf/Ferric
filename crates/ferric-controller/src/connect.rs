@@ -152,35 +152,127 @@ impl FerricController {
         engine.update_accounts(sp_id, yt_id);
     }
 
-    /// Explicitly trigger play_history delta sync with all currently connected trusted peers.
-    pub fn request_history_sync_now(&self) {
-        let engine = {
-            self.connect
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone()
-        };
-        let Some(engine) = engine else { return };
-        let snap = engine.snapshot();
-        let peers_to_sync: Vec<(String, i64)> = {
+    /// Explicitly trigger play_history delta sync with all connected trusted Connect peers
+    /// AND Supabase Cloud Sync (for Spotify, YouTube Music, and anonymous Guest users).
+    pub fn request_history_sync_now(self: &Arc<Self>) {
+        if let Some(engine) = self
+            .connect
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            let snap = engine.snapshot();
+            let peers_to_sync: Vec<(String, i64)> = {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let now = std::time::Instant::now();
+                snap.peers
+                    .iter()
+                    .filter(|p| p.connected)
+                    .map(|p| {
+                        st.last_history_sync_at.insert(p.device_id.clone(), now);
+                        st.history_sync_pages.insert(p.device_id.clone(), 0);
+                        let cur = st.db.get_history_sync_cursor(&p.device_id);
+                        let since = cur.saturating_sub(3_600);
+                        st.history_sync_last_since
+                            .insert(p.device_id.clone(), since);
+                        (p.device_id.clone(), since)
+                    })
+                    .collect()
+            };
+            for (peer_id, since) in peers_to_sync {
+                engine.request_history_sync(
+                    peer_id,
+                    since,
+                    ferric_sync::MAX_HISTORY_SYNC_BATCH as u32,
+                );
+            }
+        }
+        self.trigger_cloud_history_sync(true, true);
+    }
+
+    /// Background Supabase Cloud Recap sync for BOTH signed-in accounts (Spotify/YTM)
+    /// and anonymous Guest users (via their 256-bit Guest vault key).
+    pub fn trigger_cloud_history_sync(self: &Arc<Self>, force: bool, show_toast: bool) {
+        if self.cfg.headless_audio || self.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let (proof, cached_session, dev_tag) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let now = std::time::Instant::now();
-            snap.peers
-                .iter()
-                .filter(|p| p.connected)
-                .map(|p| {
-                    st.last_history_sync_at.insert(p.device_id.clone(), now);
-                    st.history_sync_pages.insert(p.device_id.clone(), 0);
-                    let cur = st.db.get_history_sync_cursor(&p.device_id);
-                    let since = cur.saturating_sub(3_600);
-                    st.history_sync_last_since
-                        .insert(p.device_id.clone(), since);
-                    (p.device_id.clone(), since)
-                })
-                .collect()
+            let guest_secret = st.db.get_or_create_guest_sync_secret().ok();
+            let Some(proof) = ferric_providers::cloud_sync::extract_cloud_auth_proof(
+                &st.accounts,
+                guest_secret.as_deref(),
+            ) else {
+                return;
+            };
+            if !force
+                && st
+                    .last_cloud_sync_at
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(120))
+            {
+                return;
+            }
+            if self
+                .cloud_sync_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            st.last_cloud_sync_at = Some(std::time::Instant::now());
+            // Only reuse cached session if it matches the exact active provider prefix.
+            let expected_prefix = proof.owner_prefix();
+            let usable_session = st
+                .cloud_sync_session
+                .clone()
+                .filter(|s| s.owner_account.starts_with(expected_prefix));
+            (proof, usable_session, st.device_tag.clone())
         };
-        for (peer_id, since) in peers_to_sync {
-            engine.request_history_sync(peer_id, since, ferric_sync::MAX_HISTORY_SYNC_BATCH as u32);
+
+        let db_path = self.cfg.data_dir.join("ferric.db");
+        let this = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("ferric-cloud-sync".to_string())
+            .spawn(move || {
+                let res = ferric_providers::cloud_sync::run_cloud_history_sync_with_db(
+                    &db_path,
+                    &dev_tag,
+                    &proof,
+                    cached_session,
+                );
+                this.cloud_sync_in_flight.store(false, Ordering::Release);
+                if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                match res {
+                    Ok((session, outcome)) => {
+                        {
+                            let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            st.cloud_sync_session = Some(session);
+                        }
+                        if outcome.pulled > 0 {
+                            this.sink.on_library_changed();
+                        }
+                        if show_toast {
+                            this.sink.on_toast(format!(
+                                "Cloud Recap synced (+{} uploaded, +{} restored)",
+                                outcome.pushed, outcome.pulled
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if show_toast {
+                            let clean = ferric_core::errors::humanize_error(
+                                &err.to_string(),
+                                Some("sync cloud recap"),
+                            );
+                            this.sink.on_toast(format!("Cloud sync pending: {clean}"));
+                        }
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.cloud_sync_in_flight.store(false, Ordering::Release);
         }
     }
 

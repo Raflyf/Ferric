@@ -4796,6 +4796,12 @@ pub struct App {
     #[rust]
     history_sync_last_since: HashMap<String, i64>,
     #[rust]
+    cloud_sync_session: Option<ferric_providers::cloud_sync::CloudSyncSession>,
+    #[rust]
+    cloud_sync_in_flight: bool,
+    #[rust]
+    last_cloud_sync_at: Option<Instant>,
+    #[rust]
     play_tracker: Option<DesktopPlayTracker>,
     #[rust]
     last_codec_txt: String,
@@ -6182,6 +6188,7 @@ impl App {
         if self.connect_enabled {
             self.start_connect_engine();
         }
+        self.spawn_cloud_history_sync(false, false);
 
         if let Some(brand_buf) = decode_and_downscale_image(BRAND_ICON_PNG, 128) {
             let tex = brand_buf.into_new_texture(cx);
@@ -10974,11 +10981,19 @@ impl App {
     }
 
     fn desktop_owner_account_key(&self) -> String {
-        if self.accounts.spotify_web_connected && !self.accounts.spotify_user_id.trim().is_empty() {
-            return format!("spotify:{}", self.accounts.spotify_user_id.trim());
+        if (self.accounts.spotify_web_connected || self.accounts.spotify_connected)
+            && !self.accounts.spotify_user_id.trim().is_empty()
+        {
+            return format!(
+                "spotify:{}",
+                self.accounts.spotify_user_id.trim().to_ascii_lowercase()
+            );
         }
         if self.accounts.youtube_connected && !self.accounts.youtube_account_id.trim().is_empty() {
-            return format!("ytm:{}", self.accounts.youtube_account_id.trim());
+            return format!(
+                "ytm:{}",
+                self.accounts.youtube_account_id.trim().to_ascii_lowercase()
+            );
         }
         "guest".to_string()
     }
@@ -11326,6 +11341,58 @@ impl App {
                 since,
                 ferric_sync::MAX_HISTORY_SYNC_BATCH as u32,
             );
+        }
+    }
+
+    fn spawn_cloud_history_sync(&mut self, force: bool, manual: bool) {
+        if self.cloud_sync_in_flight {
+            return;
+        }
+        if !force
+            && self
+                .last_cloud_sync_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(120))
+        {
+            return;
+        }
+        let Some(tx) = self.bg_tx.clone() else {
+            return;
+        };
+        let guest_secret = self
+            .db
+            .as_ref()
+            .and_then(|db| db.get_or_create_guest_sync_secret().ok());
+        let Some(proof) = ferric_providers::cloud_sync::extract_cloud_auth_proof(
+            &self.accounts,
+            guest_secret.as_deref(),
+        ) else {
+            return;
+        };
+        let expected_prefix = proof.owner_prefix();
+        let cached_session = self
+            .cloud_sync_session
+            .clone()
+            .filter(|s| s.owner_account.starts_with(expected_prefix));
+        let dev_tag = self.desktop_device_tag();
+        let db_path = app_data_dir().join("ferric.db");
+        self.cloud_sync_in_flight = true;
+        self.last_cloud_sync_at = Some(Instant::now());
+        let spawned = thread::Builder::new()
+            .name("ferric-cloud-sync".to_string())
+            .spawn(move || {
+                let result = ferric_providers::cloud_sync::run_cloud_history_sync_with_db(
+                    &db_path,
+                    &dev_tag,
+                    &proof,
+                    cached_session,
+                )
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::CloudHistorySynced { manual, result });
+                SignalToUI::set_ui_signal();
+            });
+        if spawned.is_err() {
+            self.cloud_sync_in_flight = false;
         }
     }
 
@@ -13351,6 +13418,7 @@ impl App {
         } else {
             tracker.track.duration_ms
         };
+        let mut sync_cloud = false;
         if !tracker.logged && qualifies_as_play(tracker.content_listened_ms, dur) {
             tracker.logged = true;
             let credited = tracker.wall_listened_ms.max(1_000);
@@ -13373,14 +13441,19 @@ impl App {
                     )
                     .ok()
                     .flatten();
+                sync_cloud = tracker.db_row_id.is_some();
             }
         } else if tracker.logged
             && let (Some(row_id), Some(db)) = (tracker.db_row_id, &self.db)
         {
             let _ = db.update_play_history_listened_ms(row_id, tracker.wall_listened_ms.max(1_000));
+            sync_cloud = true;
         }
         if !clear_tracker {
             self.play_tracker = Some(tracker);
+        }
+        if sync_cloud {
+            self.spawn_cloud_history_sync(false, false);
         }
     }
 
@@ -13411,6 +13484,7 @@ impl App {
             } else {
                 snap.duration_ms
             };
+            let mut just_logged = false;
             if !tracker.logged && qualifies_as_play(tracker.content_listened_ms, dur) {
                 tracker.logged = true;
                 let credited = tracker.wall_listened_ms.max(1_000);
@@ -13433,8 +13507,14 @@ impl App {
                         )
                         .ok()
                         .flatten();
+                    just_logged = tracker.db_row_id.is_some();
                 }
             }
+            self.play_tracker = Some(tracker);
+            if just_logged {
+                self.spawn_cloud_history_sync(false, false);
+            }
+            return;
         } else {
             tracker.last_tick_at = None;
             tracker.last_pos_ms = Some(snap.position_ms);
@@ -18333,6 +18413,7 @@ impl App {
                     self.refresh_playlists_grid(cx);
                     self.spawn_ytm_rich_home(cx, 0, None, false);
                     self.spawn_recommended_stations(cx, false);
+                    self.spawn_cloud_history_sync(true, false);
                 }
                 BgMessage::YtmAccountSyncFailed { auth_gen, error } => {
                     if auth_gen != self.ytm_auth_gen || !self.accounts.youtube_connected {
@@ -18430,6 +18511,7 @@ impl App {
                     self.rebuild_library_views(cx);
                     self.refresh_playlists_grid(cx);
                     self.spawn_recommended_stations(cx, false);
+                    self.spawn_cloud_history_sync(true, false);
                     self.show_toast(
                         cx,
                         &if rl_skipped > 0 {
@@ -18646,6 +18728,41 @@ impl App {
                 BgMessage::CloudPlaylistMutationNotice(msg) => {
                     if !window_hidden {
                         self.show_toast(cx, &msg);
+                    }
+                }
+                BgMessage::CloudHistorySynced { manual, result } => {
+                    self.cloud_sync_in_flight = false;
+                    match result {
+                        Ok(boxed) => {
+                            let (session, outcome) = *boxed;
+                            self.cloud_sync_session = Some(session);
+                            if outcome.pulled > 0 && self.recap_open {
+                                let now_unix = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0);
+                                let tz = local_tz_offset_secs();
+                                self.recap_cache = self.db.as_ref().and_then(|db| {
+                                    db.get_annual_recap(self.recap_year, now_unix, tz).ok()
+                                });
+                                self.render_recap_slide(cx);
+                            }
+                            if manual && !window_hidden {
+                                self.show_toast(
+                                    cx,
+                                    &format!(
+                                        "Cloud Recap synced (+{} uploaded, +{} restored)",
+                                        outcome.pushed, outcome.pulled
+                                    ),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if manual && !window_hidden {
+                                let clean = friendly_error_context(&err, "sync cloud recap");
+                                self.show_toast(cx, &format!("Cloud sync pending: {clean}"));
+                            }
+                        }
                     }
                 }
                 BgMessage::StreamReady(payload) => {
@@ -19775,7 +19892,8 @@ impl App {
         }
         if self.ui.button(id!(recap_sync_btn)).clicked(actions) {
             self.request_desktop_history_sync();
-            self.show_toast(cx, "Syncing listening history with connected devices...");
+            self.spawn_cloud_history_sync(true, true);
+            self.show_toast(cx, "Syncing listening history (Cloud + Connect)...");
         }
         if self.ui.button(id!(recap_export_btn)).clicked(actions)
             && let Some(db) = &self.db
@@ -21890,6 +22008,7 @@ impl App {
             self.accounts.youtube_account_id.clear();
             self.accounts.youtube_visitor_data.clear();
             self.accounts.youtube_playlist_count = 0;
+            self.cloud_sync_session = None;
             self.sync_connect_accounts();
             // Rename profile dir synchronously before background removal so immediate re-login never races.
             Self::remove_profile_dir_race_free(app_data_dir().join("webview2_profile"));
@@ -21939,6 +22058,7 @@ impl App {
                 self.accounts.spotify_user_id.clear();
                 self.accounts.spotify_playlist_count = 0;
                 self.accounts.spotify_liked_count = 0;
+                self.cloud_sync_session = None;
                 self.sync_connect_accounts();
                 // Rename profile dir synchronously before background removal so immediate re-login never races.
                 Self::remove_profile_dir_race_free(app_data_dir().join("spotify_web_profile"));

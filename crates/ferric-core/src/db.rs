@@ -8,6 +8,7 @@ use crate::models::{
 use crate::recap::{AnnualRecap, RecapInputRow, build_annual_recap};
 use crate::theme::ThemeConfig;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,18 @@ impl Drop for PairedDeviceRow {
     }
 }
 
+/// Per-account incremental Supabase cloud sync watermark persisted in `settings`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudSyncCursor {
+    pub push_played_at: i64,
+    pub push_row_id: i64,
+    pub pull_played_at: i64,
+    pub pull_uid: String,
+    pub last_sync_unix: i64,
+    pub claimed_guest_key: String,
+}
+
 /// Persistent SQLite WAL database for tracks, playlists, settings, theme, EQ, and cached lyrics.
 pub struct LibraryDb {
     conn: Connection,
@@ -68,6 +81,16 @@ impl LibraryDb {
 
     pub fn open_in_dir(dir: &Path) -> CoreResult<Self> {
         Self::open(&dir.join("ferric.db"))
+    }
+
+    /// Open an already-migrated SQLite WAL database on a background worker thread without
+    /// re-running DDL/PRAGMA migrations (minimizes write-lock contention).
+    pub fn open_existing(path: &Path) -> CoreResult<Self> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "cache_size", -256_i64)?;
+        Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> CoreResult<Self> {
@@ -2109,7 +2132,11 @@ impl LibraryDb {
         let dev = device_id.trim();
         let owner = {
             let trimmed = owner_account.trim();
-            if trimmed.is_empty() { "guest" } else { trimmed }
+            if trimmed.is_empty() {
+                "guest".to_string()
+            } else {
+                trimmed.to_ascii_lowercase()
+            }
         };
         let uid = format!(
             "{}:{}:{}",
@@ -2217,6 +2244,7 @@ impl LibraryDb {
         let clip = |s: &str, max: usize| -> String { s.trim().chars().take(max).collect() };
         let tx = self.conn.transaction()?;
         let mut inserted = 0usize;
+        let mut min_inserted_ts: Option<i64> = None;
         for ev in events.iter().take(120) {
             let uid = clip(&ev.event_uid, 128);
             let tid = clip(&ev.track_id, 256);
@@ -2252,9 +2280,30 @@ impl LibraryDb {
             )?;
             if changed > 0 {
                 inserted += 1;
+                min_inserted_ts =
+                    Some(min_inserted_ts.map_or(ev.played_at, |cur| cur.min(ev.played_at)));
             }
         }
         tx.commit()?;
+        if let Some(min_ts) = min_inserted_ts {
+            let mut map: HashMap<String, CloudSyncCursor> = self
+                .get_setting("cloud_sync_cursors")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let rewind_to = min_ts.saturating_sub(1).max(0);
+            let mut dirty = false;
+            for cur in map.values_mut() {
+                if cur.push_played_at > rewind_to {
+                    cur.push_played_at = rewind_to;
+                    cur.push_row_id = 0;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                let _ = self.set_setting("cloud_sync_cursors", &map);
+            }
+        }
         Ok(inserted)
     }
 
@@ -2281,18 +2330,253 @@ impl LibraryDb {
         Ok(())
     }
 
-    /// Automatically migrate any local guest listening history into the newly signed-in account key
+    /// Return or generate a 256-bit CSPRNG secret for anonymous Guest Cloud Recap Sync,
+    /// encrypted at rest via OS DPAPI / Android Keystore.
+    pub fn get_or_create_guest_sync_secret(&self) -> CoreResult<String> {
+        if let Some(stored) = self.get_setting::<String>("guest_sync_secret")? {
+            let outcome = crate::secrets::unprotect_secret_checked(&stored);
+            let clean = outcome.plaintext.trim().to_ascii_lowercase();
+            if clean.len() >= 32
+                && clean.len() <= 128
+                && clean.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                if outcome.needs_migration
+                    && let Ok(enc) = crate::secrets::protect_secret(&clean)
+                {
+                    let _ = self.set_setting("guest_sync_secret", &enc);
+                }
+                return Ok(clean);
+            }
+        }
+        let generated = crate::secrets::csprng_hex(32);
+        let protected = crate::secrets::protect_secret(&generated)?;
+        self.set_setting("guest_sync_secret", &protected)?;
+        Ok(generated)
+    }
+
+    /// Automatically migrate any local guest listening history (both bare `'guest'` and
+    /// anonymous `'guest:<hash>'` rows) into the newly signed-in account key
     /// (`"spotify:<id>"` or `"ytm:<id>"`) so zero Recap history is lost when signing in.
     pub fn claim_guest_play_history(&self, account_key: &str) -> CoreResult<usize> {
-        let key = account_key.trim();
-        if key.is_empty() || key == "guest" {
+        let key = account_key.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "guest" || key.starts_with("guest:") {
             return Ok(0);
         }
         let changed = self.conn.execute(
-            "UPDATE play_history SET owner_account = ?1 WHERE owner_account = '' OR owner_account = 'guest'",
+            "UPDATE play_history SET owner_account = ?1 \
+             WHERE owner_account = '' OR LOWER(owner_account) = 'guest' OR LOWER(owner_account) LIKE 'guest:%'",
             params![key],
         )?;
         Ok(changed)
+    }
+
+    pub fn get_cloud_sync_cursor(&self, owner_account: &str) -> CloudSyncCursor {
+        let key = owner_account.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "guest" {
+            return CloudSyncCursor::default();
+        }
+        let map: HashMap<String, CloudSyncCursor> = self
+            .get_setting("cloud_sync_cursors")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        map.get(&key).cloned().unwrap_or_default()
+    }
+
+    pub fn set_cloud_sync_cursor(
+        &self,
+        owner_account: &str,
+        cursor: &CloudSyncCursor,
+    ) -> CoreResult<()> {
+        let key = owner_account.trim().to_ascii_lowercase();
+        if key.is_empty() || key == "guest" {
+            return Ok(());
+        }
+        let mut map: HashMap<String, CloudSyncCursor> = self
+            .get_setting("cloud_sync_cursors")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        map.insert(key, cursor.clone());
+        self.set_setting("cloud_sync_cursors", &map)
+    }
+
+    /// List local `play_history` rows owned by `owner_account` (`spotify:*`, `ytm:*`, or `guest:<hash>`)
+    /// for incremental Supabase push using strict `(played_at, id)` keyset pagination.
+    pub fn list_play_history_for_cloud_push(
+        &self,
+        owner_account: &str,
+        local_device_id: &str,
+        since_played_at: i64,
+        since_row_id: i64,
+        limit: u32,
+    ) -> CoreResult<Vec<(i64, PlayHistorySyncRecord)>> {
+        let owner = owner_account.trim().to_ascii_lowercase();
+        if owner.is_empty() || owner == "guest" {
+            return Ok(Vec::new());
+        }
+        let is_guest_vault = owner.starts_with("guest:");
+        let cap = i64::from(limit.clamp(1, 120));
+        let dev_fallback = if local_device_id.trim().is_empty() {
+            "local"
+        } else {
+            local_device_id.trim()
+        };
+        let owner_clause = if is_guest_vault {
+            "(LOWER(p.owner_account) = ?1 OR p.owner_account = '' OR LOWER(p.owner_account) = 'guest')"
+        } else {
+            "LOWER(p.owner_account) = ?1"
+        };
+        let sql = format!(
+            "SELECT \
+                p.id, p.track_id, p.artist, p.played_at, p.listened_ms, \
+                COALESCE(p.event_uid, ''), COALESCE(p.device_id, ''), \
+                CASE WHEN COALESCE(p.title, '') != '' THEN p.title ELSE COALESCE(t.title, COALESCE(rm.title, '')) END, \
+                CASE WHEN COALESCE(p.album, '') != '' THEN p.album ELSE COALESCE(t.album, COALESCE(rm.album, '')) END, \
+                CASE WHEN p.duration_ms > 0 THEN p.duration_ms ELSE COALESCE(t.duration_ms, COALESCE(rm.duration_ms, 0)) END, \
+                CASE WHEN COALESCE(p.source, '') != '' THEN p.source ELSE COALESCE(t.source, COALESCE(rm.source, '')) END, \
+                CASE WHEN COALESCE(p.thumbnail_url, '') != '' THEN p.thumbnail_url ELSE COALESCE(t.thumbnail_url, COALESCE(rm.thumbnail_url, '')) END \
+             FROM play_history p \
+             LEFT JOIN tracks t ON t.id = p.track_id \
+             LEFT JOIN recent_track_meta rm ON rm.id = p.track_id \
+             WHERE {owner_clause} \
+               AND p.played_at > 0 \
+               AND p.listened_ms > 0 \
+               AND (p.played_at > ?2 OR (p.played_at = ?2 AND p.id > ?3)) \
+             ORDER BY p.played_at ASC, p.id ASC \
+             LIMIT ?4"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![owner, since_played_at, since_row_id, cap], |r| {
+            let row_id: i64 = r.get(0)?;
+            let raw_uid: String = r.get(5)?;
+            let raw_dev: String = r.get(6)?;
+            let dev = if raw_dev.is_empty() {
+                dev_fallback.to_string()
+            } else {
+                raw_dev
+            };
+            let event_uid = if raw_uid.is_empty() {
+                format!("{dev_fallback}:legacy:{row_id}")
+            } else {
+                raw_uid
+            };
+            let raw_thumb: String = r.get(11)?;
+            Ok((
+                row_id,
+                PlayHistorySyncRecord {
+                    event_uid,
+                    device_id: dev,
+                    track_id: r.get(1)?,
+                    artist: r.get(2)?,
+                    played_at: r.get(3)?,
+                    listened_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                    title: r.get(7)?,
+                    album: r.get(8)?,
+                    duration_ms: r.get::<_, i64>(9)?.max(0) as u64,
+                    source: r.get(10)?,
+                    thumbnail_url: (!raw_thumb.is_empty()).then_some(raw_thumb),
+                },
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Merge verified cloud `play_history` rows idempotently by `event_uid` under `owner_account`.
+    pub fn merge_cloud_play_history(
+        &mut self,
+        owner_account: &str,
+        events: &[PlayHistorySyncRecord],
+        now_unix_secs: i64,
+    ) -> CoreResult<usize> {
+        let owner = owner_account.trim().to_ascii_lowercase();
+        if owner.is_empty() || owner == "guest" || events.is_empty() {
+            return Ok(0);
+        }
+        let max_future = now_unix_secs.saturating_add(86_400);
+        let clip = |s: &str, max: usize| -> String { s.trim().chars().take(max).collect() };
+        let tx = self.conn.transaction()?;
+        let mut inserted = 0usize;
+        for ev in events.iter().take(500) {
+            let uid = clip(&ev.event_uid, 128);
+            let tid = clip(&ev.track_id, 256);
+            if uid.is_empty()
+                || tid.is_empty()
+                || ev.listened_ms == 0
+                || ev.played_at <= 0
+                || ev.played_at > max_future
+            {
+                continue;
+            }
+            let dev = clip(&ev.device_id, 96);
+            let title = clip(&ev.title, 256);
+            let artist = clip(&ev.artist, 256);
+            let album = clip(&ev.album, 256);
+            let src = clip(&ev.source, 32);
+            let thumb = ev
+                .thumbnail_url
+                .as_deref()
+                .filter(|u| u.starts_with("https://"))
+                .map(|u| clip(u, 512))
+                .unwrap_or_default();
+            let clamped_ms = i64::try_from(ev.listened_ms.min(86_400_000)).unwrap_or(86_400_000);
+            let dur_ms = i64::try_from(ev.duration_ms.min(86_400_000)).unwrap_or(0);
+            let is_guest_owner = owner.starts_with("guest:");
+            let changed = if is_guest_owner {
+                tx.execute(
+                    "INSERT INTO play_history \
+                        (track_id, artist, played_at, listened_ms, event_uid, device_id, title, album, duration_ms, source, thumbnail_url, owner_account) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+                     ON CONFLICT(event_uid) WHERE event_uid IS NOT NULL AND event_uid != '' \
+                     DO UPDATE SET \
+                        listened_ms = MAX(play_history.listened_ms, excluded.listened_ms), \
+                        title = CASE WHEN play_history.title = '' THEN excluded.title ELSE play_history.title END, \
+                        artist = CASE WHEN play_history.artist = '' THEN excluded.artist ELSE play_history.artist END, \
+                        album = CASE WHEN play_history.album = '' THEN excluded.album ELSE play_history.album END, \
+                        thumbnail_url = CASE WHEN play_history.thumbnail_url = '' THEN excluded.thumbnail_url ELSE play_history.thumbnail_url END \
+                     WHERE excluded.listened_ms > play_history.listened_ms \
+                        OR (play_history.title = '' AND excluded.title != '') \
+                        OR (play_history.artist = '' AND excluded.artist != '')",
+                    params![tid, artist, ev.played_at, clamped_ms, uid, dev, title, album, dur_ms, src, thumb, owner],
+                )?
+            } else {
+                tx.execute(
+                    "INSERT INTO play_history \
+                        (track_id, artist, played_at, listened_ms, event_uid, device_id, title, album, duration_ms, source, thumbnail_url, owner_account) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+                     ON CONFLICT(event_uid) WHERE event_uid IS NOT NULL AND event_uid != '' \
+                     DO UPDATE SET \
+                        listened_ms = MAX(play_history.listened_ms, excluded.listened_ms), \
+                        title = CASE WHEN play_history.title = '' THEN excluded.title ELSE play_history.title END, \
+                        artist = CASE WHEN play_history.artist = '' THEN excluded.artist ELSE play_history.artist END, \
+                        album = CASE WHEN play_history.album = '' THEN excluded.album ELSE play_history.album END, \
+                        thumbnail_url = CASE WHEN play_history.thumbnail_url = '' THEN excluded.thumbnail_url ELSE play_history.thumbnail_url END, \
+                        owner_account = CASE \
+                            WHEN play_history.owner_account = '' \
+                              OR LOWER(play_history.owner_account) = 'guest' \
+                              OR LOWER(play_history.owner_account) LIKE 'guest:%' \
+                            THEN excluded.owner_account \
+                            ELSE play_history.owner_account \
+                        END \
+                     WHERE excluded.listened_ms > play_history.listened_ms \
+                        OR (play_history.title = '' AND excluded.title != '') \
+                        OR (play_history.artist = '' AND excluded.artist != '') \
+                        OR play_history.owner_account = '' \
+                        OR LOWER(play_history.owner_account) = 'guest' \
+                        OR LOWER(play_history.owner_account) LIKE 'guest:%'",
+                    params![tid, artist, ev.played_at, clamped_ms, uid, dev, title, album, dur_ms, src, thumb, owner],
+                )?
+            };
+            if changed > 0 {
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
     }
 
     /// Export all local + synced `play_history` records as portable JSON for backup/restore.
@@ -3738,5 +4022,92 @@ mod tests {
                 .import_play_history_backup_json(&"x".repeat(64 * 1024 * 1024 + 1), ts + 100)
                 .is_err()
         );
+
+        // Guest vault secret idempotence + Guest cloud push/merge zero-churn.
+        let guest_sec_1 = fresh
+            .get_or_create_guest_sync_secret()
+            .expect("guest secret 1");
+        let guest_sec_2 = fresh
+            .get_or_create_guest_sync_secret()
+            .expect("guest secret 2");
+        assert_eq!(guest_sec_1, guest_sec_2);
+        assert_eq!(guest_sec_1.len(), 64);
+        assert!(guest_sec_1.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let guest_owner = "guest:0123456789abcdef0123456789abcdef";
+        let guest_push_rows = fresh
+            .list_play_history_for_cloud_push(guest_owner, "desktop:pc1", 0, 0, 10)
+            .expect("list guest cloud push");
+        assert_eq!(guest_push_rows.len(), 3);
+        let guest_dup = fresh
+            .merge_cloud_play_history(
+                guest_owner,
+                &guest_push_rows
+                    .iter()
+                    .map(|(_, r)| r.clone())
+                    .collect::<Vec<_>>(),
+                ts + 100,
+            )
+            .expect("merge guest cloud dup");
+        assert_eq!(guest_dup, 0);
+
+        // Cloud push keyset + cloud merge + cursor round-trip (case-insensitive owner key).
+        assert_eq!(
+            fresh
+                .claim_guest_play_history("Spotify:User42")
+                .expect("claim guest into spotify"),
+            3
+        );
+        let pushed_rows = fresh
+            .list_play_history_for_cloud_push("spotify:user42", "desktop:pc1", 0, 0, 10)
+            .expect("list cloud push");
+        assert_eq!(pushed_rows.len(), 3);
+        let cur = CloudSyncCursor {
+            push_played_at: ts + 60,
+            push_row_id: pushed_rows.last().map_or(0, |(id, _)| *id),
+            pull_played_at: ts + 60,
+            pull_uid: "android:ph1:1".to_string(),
+            last_sync_unix: ts + 100,
+            claimed_guest_key: guest_sec_1.chars().take(16).collect(),
+        };
+        fresh
+            .set_cloud_sync_cursor("SPOTIFY:USER42", &cur)
+            .expect("save cloud cursor");
+        assert_eq!(fresh.get_cloud_sync_cursor("spotify:user42"), cur);
+        let merged_dup = fresh
+            .merge_cloud_play_history(
+                "spotify:user42",
+                &pushed_rows
+                    .iter()
+                    .map(|(_, r)| r.clone())
+                    .collect::<Vec<_>>(),
+                ts + 100,
+            )
+            .expect("merge cloud dup");
+        assert_eq!(merged_dup, 0);
+
+        // Merging an older Connect/backup row rewinds push_played_at so cloud sync uploads it.
+        let older_remote = vec![PlayHistorySyncRecord {
+            event_uid: "android:ph1:older".to_string(),
+            device_id: "android:ph1".to_string(),
+            track_id: "yt:video:abc".to_string(),
+            artist: "The Midnight".to_string(),
+            played_at: ts - 500,
+            listened_ms: 95_000,
+            title: "Midnight Run".to_string(),
+            album: "Nocturnal".to_string(),
+            duration_ms: 200_000,
+            source: "ytmusic".to_string(),
+            thumbnail_url: None,
+        }];
+        assert_eq!(
+            fresh
+                .merge_remote_play_history(&older_remote, ts + 100)
+                .expect("merge older remote"),
+            1
+        );
+        let rewound = fresh.get_cloud_sync_cursor("spotify:user42");
+        assert_eq!(rewound.push_played_at, ts - 501);
+        assert_eq!(rewound.push_row_id, 0);
     }
 }

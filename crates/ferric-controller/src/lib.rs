@@ -1112,10 +1112,9 @@ impl FerricController {
                         track.title
                     ));
                 } else {
-                    self.sink.on_toast(ferric_core::errors::humanize_error(
-                        &err,
-                        Some("play this song"),
-                    ));
+                    let friendly =
+                        ferric_core::errors::humanize_error(&err, Some("play this song"));
+                    self.sink.on_toast(format!("Playback failed: {friendly}"));
                 }
             }
         }

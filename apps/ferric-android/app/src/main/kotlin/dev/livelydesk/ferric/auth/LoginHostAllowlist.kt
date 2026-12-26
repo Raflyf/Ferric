@@ -163,7 +163,6 @@ object LoginHostAllowlist {
     try {
       const parsed = JSON.parse(text);
       if (!parsed || !parsed.accessToken || parsed.isAnonymous === true) return;
-      if (parsed.isAnonymous !== false) return;
       window.__ferricToken = text;
     } catch (e) {}
   };

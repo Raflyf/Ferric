@@ -621,9 +621,10 @@ pub fn build_sapisidhash_header(sapisid: &str, origin: &str, unix_ts: u64) -> St
     format!("SAPISIDHASH {unix_ts}_{digest}")
 }
 
-/// Extract `SAPISID` or `__Secure-3PAPISID` from a standard HTTP `Cookie` header string.
+/// Extract `__Secure-3PAPISID`, `SAPISID`, or `__Secure-1PAPISID` from a standard HTTP `Cookie` header string.
 pub fn extract_sapisid_from_cookie(cookie_header: &str) -> Option<String> {
-    let mut fallback = None;
+    let mut sapisid = None;
+    let mut secure_1p = None;
     for part in cookie_header.split(';') {
         if let Some((k, v)) = part.trim().split_once('=') {
             let key = k.trim();
@@ -635,11 +636,13 @@ pub fn extract_sapisid_from_cookie(cookie_header: &str) -> Option<String> {
                 return Some(val.to_string());
             }
             if key == "SAPISID" {
-                fallback = Some(val.to_string());
+                sapisid = Some(val.to_string());
+            } else if key == "__Secure-1PAPISID" {
+                secure_1p = Some(val.to_string());
             }
         }
     }
-    fallback
+    sapisid.or(secure_1p)
 }
 
 pub(crate) fn should_retry_ytm_http_status(status: u16) -> bool {

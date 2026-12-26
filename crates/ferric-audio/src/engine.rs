@@ -656,26 +656,33 @@ fn poll_recovery_inner(
             let pause_before = telemetry.pause_intent_seq.load(Ordering::Acquire);
             let should_play = telemetry.is_playing.load(Ordering::Acquire)
                 || telemetry.resume_on_recovery.swap(false, Ordering::AcqRel);
+            let mut final_play = false;
             if should_play {
-                if !want_play && new_stream.play().is_err() {
+                let no_newer_pause_before =
+                    telemetry.pause_intent_seq.load(Ordering::Acquire) == pause_before;
+                if !no_newer_pause_before {
+                    let _ = new_stream.pause();
+                } else if !want_play && new_stream.play().is_err() {
                     // Never store an orphaned stream whose freshly built `new_producer` is dropped.
                     slot.stream_paused = true;
                     drop(slot);
                     drop(new_stream);
-                    let no_newer_pause =
-                        telemetry.pause_intent_seq.load(Ordering::Acquire) == pause_before;
-                    if no_newer_pause {
+                    if telemetry.pause_intent_seq.load(Ordering::Acquire) == pause_before {
                         telemetry.resume_on_recovery.store(true, Ordering::Release);
                     }
                     telemetry.mark_device_lost();
                     return false;
+                } else if telemetry.pause_intent_seq.load(Ordering::Acquire) != pause_before {
+                    let _ = new_stream.pause();
+                } else {
+                    telemetry.is_playing.store(true, Ordering::Release);
+                    final_play = true;
                 }
-                telemetry.is_playing.store(true, Ordering::Release);
             } else if want_play {
                 let _ = new_stream.pause();
             }
             slot.stream = Some(new_stream);
-            slot.stream_paused = !should_play;
+            slot.stream_paused = !final_play;
             telemetry.device_lost.store(false, Ordering::Release);
             slot.active_device_name = active_name;
             let _ = cmd_tx.send(EngineCommand::ReplaceOutputRing {
@@ -926,14 +933,17 @@ impl AudioEngine {
                         .telemetry
                         .resume_on_recovery
                         .swap(false, Ordering::AcqRel);
+                let mut final_play = false;
                 if should_play {
-                    if !want_play && new_stream.play().is_err() {
+                    let no_newer_pause_before =
+                        self.telemetry.pause_intent_seq.load(Ordering::Acquire) == pause_before;
+                    if !no_newer_pause_before {
+                        let _ = new_stream.pause();
+                    } else if !want_play && new_stream.play().is_err() {
                         slot.stream_paused = true;
                         drop(slot);
                         drop(new_stream);
-                        let no_newer_pause =
-                            self.telemetry.pause_intent_seq.load(Ordering::Acquire) == pause_before;
-                        if no_newer_pause {
+                        if self.telemetry.pause_intent_seq.load(Ordering::Acquire) == pause_before {
                             self.telemetry
                                 .resume_on_recovery
                                 .store(true, Ordering::Release);
@@ -942,14 +952,20 @@ impl AudioEngine {
                         return Err(AudioError::Device(
                             "Failed to start switched audio output stream".to_string(),
                         ));
+                    } else if self.telemetry.pause_intent_seq.load(Ordering::Acquire)
+                        != pause_before
+                    {
+                        let _ = new_stream.pause();
+                    } else {
+                        self.telemetry.is_playing.store(true, Ordering::Release);
+                        self.telemetry.idle_silent.store(false, Ordering::Release);
+                        final_play = true;
                     }
-                    self.telemetry.is_playing.store(true, Ordering::Release);
-                    self.telemetry.idle_silent.store(false, Ordering::Release);
                 } else if want_play {
                     let _ = new_stream.pause();
                 }
                 slot.stream = Some(new_stream);
-                slot.stream_paused = !should_play;
+                slot.stream_paused = !final_play;
                 self.telemetry.device_lost.store(false, Ordering::Release);
                 slot.active_device_name = active_name.clone();
                 self.active_device_name = active_name.clone();
@@ -999,6 +1015,14 @@ impl AudioEngine {
     }
 
     pub fn send(&self, mut cmd: EngineCommand) {
+        if matches!(cmd, EngineCommand::TogglePlayPause)
+            && self.telemetry.device_lost.load(Ordering::Acquire)
+            && self.telemetry.resume_on_recovery.load(Ordering::Acquire)
+        {
+            // Cancelling a pending auto-resume while disconnected must pause immediately rather
+            // than entering `needs_audio_wake` and forcing `TogglePlayPause -> Play`.
+            cmd = EngineCommand::Pause;
+        }
         if matches!(
             cmd,
             EngineCommand::Pause | EngineCommand::Stop | EngineCommand::LoadPausedTrack { .. }
@@ -2796,6 +2820,7 @@ fn decode_loop(
                         if telemetry.device_lost.load(Ordering::Acquire) {
                             telemetry.resume_on_recovery.store(true, Ordering::Release);
                             telemetry.is_playing.store(false, Ordering::Release);
+                            rt.micro_fade = MicroFade::Steady(0.0);
                         } else {
                             telemetry.resume_on_recovery.store(false, Ordering::Release);
                             let start_gain = if telemetry.is_playing.load(Ordering::Relaxed) {
@@ -2856,6 +2881,7 @@ fn decode_loop(
                         } else if lost {
                             telemetry.resume_on_recovery.store(true, Ordering::Release);
                             telemetry.is_playing.store(false, Ordering::Release);
+                            rt.micro_fade = MicroFade::Steady(0.0);
                         } else {
                             telemetry.resume_on_recovery.store(false, Ordering::Release);
                             let start_gain = if telemetry.is_playing.load(Ordering::Relaxed) {
@@ -3001,10 +3027,9 @@ fn decode_loop(
                     }
                     // Restore envelope gain when recovery/device-switch resumes playback from a
                     // load/play/crossfade that happened while `device_lost` left `micro_fade` at
-                    // `Steady(0.0)` or mid-`Pausing`.
+                    // `Steady(0.0)`. Never cancel an active `MicroFade::Pausing` fade-out.
                     if telemetry.is_playing.load(Ordering::Acquire)
-                        && (matches!(rt.micro_fade, MicroFade::Steady(g) if g <= 0.001)
-                            || matches!(rt.micro_fade, MicroFade::Pausing { .. }))
+                        && matches!(rt.micro_fade, MicroFade::Steady(g) if g <= 0.001)
                     {
                         rt.micro_fade = if rt.dsp.fade_in_play_ms > 0 {
                             MicroFade::FadingIn {

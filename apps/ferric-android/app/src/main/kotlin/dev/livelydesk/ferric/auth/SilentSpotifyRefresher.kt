@@ -27,6 +27,9 @@ class SilentSpotifyRefresher(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val inFlight = AtomicBoolean(false)
+    private val sessionGen = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile
+    private var activeTeardown: (() -> Unit)? = null
     private val backoffLock = Any()
     private var windowStartElapsedMs = 0L
     private var attemptsInWindow = 0
@@ -43,12 +46,18 @@ class SilentSpotifyRefresher(
         }
     }
 
+    fun cancel() {
+        sessionGen.incrementAndGet()
+        activeTeardown?.invoke()
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     fun triggerRefresh() {
         // Deduplicate concurrent 401 callbacks BEFORE consuming a backoff attempt so parallel
         // Home/Library/Sync failures on the 1-hour token boundary never exhaust the retry window
         // or show a false "session expired" toast while a refresh is actively running.
         if (!inFlight.compareAndSet(false, true)) return
+        val gen = sessionGen.get()
         val allowed = synchronized(backoffLock) {
             val now = SystemClock.elapsedRealtime()
             if (windowStartElapsedMs == 0L || now - windowStartElapsedMs >= BACKOFF_WINDOW_MS) {
@@ -70,12 +79,16 @@ class SilentSpotifyRefresher(
         mainHandler.post {
             var wvRef: WebView? = null
             try {
+                if (gen != sessionGen.get()) {
+                    inFlight.set(false)
+                    return@post
+                }
                 val cm = CookieManager.getInstance()
                 val cookie = cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN).orEmpty()
                 val spDc = LoginHostAllowlist.extractSpDc(cookie)
                 if (spDc.isNullOrEmpty()) {
                     inFlight.set(false)
-                    onFailed()
+                    if (gen == sessionGen.get()) onFailed()
                     return@post
                 }
 
@@ -107,8 +120,11 @@ class SilentSpotifyRefresher(
                 lateinit var pollTask: Runnable
                 lateinit var timeoutRunnable: Runnable
 
-                fun teardown() {
+                lateinit var teardownFn: () -> Unit
+                teardownFn = {
+                    finished.set(true)
                     mainHandler.post {
+                        if (activeTeardown === teardownFn) activeTeardown = null
                         mainHandler.removeCallbacks(pollTask)
                         mainHandler.removeCallbacks(timeoutRunnable)
                         runCatching {
@@ -118,35 +134,47 @@ class SilentSpotifyRefresher(
                         inFlight.set(false)
                     }
                 }
+                activeTeardown = teardownFn
 
                 timeoutRunnable = Runnable {
                     if (finished.compareAndSet(false, true)) {
-                        teardown()
-                        onFailed()
+                        teardownFn()
+                        if (gen == sessionGen.get()) onFailed()
                     }
                 }
 
                 pollTask = object : Runnable {
                     override fun run() {
-                        if (finished.get()) return
+                        if (finished.get() || gen != sessionGen.get()) {
+                            teardownFn()
+                            return
+                        }
                         try {
                             wv.evaluateJavascript("window.__ferricToken || null") { raw ->
+                                if (gen != sessionGen.get()) {
+                                    teardownFn()
+                                    return@evaluateJavascript
+                                }
                                 val token = LoginHostAllowlist.parseAccessTokenFromJson(raw)
                                 if (token != null && finished.compareAndSet(false, true)) {
                                     val latestCookie = runCatching { cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN) }
                                         .getOrNull()
                                         .orEmpty()
-                                    val latestSpDc = LoginHostAllowlist.extractSpDc(latestCookie) ?: spDc
-                                    teardown()
-                                    onRefreshed(token, "sp_dc=$latestSpDc")
+                                    val latestSpDc = LoginHostAllowlist.extractSpDc(latestCookie)
+                                    teardownFn()
+                                    if (gen == sessionGen.get() && !latestSpDc.isNullOrEmpty()) {
+                                        onRefreshed(token, "sp_dc=$latestSpDc")
+                                    } else if (gen == sessionGen.get()) {
+                                        onFailed()
+                                    }
                                 } else if (!finished.get()) {
                                     mainHandler.postDelayed(this, 1_000L)
                                 }
                             }
                         } catch (_: Throwable) {
                             if (finished.compareAndSet(false, true)) {
-                                teardown()
-                                onFailed()
+                                teardownFn()
+                                if (gen == sessionGen.get()) onFailed()
                             }
                         }
                     }
@@ -186,23 +214,28 @@ class SilentSpotifyRefresher(
                         detail: RenderProcessGoneDetail?,
                     ): Boolean {
                         if (finished.compareAndSet(false, true)) {
-                            teardown()
-                            onFailed()
+                            teardownFn()
+                            if (gen == sessionGen.get()) onFailed()
                         }
                         return true
                     }
                 }
 
+                if (gen != sessionGen.get()) {
+                    teardownFn()
+                    return@post
+                }
                 mainHandler.postDelayed(timeoutRunnable, 15_000L)
                 mainHandler.postDelayed(pollTask, 1_500L)
                 wv.loadUrl("${LoginHostAllowlist.SPOTIFY_ORIGIN}/")
             } catch (_: Throwable) {
+                activeTeardown = null
                 runCatching {
                     wvRef?.stopLoading()
                     wvRef?.destroy()
                 }
                 inFlight.set(false)
-                onFailed()
+                if (gen == sessionGen.get()) onFailed()
             }
         }
     }

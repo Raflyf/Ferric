@@ -558,8 +558,8 @@ class FerricPlaybackService : MediaSessionService() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        latestStartId.set(startId)
         if (widgetAction != null) {
-            latestStartId.set(startId)
             serviceScope.launch {
                 val playbackDispatched = when (widgetAction) {
                     dev.livelydesk.ferric.widget.ACTION_WIDGET_PLAY_PAUSE ->

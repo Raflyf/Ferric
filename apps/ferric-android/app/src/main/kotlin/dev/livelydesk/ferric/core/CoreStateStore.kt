@@ -2528,6 +2528,7 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun logoutSpotify() {
+        silentSpotifyRefresher.cancel()
         silentSpotifyRefresher.resetBackoff()
         scope.launch {
             WebCookieCleaner.clearSpotifyCookies()

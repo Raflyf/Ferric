@@ -337,8 +337,8 @@ fn drive(
                     .and_then(Value::as_str);
                 if let Some(text) = token_json
                     && ferric_providers::spotify_web::parse_web_token_json(text).is_ok()
+                    && let Some(sp_dc) = read_sp_dc(&mut cdp)
                 {
-                    let sp_dc = read_sp_dc(&mut cdp).unwrap_or_default();
                     // Closing is best-effort: the window is Ferric's own dedicated instance.
                     let _ = cdp.call("Browser.close", json!({}));
                     return SpotifyLoginOutcome::SignedIn {

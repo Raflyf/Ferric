@@ -262,7 +262,7 @@ private data class SessionStateKey(
 @OptIn(UnstableApi::class)
 class FerricPlaybackService : MediaSessionService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val latestWidgetStartId = java.util.concurrent.atomic.AtomicInteger(0)
+    private val latestStartId = java.util.concurrent.atomic.AtomicInteger(0)
     private lateinit var store: CoreStateStore
     private lateinit var audioManager: AudioManager
     private var mediaSession: MediaSession? = null
@@ -555,8 +555,8 @@ class FerricPlaybackService : MediaSessionService() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        latestStartId.set(startId)
         if (widgetAction != null) {
-            latestWidgetStartId.set(startId)
             serviceScope.launch {
                 val playbackDispatched = when (widgetAction) {
                     dev.livelydesk.ferric.widget.ACTION_WIDGET_PLAY_PAUSE ->
@@ -568,12 +568,13 @@ class FerricPlaybackService : MediaSessionService() {
                     else -> false
                 }
                 // Only demote when playback was NOT dispatched (e.g. AudioFocus denied/delayed,
-                // explicit pause, or empty queue) AND no newer widget startId has superseded us —
-                // never tear down an active/newer FGS or a cold-started online buffering track.
+                // explicit pause, or empty queue) AND no newer startId (widget or non-widget) or
+                // active local playback start has superseded us.
                 val after = store.uiState.value
                 if (!playbackDispatched &&
-                    latestWidgetStartId.get() == startId &&
+                    latestStartId.get() == startId &&
                     !after.activeDisplayIsPlaying() &&
+                    !after.isStartingLocalPlayback &&
                     (promotedPlaceholder || after.activeDisplayTrack() == null)
                 ) {
                     foregroundPromoted = false

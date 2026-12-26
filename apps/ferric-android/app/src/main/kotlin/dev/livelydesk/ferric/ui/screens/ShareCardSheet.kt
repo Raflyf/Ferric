@@ -1724,7 +1724,6 @@ fun ShareCardSheet(
                                     val clipKey = "${track.id}_${videoStartMs}_${videoDurationSec}_$previewReplayGainEnabled"
                                     val outDir = File(context.cacheDir, "shared_cards").apply { mkdirs() }
                                     val audioTmp = File(outDir, "ferric_clip_audio_${System.currentTimeMillis()}.wav")
-                                    var deleteTmpAfter = false
                                     try {
                                         val copiedPreview = if (preparedClipKey == clipKey) {
                                             withContext(Dispatchers.IO) {
@@ -1742,7 +1741,6 @@ fun ShareCardSheet(
                                         } else {
                                             false
                                         }
-                                        deleteTmpAfter = true
                                         val wavToMux = if (copiedPreview) {
                                             audioTmp
                                         } else {
@@ -1819,7 +1817,7 @@ fun ShareCardSheet(
                                                 .onFailure { err -> onMessage("Save MP4 failed: ${err.message}") }
                                         }
                                     } finally {
-                                        if (deleteTmpAfter) audioTmp.delete()
+                                        runCatching { audioTmp.delete() }
                                         exporting = false
                                         videoExportProgress = 0f
                                         videoExportStage = ""

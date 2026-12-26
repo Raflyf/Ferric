@@ -830,8 +830,14 @@ object ShareVideoRenderer {
                                         inBuf.clear()
                                         val rawToRead = minOf(inBuf.capacity(), tempBuf.size, remaining.toInt())
                                         val alignedToRead = (rawToRead / bytesPerSampleFrame) * bytesPerSampleFrame
-                                        val read = if (alignedToRead > 0) raf.read(tempBuf, 0, alignedToRead) else 0
-                                        if (read <= 0) {
+                                        var totalRead = 0
+                                        while (totalRead < alignedToRead) {
+                                            val n = raf.read(tempBuf, totalRead, alignedToRead - totalRead)
+                                            if (n <= 0) break
+                                            totalRead += n
+                                        }
+                                        val usableBytes = (totalRead / bytesPerSampleFrame) * bytesPerSampleFrame
+                                        if (usableBytes <= 0) {
                                             val ptsUs = (totalPcmFrames * 1_000_000L) / SAMPLE_RATE
                                             aEnc.queueInputBuffer(
                                                 inIdx,
@@ -842,17 +848,11 @@ object ShareVideoRenderer {
                                             )
                                             inputDone = true
                                         } else {
-                                            val usableBytes = (read / bytesPerSampleFrame) * bytesPerSampleFrame
-                                            if (usableBytes > 0) {
-                                                inBuf.put(tempBuf, 0, usableBytes)
-                                                val ptsUs = (totalPcmFrames * 1_000_000L) / SAMPLE_RATE
-                                                aEnc.queueInputBuffer(inIdx, 0, usableBytes, ptsUs, 0)
-                                                bytesReadTotal += usableBytes
-                                                totalPcmFrames += (usableBytes / bytesPerSampleFrame)
-                                            }
-                                            if (usableBytes < read) {
-                                                raf.seek(raf.filePointer - (read - usableBytes))
-                                            }
+                                            inBuf.put(tempBuf, 0, usableBytes)
+                                            val ptsUs = (totalPcmFrames * 1_000_000L) / SAMPLE_RATE
+                                            aEnc.queueInputBuffer(inIdx, 0, usableBytes, ptsUs, 0)
+                                            bytesReadTotal += usableBytes
+                                            totalPcmFrames += (usableBytes / bytesPerSampleFrame)
                                         }
                                     }
                                 }

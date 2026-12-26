@@ -181,21 +181,8 @@ impl FerricController {
     }
 
     pub(crate) fn download_track_blocking(&self, track: &Track) -> Result<u64, String> {
-        let res = self.download_track_blocking_inner(track);
-        if res.is_err() {
-            self.sink.on_download_progress(track.id.clone(), u8::MAX);
-        }
-        res
-    }
-
-    fn download_track_blocking_inner(&self, track: &Track) -> Result<u64, String> {
-        enum DownloadSource {
-            ContentUri(PathBuf),
-            LocalFile(PathBuf),
-        }
-
-        // Deduplicate concurrent downloads of the same track so two workers never race on
-        // `remove_file` + `rename` or overwrite each other's offline file.
+        // Deduplicate concurrent downloads of the same track BEFORE emitting progress or
+        // returning errors so a duplicate request never wipes the active worker's progress bar.
         struct ActiveDownloadGuard<'a> {
             ctrl: &'a FerricController,
             track_id: String,
@@ -216,6 +203,19 @@ impl FerricController {
             ctrl: self,
             track_id: track.id.clone(),
         };
+
+        let res = self.download_track_blocking_inner(track);
+        if res.is_err() {
+            self.sink.on_download_progress(track.id.clone(), u8::MAX);
+        }
+        res
+    }
+
+    fn download_track_blocking_inner(&self, track: &Track) -> Result<u64, String> {
+        enum DownloadSource {
+            ContentUri(PathBuf),
+            LocalFile(PathBuf),
+        }
 
         self.sink.on_download_progress(track.id.clone(), 5);
         let offline_dir = offline_dir_for(&self.cfg.data_dir);

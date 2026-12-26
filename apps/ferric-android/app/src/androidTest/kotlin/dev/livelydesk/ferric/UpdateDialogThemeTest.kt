@@ -175,6 +175,6 @@ class UpdateDialogThemeTest {
         assertEquals("skip:android-v0.1.1", actionTaken)
 
         composeRule.onNodeWithText("Update").performClick()
-        assertEquals("update:https://github.com/Raflyf/Ferric/releases/tag/android-v0.1.1", actionTaken)
+        assertEquals("update:android-v0.1.1", actionTaken)
     }
 }

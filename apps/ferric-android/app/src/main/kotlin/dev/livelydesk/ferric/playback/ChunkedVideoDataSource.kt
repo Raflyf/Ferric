@@ -114,9 +114,17 @@ internal class ChunkedVideoDataSource(
         // If a proxy/CDN ignored our Range header (HTTP 200 without Content-Range) on an open-ended
         // request, re-open with the caller's unbounded baseSpec so DefaultHttpDataSource doesn't
         // truncate playback at 2 MiB.
-        if (!chunkingActive && baseSpec.length == C.LENGTH_UNSET.toLong() && nextPosition == 0L) {
+        if (!chunkingActive && baseSpec.length == C.LENGTH_UNSET.toLong()) {
             closeUpstreamQuietly()
-            val fullLen = upstream.open(baseSpec)
+            val unboundedSpec = if (nextPosition == baseSpec.position) {
+                baseSpec
+            } else {
+                baseSpec.buildUpon()
+                    .setPosition(nextPosition)
+                    .setLength(C.LENGTH_UNSET.toLong())
+                    .build()
+            }
+            val fullLen = upstream.open(unboundedSpec)
             upstreamOpened = true
             currentUri = upstream.uri ?: baseSpec.uri
             lastResponseHeaders = upstream.responseHeaders

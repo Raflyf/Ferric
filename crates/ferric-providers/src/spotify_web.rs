@@ -736,7 +736,7 @@ pub fn parse_profile_user_id(val: &Value) -> String {
     String::new()
 }
 
-fn parse_library_tracks_page(val: &Value) -> (Vec<Track>, Option<usize>) {
+fn parse_library_tracks_page(val: &Value) -> (Vec<Track>, Option<usize>, usize) {
     let total = val
         .pointer("/data/me/library/tracks/totalCount")
         .and_then(Value::as_u64)
@@ -745,9 +745,10 @@ fn parse_library_tracks_page(val: &Value) -> (Vec<Track>, Option<usize>) {
         .pointer("/data/me/library/tracks/items")
         .and_then(Value::as_array)
     else {
-        return (Vec::new(), total);
+        return (Vec::new(), total, 0);
     };
-    let mut out = Vec::with_capacity(items.len());
+    let raw_len = items.len();
+    let mut out = Vec::with_capacity(raw_len);
     for entry in items {
         let Some(track_wrap) = entry.get("track") else {
             continue;
@@ -761,7 +762,7 @@ fn parse_library_tracks_page(val: &Value) -> (Vec<Track>, Option<usize>) {
             out.push(track);
         }
     }
-    (out, total)
+    (out, total, raw_len)
 }
 
 #[derive(Debug, Clone)]
@@ -969,21 +970,21 @@ pub fn sync_spotify_web_catalog_with_prefix(
                 break;
             }
         };
-        let (batch, total_count) = parse_library_tracks_page(&liked_val);
-        let batch_len = batch.len();
+        let (batch, total_count, raw_len) = parse_library_tracks_page(&liked_val);
         for track in batch {
             if let Some(sid) = &track.spotify_id {
                 liked_ids.insert(sid.clone());
             }
             liked_tracks.push(track);
         }
-        if liked_tracks.len() >= 2_000 {
-            if total_count.is_none_or(|tot| liked_tracks.len() < tot) {
+        let has_more = raw_len == 50 && total_count.is_none_or(|tot| offset + raw_len < tot);
+        if liked_tracks.len() >= 2_000 || page == 39 {
+            if has_more {
                 rate_limited_skipped += 1;
             }
             break;
         }
-        if batch_len < 50 || total_count.is_some_and(|tot| offset + batch_len >= tot) {
+        if !has_more {
             break;
         }
     }
@@ -1940,8 +1941,9 @@ mod tests {
                 }
             }
         });
-        let (tracks, total) = parse_library_tracks_page(&liked);
+        let (tracks, total, raw_len) = parse_library_tracks_page(&liked);
         assert_eq!(total, Some(1));
+        assert_eq!(raw_len, 1);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].id, "spotify:7HDdZDjTsBdBCGiM7yZWeI");
         assert_eq!(tracks[0].artist, "LA UVA");
@@ -1952,6 +1954,45 @@ mod tests {
             Some("https://i.scdn.co/image/big")
         );
         assert!(tracks[0].liked);
+
+        let liked_with_filtered = json!({
+            "data": {
+                "me": {
+                    "library": {
+                        "tracks": {
+                            "totalCount": 51,
+                            "items": [
+                                {
+                                    "track": {
+                                        "_uri": "spotify:track:7HDdZDjTsBdBCGiM7yZWeI",
+                                        "data": {
+                                            "__typename": "Track",
+                                            "name": "Kept",
+                                            "duration": { "totalMilliseconds": 200000 },
+                                            "artists": { "items": [{ "profile": { "name": "A" } }] },
+                                            "albumOfTrack": { "name": "B" }
+                                        }
+                                    }
+                                },
+                                {
+                                    "track": {
+                                        "_uri": "spotify:local:foo",
+                                        "data": {
+                                            "__typename": "LocalTrack",
+                                            "name": "Filtered"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let (kept, tot, raw_n) = parse_library_tracks_page(&liked_with_filtered);
+        assert_eq!(tot, Some(51));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(raw_n, 2);
 
         let library = json!({
             "data": {

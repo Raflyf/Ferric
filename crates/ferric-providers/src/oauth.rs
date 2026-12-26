@@ -1204,7 +1204,11 @@ pub fn sync_spotify_catalog_with_snapshots(
                 liked_tracks.push(track);
             }
         }
-        if batch.next.is_none() || liked_tracks.len() >= 2_000 {
+        if batch.next.is_none() {
+            break;
+        }
+        if liked_tracks.len() >= 2_000 || page == 39 {
+            rate_limited_skipped += 1;
             break;
         }
     }

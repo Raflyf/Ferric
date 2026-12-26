@@ -11973,6 +11973,30 @@ impl App {
             self.eq.preamp_db,
             &gains,
         );
+        self.ui
+            .label(id!(eq_status_lbl))
+            .set_text(cx, &format!("Preset: {}", self.eq.preset_name));
+        for (btn, preset) in [
+            (id!(eq_pre_flat), "Flat"),
+            (id!(eq_pre_bass), "Bass Boost"),
+            (id!(eq_pre_bassred), "Bass Reducer"),
+            (id!(eq_pre_treble), "Treble Boost"),
+            (id!(eq_pre_vocal), "Vocal Clarity"),
+            (id!(eq_pre_rock), "Rock"),
+            (id!(eq_pre_pop), "Pop"),
+            (id!(eq_pre_jazz), "Jazz"),
+            (id!(eq_pre_classical), "Classical"),
+            (id!(eq_pre_elec), "Electronic"),
+            (id!(eq_pre_acoustic), "Acoustic"),
+            (id!(eq_pre_loudness), "Loudness"),
+            (id!(eq_pre_copper), "Warm Copper"),
+        ] {
+            let active = self.eq.preset_name.eq_ignore_ascii_case(preset);
+            self.ui.button(btn).apply_over(
+                cx,
+                live! { draw_bg: { active: (if active { 1.0 } else { 0.0 }) } },
+            );
+        }
         if save_db && let Some(db) = &self.db {
             let _ = db.save_eq(&self.eq);
         }
@@ -20467,6 +20491,17 @@ impl App {
                         position_ms: target_ms,
                     });
                 }
+            } else if self.pending_stream_track_id.is_some() {
+                let dur = self
+                    .pending_stream_track
+                    .as_ref()
+                    .map_or(0, |t| t.duration_ms);
+                if dur > 0 {
+                    let target_ms = (pos_ratio * dur as f64) as u64;
+                    self.last_seek_override = Some((target_ms, Instant::now()));
+                    self.pending_handoff_seek_ms = Some(target_ms);
+                    self.push_connect_playback_snapshot_override(Some(false), Some(target_ms));
+                }
             } else if let Some(audio) = &self.audio {
                 let snap = audio.telemetry();
                 let dur = snap.duration_ms;
@@ -20635,6 +20670,11 @@ impl App {
                 engine.send_remote_action(RemoteAction::SeekTo {
                     position_ms: seek_ms,
                 });
+                self.update_lyrics_display(cx, seek_ms);
+            } else if self.pending_stream_track_id.is_some() {
+                self.last_seek_override = Some((seek_ms, Instant::now()));
+                self.pending_handoff_seek_ms = Some(seek_ms);
+                self.push_connect_playback_snapshot_override(Some(false), Some(seek_ms));
                 self.update_lyrics_display(cx, seek_ms);
             } else if let Some(audio) = &self.audio {
                 let playing = audio.telemetry().is_playing;
@@ -22520,6 +22560,24 @@ impl AppMain for App {
                         }
                         return;
                     }
+                    if self.pending_stream_track_id.is_some() {
+                        let dur = self
+                            .pending_stream_track
+                            .as_ref()
+                            .map_or(0, |t| t.duration_ms);
+                        if dur > 0 {
+                            let cur = self.pending_handoff_seek_ms.unwrap_or(0);
+                            let next_ms = cur.saturating_add(5_000).min(dur);
+                            self.last_seek_override = Some((next_ms, std::time::Instant::now()));
+                            self.pending_handoff_seek_ms = Some(next_ms);
+                            self.update_lyrics_display(cx, next_ms);
+                            self.push_connect_playback_snapshot_override(
+                                Some(false),
+                                Some(next_ms),
+                            );
+                        }
+                        return;
+                    }
                     if let Some(audio) = &self.audio {
                         let snap = audio.telemetry();
                         if snap.duration_ms > 0 {
@@ -22545,6 +22603,15 @@ impl AppMain for App {
                             });
                             self.update_lyrics_display(cx, next_ms);
                         }
+                        return;
+                    }
+                    if self.pending_stream_track_id.is_some() {
+                        let cur = self.pending_handoff_seek_ms.unwrap_or(0);
+                        let next_ms = cur.saturating_sub(5_000);
+                        self.last_seek_override = Some((next_ms, std::time::Instant::now()));
+                        self.pending_handoff_seek_ms = Some(next_ms);
+                        self.update_lyrics_display(cx, next_ms);
+                        self.push_connect_playback_snapshot_override(Some(false), Some(next_ms));
                         return;
                     }
                     if let Some(audio) = &self.audio {

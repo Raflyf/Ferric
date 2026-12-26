@@ -518,21 +518,7 @@ impl FerricController {
                 let _ = self.toggle_play_pause_local_only();
             }
             RemoteAction::SeekTo { position_ms } => {
-                {
-                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let is_pending_online = st.awaiting_local_load
-                        && st.queue.current().is_none_or(|t| {
-                            !crate::FerricController::is_track_locally_available(&st.db, t)
-                        });
-                    st.pending_handoff_seek_ms = if is_pending_online {
-                        Some(position_ms)
-                    } else {
-                        None
-                    };
-                }
-                self.send_audio(EngineCommand::SeekMs(position_ms));
-                self.push_connect_playback_snapshot_override(None, Some(position_ms));
-                self.wake_monitor();
+                self.seek_local_only(position_ms);
             }
             RemoteAction::SkipNext => {
                 let _ = self.next_local_only();
@@ -571,7 +557,16 @@ impl FerricController {
                         } && !this.is_controlling_remote();
                         if still_valid && !hydrated.is_empty() {
                             let idx = start_index.min(hydrated.len() - 1);
-                            let _ = this.play_queue_local_only(hydrated, idx, context);
+                            let _ = this.play_queue_local_with_handoff(
+                                hydrated,
+                                idx,
+                                context,
+                                false,
+                                None,
+                                false,
+                                Some(req_gen),
+                                None,
+                            );
                         }
                     });
             }
@@ -703,12 +698,10 @@ impl FerricController {
             return;
         }
         {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if st.handoff_gen != req_gen {
                 return;
             }
-            st.queue.repeat = state.repeat_mode;
-            st.queue.set_shuffle(state.shuffle_enabled);
         }
 
         if is_unmatched_local {
@@ -729,19 +722,29 @@ impl FerricController {
             Some(seek_target_ms),
             true,
             Some(req_gen),
+            Some((state.repeat_mode, state.shuffle_enabled)),
         ) {
-            Ok(()) => {
+            Ok(true) => {
                 if !state.is_playing {
                     self.send_audio(EngineCommand::Pause);
                 }
                 self.sink
                     .on_toast("Switched playback to this device".to_string());
             }
+            Ok(false) => {}
             Err(_) => {
-                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                st.pending_handoff_seek_ms = None;
-                drop(st);
-                self.push_connect_playback_snapshot_override(Some(false), None);
+                let stale = {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if st.handoff_gen == req_gen {
+                        st.pending_handoff_seek_ms = None;
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if !stale {
+                    self.push_connect_playback_snapshot_override(Some(false), None);
+                }
             }
         }
     }

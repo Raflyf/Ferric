@@ -1106,31 +1106,45 @@ pub fn download_and_cache_subsonic_stream(
     let mut buf = vec![0u8; 32 * 1024];
     let mut total: u64 = 0;
     let mut header_checked = false;
+    let mut head_buf: Vec<u8> = Vec::with_capacity(64);
+    let check_error_head = |bytes: &[u8]| -> bool {
+        let trimmed_head = bytes
+            .iter()
+            .copied()
+            .skip_while(|b| b.is_ascii_whitespace())
+            .take(24)
+            .map(|b| b.to_ascii_lowercase())
+            .collect::<Vec<u8>>();
+        trimmed_head.starts_with(b"{\"subsonic-response\"")
+            || trimmed_head.starts_with(b"<subsonic-response")
+            || trimmed_head.starts_with(b"<?xml")
+            || trimmed_head.starts_with(b"<!doctype")
+            || trimmed_head.starts_with(b"<html")
+    };
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
-            break;
-        }
-        if !header_checked {
-            header_checked = true;
-            let trimmed_head = buf[..n.min(64)]
-                .iter()
-                .copied()
-                .skip_while(|b| b.is_ascii_whitespace())
-                .take(24)
-                .map(|b| b.to_ascii_lowercase())
-                .collect::<Vec<u8>>();
-            if trimmed_head.starts_with(b"{\"subsonic-response\"")
-                || trimmed_head.starts_with(b"<subsonic-response")
-                || trimmed_head.starts_with(b"<?xml")
-                || trimmed_head.starts_with(b"<!doctype")
-                || trimmed_head.starts_with(b"<html")
-            {
+            if !header_checked && !head_buf.is_empty() && check_error_head(&head_buf) {
                 drop(out);
                 return Err(ProviderError::Http(
                     "Subsonic stream returned an API/HTML error payload instead of audio"
                         .to_string(),
                 ));
+            }
+            break;
+        }
+        if !header_checked {
+            let take = (64usize.saturating_sub(head_buf.len())).min(n);
+            head_buf.extend_from_slice(&buf[..take]);
+            if head_buf.len() >= 64 {
+                header_checked = true;
+                if check_error_head(&head_buf) {
+                    drop(out);
+                    return Err(ProviderError::Http(
+                        "Subsonic stream returned an API/HTML error payload instead of audio"
+                            .to_string(),
+                    ));
+                }
             }
         }
         total = total.saturating_add(n as u64);

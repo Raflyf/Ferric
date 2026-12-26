@@ -6555,6 +6555,7 @@ fn download_ranged_parallel(
     enum ChunkOutcome {
         Partial(Vec<u8>),
         Full200Fallback,
+        Aborted,
     }
 
     let mut file = File::create(dest)?;
@@ -6572,13 +6573,16 @@ fn download_ranged_parallel(
                     let expected_len = e - s + 1;
                     let range_hdr = format!("bytes={s}-{e}");
                     let mut last_err = None;
+                    let mut aborted = false;
                     for attempt in 0..3 {
                         if abort_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            aborted = true;
                             break;
                         }
                         if attempt > 0 {
                             std::thread::sleep(Duration::from_millis(150 * attempt as u64));
                             if abort_ref.load(std::sync::atomic::Ordering::Acquire) {
+                                aborted = true;
                                 break;
                             }
                         }
@@ -6625,6 +6629,9 @@ fn download_ranged_parallel(
                             }
                         }
                     }
+                    if aborted && last_err.is_none() {
+                        return Ok(ChunkOutcome::Aborted);
+                    }
                     Err(last_err.unwrap_or_else(|| {
                         ProviderError::Http("Audio chunk download failed".to_string())
                     }))
@@ -6641,16 +6648,46 @@ fn download_ranged_parallel(
                 })
                 .collect()
         });
+        if results
+            .iter()
+            .any(|r| matches!(r, Ok(ChunkOutcome::Full200Fallback)))
+        {
+            drop(file);
+            return download_single_stream(url, content_length, user_agent, dest);
+        }
+        let mut preferred_err: Option<ProviderError> = None;
+        let mut any_aborted = false;
+        for res in &results {
+            match res {
+                Err(err) => {
+                    let is_403 =
+                        matches!(err, ProviderError::Http(msg) if msg.contains("HTTP 403"));
+                    if is_403 || preferred_err.is_none() {
+                        preferred_err = Some(match err {
+                            ProviderError::Http(m) => ProviderError::Http(m.clone()),
+                            ProviderError::Metadata(m) => ProviderError::Metadata(m.clone()),
+                            ProviderError::Io(e) => {
+                                ProviderError::Http(format!("Audio chunk I/O failed: {e}"))
+                            }
+                        });
+                    }
+                }
+                Ok(ChunkOutcome::Aborted) => any_aborted = true,
+                _ => {}
+            }
+        }
+        if let Some(err) = preferred_err {
+            return Err(err);
+        }
+        if any_aborted {
+            return Err(ProviderError::Http(
+                "Audio chunk download aborted".to_string(),
+            ));
+        }
         for res in results {
-            match res? {
-                ChunkOutcome::Partial(chunk) => {
-                    file.write_all(&chunk)?;
-                    total_written = total_written.saturating_add(chunk.len() as u64);
-                }
-                ChunkOutcome::Full200Fallback => {
-                    drop(file);
-                    return download_single_stream(url, content_length, user_agent, dest);
-                }
+            if let Ok(ChunkOutcome::Partial(chunk)) = res {
+                file.write_all(&chunk)?;
+                total_written = total_written.saturating_add(chunk.len() as u64);
             }
         }
         idx = batch_end;

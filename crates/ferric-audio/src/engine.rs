@@ -985,7 +985,7 @@ impl AudioEngine {
         self.telemetry.wake_supervisor();
     }
 
-    pub fn send(&self, cmd: EngineCommand) {
+    pub fn send(&self, mut cmd: EngineCommand) {
         if matches!(cmd, EngineCommand::Pause | EngineCommand::Stop) {
             // Immediately cancel any pending disconnect-recovery auto-resume (e.g. Android
             // ACTION_AUDIO_BECOMING_NOISY arriving during the route-change grace window).
@@ -993,18 +993,17 @@ impl AudioEngine {
                 .resume_on_recovery
                 .store(false, Ordering::Release);
         }
+        let has_deck = self.telemetry.has_deck.load(Ordering::Acquire);
         let explicit_play_start = matches!(
             cmd,
             EngineCommand::LoadAndPlay(_)
                 | EngineCommand::LoadAndPlayTrack { .. }
                 | EngineCommand::CrossfadeToTrack { .. }
-                | EngineCommand::Play
-        );
+        ) || (matches!(cmd, EngineCommand::Play) && has_deck);
         let needs_audio_wake = explicit_play_start
             || (matches!(cmd, EngineCommand::TogglePlayPause)
-                && self.telemetry.has_deck.load(Ordering::Acquire)
+                && has_deck
                 && !self.telemetry.is_playing.load(Ordering::Acquire));
-        let _ = self.cmd_tx.send(cmd);
         if needs_audio_wake {
             self.telemetry.idle_silent.store(false, Ordering::Release);
             let mut wake_failed = false;
@@ -1024,15 +1023,26 @@ impl AudioEngine {
                 }
             }
             if wake_failed {
-                if explicit_play_start {
+                // Only occurs when `slot.stream_paused` was true (paused/drained). Convert
+                // `TogglePlayPause` into explicit `Play` so `decode_loop` cannot flip intent to pause,
+                // enqueue the command before waking the supervisor, and arm `resume_on_recovery`.
+                if matches!(cmd, EngineCommand::TogglePlayPause) {
+                    cmd = EngineCommand::Play;
+                }
+                let resume = explicit_play_start || matches!(cmd, EngineCommand::Play);
+                if resume {
                     self.telemetry
                         .resume_on_recovery
                         .store(true, Ordering::Release);
                 }
+                let _ = self.cmd_tx.send(cmd);
                 self.telemetry.mark_device_lost();
             } else {
+                let _ = self.cmd_tx.send(cmd);
                 self.wake_supervisor();
             }
+        } else {
+            let _ = self.cmd_tx.send(cmd);
         }
     }
 
@@ -2124,7 +2134,6 @@ fn promote_deck_b_to_a(
     telemetry
         .position_ms
         .store(next_deck.current_pos_ms(), Ordering::Relaxed);
-    telemetry.is_playing.store(true, Ordering::Release);
     if emit_finished_event {
         telemetry.auto_transitioned.store(true, Ordering::Release);
         telemetry.track_finished_seq.fetch_add(1, Ordering::AcqRel);
@@ -2146,6 +2155,8 @@ struct PreloadResult {
     epoch: u64,
     path: PathBuf,
     same_album_consecutive: bool,
+    out_rate: u32,
+    playback_speed: f32,
     deck: Option<ActiveDeck>,
 }
 
@@ -2243,6 +2254,8 @@ impl DecodeRuntime {
                             epoch: latest.epoch,
                             path: latest.spec.path,
                             same_album_consecutive: latest.spec.same_album_consecutive,
+                            out_rate: latest.out_rate,
+                            playback_speed: latest.playback_speed,
                             deck,
                         });
                     }
@@ -2277,9 +2290,16 @@ impl DecodeRuntime {
         if !matches {
             return false;
         }
+        if res.out_rate != out_rate {
+            // Keep `queued_next` intact so Deck B is re-opened at the new device sample rate
+            // instead of playing `pending_stereo` resampled for the stale rate.
+            return false;
+        }
         self.queued_next = None;
         if let Some(mut deck) = res.deck {
-            deck.update_output_rate(out_rate, self.dsp.playback_speed);
+            if (res.playback_speed - self.dsp.playback_speed).abs() > 1e-4 {
+                deck.set_playback_speed(out_rate, self.dsp.playback_speed);
+            }
             self.deck_b_same_album = res.same_album_consecutive;
             self.deck_b = Some(deck);
             true
@@ -2428,7 +2448,14 @@ impl DecodeRuntime {
                 telemetry
                     .position_ms
                     .store(deck.current_pos_ms(), Ordering::Relaxed);
-                telemetry.is_playing.store(start_playing, Ordering::Release);
+                let device_lost_now =
+                    start_playing && telemetry.device_lost.load(Ordering::Acquire);
+                if device_lost_now {
+                    telemetry.resume_on_recovery.store(true, Ordering::Release);
+                    telemetry.is_playing.store(false, Ordering::Release);
+                } else {
+                    telemetry.is_playing.store(start_playing, Ordering::Release);
+                }
                 telemetry.load_ok_seq.fetch_add(1, Ordering::AcqRel);
                 self.eq.reset();
                 self.bass_swap.reset();
@@ -2436,7 +2463,7 @@ impl DecodeRuntime {
                 self.deck_b = None;
                 self.queued_next = None;
                 self.bump_preload_gen();
-                self.micro_fade = if !start_playing {
+                self.micro_fade = if !start_playing || device_lost_now {
                     MicroFade::Steady(0.0)
                 } else if self.dsp.fade_in_play_ms > 0 {
                     MicroFade::FadingIn {
@@ -2458,6 +2485,7 @@ impl DecodeRuntime {
                 telemetry.position_ms.store(0, Ordering::Relaxed);
                 telemetry.duration_ms.store(0, Ordering::Relaxed);
                 telemetry.record_load_error(err.to_string());
+                telemetry.resume_on_recovery.store(false, Ordering::Release);
                 self.deck_a = None;
                 self.deck_b = None;
                 self.queued_next = None;
@@ -2536,9 +2564,15 @@ impl DecodeRuntime {
                     ui_handed_off: true,
                 });
                 telemetry.is_crossfading.store(true, Ordering::Relaxed);
-                telemetry.is_playing.store(true, Ordering::Release);
+                if telemetry.device_lost.load(Ordering::Acquire) {
+                    telemetry.resume_on_recovery.store(true, Ordering::Release);
+                    telemetry.is_playing.store(false, Ordering::Release);
+                    self.micro_fade = MicroFade::Steady(0.0);
+                } else {
+                    telemetry.is_playing.store(true, Ordering::Release);
+                    self.micro_fade = MicroFade::Steady(1.0);
+                }
                 telemetry.load_ok_seq.fetch_add(1, Ordering::AcqRel);
-                self.micro_fade = MicroFade::Steady(1.0);
             }
             Err(err) => {
                 telemetry.bump_epoch();
@@ -2548,6 +2582,7 @@ impl DecodeRuntime {
                 telemetry.position_ms.store(0, Ordering::Relaxed);
                 telemetry.duration_ms.store(0, Ordering::Relaxed);
                 telemetry.record_load_error(err.to_string());
+                telemetry.resume_on_recovery.store(false, Ordering::Release);
                 self.deck_a = None;
                 self.deck_b = None;
                 self.queued_next = None;
@@ -2660,7 +2695,9 @@ fn decode_loop(
         while let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
             match cmd {
                 EngineCommand::LoadAndPlay(path) => {
-                    telemetry.resume_on_recovery.store(false, Ordering::Release);
+                    if telemetry.device_lost.load(Ordering::Acquire) {
+                        telemetry.resume_on_recovery.store(true, Ordering::Release);
+                    }
                     rt.load_primary(&path, 0, 0, out_rate, &telemetry);
                 }
                 EngineCommand::LoadAndPlayTrack {
@@ -2668,7 +2705,9 @@ fn decode_loop(
                     replay_gain_db,
                     fallback_duration_ms,
                 } => {
-                    telemetry.resume_on_recovery.store(false, Ordering::Release);
+                    if telemetry.device_lost.load(Ordering::Acquire) {
+                        telemetry.resume_on_recovery.store(true, Ordering::Release);
+                    }
                     rt.load_primary(
                         &path,
                         replay_gain_db,
@@ -2700,7 +2739,9 @@ fn decode_loop(
                     fallback_duration_ms,
                     overlap_ms,
                 } => {
-                    telemetry.resume_on_recovery.store(false, Ordering::Release);
+                    if telemetry.device_lost.load(Ordering::Acquire) {
+                        telemetry.resume_on_recovery.store(true, Ordering::Release);
+                    }
                     rt.crossfade_to_primary(
                         &path,
                         replay_gain_db,
@@ -3620,6 +3661,71 @@ mod tests {
         assert!(!engine.telemetry().is_playing);
 
         engine.send(EngineCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_deck_b_to_a_preserves_paused_state() {
+        let dir = std::env::temp_dir().join(format!("ferric_promote_pause_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let wav = dir.join("b.wav");
+        write_test_wav(&wav, 44_100, 0.25);
+        let codecs = build_codec_registry();
+        let deck = ActiveDeck::open(&wav, 48_000, 1.0, 0, 0, &codecs).expect("open wav");
+        let mut deck_a = None;
+        let mut deck_b = Some(deck);
+        let mut xf = Some(ActiveCrossfade {
+            elapsed_frames: 0,
+            total_frames: 48_000,
+            curve: FadeCurve::default(),
+            is_manual_switch: true,
+            ui_handed_off: true,
+        });
+        let mut bass = BassSwapMixer::new(48_000);
+        let telemetry = AudioTelemetry::default();
+        telemetry.is_playing.store(false, Ordering::Release);
+        assert!(promote_deck_b_to_a(
+            &mut deck_a,
+            &mut deck_b,
+            &mut xf,
+            &mut bass,
+            &telemetry,
+            false
+        ));
+        assert!(!telemetry.is_playing.load(Ordering::Acquire));
+        assert!(telemetry.has_deck.load(Ordering::Acquire));
+        assert!(deck_a.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_preloaded_result_rejects_stale_out_rate_without_clearing_queued_next() {
+        let dir = std::env::temp_dir().join(format!("ferric_preload_rate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let wav = dir.join("next.wav");
+        write_test_wav(&wav, 44_100, 0.25);
+        let codecs = build_codec_registry();
+        let deck = ActiveDeck::open(&wav, 44_100, 1.0, 0, 0, &codecs).expect("open wav");
+        let mut rt = DecodeRuntime::new(48_000, &EqConfig::default());
+        rt.queued_next = Some(QueuedTrackSpec {
+            path: wav.clone(),
+            same_album_consecutive: false,
+            replay_gain_db: 0,
+            fallback_duration_ms: 0,
+        });
+        let res = PreloadResult {
+            epoch: rt.preload_gen,
+            path: wav,
+            same_album_consecutive: false,
+            out_rate: 44_100,
+            playback_speed: 1.0,
+            deck: Some(deck),
+        };
+        assert!(!rt.apply_preloaded_result(res, 48_000));
+        assert!(rt.deck_b.is_none());
+        assert!(rt.queued_next.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

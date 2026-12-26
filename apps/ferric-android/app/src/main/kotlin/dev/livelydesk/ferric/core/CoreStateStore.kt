@@ -564,9 +564,28 @@ class CoreStateStore(private val appContext: Context) {
     private val sleepTimerPollJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
     private val remoteProgressJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
     private val updateDownloadJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
+    private val localPlaybackStartTimeoutJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
 
     private fun replaceJob(slot: java.util.concurrent.atomic.AtomicReference<Job?>, next: Job?) {
         slot.getAndSet(next)?.cancel()
+    }
+
+    private fun armLocalPlaybackStartTimeout() {
+        val job = scope.launch {
+            delay(10_000L)
+            _uiState.update { prev ->
+                if (prev.isStartingLocalPlayback && !prev.isPlaying) {
+                    prev.copy(isStartingLocalPlayback = false)
+                } else {
+                    prev
+                }
+            }
+        }
+        replaceJob(localPlaybackStartTimeoutJob, job)
+    }
+
+    private fun clearLocalPlaybackStartTimeout() {
+        replaceJob(localPlaybackStartTimeoutJob, null)
     }
 
     @Volatile
@@ -702,13 +721,18 @@ class CoreStateStore(private val appContext: Context) {
             val nextProg = PlaybackStateReducer.applyProgress(_playbackProgress.value, telemetry)
             _playbackProgress.value = nextProg
             // Low-frequency state only triggers _uiState emission when discrete values actually change.
+            var clearedStarting = false
             _uiState.update { prev ->
                 val updated = PlaybackStateReducer.applyLowFreqTelemetry(prev, telemetry)
                 if (telemetry.isPlaying && updated.isStartingLocalPlayback) {
+                    clearedStarting = true
                     updated.copy(isStartingLocalPlayback = false)
                 } else {
                     updated
                 }
+            }
+            if (clearedStarting) {
+                clearLocalPlaybackStartTimeout()
             }
             if (!prevPlaying && telemetry.isPlaying && _uiState.value.connectState.isLocalActiveSpeaker) {
                 // Ensure Rust-initiated playback (e.g. Connect speaker takeover or remote Play)
@@ -858,9 +882,13 @@ class CoreStateStore(private val appContext: Context) {
                     prev.copy(
                         connectState = state,
                         miniPlayerDismissed = false,
+                        isStartingLocalPlayback = false,
                     )
                 } else {
-                    prev.copy(connectState = state)
+                    prev.copy(
+                        connectState = state,
+                        isStartingLocalPlayback = if (state.isLocalActiveSpeaker) prev.isStartingLocalPlayback else false,
+                    )
                 }
                 val nextDisplay = nextBase.activeDisplayTrack()
                 val nextPlaying = nextBase.activeDisplayIsPlaying()
@@ -917,6 +945,9 @@ class CoreStateStore(private val appContext: Context) {
                     }
                 }
             }
+            if (!state.isLocalActiveSpeaker) {
+                clearLocalPlaybackStartTimeout()
+            }
             if (acquiredLocalSpeaker && _uiState.value.isPlaying) {
                 PlaybackFocusCoordinator.requestFocusForPlayback()
             } else if (!state.isLocalActiveSpeaker && state.enabled && appForeground.get()) {
@@ -966,7 +997,25 @@ class CoreStateStore(private val appContext: Context) {
         }
 
         override fun onToast(message: String) {
-            _uiState.update { it.copy(statusMessage = message) }
+            val isProgressToast = message.startsWith("Matching ", ignoreCase = true) ||
+                message.startsWith("Loading", ignoreCase = true) ||
+                message.startsWith("Downloading", ignoreCase = true) ||
+                message.startsWith("Buffering", ignoreCase = true)
+            var clearedStarting = false
+            _uiState.update { prev ->
+                if (!isProgressToast && prev.isStartingLocalPlayback && !prev.isPlaying) {
+                    clearedStarting = true
+                    prev.copy(
+                        statusMessage = message,
+                        isStartingLocalPlayback = false,
+                    )
+                } else {
+                    prev.copy(statusMessage = message)
+                }
+            }
+            if (clearedStarting) {
+                clearLocalPlaybackStartTimeout()
+            }
         }
     }
 
@@ -1131,14 +1180,17 @@ class CoreStateStore(private val appContext: Context) {
                 isStartingLocalPlayback = isLocal,
             )
         }
+        if (isLocal) armLocalPlaybackStartTimeout() else clearLocalPlaybackStartTimeout()
         scope.launch(playbackControlDispatcher) {
             val handle = getOrCreateCore()
             if (handle == null) {
+                clearLocalPlaybackStartTimeout()
                 _uiState.update { it.copy(isStartingLocalPlayback = false) }
                 return@launch
             }
             runCatching { handle.playTrack(trackId) }
                 .onFailure { err ->
+                    clearLocalPlaybackStartTimeout()
                     _uiState.update {
                         it.copy(
                             isStartingLocalPlayback = false,
@@ -1161,15 +1213,18 @@ class CoreStateStore(private val appContext: Context) {
                 isStartingLocalPlayback = isLocal,
             )
         }
+        if (isLocal) armLocalPlaybackStartTimeout() else clearLocalPlaybackStartTimeout()
         scope.launch(playbackControlDispatcher) {
             val handle = getOrCreateCore()
             if (handle == null) {
+                clearLocalPlaybackStartTimeout()
                 _uiState.update { it.copy(isStartingLocalPlayback = false) }
                 return@launch
             }
             val idx = startIndex.coerceIn(0, tracks.lastIndex).toUInt()
             runCatching { handle.playQueue(tracks, idx, context) }
                 .onFailure { err ->
+                    clearLocalPlaybackStartTimeout()
                     _uiState.update {
                         it.copy(
                             isStartingLocalPlayback = false,
@@ -1192,15 +1247,18 @@ class CoreStateStore(private val appContext: Context) {
                 isStartingLocalPlayback = isLocal,
             )
         }
+        if (isLocal) armLocalPlaybackStartTimeout() else clearLocalPlaybackStartTimeout()
         scope.launch(playbackControlDispatcher) {
             val handle = getOrCreateCore()
             if (handle == null) {
+                clearLocalPlaybackStartTimeout()
                 _uiState.update { it.copy(isStartingLocalPlayback = false) }
                 return@launch
             }
             val shuffled = tracks.shuffled()
             runCatching { handle.playQueue(shuffled, 0u, context) }
                 .onFailure { err ->
+                    clearLocalPlaybackStartTimeout()
                     _uiState.update {
                         it.copy(
                             isStartingLocalPlayback = false,
@@ -1212,6 +1270,7 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun stopAndDismissMiniPlayer() {
+        clearLocalPlaybackStartTimeout()
         PlaybackFocusCoordinator.onExplicitPause()
         PlaybackFocusCoordinator.abandonFocus()
         val prevState = _uiState.value
@@ -1355,7 +1414,8 @@ class CoreStateStore(private val appContext: Context) {
         } else {
             state.isPlaying
         }
-        if (remotePlaying) {
+        if (remotePlaying || (state.connectState.isLocalActiveSpeaker && state.isStartingLocalPlayback)) {
+            clearLocalPlaybackStartTimeout()
             PlaybackFocusCoordinator.onExplicitPause()
             _uiState.update { it.copy(isStartingLocalPlayback = false) }
         } else if (state.connectState.isLocalActiveSpeaker) {
@@ -1381,6 +1441,7 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun pause() {
+        clearLocalPlaybackStartTimeout()
         PlaybackFocusCoordinator.onExplicitPause()
         _uiState.update { it.copy(isStartingLocalPlayback = false) }
         pauseInternal()
@@ -1407,11 +1468,15 @@ class CoreStateStore(private val appContext: Context) {
 
     internal fun pauseLocalOnly() {
         if (!_uiState.value.connectState.isLocalActiveSpeaker) return
+        clearLocalPlaybackStartTimeout()
+        _uiState.update { it.copy(isStartingLocalPlayback = false) }
         scope.launch(playbackControlDispatcher) { core?.pause() }
     }
 
     internal fun pauseLocalOnlySync() {
         if (!_uiState.value.connectState.isLocalActiveSpeaker) return
+        clearLocalPlaybackStartTimeout()
+        _uiState.update { it.copy(isStartingLocalPlayback = false) }
         runCatching { core?.pause() }
     }
 
@@ -2899,6 +2964,7 @@ class CoreStateStore(private val appContext: Context) {
         replaceJob(sleepTimerPollJob, null)
         replaceJob(remoteProgressJob, null)
         replaceJob(updateDownloadJob, null)
+        clearLocalPlaybackStartTimeout()
         remoteTickerKey = ""
         lastExtractedArtUrl = null
         extendAttemptTrackId = null

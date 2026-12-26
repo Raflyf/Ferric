@@ -272,6 +272,15 @@ fn write_smtc_cover_bytes(bytes: &[u8], cache_dir: &std::path::Path) -> Option<P
     Some(dest)
 }
 
+/// Format a local filesystem path for `souvlaki` 0.9.3 on Windows, which calls
+/// `StorageFile::GetFileFromPathAsync(url.trim_start_matches("file://"))` verbatim
+/// (no leading slash, no forward slashes, no percent-encoding).
+fn smtc_local_file_url(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    format!("file://{stripped}")
+}
+
 /// Resolve the most reliable SMTC thumbnail URI for a track:
 /// 1. Local `file://` copy from disk `artwork_cache` or embedded audio tags (100% reliable in
 ///    sandboxed Microsoft Store Dynamic Island apps like Nusa Pro & NotchPixel).
@@ -298,20 +307,14 @@ fn resolve_smtc_cover_url(track: &Track) -> (Option<String>, bool) {
         && let Some(cached_path) = cached_artwork_file(url, &cache_dir)
         && let Some(typed_path) = copy_cached_smtc_cover(&cached_path, &cache_dir)
     {
-        return (
-            Some(crate::video_player::path_to_file_uri(&typed_path)),
-            true,
-        );
+        return (Some(smtc_local_file_url(&typed_path)), true);
     }
 
     if let Some(path) = track.path.as_ref().filter(|p| p.is_file())
         && let Some(bytes) = read_embedded_cover_bytes(path)
         && let Some(typed_path) = write_smtc_cover_bytes(&bytes, &cache_dir)
     {
-        return (
-            Some(crate::video_player::path_to_file_uri(&typed_path)),
-            true,
-        );
+        return (Some(smtc_local_file_url(&typed_path)), true);
     }
 
     (remote_url, false)
@@ -381,4 +384,18 @@ fn create_platform_controls(tx: mpsc::Sender<SmtcCommand>) -> Option<MediaContro
         })
         .ok()?;
     Some(controls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::smtc_local_file_url;
+
+    #[test]
+    fn smtc_local_file_url_preserves_native_windows_path_for_souvlaki() {
+        let p = std::path::Path::new(r"\\?\C:\Users\Rafly F\AppData\Local\cover a.jpg");
+        assert_eq!(
+            smtc_local_file_url(p),
+            r"file://C:\Users\Rafly F\AppData\Local\cover a.jpg"
+        );
+    }
 }

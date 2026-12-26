@@ -110,7 +110,12 @@ object RecapPosterRenderer {
             canvas.drawText("FERRIC · YEAR IN SOUND ${recap.year}", 80f, 130f, kicker)
             canvas.drawText("${recap.totalMinutes}", 74f, 266f, hero)
             val days = recap.totalDaysTenths.toFloat() / 10f
-            canvas.drawText("minutes listened  ·  %.1f days  ·  %d plays".format(days, recap.totalPlays.toLong()), 80f, 328f, sub)
+            canvas.drawText(
+                String.format(java.util.Locale.US, "minutes listened  ·  %.1f days  ·  %d plays", days, recap.totalPlays.toLong()),
+                80f,
+                328f,
+                sub,
+            )
 
             // Persona / Club highlight strip
             canvas.drawRoundRect(RectF(80f, 384f, w - 80f, 504f), 28f, 28f, cardPaint)

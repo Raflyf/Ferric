@@ -280,7 +280,7 @@ private fun OverviewSlide(recap: FfiAnnualRecap, accent: Color) {
     Text("minutes listened in ${recap.year}", style = MaterialTheme.typography.headlineSmall, color = Color(0xFFD2D6E4))
     Spacer(Modifier.height(22.dp))
     Text(
-        "That's %.1f full days of sound across %d plays.".format(days, recap.totalPlays.toLong()),
+        String.format(java.util.Locale.US, "That's %.1f full days of sound across %d plays.", days, recap.totalPlays.toLong()),
         style = MaterialTheme.typography.bodyLarge,
         color = Color(0xFFB8BCCB),
     )
@@ -477,8 +477,9 @@ private fun MonthlyPulseSlide(recap: FfiAnnualRecap, accent: Color) {
         }
     }
     Spacer(Modifier.height(14.dp))
+    val peakHourText = String.format(java.util.Locale.US, "%02d:00", recap.peakHour.toInt())
     Text(
-        "Peak month: $peakMonthLabel  ·  Peak hour: %02d:00  ·  Weekday ${recap.weekdayPlays} vs Weekend ${recap.weekendPlays}".format(recap.peakHour.toInt()),
+        "Peak month: $peakMonthLabel  ·  Peak hour: $peakHourText  ·  Weekday ${recap.weekdayPlays} vs Weekend ${recap.weekendPlays}",
         style = MaterialTheme.typography.bodySmall,
         color = Color(0xFF9EA4B8),
     )

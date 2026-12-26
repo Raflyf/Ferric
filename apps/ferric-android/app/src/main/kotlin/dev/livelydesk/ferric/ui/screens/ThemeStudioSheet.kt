@@ -3,6 +3,7 @@ package dev.livelydesk.ferric.ui.screens
 import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,13 +47,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 import dev.livelydesk.ferric.ui.components.SeasonalAmbientOverlay
 import dev.livelydesk.ferric.ui.components.ambientEffectLabel
 import dev.livelydesk.ferric.ui.components.currentCalendarMonth1To12
+import dev.livelydesk.ferric.ui.components.formatSeasonalPreviewSubtitle
 import dev.livelydesk.ferric.ui.components.resolveSeasonalAmbientEffect
+import java.util.Locale
 import dev.livelydesk.ferric.ui.theme.FerricChoicePill
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
 import dev.livelydesk.ferric.ui.theme.FerricSlimSlider
@@ -248,17 +252,25 @@ fun ThemeStudioSheet(
                         )
                     }
                 }
+                val previewShape = RoundedCornerShape(palette.cornerRadiusDp)
+                val previewStageBrush = remember(palette.isLight, palette.canvas, palette.accent) {
+                    if (palette.isLight) {
+                        Brush.verticalGradient(
+                            colors = listOf(Color(0xFFE7EFFA), Color(0xFFF4EFE6)),
+                        )
+                    } else {
+                        Brush.verticalGradient(
+                            colors = listOf(Color(0xFF090E1B), Color(0xFF121C30)),
+                        )
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(74.dp)
-                        .clip(RoundedCornerShape(palette.cornerRadiusDp))
-                        .background(palette.canvas)
-                        .ferricGlassSurface(
-                            palette = palette,
-                            cornerRadius = palette.cornerRadiusDp,
-                            fallbackColor = palette.elevated,
-                        ),
+                        .height(112.dp)
+                        .clip(previewShape)
+                        .background(previewStageBrush)
+                        .border(1.dp, palette.border, previewShape),
                 ) {
                     SeasonalAmbientOverlay(
                         effectSetting = themeConfig.ambientEffect,
@@ -266,23 +278,25 @@ fun ThemeStudioSheet(
                         speed = draftAmbSpeed,
                         isLightSurface = palette.isLight,
                         accentColor = palette.accent,
+                        maxParticles = 16,
                     )
-                    Row(
+                    Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.Center)
-                            .padding(horizontal = 14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column {
-                            Text("Live Seasonal Preview", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
-                            Text(
-                                text = "$activeAmbLabel · ${(draftAmbIntensity * 100).toInt()}% · %.1fx".format(draftAmbSpeed),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = palette.textSecondary,
+                            .align(Alignment.BottomStart)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (palette.isLight) Color.White.copy(alpha = 0.72f)
+                                else Color.Black.copy(alpha = 0.42f),
                             )
-                        }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text("Live Seasonal Preview", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                        Text(
+                            text = formatSeasonalPreviewSubtitle(activeAmbLabel, draftAmbIntensity, draftAmbSpeed),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary,
+                        )
                     }
                 }
                 Row(
@@ -314,7 +328,7 @@ fun ThemeStudioSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text("Particle Speed", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                    Text("%.1fx".format(draftAmbSpeed), color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                    Text(String.format(Locale.US, "%.1fx", draftAmbSpeed), color = palette.accent, style = MaterialTheme.typography.labelSmall)
                 }
                 FerricSlimSlider(
                     value = draftAmbSpeed,

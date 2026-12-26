@@ -17590,7 +17590,7 @@ impl App {
                     let status_lbl = id!(spotify_web_status_lbl);
                     let status_msg = if rl_skipped > 0 {
                         format!(
-                            "Spotify: {} · {liked_n} liked & {total_spotify_pl} playlists saved ({rl_skipped} deferred by HTTP 429; wait ~1 min and press Sync again to finish).",
+                            "Spotify: {} · {liked_n} liked & {total_spotify_pl} playlists saved ({rl_skipped} deferred or capped; press Sync again later if rate-limited).",
                             report.display_name
                         )
                     } else if etag_skipped > 0 {
@@ -17613,7 +17613,7 @@ impl App {
                         cx,
                         &if rl_skipped > 0 {
                             format!(
-                                "Spotify partially synced · {liked_n} liked, {total_spotify_pl} playlists ({rl_skipped} rate-limited)"
+                                "Spotify partially synced · {liked_n} liked, {total_spotify_pl} playlists ({rl_skipped} deferred/capped)"
                             )
                         } else {
                             format!(

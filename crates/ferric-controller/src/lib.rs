@@ -1289,7 +1289,12 @@ impl FerricController {
         if !resolving_online {
             self.send_audio(EngineCommand::TogglePlayPause);
         }
-        self.push_connect_playback_snapshot_override(Some(desired_playing), None);
+        let advertised = if resolving_online {
+            false
+        } else {
+            desired_playing
+        };
+        self.push_connect_playback_snapshot_override(Some(advertised), None);
         self.wake_monitor();
         Ok(())
     }
@@ -1312,7 +1317,8 @@ impl FerricController {
         if !resolving_online {
             self.send_audio(EngineCommand::Play);
         }
-        self.push_connect_playback_snapshot_override(Some(true), None);
+        let advertised = !resolving_online;
+        self.push_connect_playback_snapshot_override(Some(advertised), None);
         self.wake_monitor();
         Ok(())
     }

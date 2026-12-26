@@ -408,7 +408,10 @@ class FerricPlaybackService : MediaSessionService() {
                             .any(::isExternalMediaOutputSink)
                     }.getOrDefault(false)
                     val ui = store.uiState.value
-                    if (!remainingExternal && ui.connectState.isLocalActiveSpeaker && ui.isPlaying) {
+                    if (!remainingExternal &&
+                        ui.connectState.isLocalActiveSpeaker &&
+                        (ui.isPlaying || ui.isStartingLocalPlayback)
+                    ) {
                         PlaybackFocusCoordinator.onExplicitPause()
                         store.pauseLocalOnly()
                     }
@@ -555,16 +558,16 @@ class FerricPlaybackService : MediaSessionService() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        latestStartId.set(startId)
         if (widgetAction != null) {
+            latestStartId.set(startId)
             serviceScope.launch {
                 val playbackDispatched = when (widgetAction) {
                     dev.livelydesk.ferric.widget.ACTION_WIDGET_PLAY_PAUSE ->
-                        store.handleWidgetTogglePlayPauseSuspend()
+                        store.handleWidgetTogglePlayPauseSuspend(startService = false)
                     dev.livelydesk.ferric.widget.ACTION_WIDGET_NEXT ->
-                        store.handleWidgetNextSuspend()
+                        store.handleWidgetNextSuspend(startService = false)
                     dev.livelydesk.ferric.widget.ACTION_WIDGET_PREV ->
-                        store.handleWidgetPrevSuspend()
+                        store.handleWidgetPrevSuspend(startService = false)
                     else -> false
                 }
                 // Only demote when playback was NOT dispatched (e.g. AudioFocus denied/delayed,

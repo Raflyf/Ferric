@@ -30,7 +30,7 @@
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
     <Property Id="WixShellExecTarget" Value="[#FerricExe]" />
-    <Property Id="INSTALLFOLDER">
+    <Property Id="PREV_INSTALLFOLDER" Secure="yes">
       <RegistrySearch
           Id="FindPreviousInstallFolder"
           Root="HKCU"
@@ -39,6 +39,7 @@
           Type="raw"
           Win64="yes" />
     </Property>
+    <Property Id="INSTALLFOLDER" Secure="yes" />
 
     <util:CloseApplication
         Id="CloseFerric"
@@ -62,6 +63,17 @@
         Execute="immediate"
         Impersonate="yes"
         Return="ignore" />
+
+    <CustomAction
+        Id="SaveCmdLineInstallFolder"
+        Property="CMDLINE_INSTALLFOLDER"
+        Value="[INSTALLFOLDER]"
+        Execute="firstSequence" />
+    <CustomAction
+        Id="RestorePrevInstallFolder"
+        Property="INSTALLFOLDER"
+        Value="[PREV_INSTALLFOLDER]"
+        Execute="firstSequence" />
 
     <CustomAction
         Id="LaunchApplication"
@@ -93,7 +105,14 @@
         Impersonate="yes"
         Return="ignore" />
 
+    <InstallUISequence>
+      <Custom Action="SaveCmdLineInstallFolder" Before="AppSearch">INSTALLFOLDER</Custom>
+      <Custom Action="RestorePrevInstallFolder" After="AppSearch">NOT CMDLINE_INSTALLFOLDER AND PREV_INSTALLFOLDER</Custom>
+    </InstallUISequence>
+
     <InstallExecuteSequence>
+      <Custom Action="SaveCmdLineInstallFolder" Before="AppSearch">INSTALLFOLDER</Custom>
+      <Custom Action="RestorePrevInstallFolder" After="AppSearch">NOT CMDLINE_INSTALLFOLDER AND PREV_INSTALLFOLDER</Custom>
       <Custom Action="SetForceCloseFerricCmd" Before="ForceCloseFerric" />
       <Custom Action="ForceCloseFerric" Before="InstallValidate" />
       <Custom Action="SetCleanCmd1" Before="SetCleanCmd2">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>

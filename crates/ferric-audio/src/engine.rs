@@ -75,6 +75,9 @@ pub struct AudioTelemetry {
     pub(crate) device_lost_at_ms: AtomicU64,
     /// Preserves intent to resume playback once a disconnected audio output recovers.
     pub(crate) resume_on_recovery: AtomicBool,
+    /// Monotonic counter bumped on pause/stop/load-paused commands so a failing HAL `stream.play()`
+    /// inside recovery or device switch never re-arms `resume_on_recovery` after a newer Pause/Stop.
+    pub(crate) pause_intent_seq: AtomicU64,
     /// Incremented by the audio output callback on every render burst to detect silent stalls.
     pub(crate) cb_heartbeat: AtomicU64,
     /// Set to `true` once paused/stopped playback has finished microfade + ring-buffer drain so
@@ -650,6 +653,7 @@ fn poll_recovery_inner(
                 drop(new_stream);
                 return false;
             }
+            let pause_before = telemetry.pause_intent_seq.load(Ordering::Acquire);
             let should_play = telemetry.is_playing.load(Ordering::Acquire)
                 || telemetry.resume_on_recovery.swap(false, Ordering::AcqRel);
             if should_play {
@@ -658,7 +662,11 @@ fn poll_recovery_inner(
                     slot.stream_paused = true;
                     drop(slot);
                     drop(new_stream);
-                    telemetry.resume_on_recovery.store(true, Ordering::Release);
+                    let no_newer_pause =
+                        telemetry.pause_intent_seq.load(Ordering::Acquire) == pause_before;
+                    if no_newer_pause {
+                        telemetry.resume_on_recovery.store(true, Ordering::Release);
+                    }
                     telemetry.mark_device_lost();
                     return false;
                 }
@@ -912,6 +920,7 @@ impl AudioEngine {
                     self.active_device_name = cur_name.clone();
                     return Ok(cur_name);
                 }
+                let pause_before = self.telemetry.pause_intent_seq.load(Ordering::Acquire);
                 let should_play = self.telemetry.is_playing.load(Ordering::Acquire)
                     || self
                         .telemetry
@@ -922,9 +931,13 @@ impl AudioEngine {
                         slot.stream_paused = true;
                         drop(slot);
                         drop(new_stream);
-                        self.telemetry
-                            .resume_on_recovery
-                            .store(true, Ordering::Release);
+                        let no_newer_pause =
+                            self.telemetry.pause_intent_seq.load(Ordering::Acquire) == pause_before;
+                        if no_newer_pause {
+                            self.telemetry
+                                .resume_on_recovery
+                                .store(true, Ordering::Release);
+                        }
                         self.telemetry.mark_device_lost();
                         return Err(AudioError::Device(
                             "Failed to start switched audio output stream".to_string(),
@@ -986,9 +999,15 @@ impl AudioEngine {
     }
 
     pub fn send(&self, mut cmd: EngineCommand) {
-        if matches!(cmd, EngineCommand::Pause | EngineCommand::Stop) {
+        if matches!(
+            cmd,
+            EngineCommand::Pause | EngineCommand::Stop | EngineCommand::LoadPausedTrack { .. }
+        ) {
             // Immediately cancel any pending disconnect-recovery auto-resume (e.g. Android
             // ACTION_AUDIO_BECOMING_NOISY arriving during the route-change grace window).
+            self.telemetry
+                .pause_intent_seq
+                .fetch_add(1, Ordering::AcqRel);
             self.telemetry
                 .resume_on_recovery
                 .store(false, Ordering::Release);
@@ -1004,7 +1023,7 @@ impl AudioEngine {
             || (matches!(cmd, EngineCommand::TogglePlayPause)
                 && has_deck
                 && !self.telemetry.is_playing.load(Ordering::Acquire));
-        if needs_audio_wake {
+        if needs_audio_wake && !self.headless {
             self.telemetry.idle_silent.store(false, Ordering::Release);
             let mut wake_failed = false;
             {
@@ -1013,13 +1032,14 @@ impl AudioEngine {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if slot.stream_paused {
-                    slot.stream_paused = false;
-                    if let Some(stream) = slot.stream.as_mut()
-                        && stream.play().is_err()
-                    {
-                        slot.stream_paused = true;
-                        wake_failed = true;
-                    }
+                    // If no active host stream exists (recovery pending/failed), stay paused
+                    // and route through `wake_failed` so `TogglePlayPause` converts to `Play`.
+                    let ok = match slot.stream.as_mut() {
+                        Some(stream) => stream.play().is_ok(),
+                        None => false,
+                    };
+                    slot.stream_paused = !ok;
+                    wake_failed = !ok;
                 }
             }
             if wake_failed {
@@ -1042,6 +1062,9 @@ impl AudioEngine {
                 self.wake_supervisor();
             }
         } else {
+            if needs_audio_wake {
+                self.telemetry.idle_silent.store(false, Ordering::Release);
+            }
             let _ = self.cmd_tx.send(cmd);
         }
     }
@@ -2975,6 +2998,23 @@ fn decode_loop(
                         if let Some(db) = &mut rt.deck_b {
                             db.update_output_rate(out_rate, rt.dsp.playback_speed);
                         }
+                    }
+                    // Restore envelope gain when recovery/device-switch resumes playback from a
+                    // load/play/crossfade that happened while `device_lost` left `micro_fade` at
+                    // `Steady(0.0)` or mid-`Pausing`.
+                    if telemetry.is_playing.load(Ordering::Acquire)
+                        && (matches!(rt.micro_fade, MicroFade::Steady(g) if g <= 0.001)
+                            || matches!(rt.micro_fade, MicroFade::Pausing { .. }))
+                    {
+                        rt.micro_fade = if rt.dsp.fade_in_play_ms > 0 {
+                            MicroFade::FadingIn {
+                                start_gain: 0.0,
+                                elapsed_frames: 0,
+                                total_frames: ms_to_frames(rt.dsp.fade_in_play_ms, out_rate).max(1),
+                            }
+                        } else {
+                            MicroFade::Steady(1.0)
+                        };
                     }
                 }
                 EngineCommand::Shutdown => return,

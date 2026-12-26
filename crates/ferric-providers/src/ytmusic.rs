@@ -5375,15 +5375,25 @@ fn fetch_player_root_with_client(
     video_id: &str,
     session: &YtmSession,
 ) -> ProviderResult<(Value, &'static str)> {
+    let (root, ua, _) = fetch_player_root_with_auth_flag(video_id, session)?;
+    Ok((root, ua))
+}
+
+fn fetch_player_root_with_auth_flag(
+    video_id: &str,
+    session: &YtmSession,
+) -> ProviderResult<(Value, &'static str, bool)> {
     if !session.is_signed_in() {
-        return fetch_player_root_as_clean_guest_with_client(video_id, false);
+        let (root, ua) = fetch_player_root_as_clean_guest_with_client(video_id, false)?;
+        return Ok((root, ua, false));
     }
 
     let rejected_ts = VISIONOS_AUTH_REJECTED_TS.load(Ordering::Relaxed);
     if rejected_ts != 0
         && now_epoch_secs().saturating_sub(rejected_ts) < VISIONOS_AUTH_COOLDOWN_SECS
     {
-        return fetch_player_root_as_clean_guest_with_client(video_id, false);
+        let (root, ua) = fetch_player_root_as_clean_guest_with_client(video_id, false)?;
+        return Ok((root, ua, false));
     }
 
     match fetch_player_root_once(video_id, session, PlayerClientKind::VisionOsLegacy, false) {
@@ -5391,11 +5401,12 @@ fn fetch_player_root_with_client(
             if rejected_ts != 0 {
                 VISIONOS_AUTH_REJECTED_TS.store(0, Ordering::Relaxed);
             }
-            Ok((root, PlayerClientKind::VisionOsLegacy.user_agent()))
+            Ok((root, PlayerClientKind::VisionOsLegacy.user_agent(), true))
         }
         Ok(_) => {
             // Signed-in session hit `spc` + `52227522`; fall back to clean guest without tripping auth ban.
-            fetch_player_root_as_clean_guest_with_client(video_id, false)
+            let (root, ua) = fetch_player_root_as_clean_guest_with_client(video_id, false)?;
+            Ok((root, ua, false))
         }
         Err(first_err) => {
             if is_player_unplayable_kids_candidate(&first_err) {
@@ -5404,7 +5415,7 @@ fn fetch_player_root_with_client(
                 if let Ok(root) =
                     fetch_player_root_once(video_id, &guest, PlayerClientKind::AndroidKids, false)
                 {
-                    return Ok((root, PlayerClientKind::AndroidKids.user_agent()));
+                    return Ok((root, PlayerClientKind::AndroidKids.user_agent(), false));
                 }
                 return Err(first_err);
             }
@@ -5413,9 +5424,9 @@ fn fetch_player_root_with_client(
                 return Err(first_err);
             }
             match fetch_player_root_as_clean_guest_with_client(video_id, false) {
-                Ok(guest_res) => {
+                Ok((root, ua)) => {
                     VISIONOS_AUTH_REJECTED_TS.store(now_epoch_secs(), Ordering::Relaxed);
-                    Ok(guest_res)
+                    Ok((root, ua, false))
                 }
                 Err(_) => Err(first_err),
             }
@@ -5611,7 +5622,8 @@ pub fn resolve_and_cache_audio_stream_with_quality(
         }
     }
 
-    // Legacy cache compatibility for Normal/High if already downloaded
+    // Legacy cache compatibility for Normal/High: promote unsuffixed files to `_{suffix}.{ext}`
+    // so Desktop's `is_track_path_usable_for_quality` never enters a prefetch loop on legacy paths.
     if matches!(quality, AudioQuality::Normal | AudioQuality::High) {
         for (ext, codec, br) in cache_order {
             let legacy = cache_dir.join(format!("{video_id}.{ext}"));
@@ -5619,39 +5631,53 @@ pub fn resolve_and_cache_audio_stream_with_quality(
                 && meta.len() > 16_384
             {
                 if is_valid_audio_container_header(&legacy, ext) {
-                    touch_cache_mtime(&legacy);
-                    let sidecar = rg_sidecar_path(&legacy);
-                    if sidecar.is_file() {
-                        touch_cache_mtime(&sidecar);
+                    let promoted = cache_dir.join(format!("{video_id}_{suffix}.{ext}"));
+                    let legacy_sidecar = rg_sidecar_path(&legacy);
+                    let promoted_sidecar = rg_sidecar_path(&promoted);
+                    let promoted_ok = if fs::rename(&legacy, &promoted).is_ok() {
+                        if legacy_sidecar.is_file() {
+                            let _ = fs::rename(&legacy_sidecar, &promoted_sidecar);
+                        }
+                        true
+                    } else {
+                        fs::metadata(&promoted).is_ok_and(|m| m.len() > 16_384)
+                            && is_valid_audio_container_header(&promoted, ext)
+                    };
+                    if promoted_ok {
+                        touch_cache_mtime(&promoted);
+                        if promoted_sidecar.is_file() {
+                            touch_cache_mtime(&promoted_sidecar);
+                        }
+                        return Ok(CachedAudioStream {
+                            replay_gain_db: read_rg_sidecar(&promoted),
+                            path: promoted,
+                            codec: codec.to_string(),
+                            bitrate_kbps: br,
+                            duration_ms: 0,
+                        });
                     }
-                    return Ok(CachedAudioStream {
-                        replay_gain_db: read_rg_sidecar(&legacy),
-                        path: legacy,
-                        codec: codec.to_string(),
-                        bitrate_kbps: br,
-                        duration_ms: 0,
-                    });
+                } else {
+                    let _ = fs::remove_file(&legacy);
                 }
-                let _ = fs::remove_file(&legacy);
             }
         }
     }
 
     let mut last_download_err: Option<ProviderError> = None;
     for resolve_attempt in 0..3 {
-        let (root, stream_ua) = match resolve_attempt {
-            0 => fetch_player_root_with_client(video_id, session)?,
+        let (root, stream_ua, used_auth) = match resolve_attempt {
+            0 => fetch_player_root_with_auth_flag(video_id, session)?,
             1 => {
                 invalidate_guest_visitor_cache();
                 match fetch_player_root_as_clean_guest_with_client(video_id, false) {
-                    Ok(pair) => pair,
+                    Ok((r, ua)) => (r, ua, false),
                     Err(e) => return Err(last_download_err.unwrap_or(e)),
                 }
             }
             _ => {
                 invalidate_guest_visitor_cache();
                 match fetch_player_root_as_clean_guest_with_client(video_id, true) {
-                    Ok(pair) => pair,
+                    Ok((r, ua)) => (r, ua, false),
                     Err(e) => return Err(last_download_err.unwrap_or(e)),
                 }
             }
@@ -5677,7 +5703,7 @@ pub fn resolve_and_cache_audio_stream_with_quality(
             let is_cdn_403 = matches!(&err, ProviderError::Http(msg) if msg.contains("HTTP 403"));
             if is_cdn_403 && resolve_attempt < 2 {
                 invalidate_guest_visitor_cache();
-                if resolve_attempt == 0 && session.is_signed_in() {
+                if resolve_attempt == 0 && used_auth {
                     VISIONOS_AUTH_REJECTED_TS.store(now_epoch_secs(), Ordering::Relaxed);
                 }
                 last_download_err = Some(err);

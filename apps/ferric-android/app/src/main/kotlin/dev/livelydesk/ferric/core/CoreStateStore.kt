@@ -997,13 +997,22 @@ class CoreStateStore(private val appContext: Context) {
         }
 
         override fun onToast(message: String) {
-            val isProgressToast = message.startsWith("Matching ", ignoreCase = true) ||
-                message.startsWith("Loading", ignoreCase = true) ||
-                message.startsWith("Downloading", ignoreCase = true) ||
-                message.startsWith("Buffering", ignoreCase = true)
+            val lower = message.lowercase()
+            val isPlaybackFailureToast = lower.startsWith("playback failed:") ||
+                lower.startsWith("could not start stream resolver") ||
+                lower.contains("is stored locally on the other device") ||
+                lower.contains("no playable stream source") ||
+                lower.contains("no playable audio format") ||
+                lower.contains("end of queue") ||
+                lower.contains("sleep timer finished") ||
+                lower.contains("play this song") ||
+                lower.contains("play audio") ||
+                lower.contains("this audio file isn't supported") ||
+                lower.contains("audio chunk returned http") ||
+                lower.contains("stream unavailable")
             var clearedStarting = false
             _uiState.update { prev ->
-                if (!isProgressToast && prev.isStartingLocalPlayback && !prev.isPlaying) {
+                if (isPlaybackFailureToast && prev.isStartingLocalPlayback && !prev.isPlaying) {
                     clearedStarting = true
                     prev.copy(
                         statusMessage = message,
@@ -1414,7 +1423,14 @@ class CoreStateStore(private val appContext: Context) {
         } else {
             state.isPlaying
         }
-        if (remotePlaying || (state.connectState.isLocalActiveSpeaker && state.isStartingLocalPlayback)) {
+        if (state.connectState.isLocalActiveSpeaker && state.isStartingLocalPlayback && !state.isPlaying) {
+            clearLocalPlaybackStartTimeout()
+            PlaybackFocusCoordinator.onExplicitPause()
+            _uiState.update { it.copy(isStartingLocalPlayback = false) }
+            pauseInternal()
+            return
+        }
+        if (remotePlaying) {
             clearLocalPlaybackStartTimeout()
             PlaybackFocusCoordinator.onExplicitPause()
             _uiState.update { it.copy(isStartingLocalPlayback = false) }
@@ -1504,7 +1520,7 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
-    suspend fun handleWidgetTogglePlayPauseSuspend(): Boolean =
+    suspend fun handleWidgetTogglePlayPauseSuspend(startService: Boolean = true): Boolean =
         withContext(playbackControlDispatcher) {
             val handle = getOrCreateCore() ?: return@withContext false
             hydrateWidgetCoreMinimalSync(handle)
@@ -1514,7 +1530,7 @@ class CoreStateStore(private val appContext: Context) {
             if (wasPlaying) {
                 PlaybackFocusCoordinator.onExplicitPause()
             } else if (isLocal) {
-                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) {
+                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = startService)) {
                     return@withContext false
                 }
             }
@@ -1532,14 +1548,14 @@ class CoreStateStore(private val appContext: Context) {
             ok && !wasPlaying
         }
 
-    suspend fun handleWidgetNextSuspend(): Boolean =
+    suspend fun handleWidgetNextSuspend(startService: Boolean = true): Boolean =
         withContext(playbackControlDispatcher) {
             val handle = getOrCreateCore() ?: return@withContext false
             hydrateWidgetCoreMinimalSync(handle)
             val state = _uiState.value
             val isLocal = state.connectState.isLocalActiveSpeaker
             if (isLocal) {
-                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) {
+                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = startService)) {
                     return@withContext false
                 }
             }
@@ -1554,14 +1570,14 @@ class CoreStateStore(private val appContext: Context) {
             runCatching { handle.next() }.isSuccess
         }
 
-    suspend fun handleWidgetPrevSuspend(): Boolean =
+    suspend fun handleWidgetPrevSuspend(startService: Boolean = true): Boolean =
         withContext(playbackControlDispatcher) {
             val handle = getOrCreateCore() ?: return@withContext false
             hydrateWidgetCoreMinimalSync(handle)
             val state = _uiState.value
             val isLocal = state.connectState.isLocalActiveSpeaker
             if (isLocal) {
-                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = true)) {
+                if (!PlaybackFocusCoordinator.requestFocusForPlayback(startService = startService)) {
                     return@withContext false
                 }
                 if (_playbackProgress.value.positionMs > 3_500L) {

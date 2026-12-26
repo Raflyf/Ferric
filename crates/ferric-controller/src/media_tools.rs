@@ -435,6 +435,9 @@ impl FerricController {
         };
         next.editorial_mode = prev.editorial_mode;
         next.font_family = prev.font_family;
+        next.ambient_effect = prev.ambient_effect;
+        next.ambient_intensity = prev.ambient_intensity;
+        next.ambient_speed = prev.ambient_speed;
         self.set_theme(next.clone())?;
         Ok(next)
     }

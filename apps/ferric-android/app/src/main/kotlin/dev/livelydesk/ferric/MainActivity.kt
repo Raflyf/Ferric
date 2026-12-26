@@ -105,6 +105,7 @@ import dev.livelydesk.ferric.ui.components.FerricSnackbar
 import dev.livelydesk.ferric.ui.components.FerricTab
 import dev.livelydesk.ferric.ui.components.FerricUpdateDialogOverlay
 import dev.livelydesk.ferric.ui.components.FloatingLiquidGlassDock
+import dev.livelydesk.ferric.ui.components.SeasonalAmbientOverlay
 import dev.livelydesk.ferric.ui.screens.AboutSheet
 import dev.livelydesk.ferric.ui.screens.AccountsSheet
 import dev.livelydesk.ferric.ui.screens.ConnectSheet
@@ -114,6 +115,7 @@ import dev.livelydesk.ferric.ui.screens.FullPlayerScreen
 import dev.livelydesk.ferric.ui.screens.HomeScreen
 import dev.livelydesk.ferric.ui.screens.LibraryScreen
 import dev.livelydesk.ferric.ui.screens.QueueSheet
+import dev.livelydesk.ferric.ui.screens.RecapSheet
 import dev.livelydesk.ferric.ui.screens.SearchScreen
 import dev.livelydesk.ferric.ui.screens.SettingsSheet
 import dev.livelydesk.ferric.ui.screens.ShareCardSheet
@@ -136,6 +138,7 @@ import dev.livelydesk.ferric.ui.theme.ferricBackdropSource
 import dev.livelydesk.ferric.ui.theme.ferricDialogContainerColor
 import dev.livelydesk.ferric.ui.theme.rememberFerricBackdropState
 import dev.livelydesk.ferric.ui.theme.rememberFerricSheetHostState
+import java.util.Calendar
 import java.util.Locale
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineStart
@@ -427,6 +430,8 @@ private fun FerricMainShell(
     var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
     var showAboutSheet by rememberSaveable { mutableStateOf(false) }
     var showStatsSheet by rememberSaveable { mutableStateOf(false) }
+    var showRecapSheet by rememberSaveable { mutableStateOf(false) }
+    var recapYear by rememberSaveable { mutableIntStateOf(Calendar.getInstance().get(Calendar.YEAR)) }
     var showShareCardSheet by rememberSaveable { mutableStateOf(false) }
     var shareCardInitialPosMs by rememberSaveable { mutableLongStateOf(0L) }
     var shareCardInitialMode by remember { mutableStateOf(ShareStudioMode.PHOTO) }
@@ -694,6 +699,37 @@ private fun FerricMainShell(
         }
     }
 
+    val importHistoryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            ioScope.launch(Dispatchers.IO) {
+                val maxBytes = 16 * 1024 * 1024
+                val text = runCatchingCancelSafe {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        val buf = ByteArray(16 * 1024)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                store.postToast("Backup file exceeds 16 MB limit")
+                                return@use null
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    }
+                }.getOrNull()
+                if (!text.isNullOrBlank()) {
+                    store.importPlayHistoryBackupJson(text, recapYear)
+                }
+            }
+        }
+    }
+
     val exportDocLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*"),
     ) { uri ->
@@ -750,7 +786,8 @@ private fun FerricMainShell(
     )
 
     BackHandler(
-        enabled = !showShareCardSheet &&
+        enabled = !showRecapSheet &&
+            !showShareCardSheet &&
             !showFullPlayer &&
             state.activeDetail == null &&
             !hasActiveSheets &&
@@ -762,8 +799,9 @@ private fun FerricMainShell(
         (context as? android.app.Activity)?.moveTaskToBack(true)
     }
 
-    BackHandler(enabled = showShareCardSheet || showFullPlayer || state.activeDetail != null || hasActiveSearchContent) {
+    BackHandler(enabled = showRecapSheet || showShareCardSheet || showFullPlayer || state.activeDetail != null || hasActiveSearchContent) {
         when {
+            showRecapSheet -> showRecapSheet = false
             showShareCardSheet -> showShareCardSheet = false
             showFullPlayer -> showFullPlayer = false
             state.activeDetail != null -> store.closeDetail()
@@ -1238,6 +1276,18 @@ private fun FerricMainShell(
             }
         }
 
+        // Layer 3a: Non-interactive seasonal ambient particles mounted OUTSIDE all Liquid Glass
+        // ferricBackdropSource containers so particle motion never invalidates backdrop FBOs.
+        if (!showShareCardSheet && !showRecapSheet && !showLaunchSplash) {
+            SeasonalAmbientOverlay(
+                effectSetting = state.themeConfig?.ambientEffect,
+                intensity = state.themeConfig?.ambientIntensity ?: 0.65f,
+                speed = state.themeConfig?.ambientSpeed ?: 1.0f,
+                isLightSurface = palette.isLight,
+                accentColor = palette.accent,
+            )
+        }
+
         // Layer 3b: Full-Screen Share Studio (Photo · Video · Poster)
         val hasShareStudioContent = state.activeDisplayTrack() != null || shareCardSeedTracks.isNotEmpty()
         LaunchedEffect(showShareCardSheet, hasShareStudioContent) {
@@ -1275,6 +1325,31 @@ private fun FerricMainShell(
             )
         }
 
+        // Layer 3c: Full-Screen Annual Recap ("Ferric Year in Sound")
+        AnimatedVisibility(
+            visible = showRecapSheet,
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) { it / 5 } +
+                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 220, easing = FerricEaseOut)) { it / 6 } +
+                fadeOut(tween(durationMillis = 220, easing = FerricEaseOut)),
+        ) {
+            RecapSheet(
+                recap = state.annualRecap,
+                selectedYear = recapYear,
+                onSelectYear = { yr ->
+                    recapYear = yr
+                    store.loadAnnualRecap(yr)
+                },
+                onSaveTopPlaylist = { yr -> store.createRecapTopPlaylist(yr) },
+                onSyncHistory = {
+                    store.requestHistorySync()
+                    store.loadAnnualRecap(recapYear)
+                },
+                onToast = { msg -> store.postToast(msg) },
+                onDismiss = { showRecapSheet = false },
+            )
+        }
+
         // Layer 4: In-Window Optical Liquid Glass Sheet Portal matching Home Pill optics
         FerricSheetPortalOverlay(
             host = sheetHost,
@@ -1287,7 +1362,7 @@ private fun FerricMainShell(
                 (!state.connectState.isLocalActiveSpeaker && state.connectState.peers.any { it.connected })
             )
         val snackBottomPad = when {
-            showShareCardSheet || showFullPlayer || hasActiveSheets -> 24.dp
+            showRecapSheet || showShareCardSheet || showFullPlayer || hasActiveSheets -> 24.dp
             dockCollapsed && hasActiveTrackForDock -> 84.dp
             dockCollapsed -> 82.dp
             hasActiveTrackForDock -> 158.dp
@@ -1494,6 +1569,22 @@ private fun FerricMainShell(
         StatsSheet(
             stats = state.listeningStats,
             onRefresh = { store.refreshStorageAndStats() },
+            onOpenRecap = {
+                store.loadAnnualRecap(recapYear)
+                showRecapSheet = true
+            },
+            onSyncHistory = { store.requestHistorySync() },
+            onExportHistoryBackup = {
+                store.exportPlayHistoryBackupJson { json ->
+                    store.setPendingExportText(json)
+                    runCatching { exportDocLauncher.launch("ferric-listening.ferric-history.json") }
+                        .onFailure { store.postToast("Could not open file saver") }
+                }
+            },
+            onImportHistoryBackup = {
+                runCatching { importHistoryLauncher.launch(arrayOf("application/json", "*/*")) }
+                    .onFailure { store.postToast("Could not open file picker") }
+            },
             onDismiss = { showStatsSheet = false },
         )
     }

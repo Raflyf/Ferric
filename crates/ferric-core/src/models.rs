@@ -554,6 +554,22 @@ pub struct PlayHistoryEntry {
     pub listened_ms: u64,
 }
 
+/// Cross-device Ferric Connect sync record for `play_history`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayHistorySyncRecord {
+    pub event_uid: String,
+    pub device_id: String,
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub played_at: i64,
+    pub listened_ms: u64,
+    pub duration_ms: u64,
+    pub source: String,
+    pub thumbnail_url: Option<String>,
+}
+
 /// Aggregated listening statistics and daily streak summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListeningStatsSummary {

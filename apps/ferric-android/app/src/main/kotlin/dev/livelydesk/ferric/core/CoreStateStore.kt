@@ -37,6 +37,7 @@ import kotlinx.coroutines.withContext
 import uniffi.ferric_mobile_ffi.FerricMobileCore
 import uniffi.ferric_mobile_ffi.FfiAccountStatus
 import uniffi.ferric_mobile_ffi.FfiAlbumSummary
+import uniffi.ferric_mobile_ffi.FfiAnnualRecap
 import uniffi.ferric_mobile_ffi.FfiArtistSummary
 import uniffi.ferric_mobile_ffi.FfiAutoEqProfile
 import uniffi.ferric_mobile_ffi.FfiCardKind
@@ -152,6 +153,7 @@ data class PlaybackUiState(
     val downloadProgress: Map<String, Int> = emptyMap(),
     val storageStats: FfiStorageStats? = null,
     val listeningStats: FfiListeningStats? = null,
+    val annualRecap: FfiAnnualRecap? = null,
     val playlists: List<FfiPlaylist> = emptyList(),
     val albums: List<FfiAlbumSummary> = emptyList(),
     val artists: List<FfiArtistSummary> = emptyList(),
@@ -2770,6 +2772,55 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
+    fun loadAnnualRecap(year: Int) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            val tzOffsetSecs = (TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L)
+            val recap = runCatching { handle.getAnnualRecap(year, tzOffsetSecs) }.getOrNull()
+            _uiState.update { it.copy(annualRecap = recap) }
+        }
+    }
+
+    fun createRecapTopPlaylist(year: Int) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            val tzOffsetSecs = (TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L)
+            runCatching { handle.createRecapTopPlaylist(year, tzOffsetSecs) }
+                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+        }
+    }
+
+    fun requestHistorySync() {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.requestHistorySync() }
+            postToast("Syncing listening history with paired devices...")
+        }
+    }
+
+    fun exportPlayHistoryBackupJson(onReady: (String) -> Unit) {
+        scope.launch {
+            val json = runCatching { getOrCreateCore()?.exportPlayHistoryBackupJson() }.getOrNull()?.trim().orEmpty()
+            if (json.isNotEmpty() && json != "[]") {
+                withContext(Dispatchers.Main) { onReady(json) }
+            } else {
+                postToast("No listening history to back up yet")
+            }
+        }
+    }
+
+    fun importPlayHistoryBackupJson(rawJson: String, yearToReload: Int) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.importPlayHistoryBackupJson(rawJson) }
+                .onSuccess {
+                    refreshStorageAndStats()
+                    loadAnnualRecap(yearToReload)
+                }
+                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+        }
+    }
+
     fun postToast(message: String) {
         _uiState.update { it.copy(statusMessage = message) }
     }
@@ -3056,6 +3107,14 @@ class CoreStateStore(private val appContext: Context) {
         val artists = runCatching { handle.listArtists() }.getOrDefault(emptyList())
         val currentRes = runCatching { handle.getCurrentTrack() }
         val upNextRes = runCatching { handle.getUpNext(250u) }
+        val tzOffsetSecs = (TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000L)
+        val statsRes = runCatching { handle.getListeningStats(tzOffsetSecs) }.getOrNull()
+        val openRecapYear = _uiState.value.annualRecap?.year
+        val recapRes = if (openRecapYear != null) {
+            runCatching { handle.getAnnualRecap(openRecapYear, tzOffsetSecs) }.getOrNull()
+        } else {
+            null
+        }
         _uiState.update {
             it.copy(
                 tracks = songs,
@@ -3067,6 +3126,8 @@ class CoreStateStore(private val appContext: Context) {
                 playlists = playlists,
                 albums = albums,
                 artists = artists,
+                listeningStats = statsRes ?: it.listeningStats,
+                annualRecap = recapRes ?: it.annualRecap,
                 currentTrack = if (currentRes.isSuccess) currentRes.getOrNull() else it.currentTrack,
                 upNext = upNextRes.getOrNull() ?: it.upNext,
             )

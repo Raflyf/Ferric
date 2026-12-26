@@ -20,6 +20,7 @@ use ferric_core::models::{
     SessionResumeState, Track, TrackSource, qualifies_as_play,
 };
 use ferric_core::queue::PlayQueue;
+use ferric_core::recap::AnnualRecap;
 use ferric_core::theme::ThemeConfig;
 use ferric_providers::subsonic::{SubsonicCredentials, download_and_cache_subsonic_stream};
 use ferric_providers::ytmusic::{
@@ -147,6 +148,10 @@ struct ControllerState {
     last_tick_at: Option<Instant>,
     connect_sync_ticks: u8,
     active_offline_downloads: HashSet<String>,
+    device_tag: String,
+    last_history_sync_at: HashMap<String, Instant>,
+    history_sync_pages: HashMap<String, u32>,
+    history_sync_last_since: HashMap<String, i64>,
 }
 
 struct MonitorSync {
@@ -277,6 +282,10 @@ impl FerricController {
         let mut queue = PlayQueue::new();
         queue.shuffle = session.shuffle;
         queue.repeat = session.repeat;
+        let device_tag = match cfg.device_kind {
+            ferric_sync::DeviceKind::Phone => format!("android:{}", cfg.device_id),
+            _ => format!("desktop:{}", cfg.device_id),
+        };
 
         let ctrl = Arc::new(Self {
             cfg,
@@ -336,6 +345,10 @@ impl FerricController {
                 last_tick_at: None,
                 connect_sync_ticks: 0,
                 active_offline_downloads: HashSet::new(),
+                device_tag,
+                last_history_sync_at: HashMap::new(),
+                history_sync_pages: HashMap::new(),
+                history_sync_last_since: HashMap::new(),
             }),
             audio: Mutex::new(None),
             audio_init_lock: Mutex::new(()),
@@ -599,6 +612,16 @@ impl FerricController {
         Ok(())
     }
 
+    pub(crate) fn active_owner_account_key(accounts: &AccountSettings) -> String {
+        if accounts.spotify_web_connected && !accounts.spotify_user_id.trim().is_empty() {
+            return format!("spotify:{}", accounts.spotify_user_id.trim());
+        }
+        if accounts.youtube_connected && !accounts.youtube_account_id.trim().is_empty() {
+            return format!("ytm:{}", accounts.youtube_account_id.trim());
+        }
+        "guest".to_string()
+    }
+
     pub(crate) fn is_track_locally_available(db: &LibraryDb, track: &Track) -> bool {
         track
             .path
@@ -637,11 +660,14 @@ impl FerricController {
             let credited = tracker.wall_listened_ms.max(1_000);
             tracker.credited_wall_ms = credited;
             let _ = st.db.upsert_recent_track_meta(&tracker.track);
+            let owner = Self::active_owner_account_key(&st.accounts);
+            let dev_tag = st.device_tag.clone();
             tracker.db_history_row_id = st
                 .db
-                .record_play_history_row(
-                    &tracker.track.id,
-                    &tracker.track.artist,
+                .record_play_history_rich(
+                    &tracker.track,
+                    &dev_tag,
+                    &owner,
                     unix_now_secs(),
                     credited,
                 )
@@ -2092,6 +2118,80 @@ impl FerricController {
         Ok(st.db.get_listening_stats(unix_now_secs(), tz_offset_secs)?)
     }
 
+    pub fn get_annual_recap(
+        &self,
+        year: i32,
+        tz_offset_secs: i64,
+    ) -> ControllerResult<AnnualRecap> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(st
+            .db
+            .get_annual_recap(year, unix_now_secs(), tz_offset_secs)?)
+    }
+
+    pub fn create_recap_top_playlist(
+        &self,
+        year: i32,
+        tz_offset_secs: i64,
+    ) -> ControllerResult<Option<Playlist>> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let recap = st
+            .db
+            .get_annual_recap(year, unix_now_secs(), tz_offset_secs)?;
+        if recap.top_tracks.is_empty() {
+            return Ok(None);
+        }
+        let pl_id = format!("local:recap:{year}");
+        let ids: Vec<String> = recap
+            .top_tracks
+            .iter()
+            .map(|t| t.track_id.clone())
+            .collect();
+        let thumb = recap
+            .top_tracks
+            .iter()
+            .find_map(|t| t.thumbnail_url.clone());
+        let pl = Playlist {
+            id: pl_id,
+            name: format!("{year} Top Songs"),
+            source: TrackSource::Local,
+            etag: None,
+            track_count: ids.len(),
+            description: format!("Your {year} Ferric Year in Sound top tracks"),
+            thumbnail_url: thumb,
+        };
+        st.db.ensure_recap_tracks_present(&recap.top_tracks)?;
+        st.db.upsert_playlist(&pl, &ids)?;
+        drop(st);
+        self.sink.on_library_changed();
+        self.sink
+            .on_toast(format!("Saved playlist \"{year} Top Songs\""));
+        Ok(Some(pl))
+    }
+
+    pub fn export_play_history_backup_json(&self) -> ControllerResult<String> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let dev_tag = match self.cfg.device_kind {
+            ferric_sync::DeviceKind::Phone => format!("android:{}", self.cfg.device_id),
+            _ => format!("desktop:{}", self.cfg.device_id),
+        };
+        Ok(st.db.export_play_history_backup_json(&dev_tag)?)
+    }
+
+    pub fn import_play_history_backup_json(&self, json_text: &str) -> ControllerResult<usize> {
+        let count = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.db
+                .import_play_history_backup_json(json_text, unix_now_secs())?
+        };
+        if count > 0 {
+            self.sink.on_library_changed();
+        }
+        self.sink
+            .on_toast(format!("Restored {count} listening history entries"));
+        Ok(count)
+    }
+
     /// Reclaim idle SQLite page cache on Android `onTrimMemory`.
     pub fn trim_memory(&self) {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2319,11 +2419,17 @@ impl FerricController {
                     let credited = tracker.wall_listened_ms;
                     tracker.credited_wall_ms = credited;
                     let _ = st.db.upsert_recent_track_meta(&tracker.track);
+                    let owner = Self::active_owner_account_key(&st.accounts);
+                    let dev_tag = match self.cfg.device_kind {
+                        ferric_sync::DeviceKind::Phone => format!("android:{}", self.cfg.device_id),
+                        _ => format!("desktop:{}", self.cfg.device_id),
+                    };
                     tracker.db_history_row_id = st
                         .db
-                        .record_play_history_row(
-                            &tracker.track.id,
-                            &tracker.track.artist,
+                        .record_play_history_rich(
+                            &tracker.track,
+                            &dev_tag,
+                            &owner,
                             unix_now_secs(),
                             credited,
                         )

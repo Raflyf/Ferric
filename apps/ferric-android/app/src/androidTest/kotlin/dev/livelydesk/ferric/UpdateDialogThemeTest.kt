@@ -77,6 +77,9 @@ class UpdateDialogThemeTest {
             editorialMode = false,
             fontFamily = "DM Sans",
             playerLayout = "liquid_glass",
+            ambientEffect = "auto",
+            ambientIntensity = 0.65f,
+            ambientSpeed = 1.0f,
         )
         val warmCream = liquidGlass.copy(
             name = "Warm Cream",

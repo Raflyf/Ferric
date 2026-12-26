@@ -34,6 +34,48 @@ fn default_player_layout() -> String {
     "standard".to_string()
 }
 
+fn default_ambient_effect() -> String {
+    "auto".to_string()
+}
+
+fn default_ambient_intensity() -> f32 {
+    0.65
+}
+
+fn default_ambient_speed() -> f32 {
+    1.0
+}
+
+/// Resolve automatic seasonal ambient particle effect from calendar month (`1..=12`).
+/// Dec–Feb = Snow, Mar–May = Sakura, Jun–Aug = Shooting Stars, Sep–Nov = Autumn Maple.
+#[must_use]
+pub fn resolve_seasonal_ambient(month_1_12: u32) -> &'static str {
+    match month_1_12 {
+        12 | 1 | 2 => "snow",
+        3..=5 => "sakura",
+        6..=8 => "shooting_stars",
+        9..=11 => "autumn_maple",
+        _ => "snow",
+    }
+}
+
+/// Human-readable label for an ambient effect key.
+#[must_use]
+pub fn ambient_effect_label(key: &str) -> &'static str {
+    match key.trim() {
+        "off" => "Off",
+        "auto" => "Auto (Season)",
+        "snow" => "Snowfall",
+        "sakura" => "Sakura Petals",
+        "autumn_maple" => "Autumn Maple",
+        "shooting_stars" => "Shooting Stars",
+        "fireflies" => "Fireflies",
+        "rain" => "Gentle Rain",
+        "bokeh" => "Soft Bokeh",
+        _ => "Auto (Season)",
+    }
+}
+
 /// Derive a deep, moody (or soft pastel-light) translucent Acrylic glass tint RGB `[0..1]`
 /// from the currently playing song's extracted cover accent color, keeping high WCAG text contrast.
 pub fn derive_acrylic_tint_from_accent(accent_rgb: [f32; 3], is_light: bool) -> [f32; 3] {
@@ -117,6 +159,16 @@ pub struct ThemeConfig {
     /// Mobile player visual layout (`standard`, `full_bleed`, `liquid_glass`).
     #[serde(default = "default_player_layout")]
     pub player_layout: String,
+    /// Seasonal ambient background effect (`off`, `auto`, `snow`, `sakura`, `autumn_maple`,
+    /// `shooting_stars`, `fireflies`, `rain`, `bokeh`).
+    #[serde(default = "default_ambient_effect")]
+    pub ambient_effect: String,
+    /// Ambient particle visual intensity (`0.15 ..= 1.0`).
+    #[serde(default = "default_ambient_intensity")]
+    pub ambient_intensity: f32,
+    /// Ambient particle motion speed multiplier (`0.4 ..= 1.8`).
+    #[serde(default = "default_ambient_speed")]
+    pub ambient_speed: f32,
 }
 
 impl Default for ThemeConfig {
@@ -145,6 +197,9 @@ impl Default for ThemeConfig {
             editorial_mode: false,
             font_family: default_font_family(),
             player_layout: default_player_layout(),
+            ambient_effect: default_ambient_effect(),
+            ambient_intensity: default_ambient_intensity(),
+            ambient_speed: default_ambient_speed(),
         }
     }
 }
@@ -304,7 +359,38 @@ impl ThemeConfig {
             "standard" | "full_bleed" | "liquid_glass" => out.player_layout.trim().to_string(),
             _ => default_player_layout(),
         };
+        out.ambient_effect = match out.ambient_effect.trim() {
+            "off" | "auto" | "snow" | "sakura" | "autumn_maple" | "shooting_stars"
+            | "fireflies" | "rain" | "bokeh" => out.ambient_effect.trim().to_string(),
+            _ => default_ambient_effect(),
+        };
+        out.ambient_intensity = if out.ambient_intensity.is_finite() {
+            out.ambient_intensity.clamp(0.15, 1.0)
+        } else {
+            default_ambient_intensity()
+        };
+        out.ambient_speed = if out.ambient_speed.is_finite() {
+            out.ambient_speed.clamp(0.4, 1.8)
+        } else {
+            default_ambient_speed()
+        };
         out
+    }
+
+    /// Resolve effective effect key (`"off"` or one of the 7 concrete effects) for the given month (`1..=12`).
+    #[must_use]
+    pub fn resolved_ambient_effect(&self, month_1_12: u32) -> &'static str {
+        match self.ambient_effect.trim() {
+            "off" => "off",
+            "snow" => "snow",
+            "sakura" => "sakura",
+            "autumn_maple" => "autumn_maple",
+            "shooting_stars" => "shooting_stars",
+            "fireflies" => "fireflies",
+            "rain" => "rain",
+            "bokeh" => "bokeh",
+            _ => resolve_seasonal_ambient(month_1_12),
+        }
     }
 
     pub fn export_to_file(&self, path: &Path) -> CoreResult<()> {
@@ -709,5 +795,41 @@ mod tests {
         assert_eq!(parsed.font_family, "Inter");
         assert_eq!(parsed.player_layout, "standard");
         assert!(!parsed.editorial_mode);
+        assert_eq!(parsed.ambient_effect, "auto");
+        assert!((parsed.ambient_intensity - 0.65).abs() < 1e-4);
+        assert!((parsed.ambient_speed - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn seasonal_ambient_resolution_and_sanitization() {
+        for m in [12, 1, 2] {
+            assert_eq!(resolve_seasonal_ambient(m), "snow");
+        }
+        for m in [3, 4, 5] {
+            assert_eq!(resolve_seasonal_ambient(m), "sakura");
+        }
+        for m in [6, 7, 8] {
+            assert_eq!(resolve_seasonal_ambient(m), "shooting_stars");
+        }
+        for m in [9, 10, 11] {
+            assert_eq!(resolve_seasonal_ambient(m), "autumn_maple");
+        }
+
+        let mut cfg = ThemeConfig {
+            ambient_effect: "invalid_fx".to_string(),
+            ambient_intensity: 9.0,
+            ambient_speed: f32::NAN,
+            ..ThemeConfig::default()
+        }
+        .sanitized();
+        assert_eq!(cfg.ambient_effect, "auto");
+        assert!((cfg.ambient_intensity - 1.0).abs() < 1e-4);
+        assert!((cfg.ambient_speed - 1.0).abs() < 1e-4);
+        assert_eq!(cfg.resolved_ambient_effect(12), "snow");
+
+        cfg.ambient_effect = "off".to_string();
+        assert_eq!(cfg.resolved_ambient_effect(4), "off");
+        cfg.ambient_effect = "fireflies".to_string();
+        assert_eq!(cfg.resolved_ambient_effect(1), "fireflies");
     }
 }

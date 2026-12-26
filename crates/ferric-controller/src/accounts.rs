@@ -92,6 +92,9 @@ impl FerricController {
             }
             if !user_id.trim().is_empty() {
                 st.accounts.spotify_user_id = user_id.trim().to_string();
+                let _ = st
+                    .db
+                    .claim_guest_play_history(&format!("spotify:{}", user_id.trim()));
             }
             st.db.save_accounts(&st.accounts)?;
             account_status_from_settings(&st.accounts)
@@ -193,6 +196,10 @@ impl FerricController {
                             }
                             if !report.account_id.trim().is_empty() {
                                 st.accounts.spotify_user_id = report.account_id.clone();
+                                let _ = st.db.claim_guest_play_history(&format!(
+                                    "spotify:{}",
+                                    report.account_id.trim()
+                                ));
                             }
                             let total_playlists = report.playlists.len() + report.etag_skipped;
                             st.accounts.spotify_web_connected = true;
@@ -392,6 +399,10 @@ impl FerricController {
                                 st.accounts.youtube_channel_name = lib.display_name;
                             }
                             if !lib.account_id.trim().is_empty() {
+                                let _ = st.db.claim_guest_play_history(&format!(
+                                    "ytm:{}",
+                                    lib.account_id.trim()
+                                ));
                                 st.accounts.youtube_account_id = lib.account_id;
                             }
                             if !lib.visitor_data.trim().is_empty() {

@@ -2,8 +2,10 @@ use crate::CoreResult;
 use crate::eq::EqConfig;
 use crate::models::{
     AccountSettings, DiscordRpcSettings, ListeningStatsSummary, OfflineDownloadRecord,
-    PlaybackDspSettings, Playlist, SessionResumeState, Track, TrackSource, UpdateSettings,
+    PlayHistorySyncRecord, PlaybackDspSettings, Playlist, SessionResumeState, Track, TrackSource,
+    UpdateSettings,
 };
+use crate::recap::{AnnualRecap, RecapInputRow, build_annual_recap};
 use crate::theme::ThemeConfig;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
@@ -234,12 +236,28 @@ impl LibraryDb {
         let need_pd_kind = !self.has_column("paired_devices", "device_kind")?;
         let need_pd_key = !self.has_column("paired_devices", "pair_key_enc")?;
         let need_pd_trusted = !self.has_column("paired_devices", "trusted_at_utc")?;
+        let need_ph_uid = !self.has_column("play_history", "event_uid")?;
+        let need_ph_dev = !self.has_column("play_history", "device_id")?;
+        let need_ph_title = !self.has_column("play_history", "title")?;
+        let need_ph_album = !self.has_column("play_history", "album")?;
+        let need_ph_dur = !self.has_column("play_history", "duration_ms")?;
+        let need_ph_source = !self.has_column("play_history", "source")?;
+        let need_ph_thumb = !self.has_column("play_history", "thumbnail_url")?;
+        let need_ph_owner = !self.has_column("play_history", "owner_account")?;
         if need_track_thumb
             || need_pl_thumb
             || need_pl_created
             || need_pd_kind
             || need_pd_key
             || need_pd_trusted
+            || need_ph_uid
+            || need_ph_dev
+            || need_ph_title
+            || need_ph_album
+            || need_ph_dur
+            || need_ph_source
+            || need_ph_thumb
+            || need_ph_owner
         {
             let tx = self.conn.transaction()?;
             if need_track_thumb {
@@ -276,8 +294,63 @@ impl LibraryDb {
                     [],
                 )?;
             }
+            if need_ph_uid {
+                tx.execute("ALTER TABLE play_history ADD COLUMN event_uid TEXT", [])?;
+            }
+            if need_ph_dev {
+                tx.execute(
+                    "ALTER TABLE play_history ADD COLUMN device_id TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if need_ph_title {
+                tx.execute(
+                    "ALTER TABLE play_history ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if need_ph_album {
+                tx.execute(
+                    "ALTER TABLE play_history ADD COLUMN album TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if need_ph_dur {
+                tx.execute(
+                    "ALTER TABLE play_history ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            if need_ph_source {
+                tx.execute(
+                    "ALTER TABLE play_history ADD COLUMN source TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if need_ph_thumb {
+                tx.execute(
+                    "ALTER TABLE play_history ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if need_ph_owner {
+                tx.execute(
+                    "ALTER TABLE play_history ADD COLUMN owner_account TEXT NOT NULL DEFAULT 'guest'",
+                    [],
+                )?;
+            }
+            tx.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_play_history_event_uid \
+                 ON play_history(event_uid) WHERE event_uid IS NOT NULL AND event_uid != ''",
+                [],
+            )?;
             tx.commit()?;
         }
+        let _ = self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_play_history_event_uid \
+             ON play_history(event_uid) WHERE event_uid IS NOT NULL AND event_uid != ''",
+            [],
+        );
         Ok(())
     }
 
@@ -2011,6 +2084,411 @@ impl LibraryDb {
         Ok(Some(self.conn.last_insert_rowid()))
     }
 
+    /// Record an enriched play event with a stable `event_uid` for idempotent cross-device Connect sync.
+    pub fn record_play_history_rich(
+        &self,
+        track: &Track,
+        device_id: &str,
+        owner_account: &str,
+        played_at: i64,
+        listened_ms: u64,
+    ) -> CoreResult<Option<i64>> {
+        if track.id.trim().is_empty() || listened_ms == 0 {
+            return Ok(None);
+        }
+        let clamped_ms = i64::try_from(listened_ms).unwrap_or(i64::MAX);
+        let dur_ms = i64::try_from(track.duration_ms).unwrap_or(0);
+        let src = match track.source {
+            TrackSource::Local => "local",
+            TrackSource::Spotify => "spotify",
+            TrackSource::YouTubeMusic => "ytmusic",
+            TrackSource::Subsonic => "subsonic",
+            TrackSource::P2pHome => "p2p",
+        };
+        let thumb = track.thumbnail_url.as_deref().unwrap_or("");
+        let dev = device_id.trim();
+        let owner = {
+            let trimmed = owner_account.trim();
+            if trimmed.is_empty() { "guest" } else { trimmed }
+        };
+        let uid = format!(
+            "{}:{}:{}",
+            if dev.is_empty() { "local" } else { dev },
+            played_at,
+            crate::secrets::csprng_hex(6)
+        );
+        self.conn.execute(
+            "INSERT INTO play_history \
+                (track_id, artist, played_at, listened_ms, event_uid, device_id, title, album, duration_ms, source, thumbnail_url, owner_account) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                track.id.trim(),
+                track.artist.trim(),
+                played_at,
+                clamped_ms,
+                uid,
+                dev,
+                track.title.trim(),
+                track.album.trim(),
+                dur_ms,
+                src,
+                thumb,
+                owner,
+            ],
+        )?;
+        Ok(Some(self.conn.last_insert_rowid()))
+    }
+
+    /// List play_history deltas at or after `since_played_at` for trusted Ferric Connect peer sync.
+    pub fn list_play_history_since(
+        &self,
+        local_device_id: &str,
+        since_played_at: i64,
+        limit: u32,
+    ) -> CoreResult<Vec<PlayHistorySyncRecord>> {
+        let cap = i64::from(limit.clamp(1, 120));
+        let dev_fallback = if local_device_id.trim().is_empty() {
+            "local"
+        } else {
+            local_device_id.trim()
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT \
+                p.id, p.track_id, p.artist, p.played_at, p.listened_ms, \
+                COALESCE(p.event_uid, ''), COALESCE(p.device_id, ''), \
+                CASE WHEN COALESCE(p.title, '') != '' THEN p.title ELSE COALESCE(t.title, COALESCE(rm.title, '')) END, \
+                CASE WHEN COALESCE(p.album, '') != '' THEN p.album ELSE COALESCE(t.album, COALESCE(rm.album, '')) END, \
+                CASE WHEN p.duration_ms > 0 THEN p.duration_ms ELSE COALESCE(t.duration_ms, COALESCE(rm.duration_ms, 0)) END, \
+                CASE WHEN COALESCE(p.source, '') != '' THEN p.source ELSE COALESCE(t.source, COALESCE(rm.source, '')) END, \
+                CASE WHEN COALESCE(p.thumbnail_url, '') != '' THEN p.thumbnail_url ELSE COALESCE(t.thumbnail_url, COALESCE(rm.thumbnail_url, '')) END \
+             FROM play_history p \
+             LEFT JOIN tracks t ON t.id = p.track_id \
+             LEFT JOIN recent_track_meta rm ON rm.id = p.track_id \
+             WHERE p.played_at >= ?1 \
+             ORDER BY p.played_at ASC, p.id ASC \
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_played_at, cap], |r| {
+            let row_id: i64 = r.get(0)?;
+            let raw_uid: String = r.get(5)?;
+            let raw_dev: String = r.get(6)?;
+            let dev = if raw_dev.is_empty() {
+                dev_fallback.to_string()
+            } else {
+                raw_dev
+            };
+            let event_uid = if raw_uid.is_empty() {
+                format!("{dev_fallback}:legacy:{row_id}")
+            } else {
+                raw_uid
+            };
+            let raw_thumb: String = r.get(11)?;
+            Ok(PlayHistorySyncRecord {
+                event_uid,
+                device_id: dev,
+                track_id: r.get(1)?,
+                artist: r.get(2)?,
+                played_at: r.get(3)?,
+                listened_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                title: r.get(7)?,
+                album: r.get(8)?,
+                duration_ms: r.get::<_, i64>(9)?.max(0) as u64,
+                source: r.get(10)?,
+                thumbnail_url: (!raw_thumb.is_empty()).then_some(raw_thumb),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Merge verified remote `play_history` entries idempotently using `event_uid`.
+    pub fn merge_remote_play_history(
+        &mut self,
+        events: &[PlayHistorySyncRecord],
+        now_unix_secs: i64,
+    ) -> CoreResult<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let max_future = now_unix_secs.saturating_add(86_400);
+        let clip = |s: &str, max: usize| -> String { s.trim().chars().take(max).collect() };
+        let tx = self.conn.transaction()?;
+        let mut inserted = 0usize;
+        for ev in events.iter().take(120) {
+            let uid = clip(&ev.event_uid, 128);
+            let tid = clip(&ev.track_id, 256);
+            if uid.is_empty()
+                || tid.is_empty()
+                || ev.listened_ms == 0
+                || ev.played_at <= 0
+                || ev.played_at > max_future
+            {
+                continue;
+            }
+            let dev = clip(&ev.device_id, 96);
+            let title = clip(&ev.title, 256);
+            let artist = clip(&ev.artist, 256);
+            let album = clip(&ev.album, 256);
+            let src = clip(&ev.source, 32);
+            let thumb = ev
+                .thumbnail_url
+                .as_deref()
+                .filter(|u| u.starts_with("https://"))
+                .map(|u| clip(u, 512))
+                .unwrap_or_default();
+            let clamped_ms = i64::try_from(ev.listened_ms.min(86_400_000)).unwrap_or(86_400_000);
+            let dur_ms = i64::try_from(ev.duration_ms.min(86_400_000)).unwrap_or(0);
+            let changed = tx.execute(
+                "INSERT INTO play_history \
+                    (track_id, artist, played_at, listened_ms, event_uid, device_id, title, album, duration_ms, source, thumbnail_url) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                 ON CONFLICT(event_uid) WHERE event_uid IS NOT NULL AND event_uid != '' \
+                 DO UPDATE SET listened_ms = MAX(play_history.listened_ms, excluded.listened_ms) \
+                 WHERE excluded.listened_ms > play_history.listened_ms",
+                params![tid, artist, ev.played_at, clamped_ms, uid, dev, title, album, dur_ms, src, thumb],
+            )?;
+            if changed > 0 {
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn get_history_sync_cursor(&self, peer_id: &str) -> i64 {
+        let map: HashMap<String, i64> = self
+            .get_setting("history_sync_cursors")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        map.get(peer_id).copied().unwrap_or(0).max(0)
+    }
+
+    pub fn set_history_sync_cursor(&self, peer_id: &str, cursor_unix: i64) -> CoreResult<()> {
+        let mut map: HashMap<String, i64> = self
+            .get_setting("history_sync_cursors")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let entry = map.entry(peer_id.to_string()).or_insert(0);
+        if cursor_unix > *entry {
+            *entry = cursor_unix;
+            self.set_setting("history_sync_cursors", &map)?;
+        }
+        Ok(())
+    }
+
+    /// Automatically migrate any local guest listening history into the newly signed-in account key
+    /// (`"spotify:<id>"` or `"ytm:<id>"`) so zero Recap history is lost when signing in.
+    pub fn claim_guest_play_history(&self, account_key: &str) -> CoreResult<usize> {
+        let key = account_key.trim();
+        if key.is_empty() || key == "guest" {
+            return Ok(0);
+        }
+        let changed = self.conn.execute(
+            "UPDATE play_history SET owner_account = ?1 WHERE owner_account = '' OR owner_account = 'guest'",
+            params![key],
+        )?;
+        Ok(changed)
+    }
+
+    /// Export all local + synced `play_history` records as portable JSON for backup/restore.
+    pub fn export_play_history_backup_json(&self, local_device_id: &str) -> CoreResult<String> {
+        let dev_fallback = if local_device_id.trim().is_empty() {
+            "local"
+        } else {
+            local_device_id.trim()
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT \
+                p.id, p.track_id, p.artist, p.played_at, p.listened_ms, \
+                COALESCE(p.event_uid, ''), COALESCE(p.device_id, ''), \
+                CASE WHEN COALESCE(p.title, '') != '' THEN p.title ELSE COALESCE(t.title, COALESCE(rm.title, '')) END, \
+                CASE WHEN COALESCE(p.album, '') != '' THEN p.album ELSE COALESCE(t.album, COALESCE(rm.album, '')) END, \
+                CASE WHEN p.duration_ms > 0 THEN p.duration_ms ELSE COALESCE(t.duration_ms, COALESCE(rm.duration_ms, 0)) END, \
+                CASE WHEN COALESCE(p.source, '') != '' THEN p.source ELSE COALESCE(t.source, COALESCE(rm.source, '')) END, \
+                CASE WHEN COALESCE(p.thumbnail_url, '') != '' THEN p.thumbnail_url ELSE COALESCE(t.thumbnail_url, COALESCE(rm.thumbnail_url, '')) END \
+             FROM play_history p \
+             LEFT JOIN tracks t ON t.id = p.track_id \
+             LEFT JOIN recent_track_meta rm ON rm.id = p.track_id \
+             ORDER BY p.played_at ASC, p.id ASC \
+             LIMIT 50000",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let row_id: i64 = r.get(0)?;
+            let raw_uid: String = r.get(5)?;
+            let raw_dev: String = r.get(6)?;
+            let dev = if raw_dev.is_empty() {
+                dev_fallback.to_string()
+            } else {
+                raw_dev
+            };
+            let event_uid = if raw_uid.is_empty() {
+                format!("{dev_fallback}:legacy:{row_id}")
+            } else {
+                raw_uid
+            };
+            let raw_thumb: String = r.get(11)?;
+            Ok(PlayHistorySyncRecord {
+                event_uid,
+                device_id: dev,
+                track_id: r.get(1)?,
+                artist: r.get(2)?,
+                played_at: r.get(3)?,
+                listened_ms: r.get::<_, i64>(4)?.max(0) as u64,
+                title: r.get(7)?,
+                album: r.get(8)?,
+                duration_ms: r.get::<_, i64>(9)?.max(0) as u64,
+                source: r.get(10)?,
+                thumbnail_url: (!raw_thumb.is_empty()).then_some(raw_thumb),
+            })
+        })?;
+        let mut all = Vec::new();
+        for row in rows {
+            all.push(row?);
+        }
+        Ok(serde_json::to_string(&all)?)
+    }
+
+    /// Restore a portable `.ferric-history.json` backup idempotently by `event_uid`.
+    pub fn import_play_history_backup_json(
+        &mut self,
+        json_text: &str,
+        now_unix_secs: i64,
+    ) -> CoreResult<usize> {
+        if json_text.len() > 64 * 1024 * 1024 {
+            return Err(crate::CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Backup file exceeds 64 MB safety limit",
+            )));
+        }
+        let records: Vec<PlayHistorySyncRecord> = serde_json::from_str(json_text)?;
+        let capped = &records[..records.len().min(50_000)];
+        let mut total = 0usize;
+        for chunk in capped.chunks(120) {
+            total += self.merge_remote_play_history(chunk, now_unix_secs)?;
+        }
+        Ok(total)
+    }
+
+    /// Build a complete Spotify-Wrapped-style annual recap from local + Connect-synced `play_history`.
+    pub fn get_annual_recap(
+        &self,
+        year: i32,
+        now_unix_secs: i64,
+        tz_offset_secs: i64,
+    ) -> CoreResult<AnnualRecap> {
+        let mut stmt = self.conn.prepare(
+            "SELECT \
+                p.track_id, \
+                CASE WHEN COALESCE(p.title, '') != '' THEN p.title ELSE COALESCE(t.title, COALESCE(rm.title, '')) END, \
+                CASE WHEN COALESCE(p.artist, '') != '' THEN p.artist ELSE COALESCE(t.artist, COALESCE(rm.artist, '')) END, \
+                CASE WHEN COALESCE(p.album, '') != '' THEN p.album ELSE COALESCE(t.album, COALESCE(rm.album, '')) END, \
+                CASE WHEN COALESCE(p.thumbnail_url, '') != '' THEN p.thumbnail_url ELSE COALESCE(t.thumbnail_url, COALESCE(rm.thumbnail_url, '')) END, \
+                COALESCE(p.device_id, ''), \
+                p.played_at, \
+                p.listened_ms \
+             FROM play_history p \
+             LEFT JOIN tracks t ON t.id = p.track_id \
+             LEFT JOIN recent_track_meta rm ON rm.id = p.track_id \
+             WHERE p.played_at > 0 \
+             ORDER BY p.played_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let raw_thumb: String = r.get(4)?;
+            Ok(RecapInputRow {
+                track_id: r.get(0)?,
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                album: r.get(3)?,
+                thumbnail_url: (!raw_thumb.is_empty()).then_some(raw_thumb),
+                device_id: r.get(5)?,
+                played_at: r.get(6)?,
+                listened_ms: r.get::<_, i64>(7)?.max(0) as u64,
+            })
+        })?;
+        let mut all = Vec::new();
+        for row in rows {
+            all.push(row?);
+        }
+        Ok(build_annual_recap(
+            &all,
+            year,
+            now_unix_secs,
+            tz_offset_secs,
+        ))
+    }
+
+    /// Ensure every track referenced by an annual recap Top Songs playlist exists in `tracks`
+    /// so `list_playlist_tracks` (INNER JOIN `tracks`) never drops synced/restored/search-only tracks.
+    pub fn ensure_recap_tracks_present(
+        &mut self,
+        recap_tracks: &[crate::recap::RecapTrackStat],
+    ) -> CoreResult<()> {
+        let mut to_insert = Vec::new();
+        for rt in recap_tracks {
+            if rt.track_id.trim().is_empty() {
+                continue;
+            }
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tracks WHERE id = ?1)",
+                params![rt.track_id],
+                |r| r.get(0),
+            )?;
+            if exists {
+                continue;
+            }
+            if let Some(meta) = self.get_track_by_id(&rt.track_id)? {
+                to_insert.push(meta);
+                continue;
+            }
+            let (source, spotify_id, youtube_video_id) =
+                if let Some(vid) = rt.track_id.strip_prefix("yt:video:") {
+                    (TrackSource::YouTubeMusic, None, Some(vid.to_string()))
+                } else if let Some(sid) = rt.track_id.strip_prefix("sp:track:") {
+                    (TrackSource::Spotify, Some(sid.to_string()), None)
+                } else if rt.track_id.starts_with("sub:") {
+                    (TrackSource::Subsonic, None, None)
+                } else {
+                    (TrackSource::YouTubeMusic, None, None)
+                };
+            let avg_ms = rt
+                .listened_ms
+                .checked_div(rt.plays)
+                .map_or(180_000, |v| v.clamp(30_000, 900_000));
+            to_insert.push(Track {
+                id: rt.track_id.clone(),
+                title: if rt.title.trim().is_empty() {
+                    "Unknown Track".to_string()
+                } else {
+                    rt.title.clone()
+                },
+                artist: rt.artist.clone(),
+                album: rt.album.clone(),
+                duration_ms: avg_ms,
+                path: None,
+                source,
+                codec: "STREAM".to_string(),
+                sample_rate: 48_000,
+                bit_depth: 16,
+                bitrate_kbps: 0,
+                isrc: None,
+                spotify_id,
+                youtube_video_id,
+                thumbnail_url: rt.thumbnail_url.clone(),
+                replay_gain_db: 0,
+                liked: false,
+            });
+        }
+        if !to_insert.is_empty() {
+            self.upsert_tracks(&to_insert)?;
+        }
+        Ok(())
+    }
+
     pub fn update_play_history_listened_ms(&self, row_id: i64, listened_ms: u64) -> CoreResult<()> {
         if row_id <= 0 || listened_ms == 0 {
             return Ok(());
@@ -3102,6 +3580,163 @@ mod tests {
         assert!(
             found_canonical.liked,
             "canonical tracks table must take precedence over recent_track_meta"
+        );
+    }
+
+    #[test]
+    fn play_history_sync_claim_and_backup_round_trip() {
+        let mut db = LibraryDb::open_in_memory().expect("open mem db");
+        let track = Track {
+            id: "yt:video:syncTest1".to_string(),
+            title: "Midnight Run".to_string(),
+            artist: "Aurora".to_string(),
+            album: "Neon".to_string(),
+            duration_ms: 200_000,
+            path: None,
+            source: TrackSource::YouTubeMusic,
+            codec: "OPUS".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 160,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: Some("syncTest1".to_string()),
+            thumbnail_url: Some("https://example.com/art.jpg".to_string()),
+            replay_gain_db: 0,
+            liked: false,
+        };
+        let ts = 1_765_000_000_i64;
+        // Two plays in the exact same second verify no same-second skip on backup/sync.
+        assert!(
+            db.record_play_history_rich(&track, "desktop:pc1", "guest", ts, 180_000)
+                .expect("record 1")
+                .is_some()
+        );
+        assert!(
+            db.record_play_history_rich(&track, "desktop:pc1", "guest", ts, 190_000)
+                .expect("record 2")
+                .is_some()
+        );
+
+        // Claim guest history into newly logged-in Spotify account.
+        let claimed = db
+            .claim_guest_play_history("spotify:user42")
+            .expect("claim guest");
+        assert_eq!(claimed, 2);
+        let remaining_guest = db
+            .claim_guest_play_history("ytm:chan99")
+            .expect("claim again");
+        assert_eq!(remaining_guest, 0);
+
+        // Merge remote events: rejects empty uid, zero ms, and far-future timestamps.
+        let remote = vec![
+            PlayHistorySyncRecord {
+                event_uid: "android:ph1:1".to_string(),
+                device_id: "android:ph1".to_string(),
+                track_id: track.id.clone(),
+                artist: track.artist.clone(),
+                played_at: ts + 60,
+                listened_ms: 150_000,
+                title: track.title.clone(),
+                album: track.album.clone(),
+                duration_ms: 200_000,
+                source: "ytmusic".to_string(),
+                thumbnail_url: track.thumbnail_url.clone(),
+            },
+            PlayHistorySyncRecord {
+                event_uid: "".to_string(),
+                device_id: "android:ph1".to_string(),
+                track_id: track.id.clone(),
+                artist: track.artist.clone(),
+                played_at: ts + 60,
+                listened_ms: 150_000,
+                title: track.title.clone(),
+                album: track.album.clone(),
+                duration_ms: 200_000,
+                source: "ytmusic".to_string(),
+                thumbnail_url: None,
+            },
+            PlayHistorySyncRecord {
+                event_uid: "android:ph1:future".to_string(),
+                device_id: "android:ph1".to_string(),
+                track_id: track.id.clone(),
+                artist: track.artist.clone(),
+                played_at: ts + 200_000,
+                listened_ms: 150_000,
+                title: track.title.clone(),
+                album: track.album.clone(),
+                duration_ms: 200_000,
+                source: "ytmusic".to_string(),
+                thumbnail_url: None,
+            },
+            PlayHistorySyncRecord {
+                event_uid: "android:ph1:zero".to_string(),
+                device_id: "android:ph1".to_string(),
+                track_id: track.id,
+                artist: track.artist,
+                played_at: ts + 60,
+                listened_ms: 0,
+                title: track.title,
+                album: track.album,
+                duration_ms: 200_000,
+                source: "ytmusic".to_string(),
+                thumbnail_url: None,
+            },
+        ];
+        assert_eq!(
+            db.merge_remote_play_history(&remote, ts + 100)
+                .expect("merge remote"),
+            1
+        );
+
+        // Export and restore into a brand-new DB (simulates device wipe/restore).
+        let json = db
+            .export_play_history_backup_json("desktop:pc1")
+            .expect("export json");
+        let mut fresh = LibraryDb::open_in_memory().expect("open fresh db");
+        let restored = fresh
+            .import_play_history_backup_json(&json, ts + 100)
+            .expect("import json");
+        assert_eq!(restored, 3);
+        // Re-importing the exact same backup must report 0 changes (no duplicate churn).
+        let reimport = fresh
+            .import_play_history_backup_json(&json, ts + 100)
+            .expect("reimport json");
+        assert_eq!(reimport, 0);
+        let recap = fresh
+            .get_annual_recap(2025, ts + 100, 0)
+            .expect("recap fresh");
+        assert_eq!(recap.total_plays, 3);
+        assert_eq!(recap.device_mix.len(), 2);
+        // Saving Top Songs playlist on a freshly restored DB must materialize missing tracks.
+        fresh
+            .ensure_recap_tracks_present(&recap.top_tracks)
+            .expect("materialize recap tracks");
+        let ids: Vec<String> = recap
+            .top_tracks
+            .iter()
+            .map(|t| t.track_id.clone())
+            .collect();
+        let pl = Playlist {
+            id: "local:recap:2025".to_string(),
+            name: "2025 Top Songs".to_string(),
+            source: TrackSource::Local,
+            etag: None,
+            track_count: ids.len(),
+            description: "Recap".to_string(),
+            thumbnail_url: None,
+        };
+        fresh.upsert_playlist(&pl, &ids).expect("save recap pl");
+        let pl_tracks = fresh
+            .list_playlist_tracks("local:recap:2025")
+            .expect("list recap pl");
+        assert_eq!(pl_tracks.len(), 1);
+        assert_eq!(pl_tracks[0].title, "Midnight Run");
+        // Oversized backup guard (>64 MB rejected without OOM).
+        assert!(
+            fresh
+                .import_play_history_backup_json(&"x".repeat(64 * 1024 * 1024 + 1), ts + 100)
+                .is_err()
         );
     }
 }

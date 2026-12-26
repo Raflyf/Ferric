@@ -152,6 +152,38 @@ impl FerricController {
         engine.update_accounts(sp_id, yt_id);
     }
 
+    /// Explicitly trigger play_history delta sync with all currently connected trusted peers.
+    pub fn request_history_sync_now(&self) {
+        let engine = {
+            self.connect
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
+        let Some(engine) = engine else { return };
+        let snap = engine.snapshot();
+        let peers_to_sync: Vec<(String, i64)> = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let now = std::time::Instant::now();
+            snap.peers
+                .iter()
+                .filter(|p| p.connected)
+                .map(|p| {
+                    st.last_history_sync_at.insert(p.device_id.clone(), now);
+                    st.history_sync_pages.insert(p.device_id.clone(), 0);
+                    let cur = st.db.get_history_sync_cursor(&p.device_id);
+                    let since = cur.saturating_sub(3_600);
+                    st.history_sync_last_since
+                        .insert(p.device_id.clone(), since);
+                    (p.device_id.clone(), since)
+                })
+                .collect()
+        };
+        for (peer_id, since) in peers_to_sync {
+            engine.request_history_sync(peer_id, since, ferric_sync::MAX_HISTORY_SYNC_BATCH as u32);
+        }
+    }
+
     pub(crate) fn push_connect_playback_snapshot(&self) {
         self.push_connect_playback_snapshot_override(None, None);
     }
@@ -452,6 +484,48 @@ impl FerricController {
     fn handle_connect_event(self: &Arc<Self>, ev: ConnectEvent) {
         match ev {
             ConnectEvent::StateUpdated(snap) => {
+                // Automatically pull play_history deltas from newly connected trusted peers (throttled
+                // to once per 5 min per peer so reconnect flaps never spam network traffic).
+                let peers_to_sync: Vec<(String, i64)> = {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let now = std::time::Instant::now();
+                    snap.peers
+                        .iter()
+                        .filter(|p| p.connected)
+                        .filter_map(|p| {
+                            let due = st
+                                .last_history_sync_at
+                                .get(&p.device_id)
+                                .is_none_or(|prev| now.duration_since(*prev).as_secs() >= 300);
+                            if due {
+                                st.last_history_sync_at.insert(p.device_id.clone(), now);
+                                st.history_sync_pages.insert(p.device_id.clone(), 0);
+                                let cur = st.db.get_history_sync_cursor(&p.device_id);
+                                let since = cur.saturating_sub(3_600);
+                                st.history_sync_last_since
+                                    .insert(p.device_id.clone(), since);
+                                Some((p.device_id.clone(), since))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
+                if !peers_to_sync.is_empty()
+                    && let Some(engine) = self
+                        .connect
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                {
+                    for (peer_id, since) in peers_to_sync {
+                        engine.request_history_sync(
+                            peer_id,
+                            since,
+                            ferric_sync::MAX_HISTORY_SYNC_BATCH as u32,
+                        );
+                    }
+                }
                 self.sink.on_connect_state_changed(snap);
             }
             ConnectEvent::ExecuteRemoteAction(action) => {
@@ -493,6 +567,92 @@ impl FerricController {
             ConnectEvent::TrustedDeviceRemoved(device_id) => {
                 let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = st.db.remove_paired_device(&device_id);
+            }
+            ConnectEvent::HistorySyncRequested {
+                peer_id,
+                since_played_at,
+                limit,
+            } => {
+                let (records, has_more, cursor) = {
+                    let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let dev_tag = match self.cfg.device_kind {
+                        DeviceKind::Phone => format!("android:{}", self.cfg.device_id),
+                        _ => format!("desktop:{}", self.cfg.device_id),
+                    };
+                    let cap = limit.clamp(1, ferric_sync::MAX_HISTORY_SYNC_BATCH as u32);
+                    let rows = st
+                        .db
+                        .list_play_history_since(&dev_tag, since_played_at, cap)
+                        .unwrap_or_default();
+                    let last_ts = rows.last().map_or(since_played_at, |r| r.played_at);
+                    let more = rows.len() as u32 >= cap && last_ts > since_played_at;
+                    let wire: Vec<ferric_sync::PlayHistoryWireEntry> =
+                        rows.into_iter().map(Into::into).collect();
+                    (wire, more, last_ts)
+                };
+                if let Some(engine) = self
+                    .connect
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                {
+                    engine.send_history_sync_batch(peer_id, records, has_more, cursor);
+                }
+            }
+            ConnectEvent::HistorySyncBatchReceived {
+                peer_id,
+                events,
+                has_more,
+                cursor_played_at,
+            } => {
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let records: Vec<ferric_core::models::PlayHistorySyncRecord> =
+                    events.into_iter().map(Into::into).collect();
+                let (inserted, next_since) = {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let n = st
+                        .db
+                        .merge_remote_play_history(&records, now_unix)
+                        .unwrap_or(0);
+                    let prev_cursor = st.db.get_history_sync_cursor(&peer_id);
+                    if cursor_played_at > prev_cursor {
+                        let _ = st.db.set_history_sync_cursor(&peer_id, cursor_played_at);
+                    }
+                    let prev_since = st
+                        .history_sync_last_since
+                        .get(&peer_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let pages = st.history_sync_pages.entry(peer_id.clone()).or_insert(0);
+                    let follow_up = if has_more && cursor_played_at > prev_since && *pages < 20 {
+                        *pages += 1;
+                        st.history_sync_last_since
+                            .insert(peer_id.clone(), cursor_played_at);
+                        Some(cursor_played_at)
+                    } else {
+                        None
+                    };
+                    (n, follow_up)
+                };
+                if inserted > 0 {
+                    self.sink.on_library_changed();
+                }
+                if let Some(next_ts) = next_since
+                    && let Some(engine) = self
+                        .connect
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                {
+                    engine.request_history_sync(
+                        peer_id,
+                        next_ts,
+                        ferric_sync::MAX_HISTORY_SYNC_BATCH as u32,
+                    );
+                }
             }
             ConnectEvent::Toast(msg) => {
                 self.sink.on_toast(msg);

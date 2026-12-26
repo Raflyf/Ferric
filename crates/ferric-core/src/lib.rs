@@ -4,6 +4,7 @@ pub mod eq;
 pub mod errors;
 pub mod models;
 pub mod queue;
+pub mod recap;
 pub mod secrets;
 pub mod text;
 pub mod theme;

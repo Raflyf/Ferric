@@ -31,6 +31,7 @@ use thiserror::Error;
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_SYNC_QUEUE_TRACKS: usize = 2_000;
 const MAX_SIMULCAST_PARTICIPANTS: usize = 16;
+pub const MAX_HISTORY_SYNC_BATCH: usize = 120;
 pub const FERRIC_CONNECT_ALPN: &[u8] = b"ferric-connect/v1";
 pub const FERRIC_MDNS_SERVICE: &str = "_ferric-connect._udp.local.";
 
@@ -261,6 +262,57 @@ pub enum QueueOp {
     Clear,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayHistoryWireEntry {
+    pub event_uid: String,
+    pub device_id: String,
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub played_at: i64,
+    pub listened_ms: u64,
+    pub duration_ms: u64,
+    pub source: String,
+    pub thumbnail_url: Option<String>,
+}
+
+impl From<ferric_core::models::PlayHistorySyncRecord> for PlayHistoryWireEntry {
+    fn from(r: ferric_core::models::PlayHistorySyncRecord) -> Self {
+        Self {
+            event_uid: r.event_uid,
+            device_id: r.device_id,
+            track_id: r.track_id,
+            title: r.title,
+            artist: r.artist,
+            album: r.album,
+            played_at: r.played_at,
+            listened_ms: r.listened_ms,
+            duration_ms: r.duration_ms,
+            source: r.source,
+            thumbnail_url: r.thumbnail_url,
+        }
+    }
+}
+
+impl From<PlayHistoryWireEntry> for ferric_core::models::PlayHistorySyncRecord {
+    fn from(r: PlayHistoryWireEntry) -> Self {
+        Self {
+            event_uid: r.event_uid,
+            device_id: r.device_id,
+            track_id: r.track_id,
+            title: r.title,
+            artist: r.artist,
+            album: r.album,
+            played_at: r.played_at,
+            listened_ms: r.listened_ms,
+            duration_ms: r.duration_ms,
+            source: r.source,
+            thumbnail_url: r.thumbnail_url,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SyncFrame {
     Hello {
@@ -315,6 +367,16 @@ pub enum SyncFrame {
     },
     PairRevoke {
         device_id: DeviceId,
+    },
+    /// Appended at end to preserve binary `postcard` enum discriminants for older peers.
+    HistorySyncRequest {
+        since_played_at: i64,
+        limit: u32,
+    },
+    HistorySyncBatch {
+        events: Vec<PlayHistoryWireEntry>,
+        has_more: bool,
+        cursor_played_at: i64,
     },
 }
 
@@ -427,6 +489,9 @@ pub(crate) fn validate_frame(frame: &SyncFrame) -> SyncResult<()> {
         }
         SyncFrame::PairApproval { pubkey, .. } if *pubkey == [0u8; 32] => {
             Err(SyncError::AuthFailed)
+        }
+        SyncFrame::HistorySyncBatch { events, .. } if events.len() > MAX_HISTORY_SYNC_BATCH => {
+            Err(SyncError::FrameTooLarge(events.len()))
         }
         _ => Ok(()),
     }
@@ -693,5 +758,50 @@ mod tests {
             anchor_utc_ms: 999,
         };
         assert_eq!(resolve_active_speaker_tie_break(&loaded, &empty), "z-phone");
+    }
+
+    #[test]
+    fn history_sync_batch_round_trip_and_cap_validation() {
+        let entry = PlayHistoryWireEntry {
+            event_uid: "desktop:pc1:42".to_string(),
+            device_id: "desktop:pc1".to_string(),
+            track_id: "yt:video:abc".to_string(),
+            artist: "Artist".to_string(),
+            played_at: 1_765_000_000,
+            listened_ms: 120_000,
+            title: "Song".to_string(),
+            album: "Album".to_string(),
+            duration_ms: 180_000,
+            source: "ytmusic".to_string(),
+            thumbnail_url: Some("https://example.com/a.jpg".to_string()),
+        };
+        let frame = SyncFrame::HistorySyncBatch {
+            events: vec![entry.clone()],
+            has_more: true,
+            cursor_played_at: 1_765_000_000,
+        };
+        validate_frame(&frame).expect("valid batch");
+        let encoded = encode_frame(&frame).expect("encode batch");
+        let decoded = decode_frame(&encoded).expect("decode batch");
+        match decoded {
+            SyncFrame::HistorySyncBatch {
+                events,
+                has_more,
+                cursor_played_at,
+            } => {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0], entry);
+                assert!(has_more);
+                assert_eq!(cursor_played_at, 1_765_000_000);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let oversized = SyncFrame::HistorySyncBatch {
+            events: vec![entry; MAX_HISTORY_SYNC_BATCH + 1],
+            has_more: false,
+            cursor_played_at: 0,
+        };
+        assert!(validate_frame(&oversized).is_err());
     }
 }

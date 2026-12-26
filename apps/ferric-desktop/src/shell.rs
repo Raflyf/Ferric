@@ -2361,6 +2361,27 @@ pub fn win32_is_window_hidden_or_minimized() -> bool {
     }
 }
 
+/// Current local timezone offset from UTC in seconds (positive east of UTC, e.g. WIB = +25200).
+pub fn local_tz_offset_secs() -> i64 {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        let mut tzi = TIME_ZONE_INFORMATION::default();
+        let state = unsafe { GetTimeZoneInformation(&mut tzi) };
+        let active_bias = match state {
+            1 => tzi.StandardBias,
+            2 => tzi.DaylightBias,
+            _ => 0,
+        };
+        let total_mins = i64::from(tzi.Bias) + i64::from(active_bias);
+        (-total_mins * 60).clamp(-50_400, 50_400)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
 pub fn win32_close_active_window() {
     #[cfg(target_os = "windows")]
     win_impl::close_or_hide_to_tray();

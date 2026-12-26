@@ -50,7 +50,7 @@ fun AuroraBackdrop(
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
-    val animate = isPlaying && isResumed
+    val animate = isPlaying && isResumed && intensity > 0.01f
     val phaseState = remember { mutableFloatStateOf(0.6f) }
     androidx.compose.runtime.LaunchedEffect(animate) {
         if (!animate) return@LaunchedEffect
@@ -58,6 +58,10 @@ fun AuroraBackdrop(
             kotlinx.coroutines.delay(80L)
             phaseState.floatValue = ((phaseState.floatValue + 0.025f) % (2.0 * PI)).toFloat()
         }
+    }
+    if (intensity <= 0.01f) {
+        Canvas(modifier = modifier.fillMaxSize()) { drawRect(baseCanvas) }
+        return
     }
 
     var canvasRadius by remember { mutableFloatStateOf(720f) }

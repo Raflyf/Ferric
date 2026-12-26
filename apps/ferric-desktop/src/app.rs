@@ -7,13 +7,13 @@ use crate::google_login::{
     launch_spotify_login_window,
 };
 use crate::shell::{
-    TrayEvent, copy_text_to_clipboard, launch_verified_installer, open_allowed_url,
-    open_github_url, reveal_file_in_explorer, win32_client_rect_screen, win32_close_active_window,
-    win32_force_quit, win32_install_window_hooks, win32_is_active_window_maximized,
-    win32_is_window_hidden_or_minimized, win32_main_hwnd_raw, win32_minimize_active_window,
-    win32_poll_tray_events, win32_set_close_to_tray, win32_set_native_acrylic,
-    win32_toggle_maximize_active_window, win32_trim_working_set, win32_update_taskbar_playback,
-    win32_update_tray_tooltip,
+    TrayEvent, copy_text_to_clipboard, launch_verified_installer, local_tz_offset_secs,
+    open_allowed_url, open_github_url, reveal_file_in_explorer, win32_client_rect_screen,
+    win32_close_active_window, win32_force_quit, win32_install_window_hooks,
+    win32_is_active_window_maximized, win32_is_window_hidden_or_minimized, win32_main_hwnd_raw,
+    win32_minimize_active_window, win32_poll_tray_events, win32_set_close_to_tray,
+    win32_set_native_acrylic, win32_toggle_maximize_active_window, win32_trim_working_set,
+    win32_update_taskbar_playback, win32_update_tray_tooltip,
 };
 use crate::smtc::{SmtcBridge, SmtcCommand};
 use crate::state::{
@@ -37,12 +37,14 @@ use ferric_core::models::{
     AccountSettings, AudioQuality, DiscordRpcSettings, DiscordStatusFormat, FadeCurve,
     PlaybackDspSettings, Playlist, RepeatMode, SessionResumeState, Track, TrackSource,
     UpdateSettings, VideoQuality, format_duration_ms, parse_playlist_import_text,
-    primary_artist_key,
+    primary_artist_key, qualifies_as_play,
 };
 use ferric_core::queue::PlayQueue;
+use ferric_core::recap::{AnnualRecap, current_local_month, current_local_year};
 use ferric_core::secrets::csprng_hex;
 use ferric_core::theme::{
-    AdaptivePalette, ThemeConfig, derive_acrylic_tint_from_accent, hex_to_rgba_f32, parse_hex_rgb,
+    AdaptivePalette, ThemeConfig, ambient_effect_label, derive_acrylic_tint_from_accent,
+    hex_to_rgba_f32, parse_hex_rgb, resolve_seasonal_ambient,
 };
 use ferric_providers::autoeq::search_autoeq_profiles;
 use ferric_providers::local_scanner::scan_local_folder;
@@ -1642,6 +1644,12 @@ live_design! {
                                     }
                                     draw_text: { text_style: { font_size: 8.4 } }
                                 }
+                                recap_nav_btn = <FerricBtn> {
+                                    height: 24,
+                                    padding: { left: 8, right: 8 }
+                                    text: "Recap"
+                                    draw_text: { text_style: { font_size: 8.2 } }
+                                }
                                 top_settings_btn = <FerricIconBtn> {
                                     width: 26, height: 26,
                                     draw_icon: { svg_path: "M19.14 12.94C19.18 12.64 19.2 12.33 19.2 12C19.2 11.68 19.18 11.36 19.13 11.06L21.16 9.48C21.34 9.34 21.39 9.07 21.28 8.87L19.36 5.55C19.24 5.33 18.99 5.26 18.77 5.33L16.38 6.29C15.88 5.91 15.35 5.59 14.76 5.35L14.4 2.81C14.36 2.57 14.16 2.4 13.92 2.4H10.08C9.84 2.4 9.65 2.57 9.61 2.81L9.25 5.35C8.66 5.59 8.12 5.92 7.63 6.29L5.24 5.33C5.02 5.25 4.77 5.33 4.65 5.55L2.74 8.87C2.62 9.08 2.66 9.34 2.86 9.48L4.89 11.06C4.84 11.36 4.8 11.69 4.8 12C4.8 12.31 4.82 12.64 4.87 12.94L2.84 14.52C2.66 14.66 2.61 14.93 2.72 15.13L4.64 18.45C4.76 18.67 5.01 18.74 5.23 18.67L7.62 17.71C8.12 18.09 8.65 18.41 9.24 18.65L9.6 21.19C9.65 21.43 9.84 21.6 10.08 21.6H13.92C14.16 21.6 14.36 21.43 14.39 21.19L14.75 18.65C15.34 18.41 15.88 18.09 16.37 17.71L18.76 18.67C18.98 18.75 19.23 18.67 19.35 18.45L21.27 15.13C21.39 14.91 21.34 14.66 21.15 14.52L19.14 12.94ZM12 15.6C10.02 15.6 8.4 13.98 8.4 12C8.4 10.02 10.02 8.4 12 8.4C13.98 8.4 15.6 10.02 15.6 12C15.6 13.98 13.98 15.6 12 15.6Z" }
@@ -3022,6 +3030,47 @@ live_design! {
                                             }
                                         }
 
+                                        // CARD 2B: SEASONAL AMBIENT EFFECTS
+                                        card_app_ambient = <FerricCard> {
+                                            flow: Down, spacing: 8,
+                                            <View> {
+                                                width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 8,
+                                                <View> {
+                                                    width: Fill, height: Fit, flow: Down, spacing: 2,
+                                                    lbl_t_app_ambient = <Label> { width: Fill, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_BOLD> { font_size: 10.0 } }, text: "Seasonal Ambient Effects" }
+                                                    lbl_m_app_ambient = <Label> { width: Fill, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_REGULAR> { font_size: 8.3 } }, text: "Zero-texture GPU particles (auto-pauses when minimized or off)." }
+                                                }
+                                                ambient_status_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_MEDIUM> { font_size: 8.4 } }, text: "Auto" }
+                                            }
+                                            <View> {
+                                                width: Fill, height: Fit, flow: Right, spacing: 5,
+                                                ambient_auto_btn = <FerricChipBtn> { text: "Auto (Season)" }
+                                                ambient_off_btn = <FerricChipBtn> { text: "Off" }
+                                                ambient_snow_btn = <FerricChipBtn> { text: "Snow" }
+                                                ambient_sakura_btn = <FerricChipBtn> { text: "Sakura" }
+                                                ambient_maple_btn = <FerricChipBtn> { text: "Autumn Maple" }
+                                            }
+                                            <View> {
+                                                width: Fill, height: Fit, flow: Right, spacing: 5,
+                                                ambient_stars_btn = <FerricChipBtn> { text: "Shooting Stars" }
+                                                ambient_fireflies_btn = <FerricChipBtn> { text: "Fireflies" }
+                                                ambient_rain_btn = <FerricChipBtn> { text: "Gentle Rain" }
+                                                ambient_bokeh_btn = <FerricChipBtn> { text: "Soft Bokeh" }
+                                            }
+                                            <View> {
+                                                width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 10,
+                                                lbl_amb_int = <Label> { width: 64, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "Intensity" }
+                                                ambient_intensity_slider = <FerricBarSlider> { width: Fill, min: 0.15, max: 1.0, value: 0.65, wheel_adjust: true, wheel_step: 0.05 }
+                                                ambient_intensity_lbl = <Label> { width: 38, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "65%" }
+                                            }
+                                            <View> {
+                                                width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 10,
+                                                lbl_amb_spd = <Label> { width: 64, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "Speed" }
+                                                ambient_speed_slider = <FerricBarSlider> { width: Fill, min: 0.4, max: 1.8, value: 1.0, wheel_adjust: true, wheel_step: 0.1 }
+                                                ambient_speed_lbl = <Label> { width: 38, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "1.0x" }
+                                            }
+                                        }
+
                                         // CARD 3: THEME PROFILES
                                         card_app_profiles = <FerricCard> {
                                             flow: Right, align: { y: 0.5 }, spacing: 10,
@@ -4056,6 +4105,68 @@ live_design! {
                         }
                     }
 
+                    // NON-INTERACTIVE GPU SEASONAL AMBIENT PARTICLES (0% GPU when Off/Minimized)
+                    seasonal_overlay = <FerricSeasonalOverlay> {}
+
+                    // OVERLAY 1B: YEAR IN SOUND (SPOTIFY WRAPPED-STYLE RECAP)
+                    recap_modal = <View> {
+                        visible: false,
+                        width: Fill,
+                        height: Fill,
+                        align: { x: 0.5, y: 0.5 }
+                        show_bg: true,
+                        draw_bg: { color: #000000C8 }
+
+                        card_recap_modal = <FerricCard> {
+                            width: 620,
+                            height: Fit,
+                            padding: 22,
+                            flow: Down,
+                            spacing: 12,
+
+                            <View> {
+                                width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 8,
+                                recap_hdr_lbl = <Label> { width: Fill, draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 9.0 } }, text: "FERRIC YEAR IN SOUND" }
+                                recap_year_prev_btn = <FerricBtn> { height: 24, padding: { left: 8, right: 8 }, text: "<" }
+                                recap_year_lbl = <Label> { draw_text: { color: #F4F4F7, text_style: <THEME_FONT_BOLD> { font_size: 9.6 } }, text: "2026" }
+                                recap_year_next_btn = <FerricBtn> { height: 24, padding: { left: 8, right: 8 }, text: ">" }
+                                recap_close_btn = <FerricBtn> { height: 24, padding: { left: 10, right: 10 }, text: "Close" }
+                            }
+
+                            recap_slide_kicker = <Label> { width: Fill, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_BOLD> { font_size: 8.2 } }, text: "SLIDE 1 OF 8" }
+                            recap_slide_title = <Label> { width: Fill, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_DISPLAY> { font_size: 20.0 } }, text: "Your Year in Sound" }
+                            recap_slide_body = <Label> {
+                                width: Fill,
+                                draw_text: {
+                                    color: #D2D5E2,
+                                    wrap: Word,
+                                    text_style: <THEME_FONT_REGULAR> { font_size: 10.2, line_spacing: 1.45 }
+                                }
+                                text: "Listen to tracks across Desktop and Android to unlock your annual recap."
+                            }
+                            recap_slide_extra = <Label> {
+                                width: Fill,
+                                draw_text: {
+                                    color: #9A9CA8,
+                                    wrap: Word,
+                                    text_style: <THEME_FONT_MEDIUM> { font_size: 8.8, line_spacing: 1.35 }
+                                }
+                                text: ""
+                            }
+
+                            <View> {
+                                width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 6,
+                                recap_prev_btn = <FerricBtn> { height: 28, padding: { left: 12, right: 12 }, text: "Prev" }
+                                recap_next_btn = <FerricPrimaryBtn> { height: 28, padding: { left: 14, right: 14 }, text: "Next" }
+                                recap_action_btn = <FerricBtn> { visible: false, height: 28, padding: { left: 12, right: 12 }, text: "Save Top Songs" }
+                                <View> { width: Fill, height: 1 }
+                                recap_sync_btn = <FerricBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Sync" }
+                                recap_export_btn = <FerricBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Export" }
+                                recap_import_btn = <FerricBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Import" }
+                            }
+                        }
+                    }
+
                     // ================================================================
                     // OVERLAY 2: POWERBAR COMMAND PALETTE (Ctrl+K)
                     // ================================================================
@@ -4272,6 +4383,17 @@ live_design! {
             }
         }
     }
+}
+
+struct DesktopPlayTracker {
+    track: Track,
+    duration_ms: u64,
+    last_pos_ms: Option<u64>,
+    last_tick_at: Option<Instant>,
+    content_listened_ms: u64,
+    wall_listened_ms: u64,
+    logged: bool,
+    db_row_id: Option<i64>,
 }
 
 type PaletteCacheKey = (
@@ -4657,6 +4779,24 @@ pub struct App {
     last_taskbar_playing: Option<bool>,
     #[rust]
     last_win_max_check_at: Option<Instant>,
+    #[rust]
+    recap_open: bool,
+    #[rust]
+    recap_year: i32,
+    #[rust]
+    recap_slide: usize,
+    #[rust]
+    recap_quiz_revealed: bool,
+    #[rust]
+    recap_cache: Option<AnnualRecap>,
+    #[rust]
+    last_history_sync_at: HashMap<String, Instant>,
+    #[rust]
+    history_sync_pages: HashMap<String, u32>,
+    #[rust]
+    history_sync_last_since: HashMap<String, i64>,
+    #[rust]
+    play_tracker: Option<DesktopPlayTracker>,
     #[rust]
     last_codec_txt: String,
     #[rust]
@@ -5743,6 +5883,7 @@ impl App {
             self.set_fullscreen(cx, true);
         }
         self.video_open = true;
+        self.sync_seasonal_overlay(cx);
         self.fs_video_morph_target = 1.0;
         if !was_fullscreen || self.fs_video_morph_t >= 0.995 {
             self.fs_video_morph_t = 1.0;
@@ -5854,6 +5995,7 @@ impl App {
 
     fn close_native_video_stage_inner(&mut self, cx: &mut Cx, animate: bool) {
         self.video_open = false;
+        self.sync_seasonal_overlay(cx);
         self.fs_video_morph_target = 0.0;
         self.fs_video_bounds_sync_pending = false;
         if let Some(vp) = &mut self.video_player {
@@ -6711,7 +6853,12 @@ impl App {
                 1.0,
             )
         };
-        for modal_card_id in [id!(card_cmdk), id!(card_update_popup), id!(card_track_menu)] {
+        for modal_card_id in [
+            id!(card_cmdk),
+            id!(card_update_popup),
+            id!(card_track_menu),
+            id!(card_recap_modal),
+        ] {
             self.ui.view(modal_card_id).apply_over(
                 cx,
                 live! {
@@ -6775,6 +6922,14 @@ impl App {
             id!(tm_open_source_btn),
             id!(update_whats_new_btn),
             id!(update_popup_close_btn),
+            id!(recap_year_prev_btn),
+            id!(recap_year_next_btn),
+            id!(recap_close_btn),
+            id!(recap_prev_btn),
+            id!(recap_action_btn),
+            id!(recap_sync_btn),
+            id!(recap_export_btn),
+            id!(recap_import_btn),
         ] {
             self.ui.button(btn_id).apply_over(
                 cx,
@@ -6827,6 +6982,23 @@ impl App {
                 },
             );
         }
+        for lid in [id!(recap_year_lbl), id!(recap_slide_title)] {
+            self.ui
+                .label(lid)
+                .apply_over(cx, live! { draw_text: { color: (text_primary) } });
+        }
+        for lid in [
+            id!(recap_slide_body),
+            id!(recap_slide_kicker),
+            id!(recap_slide_extra),
+        ] {
+            self.ui
+                .label(lid)
+                .apply_over(cx, live! { draw_text: { color: (text_secondary) } });
+        }
+        self.ui
+            .label(id!(recap_hdr_lbl))
+            .apply_over(cx, live! { draw_text: { color: (accent) } });
     }
 
     fn finish_fullscreen_close(&mut self, cx: &mut Cx) {
@@ -8109,6 +8281,8 @@ impl App {
             id!(fadein_slider),
             id!(eq_preamp_slider),
             id!(acrylic_opacity_slider),
+            id!(ambient_intensity_slider),
+            id!(ambient_speed_slider),
         ] {
             self.ui
                 .ferric_bar_slider(sid)
@@ -8154,6 +8328,8 @@ impl App {
             id!(fadein_val_lbl),
             id!(detail_kind_lbl),
             id!(update_popup_sub),
+            id!(ambient_status_lbl),
+            id!(recap_hdr_lbl),
         ] {
             self.ui
                 .label(lid)
@@ -8280,6 +8456,7 @@ impl App {
             id!(card_eq_main),
             id!(card_app_theme),
             id!(card_app_acrylic),
+            id!(card_app_ambient),
             id!(card_app_profiles),
             id!(card_discord_rpc),
             id!(card_st_cache),
@@ -8324,6 +8501,7 @@ impl App {
             .ferric_lyrics_view(id!(fs_lyrics_scroll))
             .set_style(cx, raw_accent, z, false);
         self.refresh_spotify_account_ui(cx);
+        self.sync_seasonal_overlay(cx);
         self.ui.redraw(cx);
     }
 
@@ -10689,6 +10867,48 @@ impl App {
         self.ui
             .ferric_color_picker(id!(acrylic_color_picker))
             .set_hex(cx, &tint_hex);
+        let cur_month = current_local_month(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            local_tz_offset_secs(),
+        );
+        let season_fx = resolve_seasonal_ambient(cur_month);
+        let amb_status = if self.theme.ambient_effect == "auto" {
+            format!("Auto · {}", ambient_effect_label(season_fx))
+        } else {
+            ambient_effect_label(&self.theme.ambient_effect).to_string()
+        };
+        self.ui
+            .label(id!(ambient_status_lbl))
+            .set_text(cx, &amb_status);
+        for (btn, key) in [
+            (id!(ambient_auto_btn), "auto"),
+            (id!(ambient_off_btn), "off"),
+            (id!(ambient_snow_btn), "snow"),
+            (id!(ambient_sakura_btn), "sakura"),
+            (id!(ambient_maple_btn), "autumn_maple"),
+            (id!(ambient_stars_btn), "shooting_stars"),
+            (id!(ambient_fireflies_btn), "fireflies"),
+            (id!(ambient_rain_btn), "rain"),
+            (id!(ambient_bokeh_btn), "bokeh"),
+        ] {
+            let active = self.theme.ambient_effect == key;
+            self.style_chip_btn(cx, btn, active);
+        }
+        self.ui
+            .ferric_bar_slider(id!(ambient_intensity_slider))
+            .set_value(cx, f64::from(self.theme.ambient_intensity));
+        self.ui
+            .label(id!(ambient_intensity_lbl))
+            .set_text(cx, &format!("{:.0}%", self.theme.ambient_intensity * 100.0));
+        self.ui
+            .ferric_bar_slider(id!(ambient_speed_slider))
+            .set_value(cx, f64::from(self.theme.ambient_speed));
+        self.ui
+            .label(id!(ambient_speed_lbl))
+            .set_text(cx, &format!("{:.1}x", self.theme.ambient_speed));
         for (btn, hex) in [
             (id!(tint_obsidian_btn), "#0B0D14"),
             (id!(tint_ember_btn), "#2B140A"),
@@ -10751,6 +10971,362 @@ impl App {
             .ferric_bar_slider(id!(rs_conn_vol_slider))
             .set_value(cx, f64::from(eff_vol));
         self.sync_transport_mode_icons(cx);
+    }
+
+    fn desktop_owner_account_key(&self) -> String {
+        if self.accounts.spotify_web_connected && !self.accounts.spotify_user_id.trim().is_empty() {
+            return format!("spotify:{}", self.accounts.spotify_user_id.trim());
+        }
+        if self.accounts.youtube_connected && !self.accounts.youtube_account_id.trim().is_empty() {
+            return format!("ytm:{}", self.accounts.youtube_account_id.trim());
+        }
+        "guest".to_string()
+    }
+
+    fn desktop_device_tag(&self) -> String {
+        format!("desktop:{}", persistent_connect_device_id())
+    }
+
+    fn sync_seasonal_overlay(&self, cx: &mut Cx) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let month = current_local_month(now_unix, local_tz_offset_secs());
+        let fx = self.theme.resolved_ambient_effect(month);
+        let visible = !self.window_hidden_or_minimized
+            && !win32_is_window_hidden_or_minimized()
+            && !self.video_open;
+        let pal = self.adaptive_palette();
+        let accent = rgba_to_vec4(pal.accent);
+        self.ui
+            .ferric_seasonal_overlay(id!(seasonal_overlay))
+            .set_config(
+                cx,
+                SeasonalOverlayParams {
+                    active: visible && fx != "off",
+                    effect_key: fx,
+                    intensity: self.theme.ambient_intensity,
+                    speed: self.theme.ambient_speed,
+                    light_mode: pal.is_light,
+                    accent,
+                },
+            );
+    }
+
+    fn open_recap_modal(&mut self, cx: &mut Cx) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let tz = local_tz_offset_secs();
+        if self.recap_year <= 0 {
+            self.recap_year = current_local_year(now_unix, tz);
+        }
+        self.recap_cache = self
+            .db
+            .as_ref()
+            .and_then(|db| db.get_annual_recap(self.recap_year, now_unix, tz).ok());
+        self.recap_slide = 0;
+        self.recap_quiz_revealed = false;
+        self.recap_open = true;
+        self.apply_modal_theme_live(cx);
+        self.ui.view(id!(recap_modal)).set_visible(cx, true);
+        self.render_recap_slide(cx);
+    }
+
+    fn close_recap_modal(&mut self, cx: &mut Cx) {
+        self.recap_open = false;
+        self.ui.view(id!(recap_modal)).set_visible(cx, false);
+    }
+
+    fn render_recap_slide(&self, cx: &mut Cx) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let year = if self.recap_year > 0 {
+            self.recap_year
+        } else {
+            current_local_year(now_unix, local_tz_offset_secs())
+        };
+        self.ui
+            .label(id!(recap_year_lbl))
+            .set_text(cx, &year.to_string());
+        let Some(recap) = &self.recap_cache else {
+            self.ui
+                .label(id!(recap_slide_kicker))
+                .set_text(cx, "YEAR IN SOUND");
+            self.ui
+                .label(id!(recap_slide_title))
+                .set_text(cx, "No History Yet");
+            self.ui.label(id!(recap_slide_body)).set_text(
+                cx,
+                "Play music across Desktop and Android to build your annual recap.",
+            );
+            self.ui.label(id!(recap_slide_extra)).set_text(cx, "");
+            self.ui.button(id!(recap_action_btn)).set_visible(cx, false);
+            return;
+        };
+        const MONTH_NAMES: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let slide = self.recap_slide.min(7);
+        self.ui
+            .label(id!(recap_slide_kicker))
+            .set_text(cx, &format!("SLIDE {} OF 8 · {year}", slide + 1));
+        self.ui.button(id!(recap_action_btn)).set_visible(cx, false);
+
+        let (title, body, extra) = match slide {
+            0 => {
+                let days = recap.total_days_tenths as f32 / 10.0;
+                let yoy = match recap.prev_year_minutes {
+                    Some(prev) => format!("Previous year: {prev} min."),
+                    None => "First recorded year on this device.".to_string(),
+                };
+                (
+                    format!("{} minutes listened", recap.total_minutes),
+                    format!(
+                        "{days:.1} full days of music across {} plays.\n{} unique songs · {} artists · {} albums.",
+                        recap.total_plays,
+                        recap.unique_tracks,
+                        recap.unique_artists,
+                        recap.unique_albums
+                    ),
+                    yoy,
+                )
+            }
+            1 => {
+                if let Some(top) = recap.top_tracks.first() {
+                    if self.recap_quiz_revealed {
+                        (
+                            top.title.clone(),
+                            format!(
+                                "By {} — played {} times ({} min).",
+                                top.artist,
+                                top.plays,
+                                top.listened_ms / 60_000
+                            ),
+                            "Your #1 song of the year.".to_string(),
+                        )
+                    } else {
+                        self.ui.button(id!(recap_action_btn)).set_visible(cx, true);
+                        self.ui
+                            .button(id!(recap_action_btn))
+                            .set_text(cx, "Reveal #1 Song");
+                        (
+                            "Top Song Quiz".to_string(),
+                            format!(
+                                "One track by {} defined your {year}. Ready to reveal it?",
+                                top.artist
+                            ),
+                            "Click \"Reveal #1 Song\" below.".to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        "Top Song Quiz".to_string(),
+                        "No songs recorded yet for this year.".to_string(),
+                        String::new(),
+                    )
+                }
+            }
+            2 => {
+                if !recap.top_tracks.is_empty() {
+                    self.ui.button(id!(recap_action_btn)).set_visible(cx, true);
+                    self.ui
+                        .button(id!(recap_action_btn))
+                        .set_text(cx, "Save Top Songs");
+                }
+                let lines: Vec<String> = recap
+                    .top_tracks
+                    .iter()
+                    .take(5)
+                    .enumerate()
+                    .map(|(i, t)| {
+                        format!("{}. {} — {} ({} plays)", i + 1, t.title, t.artist, t.plays)
+                    })
+                    .collect();
+                (
+                    "Your Top Songs".to_string(),
+                    if lines.is_empty() {
+                        "No plays recorded yet.".to_string()
+                    } else {
+                        lines.join("\n")
+                    },
+                    "Save them as a playlist with one click.".to_string(),
+                )
+            }
+            3 => {
+                let lines: Vec<String> = recap
+                    .top_artists
+                    .iter()
+                    .take(5)
+                    .enumerate()
+                    .map(|(i, a)| {
+                        format!(
+                            "{}. {} ({} plays · {} min · {}-day streak)",
+                            i + 1,
+                            a.artist,
+                            a.plays,
+                            a.listened_ms / 60_000,
+                            a.longest_streak_days
+                        )
+                    })
+                    .collect();
+                let sprint = recap
+                    .top_artists
+                    .first()
+                    .map(|a| {
+                        let pts: Vec<String> = MONTH_NAMES
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| a.monthly_plays[*idx] > 0)
+                            .map(|(idx, m)| format!("{m}:{}", a.monthly_plays[idx]))
+                            .collect();
+                        format!("{} sprint: {}", a.artist, pts.join(" · "))
+                    })
+                    .unwrap_or_default();
+                (
+                    "Top Artists".to_string(),
+                    if lines.is_empty() {
+                        "No artists recorded yet.".to_string()
+                    } else {
+                        lines.join("\n")
+                    },
+                    sprint,
+                )
+            }
+            4 => {
+                let lines: Vec<String> = recap
+                    .top_albums
+                    .iter()
+                    .take(5)
+                    .enumerate()
+                    .map(|(i, a)| {
+                        format!("{}. {} — {} ({} plays)", i + 1, a.album, a.artist, a.plays)
+                    })
+                    .collect();
+                (
+                    "Top Albums".to_string(),
+                    if lines.is_empty() {
+                        "Album metadata appears as you play tracks.".to_string()
+                    } else {
+                        lines.join("\n")
+                    },
+                    String::new(),
+                )
+            }
+            5 => {
+                let peak_m = if (1..=12).contains(&recap.peak_month) {
+                    MONTH_NAMES[usize::from(recap.peak_month - 1)]
+                } else {
+                    "—"
+                };
+                let pulse: Vec<String> = MONTH_NAMES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| format!("{m}:{}m", recap.monthly_minutes[i]))
+                    .collect();
+                (
+                    recap.persona_name.clone(),
+                    format!(
+                        "{}\nPeak month: {peak_m} · Peak hour: {:02}:00 · Weekdays {} vs Weekends {}.",
+                        recap.persona_tagline,
+                        recap.peak_hour,
+                        recap.weekday_plays,
+                        recap.weekend_plays
+                    ),
+                    pulse.join(" · "),
+                )
+            }
+            6 => {
+                let lines: Vec<String> = recap
+                    .eras
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{} ({}): {} — {} ({} plays)\n  {}",
+                            e.label,
+                            e.month_range,
+                            e.top_artist,
+                            e.top_track_title,
+                            e.plays,
+                            e.vibe_tagline
+                        )
+                    })
+                    .collect();
+                (
+                    "Your Sound Eras".to_string(),
+                    if lines.is_empty() {
+                        "Listen across more months to unlock your musical eras.".to_string()
+                    } else {
+                        lines.join("\n")
+                    },
+                    String::new(),
+                )
+            }
+            _ => {
+                let devices: Vec<String> = recap
+                    .device_mix
+                    .iter()
+                    .map(|d| format!("{} ({} plays)", d.device_label, d.plays))
+                    .collect();
+                (
+                    recap.club_name.clone(),
+                    format!(
+                        "{}\nReplay {}% vs Discovery {}% · Active days: {} · Longest streak: {} days (current: {} days).",
+                        recap.club_tagline,
+                        recap.replay_pct,
+                        recap.discovery_pct,
+                        recap.active_days,
+                        recap.longest_streak_days,
+                        recap.current_streak_days
+                    ),
+                    format!(
+                        "Biggest day: {} ({} min) · Devices: {}",
+                        if recap.biggest_day_date.is_empty() {
+                            "—"
+                        } else {
+                            &recap.biggest_day_date
+                        },
+                        recap.biggest_day_minutes,
+                        if devices.is_empty() {
+                            "This Device".to_string()
+                        } else {
+                            devices.join(" · ")
+                        }
+                    ),
+                )
+            }
+        };
+        self.ui.label(id!(recap_slide_title)).set_text(cx, &title);
+        self.ui.label(id!(recap_slide_body)).set_text(cx, &body);
+        self.ui.label(id!(recap_slide_extra)).set_text(cx, &extra);
+    }
+
+    fn request_desktop_history_sync(&mut self) {
+        let (Some(engine), Some(snap), Some(db)) =
+            (&self.connect_engine, &self.connect_snap, &self.db)
+        else {
+            return;
+        };
+        let now = Instant::now();
+        for peer in snap.peers.iter().filter(|p| p.connected) {
+            self.last_history_sync_at
+                .insert(peer.device_id.clone(), now);
+            self.history_sync_pages.insert(peer.device_id.clone(), 0);
+            let since = db
+                .get_history_sync_cursor(&peer.device_id)
+                .saturating_sub(3_600);
+            self.history_sync_last_since
+                .insert(peer.device_id.clone(), since);
+            engine.request_history_sync(
+                peer.device_id.clone(),
+                since,
+                ferric_sync::MAX_HISTORY_SYNC_BATCH as u32,
+            );
+        }
     }
 
     fn apply_theme_live(&self, cx: &mut Cx) {
@@ -10849,6 +11425,7 @@ impl App {
             id!(card_eq_main),
             id!(card_app_theme),
             id!(card_app_acrylic),
+            id!(card_app_ambient),
             id!(card_app_profiles),
             id!(card_discord_rpc),
             id!(card_st_cache),
@@ -11218,6 +11795,7 @@ impl App {
             id!(update_now_btn),
             id!(tm_play_btn),
             id!(tm_new_pl_btn),
+            id!(recap_next_btn),
         ] {
             self.ui.button(pbtn_id).apply_over(
                 cx,
@@ -11231,6 +11809,7 @@ impl App {
 
         for btn_id in [
             id!(top_account_btn),
+            id!(recap_nav_btn),
             id!(sidebar_create_pl_btn),
             id!(home_retry_btn),
             id!(qp_refresh_btn),
@@ -11491,6 +12070,15 @@ impl App {
             id!(tint_crimson_btn),
             id!(tint_slate_btn),
             id!(tint_smoke_btn),
+            id!(ambient_auto_btn),
+            id!(ambient_off_btn),
+            id!(ambient_snow_btn),
+            id!(ambient_sakura_btn),
+            id!(ambient_maple_btn),
+            id!(ambient_stars_btn),
+            id!(ambient_fireflies_btn),
+            id!(ambient_rain_btn),
+            id!(ambient_bokeh_btn),
             id!(rs_tab_queue),
             id!(rs_tab_lyrics),
             id!(rs_tab_connect),
@@ -11660,6 +12248,8 @@ impl App {
             id!(fadein_slider),
             id!(eq_preamp_slider),
             id!(acrylic_opacity_slider),
+            id!(ambient_intensity_slider),
+            id!(ambient_speed_slider),
         ] {
             self.ui.ferric_bar_slider(sid).apply_over(
                 cx,
@@ -11808,6 +12398,9 @@ impl App {
             id!(lbl_t_app_acr_adaptive),
             id!(lbl_t_app_tint),
             id!(lbl_t_app_adaptive),
+            id!(lbl_t_app_ambient),
+            id!(ambient_intensity_lbl),
+            id!(ambient_speed_lbl),
             id!(lbl_t_app_profiles),
             id!(lbl_t_disc_title),
             id!(discord_prev_title),
@@ -11874,6 +12467,9 @@ impl App {
             id!(lbl_m_app_opacity),
             id!(lbl_m_app_acr_adaptive_hint),
             id!(lbl_m_app_presets),
+            id!(lbl_m_app_ambient),
+            id!(lbl_amb_int),
+            id!(lbl_amb_spd),
             id!(lbl_m_app_profiles),
             id!(discord_prev_header),
             id!(discord_prev_artist),
@@ -11937,6 +12533,7 @@ impl App {
         if save_db && let Some(db) = &self.db {
             let _ = db.save_theme(&self.theme);
         }
+        self.sync_seasonal_overlay(cx);
         self.ui.redraw(cx);
     }
 
@@ -12745,7 +13342,108 @@ impl App {
         self.session_save_dirty_at = Some(Instant::now() + Duration::from_millis(400));
     }
 
+    fn flush_desktop_play_tracker(&mut self, clear_tracker: bool) {
+        let Some(mut tracker) = self.play_tracker.take() else {
+            return;
+        };
+        let dur = if tracker.duration_ms > 0 {
+            tracker.duration_ms
+        } else {
+            tracker.track.duration_ms
+        };
+        if !tracker.logged && qualifies_as_play(tracker.content_listened_ms, dur) {
+            tracker.logged = true;
+            let credited = tracker.wall_listened_ms.max(1_000);
+            let owner_key = self.desktop_owner_account_key();
+            let dev_tag = self.desktop_device_tag();
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if let Some(db) = &self.db
+                && !tracker.track.id.trim().is_empty()
+            {
+                tracker.db_row_id = db
+                    .record_play_history_rich(
+                        &tracker.track,
+                        &dev_tag,
+                        &owner_key,
+                        now_unix,
+                        credited,
+                    )
+                    .ok()
+                    .flatten();
+            }
+        } else if tracker.logged
+            && let (Some(row_id), Some(db)) = (tracker.db_row_id, &self.db)
+        {
+            let _ = db.update_play_history_listened_ms(row_id, tracker.wall_listened_ms.max(1_000));
+        }
+        if !clear_tracker {
+            self.play_tracker = Some(tracker);
+        }
+    }
+
+    fn tick_desktop_play_tracker(&mut self, snap: &ferric_audio::engine::TelemetrySnapshot) {
+        let Some(mut tracker) = self.play_tracker.take() else {
+            return;
+        };
+        let now = Instant::now();
+        if snap.duration_ms > 0 && tracker.duration_ms == 0 {
+            tracker.duration_ms = snap.duration_ms;
+        }
+        if snap.is_playing && !self.is_controlling_remote() {
+            let wall_delta = tracker
+                .last_tick_at
+                .map_or(0, |t| now.duration_since(t).as_millis().min(2_000) as u64);
+            let content_delta = match tracker.last_pos_ms {
+                Some(prev) if snap.position_ms >= prev && snap.position_ms - prev <= 2_500 => {
+                    snap.position_ms - prev
+                }
+                _ => 0,
+            };
+            tracker.wall_listened_ms = tracker.wall_listened_ms.saturating_add(wall_delta);
+            tracker.content_listened_ms = tracker.content_listened_ms.saturating_add(content_delta);
+            tracker.last_pos_ms = Some(snap.position_ms);
+            tracker.last_tick_at = Some(now);
+            let dur = if tracker.duration_ms > 0 {
+                tracker.duration_ms
+            } else {
+                snap.duration_ms
+            };
+            if !tracker.logged && qualifies_as_play(tracker.content_listened_ms, dur) {
+                tracker.logged = true;
+                let credited = tracker.wall_listened_ms.max(1_000);
+                let owner_key = self.desktop_owner_account_key();
+                let dev_tag = self.desktop_device_tag();
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                if let Some(db) = &self.db
+                    && !tracker.track.id.trim().is_empty()
+                {
+                    tracker.db_row_id = db
+                        .record_play_history_rich(
+                            &tracker.track,
+                            &dev_tag,
+                            &owner_key,
+                            now_unix,
+                            credited,
+                        )
+                        .ok()
+                        .flatten();
+                }
+            }
+        } else {
+            tracker.last_tick_at = None;
+            tracker.last_pos_ms = Some(snap.position_ms);
+        }
+        self.play_tracker = Some(tracker);
+    }
+
     fn flush_session_state_now(&mut self) {
+        self.flush_desktop_play_tracker(false);
         if self.session_save_dirty_at.take().is_some()
             && let Some(db) = &self.db
         {
@@ -13886,11 +14584,24 @@ impl App {
     }
 
     fn update_now_playing_metadata(&mut self, cx: &mut Cx, track: &Track) {
+        self.flush_desktop_play_tracker(true);
         self.persist_track_to_library(track);
         self.session_state
             .record_play_with_artist(&track.id, &track.artist, track.duration_ms);
         if let Some(db) = &self.db {
             let _ = db.save_session_state(&self.session_state);
+        }
+        if !track.id.trim().is_empty() {
+            self.play_tracker = Some(DesktopPlayTracker {
+                track: track.clone(),
+                duration_ms: track.duration_ms,
+                last_pos_ms: None,
+                last_tick_at: None,
+                content_listened_ms: 0,
+                wall_listened_ms: 0,
+                logged: false,
+                db_row_id: None,
+            });
         }
 
         win32_update_tray_tooltip(&format!("Ferric - {} · {}", track.title, track.artist));
@@ -16113,6 +16824,30 @@ impl App {
                     .connect_snap
                     .as_ref()
                     .is_none_or(|s| s.is_local_active_speaker);
+                if let (Some(engine), Some(db)) = (&self.connect_engine, &self.db) {
+                    let now = Instant::now();
+                    for peer in snap.peers.iter().filter(|p| p.connected) {
+                        let due = self
+                            .last_history_sync_at
+                            .get(&peer.device_id)
+                            .is_none_or(|prev| now.duration_since(*prev).as_secs() >= 300);
+                        if due {
+                            self.last_history_sync_at
+                                .insert(peer.device_id.clone(), now);
+                            self.history_sync_pages.insert(peer.device_id.clone(), 0);
+                            let since = db
+                                .get_history_sync_cursor(&peer.device_id)
+                                .saturating_sub(3_600);
+                            self.history_sync_last_since
+                                .insert(peer.device_id.clone(), since);
+                            engine.request_history_sync(
+                                peer.device_id.clone(),
+                                since,
+                                ferric_sync::MAX_HISTORY_SYNC_BATCH as u32,
+                            );
+                        }
+                    }
+                }
                 self.connect_snap = Some(snap);
                 self.refresh_connect_panel(cx);
                 if self.is_controlling_remote() {
@@ -16287,6 +17022,77 @@ impl App {
             ConnectEvent::TrustedDeviceRemoved(device_id) => {
                 if let Some(db) = &self.db {
                     let _ = db.remove_paired_device(&device_id);
+                }
+            }
+            ConnectEvent::HistorySyncRequested {
+                peer_id,
+                since_played_at,
+                limit,
+            } => {
+                if let (Some(engine), Some(db)) = (&self.connect_engine, &self.db) {
+                    let dev_tag = self.desktop_device_tag();
+                    let cap = limit.clamp(1, ferric_sync::MAX_HISTORY_SYNC_BATCH as u32);
+                    let rows = db
+                        .list_play_history_since(&dev_tag, since_played_at, cap)
+                        .unwrap_or_default();
+                    let last_ts = rows.last().map_or(since_played_at, |r| r.played_at);
+                    let has_more = rows.len() as u32 >= cap && last_ts > since_played_at;
+                    let wire: Vec<ferric_sync::PlayHistoryWireEntry> =
+                        rows.into_iter().map(Into::into).collect();
+                    engine.send_history_sync_batch(peer_id, wire, has_more, last_ts);
+                }
+            }
+            ConnectEvent::HistorySyncBatchReceived {
+                peer_id,
+                events,
+                has_more,
+                cursor_played_at,
+            } => {
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let records: Vec<ferric_core::models::PlayHistorySyncRecord> =
+                    events.into_iter().map(Into::into).collect();
+                let mut follow_up = None;
+                let mut merged = 0usize;
+                if let Some(db) = &mut self.db {
+                    merged = db
+                        .merge_remote_play_history(&records, now_unix)
+                        .unwrap_or(0);
+                    let prev_cursor = db.get_history_sync_cursor(&peer_id);
+                    if cursor_played_at > prev_cursor {
+                        let _ = db.set_history_sync_cursor(&peer_id, cursor_played_at);
+                    }
+                    let prev_since = self
+                        .history_sync_last_since
+                        .get(&peer_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let pages = self.history_sync_pages.entry(peer_id.clone()).or_insert(0);
+                    if has_more && cursor_played_at > prev_since && *pages < 20 {
+                        *pages += 1;
+                        self.history_sync_last_since
+                            .insert(peer_id.clone(), cursor_played_at);
+                        follow_up = Some(cursor_played_at);
+                    }
+                }
+                if let Some(next_ts) = follow_up
+                    && let Some(engine) = &self.connect_engine
+                {
+                    engine.request_history_sync(
+                        peer_id,
+                        next_ts,
+                        ferric_sync::MAX_HISTORY_SYNC_BATCH as u32,
+                    );
+                }
+                if merged > 0 && self.recap_open {
+                    let tz = local_tz_offset_secs();
+                    self.recap_cache = self
+                        .db
+                        .as_ref()
+                        .and_then(|db| db.get_annual_recap(self.recap_year, now_unix, tz).ok());
+                    self.render_recap_slide(cx);
                 }
             }
             ConnectEvent::Toast(msg) => {
@@ -16709,6 +17515,7 @@ impl App {
                     self.ui
                         .ferric_ambient_stage(id!(fs_backdrop))
                         .set_state(cx, false, false, accent, acr);
+                    self.sync_seasonal_overlay(cx);
                     self.ui
                         .ferric_lyrics_view(id!(rs_lyrics_scroll))
                         .set_playback_state(cx, 0, false);
@@ -16742,6 +17549,7 @@ impl App {
                     self.ui
                         .ferric_ambient_stage(id!(fs_backdrop))
                         .set_state(cx, false, false, accent, acr);
+                    self.sync_seasonal_overlay(cx);
                     self.ui
                         .ferric_lyrics_view(id!(rs_lyrics_scroll))
                         .set_playback_state(cx, 0, false);
@@ -16772,6 +17580,7 @@ impl App {
                 }
                 TrayEvent::ShowWindow => {
                     self.window_hidden_or_minimized = false;
+                    self.sync_seasonal_overlay(cx);
                     self.tray_second_trim_at = None;
                     self.sync_tick_timer_rate(cx, 100);
                     let (is_playing, pos_ms) = if let Some(peer) = self.active_remote_peer() {
@@ -17496,6 +18305,12 @@ impl App {
                     let liked_n = lib.liked_tracks.len();
                     let pl_n = lib.playlists.len();
                     if let Some(db) = &mut self.db {
+                        if !lib.account_id.trim().is_empty() {
+                            let _ = db.claim_guest_play_history(&format!(
+                                "ytm:{}",
+                                lib.account_id.trim()
+                            ));
+                        }
                         let _ = db.save_accounts(&self.accounts);
                         let _ = db.upsert_tracks(&lib.liked_tracks);
                         for (pl, pl_tracks) in &lib.playlists {
@@ -17567,6 +18382,12 @@ impl App {
                         self.accounts.spotify_liked_count = liked_n;
                     }
                     if let Some(db) = &mut self.db {
+                        if !report.account_id.trim().is_empty() {
+                            let _ = db.claim_guest_play_history(&format!(
+                                "spotify:{}",
+                                report.account_id.trim()
+                            ));
+                        }
                         let _ = db.upsert_tracks(&report.liked_tracks);
                         for bundle in &report.playlists {
                             let _ = db.upsert_tracks(&bundle.tracks);
@@ -18404,6 +19225,7 @@ impl App {
             audio.poll_device_recovery();
         }
         if let Some(snap) = self.audio.as_ref().map(AudioEngine::telemetry) {
+            self.tick_desktop_play_tracker(&snap);
             if snap.load_ok_seq != self.last_load_ok_seq {
                 self.last_load_ok_seq = snap.load_ok_seq;
                 if self.awaiting_local_load {
@@ -18447,6 +19269,7 @@ impl App {
             }
             if snap.track_finished_seq != self.last_finished_seq {
                 self.last_finished_seq = snap.track_finished_seq;
+                self.flush_desktop_play_tracker(true);
                 if self.awaiting_local_load || self.pending_stream_track_id.is_some() {
                     // Ignore stale EOF from prior track while a new track is loading/buffering.
                 } else if matches!(self.sleep_timer, SleepTimerMode::EndOfTrack) {
@@ -18870,6 +19693,195 @@ impl App {
         if self.ui.button(id!(top_account_btn)).clicked(actions) {
             self.navigate_to(cx, MainPage::Settings, true);
             self.switch_settings_tab(cx, SettingsTab::Accounts);
+        }
+        if self.ui.button(id!(recap_nav_btn)).clicked(actions) {
+            self.open_recap_modal(cx);
+        }
+        if self.ui.button(id!(recap_close_btn)).clicked(actions) {
+            self.close_recap_modal(cx);
+        }
+        if self.ui.button(id!(recap_prev_btn)).clicked(actions) {
+            self.recap_slide = self.recap_slide.saturating_sub(1);
+            self.render_recap_slide(cx);
+        }
+        if self.ui.button(id!(recap_next_btn)).clicked(actions) {
+            self.recap_slide = (self.recap_slide + 1).min(7);
+            self.render_recap_slide(cx);
+        }
+        if self.ui.button(id!(recap_year_prev_btn)).clicked(actions) {
+            self.recap_year = self.recap_year.saturating_sub(1).max(2020);
+            self.recap_quiz_revealed = false;
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let tz = local_tz_offset_secs();
+            self.recap_cache = self
+                .db
+                .as_ref()
+                .and_then(|db| db.get_annual_recap(self.recap_year, now_unix, tz).ok());
+            self.render_recap_slide(cx);
+        }
+        if self.ui.button(id!(recap_year_next_btn)).clicked(actions) {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let tz = local_tz_offset_secs();
+            let cur_y = current_local_year(now_unix, tz);
+            self.recap_year = (self.recap_year + 1).min(cur_y);
+            self.recap_quiz_revealed = false;
+            self.recap_cache = self
+                .db
+                .as_ref()
+                .and_then(|db| db.get_annual_recap(self.recap_year, now_unix, tz).ok());
+            self.render_recap_slide(cx);
+        }
+        if self.ui.button(id!(recap_action_btn)).clicked(actions) {
+            if self.recap_slide == 1 {
+                self.recap_quiz_revealed = true;
+                self.render_recap_slide(cx);
+            } else if self.recap_slide == 2
+                && let (Some(db), Some(recap)) = (&mut self.db, &self.recap_cache)
+                && !recap.top_tracks.is_empty()
+            {
+                let pl_id = format!("local:recap:{}", recap.year);
+                let ids: Vec<String> = recap
+                    .top_tracks
+                    .iter()
+                    .map(|t| t.track_id.clone())
+                    .collect();
+                let pl = Playlist {
+                    id: pl_id,
+                    name: format!("{} Top Songs", recap.year),
+                    source: TrackSource::Local,
+                    etag: None,
+                    track_count: ids.len(),
+                    description: format!("Your {} Ferric Year in Sound top tracks", recap.year),
+                    thumbnail_url: recap
+                        .top_tracks
+                        .iter()
+                        .find_map(|t| t.thumbnail_url.clone()),
+                };
+                if db.ensure_recap_tracks_present(&recap.top_tracks).is_ok()
+                    && db.upsert_playlist(&pl, &ids).is_ok()
+                {
+                    let year = recap.year;
+                    self.playlists = db.list_playlists().unwrap_or_default();
+                    self.refresh_playlists_grid(cx);
+                    self.show_toast(cx, &format!("Saved playlist \"{year} Top Songs\""));
+                }
+            }
+        }
+        if self.ui.button(id!(recap_sync_btn)).clicked(actions) {
+            self.request_desktop_history_sync();
+            self.show_toast(cx, "Syncing listening history with connected devices...");
+        }
+        if self.ui.button(id!(recap_export_btn)).clicked(actions)
+            && let Some(db) = &self.db
+            && let Some(file) = rfd::FileDialog::new()
+                .set_file_name("ferric-listening.ferric-history.json")
+                .add_filter("Ferric History Backup", &["json"])
+                .save_file()
+        {
+            match db.export_play_history_backup_json(&self.desktop_device_tag()) {
+                Ok(json) => match std::fs::write(&file, json) {
+                    Ok(()) => self.show_toast(cx, "Exported listening history backup"),
+                    Err(e) => self.show_toast(cx, &format!("Backup export failed: {e}")),
+                },
+                Err(e) => self.show_toast(cx, &format!("Backup export failed: {e}")),
+            }
+        }
+        if self.ui.button(id!(recap_import_btn)).clicked(actions)
+            && let Some(file) = rfd::FileDialog::new()
+                .add_filter("Ferric History Backup", &["json"])
+                .pick_file()
+        {
+            match read_text_file_capped(&file, 64 * 1024 * 1024) {
+                Ok(json) => {
+                    let now_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let tz = local_tz_offset_secs();
+                    if let Some(db) = &mut self.db {
+                        match db.import_play_history_backup_json(&json, now_unix) {
+                            Ok(n) => {
+                                self.recap_cache =
+                                    db.get_annual_recap(self.recap_year, now_unix, tz).ok();
+                                self.render_recap_slide(cx);
+                                self.show_toast(
+                                    cx,
+                                    &format!("Restored {n} listening history entries"),
+                                );
+                            }
+                            Err(e) => self.show_toast(cx, &format!("Backup import failed: {e}")),
+                        }
+                    }
+                }
+                Err(e) => self.show_toast(cx, &format!("Could not read backup: {e}")),
+            }
+        }
+        for (btn, key) in [
+            (id!(ambient_auto_btn), "auto"),
+            (id!(ambient_off_btn), "off"),
+            (id!(ambient_snow_btn), "snow"),
+            (id!(ambient_sakura_btn), "sakura"),
+            (id!(ambient_maple_btn), "autumn_maple"),
+            (id!(ambient_stars_btn), "shooting_stars"),
+            (id!(ambient_fireflies_btn), "fireflies"),
+            (id!(ambient_rain_btn), "rain"),
+            (id!(ambient_bokeh_btn), "bokeh"),
+        ] {
+            if self.ui.button(btn).clicked(actions) {
+                self.theme.ambient_effect = key.to_string();
+                self.sync_controls_from_state(cx);
+                self.apply_theme_live(cx);
+            }
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(ambient_intensity_slider))
+            .changed(actions)
+        {
+            self.theme.ambient_intensity = (v as f32).clamp(0.15, 1.0);
+            self.ui
+                .label(id!(ambient_intensity_lbl))
+                .set_text(cx, &format!("{:.0}%", self.theme.ambient_intensity * 100.0));
+            self.apply_theme_live_inner(cx, false);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(ambient_intensity_slider))
+            .released(actions)
+        {
+            self.theme.ambient_intensity = (v as f32).clamp(0.15, 1.0);
+            self.ui
+                .label(id!(ambient_intensity_lbl))
+                .set_text(cx, &format!("{:.0}%", self.theme.ambient_intensity * 100.0));
+            self.apply_theme_live(cx);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(ambient_speed_slider))
+            .changed(actions)
+        {
+            self.theme.ambient_speed = (v as f32).clamp(0.4, 1.8);
+            self.ui
+                .label(id!(ambient_speed_lbl))
+                .set_text(cx, &format!("{:.1}x", self.theme.ambient_speed));
+            self.apply_theme_live_inner(cx, false);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(ambient_speed_slider))
+            .released(actions)
+        {
+            self.theme.ambient_speed = (v as f32).clamp(0.4, 1.8);
+            self.ui
+                .label(id!(ambient_speed_lbl))
+                .set_text(cx, &format!("{:.1}x", self.theme.ambient_speed));
+            self.apply_theme_live(cx);
         }
         if self.ui.button(id!(top_settings_btn)).clicked(actions) {
             self.navigate_to(cx, MainPage::Settings, true);
@@ -21459,8 +22471,16 @@ impl App {
         // Appearance Tab (AMOLED Black, Native Windows 11 Acrylic, Obsidian Studio, Warm Cream)
         if self.ui.button(id!(pal_amoled_btn)).clicked(actions) {
             let z = self.theme.ui_zoom;
+            let (ae, ai, asp) = (
+                self.theme.ambient_effect.clone(),
+                self.theme.ambient_intensity,
+                self.theme.ambient_speed,
+            );
             self.theme = ThemeConfig::pure_amoled();
             self.theme.ui_zoom = z;
+            self.theme.ambient_effect = ae;
+            self.theme.ambient_intensity = ai;
+            self.theme.ambient_speed = asp;
             self.displayed_accent = self.target_accent();
             self.displayed_acrylic_tint = self.target_acrylic_tint();
             self.sync_controls_from_state(cx);
@@ -21468,8 +22488,16 @@ impl App {
         }
         if self.ui.button(id!(pal_acrylic_btn)).clicked(actions) {
             let z = self.theme.ui_zoom;
+            let (ae, ai, asp) = (
+                self.theme.ambient_effect.clone(),
+                self.theme.ambient_intensity,
+                self.theme.ambient_speed,
+            );
             self.theme = ThemeConfig::native_acrylic();
             self.theme.ui_zoom = z;
+            self.theme.ambient_effect = ae;
+            self.theme.ambient_intensity = ai;
+            self.theme.ambient_speed = asp;
             self.displayed_accent = self.target_accent();
             self.displayed_acrylic_tint = self.target_acrylic_tint();
             self.sync_controls_from_state(cx);
@@ -21478,8 +22506,16 @@ impl App {
         }
         if self.ui.button(id!(pal_obsidian_btn)).clicked(actions) {
             let z = self.theme.ui_zoom;
+            let (ae, ai, asp) = (
+                self.theme.ambient_effect.clone(),
+                self.theme.ambient_intensity,
+                self.theme.ambient_speed,
+            );
             self.theme = ThemeConfig::obsidian_slate();
             self.theme.ui_zoom = z;
+            self.theme.ambient_effect = ae;
+            self.theme.ambient_intensity = ai;
+            self.theme.ambient_speed = asp;
             self.displayed_accent = self.target_accent();
             self.displayed_acrylic_tint = self.target_acrylic_tint();
             self.sync_controls_from_state(cx);
@@ -21487,8 +22523,16 @@ impl App {
         }
         if self.ui.button(id!(pal_cream_btn)).clicked(actions) {
             let z = self.theme.ui_zoom;
+            let (ae, ai, asp) = (
+                self.theme.ambient_effect.clone(),
+                self.theme.ambient_intensity,
+                self.theme.ambient_speed,
+            );
             self.theme = ThemeConfig::cream_light();
             self.theme.ui_zoom = z;
+            self.theme.ambient_effect = ae;
+            self.theme.ambient_intensity = ai;
+            self.theme.ambient_speed = asp;
             self.displayed_accent = self.target_accent();
             self.displayed_acrylic_tint = self.target_acrylic_tint();
             self.sync_controls_from_state(cx);
@@ -22199,6 +23243,8 @@ impl AppMain for App {
         // and dismiss the popup cleanly whenever the user clicks outside the modal card.
         let active_modal: Option<(&'static [LiveId], &'static [LiveId])> = if self.track_menu_open {
             Some((id!(track_menu_modal), id!(card_track_menu)))
+        } else if self.recap_open {
+            Some((id!(recap_modal), id!(card_recap_modal)))
         } else if self.cmdk_open {
             Some((id!(cmdk_modal), id!(card_cmdk)))
         } else if self.update_popup_visible {
@@ -22223,6 +23269,8 @@ impl AppMain for App {
                     if card_r.size.x > 0.0 && !card_r.contains(md.abs) {
                         if self.track_menu_open {
                             self.close_track_menu(cx);
+                        } else if self.recap_open {
+                            self.close_recap_modal(cx);
                         } else if self.cmdk_open {
                             self.close_cmdk(cx);
                         } else if self.update_popup_visible {
@@ -22340,7 +23388,10 @@ impl AppMain for App {
 
         // Keyboard Shortcuts (including Ctrl+ / Ctrl- / Ctrl+0 UI Zoom)
         if let Event::KeyDown(ke) = event {
-            let modal_open = self.cmdk_open || self.track_menu_open || self.update_popup_visible;
+            let modal_open = self.cmdk_open
+                || self.track_menu_open
+                || self.update_popup_visible
+                || self.recap_open;
             if ke.modifiers.control && matches!(ke.key_code, KeyCode::Equals | KeyCode::NumpadAdd) {
                 self.adjust_ui_zoom(cx, 0.10);
                 return;
@@ -22755,15 +23806,33 @@ impl AppMain for App {
             if ke.key_code == KeyCode::Escape {
                 if self.track_menu_open {
                     self.close_track_menu(cx);
+                    return;
+                } else if self.recap_open {
+                    self.close_recap_modal(cx);
+                    return;
                 } else if self.cmdk_open {
                     self.close_cmdk(cx);
+                    return;
                 } else if self.update_popup_visible {
                     self.dismiss_update_popup(cx);
+                    return;
                 } else if self.video_open {
                     self.close_native_video_stage(cx);
+                    return;
                 } else if self.fullscreen_open {
                     self.set_fullscreen(cx, false);
+                    return;
                 }
+            }
+            if self.recap_open && ke.key_code == KeyCode::ArrowLeft {
+                self.recap_slide = self.recap_slide.saturating_sub(1);
+                self.render_recap_slide(cx);
+                return;
+            }
+            if self.recap_open && ke.key_code == KeyCode::ArrowRight {
+                self.recap_slide = (self.recap_slide + 1).min(7);
+                self.render_recap_slide(cx);
+                return;
             }
         }
 

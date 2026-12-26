@@ -224,6 +224,17 @@ pub enum ConnectEvent {
     },
     TrustedDeviceAdded(TrustedDeviceRecord),
     TrustedDeviceRemoved(String),
+    HistorySyncRequested {
+        peer_id: String,
+        since_played_at: i64,
+        limit: u32,
+    },
+    HistorySyncBatchReceived {
+        peer_id: String,
+        events: Vec<crate::PlayHistoryWireEntry>,
+        has_more: bool,
+        cursor_played_at: i64,
+    },
     Toast(String),
 }
 
@@ -254,6 +265,17 @@ enum EngineCommand {
     },
     RevokeTrustedDevice {
         device_id: String,
+    },
+    RequestHistorySync {
+        peer_id: String,
+        since_played_at: i64,
+        limit: u32,
+    },
+    SendHistorySyncBatch {
+        peer_id: String,
+        events: Vec<crate::PlayHistoryWireEntry>,
+        has_more: bool,
+        cursor_played_at: i64,
     },
     ArmGuestQr,
     PairWithQrUri {
@@ -788,6 +810,35 @@ impl ConnectEngine {
             .cmd_tx
             .send(RunnerMsg::Cmd(EngineCommand::RevokeTrustedDevice {
                 device_id,
+            }));
+    }
+
+    pub fn request_history_sync(&self, peer_id: String, since_played_at: i64, limit: u32) {
+        let _ = self
+            .cmd_tx
+            .send(RunnerMsg::Cmd(EngineCommand::RequestHistorySync {
+                peer_id,
+                since_played_at: since_played_at.max(0),
+                limit: limit.clamp(1, crate::MAX_HISTORY_SYNC_BATCH as u32),
+            }));
+    }
+
+    pub fn send_history_sync_batch(
+        &self,
+        peer_id: String,
+        events: Vec<crate::PlayHistoryWireEntry>,
+        has_more: bool,
+        cursor_played_at: i64,
+    ) {
+        let mut bounded = events;
+        bounded.truncate(crate::MAX_HISTORY_SYNC_BATCH);
+        let _ = self
+            .cmd_tx
+            .send(RunnerMsg::Cmd(EngineCommand::SendHistorySyncBatch {
+                peer_id,
+                events: bounded,
+                has_more,
+                cursor_played_at: cursor_played_at.max(0),
             }));
     }
 
@@ -1332,6 +1383,38 @@ impl EngineRunner {
                     RunnerMsg::Cmd(EngineCommand::RevokeTrustedDevice { device_id }) => {
                         if self.handle_revoke_trusted_device(&device_id) {
                             dirty = true;
+                        }
+                    }
+                    RunnerMsg::Cmd(EngineCommand::RequestHistorySync {
+                        peer_id,
+                        since_played_at,
+                        limit,
+                    }) => {
+                        if self.connected.contains_key(&peer_id)
+                            && self.trusted_peers.contains_key(&peer_id)
+                        {
+                            let frame = SyncFrame::HistorySyncRequest {
+                                since_played_at: since_played_at.max(0),
+                                limit: limit.clamp(1, crate::MAX_HISTORY_SYNC_BATCH as u32),
+                            };
+                            self.send_to_peer_targeted(&peer_id, &frame);
+                        }
+                    }
+                    RunnerMsg::Cmd(EngineCommand::SendHistorySyncBatch {
+                        peer_id,
+                        events,
+                        has_more,
+                        cursor_played_at,
+                    }) => {
+                        if self.connected.contains_key(&peer_id)
+                            && self.trusted_peers.contains_key(&peer_id)
+                        {
+                            let frame = SyncFrame::HistorySyncBatch {
+                                events,
+                                has_more,
+                                cursor_played_at: cursor_played_at.max(0),
+                            };
+                            self.send_to_peer_targeted(&peer_id, &frame);
                         }
                     }
                     RunnerMsg::Cmd(EngineCommand::ArmGuestQr) => {
@@ -3023,6 +3106,34 @@ impl EngineRunner {
                     peer.clock_offset_ms = Some(match peer.clock_offset_ms {
                         Some(prev) => ((i128::from(prev) * 3 + i128::from(sample)) / 4) as i64,
                         None => sample,
+                    });
+                }
+                false
+            }
+            SyncFrame::HistorySyncRequest {
+                since_played_at,
+                limit,
+            } => {
+                if self.trusted_peers.contains_key(peer_id) {
+                    (self.on_event)(ConnectEvent::HistorySyncRequested {
+                        peer_id: peer_id.to_string(),
+                        since_played_at: since_played_at.max(0),
+                        limit: limit.clamp(1, crate::MAX_HISTORY_SYNC_BATCH as u32),
+                    });
+                }
+                false
+            }
+            SyncFrame::HistorySyncBatch {
+                events,
+                has_more,
+                cursor_played_at,
+            } => {
+                if self.trusted_peers.contains_key(peer_id) {
+                    (self.on_event)(ConnectEvent::HistorySyncBatchReceived {
+                        peer_id: peer_id.to_string(),
+                        events,
+                        has_more,
+                        cursor_played_at: cursor_played_at.max(0),
                     });
                 }
                 false

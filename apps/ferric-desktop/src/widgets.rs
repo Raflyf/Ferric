@@ -16,7 +16,229 @@ live_design! {
     pub DrawLyricsPill = {{DrawLyricsPill}} {}
     pub DrawLyricsText = {{DrawLyricsText}} {}
     pub DrawAmbientStage = {{DrawAmbientStage}} {}
+    pub DrawSeasonalOverlay = {{DrawSeasonalOverlay}} {}
     pub DrawColorPicker = {{DrawColorPicker}} {}
+
+    pub FerricSeasonalOverlay = {{FerricSeasonalOverlay}} {
+        width: Fill,
+        height: Fill,
+        draw_bg: {
+            accent: #E86A2C
+            effect_id: 0.0
+            intensity: 0.65
+            phase: 0.0
+            light_mode: 0.0
+
+            fn h21(self, p: vec2) -> float {
+                let q = fract(p * vec2(123.34, 456.21));
+                let r = q + dot(q, q + 45.32);
+                return fract(r.x * r.y);
+            }
+
+            fn snow_layer(self, uv: vec2, t: float, scale: float, fall_spd: float, seed: float) -> float {
+                let aspect = self.rect_size.x / max(self.rect_size.y, 1.0);
+                let mut gp = vec2(uv.x * aspect, uv.y) * scale;
+                gp.y -= t * fall_spd;
+                gp.x += sin(t * 0.45 + seed * 3.1 + gp.y * 0.25) * 0.35;
+                let id = floor(gp) + vec2(seed * 17.0, seed * 31.0);
+                let f = fract(gp) - 0.5;
+                let rnd = self.h21(id);
+                let rnd2 = self.h21(id + vec2(19.1, 7.3));
+                if (rnd < 0.42) {
+                    return 0.0;
+                }
+                let off = vec2(
+                    (rnd - 0.5) * 0.58 + sin(t * (0.9 + rnd2) + rnd * 6.28) * 0.14,
+                    (rnd2 - 0.5) * 0.58
+                );
+                let d = length(f - off);
+                let rad = 0.032 + rnd2 * 0.048;
+                let twinkle = 0.68 + 0.32 * sin(t * 1.8 + rnd * 12.0);
+                return smoothstep(rad, rad * 0.18, d) * twinkle;
+            }
+
+            fn petal_layer(self, uv: vec2, t: float, scale: float, fall_spd: float, seed: float, is_maple: float) -> vec2 {
+                let aspect = self.rect_size.x / max(self.rect_size.y, 1.0);
+                let mut gp = vec2(uv.x * aspect, uv.y) * scale;
+                gp.y -= t * fall_spd;
+                gp.x -= t * fall_spd * 0.42;
+                gp.x += sin(t * 0.55 + seed * 2.0 + gp.y * 0.32) * 0.42;
+                let id = floor(gp) + vec2(seed * 23.0, seed * 41.0);
+                let f = fract(gp) - 0.5;
+                let rnd = self.h21(id);
+                let rnd2 = self.h21(id + vec2(11.7, 29.4));
+                if (rnd < 0.62) {
+                    return vec2(0.0, rnd2);
+                }
+                let off = vec2(
+                    (rnd - 0.5) * 0.44 + sin(t * 1.1 + rnd2 * 6.28) * 0.15,
+                    (rnd2 - 0.5) * 0.42
+                );
+                let local = f - off;
+                let ang = t * (0.7 + rnd * 1.4) + rnd2 * 6.28;
+                let ca = cos(ang);
+                let sa = sin(ang);
+                let rp = vec2(local.x * ca - local.y * sa, local.x * sa + local.y * ca);
+                let tumble = 0.42 + 0.58 * abs(sin(t * 1.3 + rnd * 9.0));
+                if (is_maple > 0.5) {
+                    let theta = atan(rp.y, rp.x + 0.00001);
+                    let lobes = 0.62 + 0.38 * cos(5.0 * theta);
+                    let r = length(vec2(rp.x / max(tumble, 0.35), rp.y));
+                    let size = 0.085 + rnd2 * 0.065;
+                    let mask = smoothstep(size * lobes, size * lobes * 0.45, r);
+                    return vec2(mask, rnd2);
+                }
+                let el = length(vec2(rp.x * (1.25 / max(tumble, 0.35)), rp.y * 0.72));
+                let size = 0.072 + rnd2 * 0.048;
+                let notch = smoothstep(0.03, 0.0, length(rp - vec2(0.0, size * 0.85)));
+                let mask = clamp(smoothstep(size, size * 0.38, el) - notch * 0.45, 0.0, 1.0);
+                return vec2(mask, rnd2);
+            }
+
+            fn pixel(self) -> vec4 {
+                let eff = self.effect_id;
+                if (eff < 0.5) {
+                    return vec4(0.0, 0.0, 0.0, 0.0);
+                }
+                let uv = self.pos;
+                let t = self.phase;
+                let aspect = self.rect_size.x / max(self.rect_size.y, 1.0);
+                let mut col = vec3(0.0, 0.0, 0.0);
+                let mut alpha = 0.0;
+
+                if (eff < 1.5) {
+                    // 1: Snowfall
+                    let s1 = self.snow_layer(uv, t, 7.5, 0.58, 1.0) * 0.52;
+                    let s2 = self.snow_layer(uv, t, 12.0, 0.40, 2.0) * 0.36;
+                    let s3 = self.snow_layer(uv, t, 18.0, 0.25, 3.0) * 0.22;
+                    alpha = s1 + s2 + s3;
+                    col = mix(vec3(0.92, 0.96, 1.0), vec3(0.32, 0.44, 0.62), self.light_mode);
+                } else if (eff < 2.5) {
+                    // 2: Sakura Petals
+                    let p1 = self.petal_layer(uv, t, 5.2, 0.42, 4.0, 0.0);
+                    let p2 = self.petal_layer(uv, t, 8.2, 0.28, 7.0, 0.0);
+                    let c_a = mix(vec3(1.0, 0.80, 0.88), vec3(0.86, 0.40, 0.56), self.light_mode);
+                    let c_b = mix(vec3(1.0, 0.64, 0.78), vec3(0.76, 0.26, 0.46), self.light_mode);
+                    let a1 = p1.x * 0.58;
+                    let a2 = p2.x * 0.38;
+                    alpha = a1 + a2;
+                    col = (mix(c_a, c_b, p1.y) * a1 + mix(c_b, c_a, p2.y) * a2) / max(alpha, 0.001);
+                } else if (eff < 3.5) {
+                    // 3: Autumn Maple Leaves
+                    let m1 = self.petal_layer(uv, t, 4.6, 0.36, 9.0, 1.0);
+                    let m2 = self.petal_layer(uv, t, 7.4, 0.24, 13.0, 1.0);
+                    let gold = vec3(0.95, 0.69, 0.24);
+                    let amber = vec3(0.91, 0.42, 0.17);
+                    let crimson = vec3(0.78, 0.22, 0.16);
+                    let a1 = m1.x * 0.56;
+                    let a2 = m2.x * 0.36;
+                    alpha = a1 + a2;
+                    let col1 = mix(amber, mix(gold, crimson, m1.y), 0.55);
+                    let col2 = mix(crimson, gold, m2.y);
+                    col = (col1 * a1 + col2 * a2) / max(alpha, 0.001);
+                } else if (eff < 4.5) {
+                    // 4: Shooting Stars & Twinkling Starfield
+                    let sg1 = vec2(uv.x * aspect, uv.y) * 14.0;
+                    let sid1 = floor(sg1);
+                    let sf1 = fract(sg1) - 0.5;
+                    let sr1 = self.h21(sid1);
+                    let mut star_a = 0.0;
+                    if (sr1 > 0.78) {
+                        let sd = length(sf1 - vec2((sr1 - 0.89) * 3.0, (self.h21(sid1 + 3.7) - 0.5) * 0.5));
+                        let tw = 0.4 + 0.6 * sin(t * (1.2 + sr1 * 2.2) + sr1 * 20.0);
+                        star_a = smoothstep(0.055, 0.008, sd) * tw * 0.38;
+                    }
+                    let mut meteor = 0.0;
+                    for i in 0..3 {
+                        let fi = float(i);
+                        let cycle = fract(t * 0.18 + fi * 0.37);
+                        let active_m = smoothstep(0.0, 0.06, cycle) * smoothstep(0.55, 0.25, cycle);
+                        let start = vec2(0.15 + self.h21(vec2(fi, floor(t * 0.18 + fi * 0.37))) * 0.85, 0.04 + fi * 0.14);
+                        let dir = normalize(vec2(-0.82, 0.57));
+                        let head = start + dir * (cycle * 1.15);
+                        let rel = vec2((uv.x - head.x) * aspect, uv.y - head.y);
+                        let proj = dot(rel, -dir);
+                        let perp = length(rel + dir * proj);
+                        let tail = smoothstep(0.0, 0.015, proj) * smoothstep(0.28, 0.0, proj);
+                        let head_glow = exp(-length(rel) * length(rel) * 1600.0);
+                        let streak = exp(-perp * perp * 14000.0) * tail;
+                        meteor += (head_glow * 0.85 + streak * 0.65) * active_m;
+                    }
+                    alpha = clamp(star_a + meteor * 0.72, 0.0, 0.9);
+                    col = mix(vec3(0.92, 0.96, 1.0), vec3(0.42, 0.38, 0.66), self.light_mode);
+                } else if (eff < 5.5) {
+                    // 5: Fireflies
+                    let mut fa = 0.0;
+                    for i in 0..2 {
+                        let fi = float(i);
+                        let scale = 4.2 + fi * 2.6;
+                        let gp = vec2(uv.x * aspect, uv.y) * scale;
+                        let id = floor(gp) + vec2(fi * 31.0, fi * 17.0);
+                        let f = fract(gp) - 0.5;
+                        let r1 = self.h21(id);
+                        let r2 = self.h21(id + vec2(5.1, 13.7));
+                        if (r1 > 0.45) {
+                            let pos = vec2(sin(t * (0.45 + r2 * 0.4) + r1 * 6.28) * 0.28, cos(t * (0.38 + r1 * 0.4) + r2 * 6.28) * 0.26);
+                            let d = length(f - pos);
+                            let sp = max(0.0, sin(t * (1.1 + r2 * 1.4) + r1 * 18.0));
+                            let pulse = sp * sp * sp;
+                            fa += (exp(-d * d * 48.0) * 0.34 + smoothstep(0.07, 0.01, d) * 0.55) * pulse * (0.72 - fi * 0.2);
+                        }
+                    }
+                    alpha = clamp(fa, 0.0, 0.85);
+                    col = mix(vec3(1.0, 0.88, 0.44), vec3(0.84, 0.56, 0.08), self.light_mode);
+                } else if (eff < 6.5) {
+                    // 6: Gentle Rain
+                    let mut ra = 0.0;
+                    for i in 0..3 {
+                        let fi = float(i);
+                        let sc = 10.0 + fi * 5.0;
+                        let rp = vec2((uv.x * aspect + uv.y * 0.22) * sc, uv.y * (sc * 0.30) - t * (3.8 - fi * 0.55));
+                        let id = floor(rp) + vec2(fi * 11.0, fi * 23.0);
+                        let f = fract(rp);
+                        let rnd = self.h21(id);
+                        if (rnd > 0.52) {
+                            let streak_x = smoothstep(0.045, 0.0, abs(f.x - (0.2 + rnd * 0.6)));
+                            let streak_y = smoothstep(0.05, 0.25, f.y) * smoothstep(0.95, 0.55, f.y);
+                            ra += streak_x * streak_y * (0.26 - fi * 0.055);
+                        }
+                    }
+                    alpha = clamp(ra, 0.0, 0.7);
+                    col = mix(vec3(0.76, 0.86, 0.98), vec3(0.28, 0.40, 0.58), self.light_mode);
+                } else {
+                    // 7: Soft Bokeh
+                    let mut ba = 0.0;
+                    let mut bc = vec3(0.0, 0.0, 0.0);
+                    for i in 0..2 {
+                        let fi = float(i);
+                        let sc = 2.6 + fi * 1.4;
+                        let mut gp = vec2(uv.x * aspect, uv.y) * sc;
+                        gp.y -= t * (0.08 + fi * 0.04);
+                        gp.x += sin(t * 0.14 + fi * 2.1) * 0.22;
+                        let id = floor(gp) + vec2(fi * 43.0, fi * 19.0);
+                        let f = fract(gp) - 0.5;
+                        let r1 = self.h21(id);
+                        let r2 = self.h21(id + vec2(8.3, 4.9));
+                        if (r1 > 0.48) {
+                            let d = length(f - vec2((r1 - 0.5) * 0.25, (r2 - 0.5) * 0.25));
+                            let rad = 0.18 + r2 * 0.18;
+                            let disc = smoothstep(rad, rad * 0.68, d) * (0.14 - fi * 0.04);
+                            let rim = smoothstep(rad, rad * 0.90, d) * smoothstep(rad * 0.78, rad * 0.92, d) * 0.06;
+                            let w = disc + rim;
+                            ba += w;
+                            let tint = mix(self.accent.xyz, vec3(0.95, 0.93, 0.90), r2);
+                            bc += tint * w;
+                        }
+                    }
+                    alpha = clamp(ba, 0.0, 0.65);
+                    col = bc / max(ba, 0.001);
+                }
+
+                let fa = clamp(alpha * self.intensity * 0.78, 0.0, 0.62);
+                return vec4(clamp(col, 0.0, 1.0) * fa, fa);
+            }
+        }
+    }
 
     pub FerricAmbientStage = {{FerricAmbientStage}} {
         width: Fill,
@@ -2508,6 +2730,121 @@ impl FerricAmbientStageRef {
             }
             inner.draw_bg.opacity = next;
             inner.draw_bg.redraw(cx);
+        }
+    }
+}
+
+#[derive(Live, LiveHook, LiveRegister)]
+#[repr(C)]
+pub struct DrawSeasonalOverlay {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    accent: Vec4,
+    #[live(0.0_f32)]
+    effect_id: f32,
+    #[live(0.65_f32)]
+    intensity: f32,
+    #[live(0.0_f32)]
+    phase: f32,
+    #[live(0.0_f32)]
+    light_mode: f32,
+}
+
+/// Non-interactive, zero-texture GPU seasonal ambient particle overlay.
+/// Emits 0 GPU vertices and stops its timer completely when `effect_id == 0` or hidden/minimized.
+#[derive(Live, LiveHook, Widget)]
+pub struct FerricSeasonalOverlay {
+    #[walk]
+    walk: Walk,
+    #[redraw]
+    #[live]
+    draw_bg: DrawSeasonalOverlay,
+    #[rust]
+    active: bool,
+    #[rust(1.0_f32)]
+    speed: f32,
+    #[rust]
+    anim_timer: Timer,
+}
+
+impl FerricSeasonalOverlay {
+    fn sync_timer(&mut self, cx: &mut Cx) {
+        let want = self.active && self.draw_bg.effect_id >= 0.5 && self.draw_bg.intensity > 0.01;
+        if want && self.anim_timer.is_empty() {
+            self.anim_timer = cx.start_interval(0.038);
+        } else if !want && !self.anim_timer.is_empty() {
+            cx.stop_timer(self.anim_timer);
+            self.anim_timer = Timer::empty();
+        }
+    }
+}
+
+impl Widget for FerricSeasonalOverlay {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        if self.anim_timer.is_event(event).is_some() {
+            if !self.active || self.draw_bg.effect_id < 0.5 || self.draw_bg.intensity <= 0.01 {
+                self.sync_timer(cx);
+                return;
+            }
+            self.draw_bg.phase = (self.draw_bg.phase + 0.038 * self.speed) % 6283.18;
+            self.draw_bg.redraw(cx);
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        if !self.active || self.draw_bg.effect_id < 0.5 || self.draw_bg.intensity <= 0.01 {
+            return DrawStep::done();
+        }
+        let _ = self.draw_bg.draw_walk(cx, walk);
+        DrawStep::done()
+    }
+}
+
+pub struct SeasonalOverlayParams<'a> {
+    pub active: bool,
+    pub effect_key: &'a str,
+    pub intensity: f32,
+    pub speed: f32,
+    pub light_mode: bool,
+    pub accent: Vec4,
+}
+
+impl FerricSeasonalOverlayRef {
+    pub fn set_config(&self, cx: &mut Cx, params: SeasonalOverlayParams<'_>) {
+        let next_id = match params.effect_key {
+            "snow" => 1.0_f32,
+            "sakura" => 2.0_f32,
+            "autumn_maple" => 3.0_f32,
+            "shooting_stars" => 4.0_f32,
+            "fireflies" => 5.0_f32,
+            "rain" => 6.0_f32,
+            "bokeh" => 7.0_f32,
+            _ => 0.0_f32,
+        };
+        if let Some(mut inner) = self.borrow_mut() {
+            let next_int = params.intensity.clamp(0.0, 1.0);
+            let next_spd = params.speed.clamp(0.4, 1.8);
+            let next_lm = if params.light_mode { 1.0_f32 } else { 0.0_f32 };
+            let accent = params.accent;
+            let changed = inner.active != params.active
+                || (inner.draw_bg.effect_id - next_id).abs() > 0.1
+                || (inner.draw_bg.intensity - next_int).abs() > 0.005
+                || (inner.speed - next_spd).abs() > 0.005
+                || (inner.draw_bg.light_mode - next_lm).abs() > 0.01
+                || (inner.draw_bg.accent.x - accent.x).abs() > 0.01
+                || (inner.draw_bg.accent.y - accent.y).abs() > 0.01
+                || (inner.draw_bg.accent.z - accent.z).abs() > 0.01;
+            inner.active = params.active;
+            inner.speed = next_spd;
+            inner.draw_bg.effect_id = next_id;
+            inner.draw_bg.intensity = next_int;
+            inner.draw_bg.light_mode = next_lm;
+            inner.draw_bg.accent = accent;
+            inner.sync_timer(cx);
+            if changed {
+                inner.draw_bg.redraw(cx);
+            }
         }
     }
 }

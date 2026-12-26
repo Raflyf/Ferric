@@ -515,6 +515,9 @@ pub struct FfiThemeConfig {
     pub editorial_mode: bool,
     pub font_family: String,
     pub player_layout: String,
+    pub ambient_effect: String,
+    pub ambient_intensity: f32,
+    pub ambient_speed: f32,
 }
 
 impl From<ThemeConfig> for FfiThemeConfig {
@@ -538,6 +541,9 @@ impl From<ThemeConfig> for FfiThemeConfig {
             editorial_mode: t.editorial_mode,
             font_family: t.font_family,
             player_layout: t.player_layout,
+            ambient_effect: t.ambient_effect,
+            ambient_intensity: t.ambient_intensity,
+            ambient_speed: t.ambient_speed,
         }
     }
 }
@@ -563,7 +569,190 @@ impl From<FfiThemeConfig> for ThemeConfig {
             editorial_mode: t.editorial_mode,
             font_family: t.font_family,
             player_layout: t.player_layout,
+            ambient_effect: t.ambient_effect,
+            ambient_intensity: t.ambient_intensity,
+            ambient_speed: t.ambient_speed,
             ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRecapTrackStat {
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub thumbnail_url: Option<String>,
+    pub plays: u64,
+    pub listened_ms: u64,
+    pub first_played_at: i64,
+    pub last_played_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRecapArtistStat {
+    pub artist: String,
+    pub plays: u64,
+    pub listened_ms: u64,
+    pub longest_streak_days: u32,
+    pub monthly_plays: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRecapAlbumStat {
+    pub album: String,
+    pub artist: String,
+    pub thumbnail_url: Option<String>,
+    pub plays: u64,
+    pub listened_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRecapEra {
+    pub label: String,
+    pub month_range: String,
+    pub top_artist: String,
+    pub top_track_title: String,
+    pub plays: u64,
+    pub vibe_tagline: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRecapDeviceStat {
+    pub device_label: String,
+    pub plays: u64,
+    pub listened_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAnnualRecap {
+    pub year: i32,
+    pub available_years: Vec<i32>,
+    pub total_plays: u64,
+    pub total_listened_ms: u64,
+    pub total_minutes: u64,
+    pub total_days_tenths: u32,
+    pub unique_tracks: u64,
+    pub unique_artists: u64,
+    pub unique_albums: u64,
+    pub prev_year_minutes: Option<u64>,
+    pub active_days: u32,
+    pub longest_streak_days: u32,
+    pub current_streak_days: u32,
+    pub biggest_day_date: String,
+    pub biggest_day_minutes: u64,
+    pub monthly_plays: Vec<u64>,
+    pub monthly_minutes: Vec<u64>,
+    pub peak_month: u8,
+    pub hourly_plays: Vec<u64>,
+    pub peak_hour: u8,
+    pub weekday_plays: u64,
+    pub weekend_plays: u64,
+    pub top_tracks: Vec<FfiRecapTrackStat>,
+    pub top_artists: Vec<FfiRecapArtistStat>,
+    pub top_albums: Vec<FfiRecapAlbumStat>,
+    pub eras: Vec<FfiRecapEra>,
+    pub persona_name: String,
+    pub persona_tagline: String,
+    pub club_name: String,
+    pub club_tagline: String,
+    pub replay_pct: u8,
+    pub discovery_pct: u8,
+    pub device_mix: Vec<FfiRecapDeviceStat>,
+    pub has_sufficient_data: bool,
+}
+
+impl From<ferric_core::recap::AnnualRecap> for FfiAnnualRecap {
+    fn from(r: ferric_core::recap::AnnualRecap) -> Self {
+        Self {
+            year: r.year,
+            available_years: r.available_years,
+            total_plays: r.total_plays,
+            total_listened_ms: r.total_listened_ms,
+            total_minutes: r.total_minutes,
+            total_days_tenths: r.total_days_tenths,
+            unique_tracks: r.unique_tracks,
+            unique_artists: r.unique_artists,
+            unique_albums: r.unique_albums,
+            prev_year_minutes: r.prev_year_minutes,
+            active_days: r.active_days,
+            longest_streak_days: r.longest_streak_days,
+            current_streak_days: r.current_streak_days,
+            biggest_day_date: r.biggest_day_date,
+            biggest_day_minutes: r.biggest_day_minutes,
+            monthly_plays: r.monthly_plays.to_vec(),
+            monthly_minutes: r.monthly_minutes.to_vec(),
+            peak_month: r.peak_month,
+            hourly_plays: r.hourly_plays.to_vec(),
+            peak_hour: r.peak_hour,
+            weekday_plays: r.weekday_plays,
+            weekend_plays: r.weekend_plays,
+            top_tracks: r
+                .top_tracks
+                .into_iter()
+                .map(|t| FfiRecapTrackStat {
+                    track_id: t.track_id,
+                    title: t.title,
+                    artist: t.artist,
+                    album: t.album,
+                    thumbnail_url: t.thumbnail_url,
+                    plays: t.plays,
+                    listened_ms: t.listened_ms,
+                    first_played_at: t.first_played_at,
+                    last_played_at: t.last_played_at,
+                })
+                .collect(),
+            top_artists: r
+                .top_artists
+                .into_iter()
+                .map(|a| FfiRecapArtistStat {
+                    artist: a.artist,
+                    plays: a.plays,
+                    listened_ms: a.listened_ms,
+                    longest_streak_days: a.longest_streak_days,
+                    monthly_plays: a.monthly_plays.to_vec(),
+                })
+                .collect(),
+            top_albums: r
+                .top_albums
+                .into_iter()
+                .map(|a| FfiRecapAlbumStat {
+                    album: a.album,
+                    artist: a.artist,
+                    thumbnail_url: a.thumbnail_url,
+                    plays: a.plays,
+                    listened_ms: a.listened_ms,
+                })
+                .collect(),
+            eras: r
+                .eras
+                .into_iter()
+                .map(|e| FfiRecapEra {
+                    label: e.label,
+                    month_range: e.month_range,
+                    top_artist: e.top_artist,
+                    top_track_title: e.top_track_title,
+                    plays: e.plays,
+                    vibe_tagline: e.vibe_tagline,
+                })
+                .collect(),
+            persona_name: r.persona_name,
+            persona_tagline: r.persona_tagline,
+            club_name: r.club_name,
+            club_tagline: r.club_tagline,
+            replay_pct: r.replay_pct,
+            discovery_pct: r.discovery_pct,
+            device_mix: r
+                .device_mix
+                .into_iter()
+                .map(|d| FfiRecapDeviceStat {
+                    device_label: d.device_label,
+                    plays: d.plays,
+                    listened_ms: d.listened_ms,
+                })
+                .collect(),
+            has_sufficient_data: r.has_sufficient_data,
         }
     }
 }
@@ -1026,6 +1215,40 @@ impl FerricMobileCore {
     pub fn get_listening_stats(&self, tz_offset_secs: i64) -> Result<FfiListeningStats, FfiError> {
         let stats = self.controller.get_listening_stats(tz_offset_secs)?;
         Ok(stats.into())
+    }
+
+    pub fn get_annual_recap(
+        &self,
+        year: i32,
+        tz_offset_secs: i64,
+    ) -> Result<FfiAnnualRecap, FfiError> {
+        let recap = self.controller.get_annual_recap(year, tz_offset_secs)?;
+        Ok(recap.into())
+    }
+
+    pub fn create_recap_top_playlist(
+        &self,
+        year: i32,
+        tz_offset_secs: i64,
+    ) -> Result<Option<FfiPlaylist>, FfiError> {
+        let pl = self
+            .controller
+            .create_recap_top_playlist(year, tz_offset_secs)?;
+        Ok(pl.map(Into::into))
+    }
+
+    pub fn request_history_sync(&self) {
+        self.controller.request_history_sync_now();
+    }
+
+    pub fn export_play_history_backup_json(&self) -> Result<String, FfiError> {
+        Ok(self.controller.export_play_history_backup_json()?)
+    }
+
+    pub fn import_play_history_backup_json(&self, json_text: String) -> Result<u64, FfiError> {
+        Ok(self
+            .controller
+            .import_play_history_backup_json(&json_text)? as u64)
     }
 
     pub fn trim_memory(&self) {

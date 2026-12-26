@@ -3,6 +3,7 @@ package dev.livelydesk.ferric.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,15 +12,27 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
@@ -38,6 +51,10 @@ private fun formatListeningTime(ms: Long): String {
 fun StatsSheet(
     stats: FfiListeningStats?,
     onRefresh: () -> Unit,
+    onOpenRecap: () -> Unit = {},
+    onSyncHistory: () -> Unit = {},
+    onExportHistoryBackup: () -> Unit = {},
+    onImportHistoryBackup: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val palette = LocalFerricPalette.current
@@ -55,10 +72,60 @@ fun StatsSheet(
         ) {
             Text("Listening Stats & Streak", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
             Text(
-                text = "Stored 100% locally in SQLite play_history with zero cloud telemetry.",
+                text = "Stored locally in SQLite play_history & synced P2P via Ferric Connect.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.textSecondary,
             )
+
+            val accentInk = if (palette.accent.luminance() > 0.45f) Color.Black else Color.White
+            Button(
+                onClick = {
+                    onDismiss()
+                    onOpenRecap()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = accentInk)
+                Spacer(Modifier.width(8.dp))
+                Text("Open Year in Sound Recap", color = accentInk)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onSyncHistory,
+                    border = BorderStroke(1.dp, palette.border),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Rounded.Sync, contentDescription = null, tint = palette.textPrimary)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Sync", color = palette.textPrimary, maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = onExportHistoryBackup,
+                    border = BorderStroke(1.dp, palette.border),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, tint = palette.textPrimary)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Backup", color = palette.textPrimary, maxLines = 1, softWrap = false)
+                }
+                OutlinedButton(
+                    onClick = onImportHistoryBackup,
+                    border = BorderStroke(1.dp, palette.border),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Rounded.Upload, contentDescription = null, tint = palette.textPrimary)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Restore", color = palette.textPrimary, maxLines = 1, softWrap = false)
+                }
+            }
 
             val totalPlays = stats?.totalPlays?.toLong() ?: 0L
             val listenedMs = stats?.totalListenedMs?.toLong() ?: 0L

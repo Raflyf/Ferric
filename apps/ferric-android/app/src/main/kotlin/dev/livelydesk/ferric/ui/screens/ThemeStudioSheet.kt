@@ -41,6 +41,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,6 +49,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
+import dev.livelydesk.ferric.ui.components.ambientEffectLabel
+import dev.livelydesk.ferric.ui.components.currentCalendarMonth1To12
+import dev.livelydesk.ferric.ui.components.resolveSeasonalAmbientEffect
 import dev.livelydesk.ferric.ui.theme.FerricChoicePill
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
 import dev.livelydesk.ferric.ui.theme.FerricSlimSlider
@@ -82,6 +86,18 @@ private val PLAYER_LAYOUTS = listOf(
     "standard" to "Standard",
 )
 
+private val AMBIENT_EFFECTS = listOf(
+    "auto" to "Auto",
+    "off" to "Off",
+    "snow" to "Snow",
+    "sakura" to "Sakura",
+    "autumn_maple" to "Maple",
+    "shooting_stars" to "Stars",
+    "fireflies" to "Fireflies",
+    "rain" to "Rain",
+    "bokeh" to "Bokeh",
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ThemeStudioSheet(
@@ -101,8 +117,16 @@ fun ThemeStudioSheet(
     var draftRadius by remember(themeConfig?.name) {
         mutableFloatStateOf((themeConfig?.cornerRadiusPx ?: 20f).coerceIn(0f, 28f))
     }
+    var draftAmbIntensity by remember(themeConfig?.name) {
+        mutableFloatStateOf((themeConfig?.ambientIntensity ?: 0.65f).coerceIn(0.15f, 1.0f))
+    }
+    var draftAmbSpeed by remember(themeConfig?.name) {
+        mutableFloatStateOf((themeConfig?.ambientSpeed ?: 1.0f).coerceIn(0.4f, 1.8f))
+    }
     var draggingOpacity by remember { mutableStateOf(false) }
     var draggingRadius by remember { mutableStateOf(false) }
+    var draggingAmbInt by remember { mutableStateOf(false) }
+    var draggingAmbSpd by remember { mutableStateOf(false) }
     var lastPreviewEmitMs by remember { mutableLongStateOf(0L) }
     LaunchedEffect(themeConfig?.acrylicOpacity) {
         if (themeConfig != null && !draggingOpacity) {
@@ -114,14 +138,27 @@ fun ThemeStudioSheet(
             draftRadius = themeConfig.cornerRadiusPx.coerceIn(0f, 28f)
         }
     }
+    LaunchedEffect(themeConfig?.ambientIntensity) {
+        if (themeConfig != null && !draggingAmbInt) {
+            draftAmbIntensity = themeConfig.ambientIntensity.coerceIn(0.15f, 1.0f)
+        }
+    }
+    LaunchedEffect(themeConfig?.ambientSpeed) {
+        if (themeConfig != null && !draggingAmbSpd) {
+            draftAmbSpeed = themeConfig.ambientSpeed.coerceIn(0.4f, 1.8f)
+        }
+    }
+    val latestThemeConfig by rememberUpdatedState(themeConfig)
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose {
-            val base = themeConfig
-            if (base != null && (draggingOpacity || draggingRadius)) {
+            val base = latestThemeConfig
+            if (base != null && (draggingOpacity || draggingRadius || draggingAmbInt || draggingAmbSpd)) {
                 onUpdateTheme(
                     base.copy(
                         acrylicOpacity = draftOpacity.coerceIn(0.15f, 0.95f),
                         cornerRadiusPx = draftRadius.coerceIn(0f, 28f),
+                        ambientIntensity = draftAmbIntensity.coerceIn(0.15f, 1.0f),
+                        ambientSpeed = draftAmbSpeed.coerceIn(0.4f, 1.8f),
                     ),
                 )
             }
@@ -269,6 +306,79 @@ fun ThemeStudioSheet(
                         onUpdateTheme(themeConfig.copy(cornerRadiusPx = draftRadius))
                     },
                     valueRange = 0f..28f,
+                )
+
+                // Seasonal ambient background particles (rendered outside Liquid Glass backdrop FBO)
+                val seasonKey = remember { resolveSeasonalAmbientEffect(currentCalendarMonth1To12()) }
+                val activeAmbLabel = if (themeConfig.ambientEffect == "auto") {
+                    "Auto · ${ambientEffectLabel(seasonKey)}"
+                } else {
+                    ambientEffectLabel(themeConfig.ambientEffect)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Seasonal Ambient Effects", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                    Text(activeAmbLabel, color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(AMBIENT_EFFECTS, key = { it.first }) { (key, label) ->
+                        FerricChoicePill(
+                            label = label,
+                            selected = themeConfig.ambientEffect == key,
+                            onClick = { onUpdateTheme(themeConfig.copy(ambientEffect = key)) },
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Particle Intensity", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                    Text("${(draftAmbIntensity * 100).toInt()}%", color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                }
+                FerricSlimSlider(
+                    value = draftAmbIntensity,
+                    onValueChange = { next ->
+                        draggingAmbInt = true
+                        draftAmbIntensity = next
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastPreviewEmitMs >= 120L) {
+                            lastPreviewEmitMs = now
+                            onPreviewTheme(themeConfig.copy(ambientIntensity = next))
+                        }
+                    },
+                    onValueChangeFinished = {
+                        draggingAmbInt = false
+                        onUpdateTheme(themeConfig.copy(ambientIntensity = draftAmbIntensity))
+                    },
+                    valueRange = 0.15f..1.0f,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Particle Speed", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                    Text("%.1fx".format(draftAmbSpeed), color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                }
+                FerricSlimSlider(
+                    value = draftAmbSpeed,
+                    onValueChange = { next ->
+                        draggingAmbSpd = true
+                        draftAmbSpeed = next
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastPreviewEmitMs >= 120L) {
+                            lastPreviewEmitMs = now
+                            onPreviewTheme(themeConfig.copy(ambientSpeed = next))
+                        }
+                    },
+                    onValueChangeFinished = {
+                        draggingAmbSpd = false
+                        onUpdateTheme(themeConfig.copy(ambientSpeed = draftAmbSpeed))
+                    },
+                    valueRange = 0.4f..1.8f,
                 )
 
                 // Live tactile preview reflecting active Font, Corner Radius, Accent, and Frost Opacity

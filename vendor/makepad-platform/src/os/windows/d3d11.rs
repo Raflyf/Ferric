@@ -466,32 +466,162 @@ impl Cx {
     }
     
     pub (crate) fn hlsl_compile_shaders(&mut self, d3d11_cx: &D3d11Cx) {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut todo_shaders: Vec<(usize, (u64, u64, usize))> = Vec::new();
+        let mut unique_misses: Vec<((u64, u64, usize), String)> = Vec::new();
+        let mut seen_hashes: HashMap<(u64, u64, usize), Option<usize>> = HashMap::new();
+        for (idx, ds) in self.draw_shaders.os_shaders.iter().enumerate() {
+            seen_hashes.insert(ds.hlsl_hash, Some(idx));
+        }
+
         for draw_shader_ptr in &self.draw_shaders.compile_set {
             if let Some(item) = self.draw_shaders.ptr_to_item.get(&draw_shader_ptr) {
-                let cx_shader = &mut self.draw_shaders.shaders[item.draw_shader_id];
+                let draw_shader_id = item.draw_shader_id;
+                let cx_shader = &mut self.draw_shaders.shaders[draw_shader_id];
                 let draw_shader_def = self.shader_registry.draw_shader_defs.get(&draw_shader_ptr);
                 let hlsl = generate_hlsl::generate_shader(
                     draw_shader_def.as_ref().unwrap(),
                     &cx_shader.mapping.const_table,
                     &self.shader_registry
                 );
-                
+
                 if cx_shader.mapping.flags.debug {
                     crate::log!("{}", hlsl);
                 }
                 let hlsl_hash = hash_str_128(&hlsl);
-                // lets see if we have the shader already
-                for (index, ds) in self.draw_shaders.os_shaders.iter().enumerate() {
-                    if ds.hlsl_hash == hlsl_hash {
-                        cx_shader.os_shader_id = Some(index);
-                        break;
+                if let Some(Some(existing_idx)) = seen_hashes.get(&hlsl_hash).copied() {
+                    cx_shader.os_shader_id = Some(existing_idx);
+                    continue;
+                }
+                if !seen_hashes.contains_key(&hlsl_hash) {
+                    seen_hashes.insert(hlsl_hash, None);
+                    unique_misses.push((hlsl_hash, hlsl));
+                }
+                todo_shaders.push((draw_shader_id, hlsl_hash));
+            }
+        }
+
+        if !unique_misses.is_empty() {
+            let cache_dir = dxbc_shader_cache_dir();
+            let mut results: Vec<Option<(Vec<u8>, Vec<u8>, bool)>> =
+                (0..unique_misses.len()).map(|_| None).collect();
+            let mut compile_indices: Vec<usize> = Vec::new();
+
+            for (i, (h, _)) in unique_misses.iter().enumerate() {
+                if let Some((vs, ps)) = cache_dir.as_deref().and_then(|dir| load_cached_dxbc(dir, *h)) {
+                    results[i] = Some((vs, ps, true));
+                } else {
+                    compile_indices.push(i);
+                }
+            }
+
+            if !compile_indices.is_empty() {
+                let worker_count = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 6)
+                    .min(compile_indices.len());
+                let next_idx = AtomicUsize::new(0);
+                let compiled: Vec<Option<(Vec<u8>, Vec<u8>)>> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for _ in 0..worker_count {
+                        let next_ref = &next_idx;
+                        let indices_ref = &compile_indices;
+                        let misses_ref = &unique_misses;
+                        let cache_ref = &cache_dir;
+                        handles.push(s.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let slot = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if slot >= indices_ref.len() {
+                                    break;
+                                }
+                                let miss_i = indices_ref[slot];
+                                let (h, ref hlsl) = misses_ref[miss_i];
+                                let out = CxOsDrawShader::compile_hlsl_pair(hlsl);
+                                if let Some((ref vs, ref ps)) = out {
+                                    if let Some(dir) = cache_ref {
+                                        save_cached_dxbc(dir, h, vs, ps);
+                                    }
+                                }
+                                local.push((slot, out));
+                            }
+                            local
+                        }));
+                    }
+                    let mut merged: Vec<Option<(Vec<u8>, Vec<u8>)>> =
+                        (0..compile_indices.len()).map(|_| None).collect();
+                    for h in handles {
+                        if let Ok(chunk) = h.join() {
+                            for (slot, val) in chunk {
+                                merged[slot] = val;
+                            }
+                        }
+                    }
+                    merged
+                });
+                for (slot, out) in compiled.into_iter().enumerate() {
+                    if let Some((vs, ps)) = out {
+                        results[compile_indices[slot]] = Some((vs, ps, false));
                     }
                 }
-                if cx_shader.os_shader_id.is_none() {
-                    if let Some(shp) = CxOsDrawShader::new(d3d11_cx, &hlsl, hlsl_hash, &cx_shader.mapping) {
-                        cx_shader.os_shader_id = Some(self.draw_shaders.os_shaders.len());
-                        self.draw_shaders.os_shaders.push(shp);
+            }
+
+            let mut bytecode_by_hash: HashMap<(u64, u64, usize), (Vec<u8>, Vec<u8>, bool)> =
+                HashMap::with_capacity(unique_misses.len());
+            let mut hlsl_by_hash: HashMap<(u64, u64, usize), String> =
+                HashMap::with_capacity(unique_misses.len());
+            for ((h, hlsl), res) in unique_misses.into_iter().zip(results.into_iter()) {
+                hlsl_by_hash.insert(h, hlsl);
+                if let Some(bc) = res {
+                    bytecode_by_hash.insert(h, bc);
+                }
+            }
+
+            for (draw_shader_id, hlsl_hash) in todo_shaders {
+                let cx_shader = &mut self.draw_shaders.shaders[draw_shader_id];
+                if let Some(Some(existing_idx)) = seen_hashes.get(&hlsl_hash).copied() {
+                    cx_shader.os_shader_id = Some(existing_idx);
+                    continue;
+                }
+                let mut created = None;
+                if let Some((vs, ps, from_cache)) = bytecode_by_hash.get(&hlsl_hash) {
+                    created = CxOsDrawShader::from_bytecode(
+                        d3d11_cx,
+                        hlsl_hash,
+                        vs,
+                        ps,
+                        &cx_shader.mapping,
+                    );
+                    if created.is_none() && *from_cache {
+                        // Cached DXBC rejected (e.g. driver/ABI mismatch) -> purge & recompile cleanly
+                        if let Some(ref dir) = cache_dir {
+                            let _ = std::fs::remove_file(dxbc_cache_path(dir, hlsl_hash));
+                        }
+                        if let Some((fresh_vs, fresh_ps)) = hlsl_by_hash
+                            .get(&hlsl_hash)
+                            .and_then(|hlsl| CxOsDrawShader::compile_hlsl_pair(hlsl))
+                        {
+                            if let Some(ref dir) = cache_dir {
+                                save_cached_dxbc(dir, hlsl_hash, &fresh_vs, &fresh_ps);
+                            }
+                            created = CxOsDrawShader::from_bytecode(
+                                d3d11_cx,
+                                hlsl_hash,
+                                &fresh_vs,
+                                &fresh_ps,
+                                &cx_shader.mapping,
+                            );
+                        }
                     }
+                }
+                if let Some(shp) = created {
+                    let os_idx = self.draw_shaders.os_shaders.len();
+                    self.draw_shaders.os_shaders.push(shp);
+                    cx_shader.os_shader_id = Some(os_idx);
+                    seen_hashes.insert(hlsl_hash, Some(os_idx));
                 }
             }
         }
@@ -1658,6 +1788,78 @@ fn hash_str_128(s: &str) -> (u64, u64, usize) {
     (h1, h2, s.len())
 }
 
+const DXBC_CACHE_MAGIC: &[u8; 4] = b"FDX1";
+const DXBC_MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
+fn dxbc_shader_cache_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base
+        .join("LivelyDesk")
+        .join("Ferric")
+        .join("shader_cache_dx11_v1");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+fn dxbc_cache_path(dir: &std::path::Path, h: (u64, u64, usize)) -> std::path::PathBuf {
+    dir.join(format!("{:016x}_{:016x}_{}.dxbc", h.0, h.1, h.2))
+}
+
+fn load_cached_dxbc(dir: &std::path::Path, h: (u64, u64, usize)) -> Option<(Vec<u8>, Vec<u8>)> {
+    let bytes = std::fs::read(dxbc_cache_path(dir, h)).ok()?;
+    if bytes.len() < 12 || &bytes[0..4] != DXBC_CACHE_MAGIC {
+        return None;
+    }
+    let vs_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if vs_len == 0 || vs_len > DXBC_MAX_BLOB_BYTES || 12 + vs_len > bytes.len() {
+        return None;
+    }
+    let ps_hdr = 8 + vs_len;
+    let ps_len = u32::from_le_bytes([
+        bytes[ps_hdr],
+        bytes[ps_hdr + 1],
+        bytes[ps_hdr + 2],
+        bytes[ps_hdr + 3],
+    ]) as usize;
+    if ps_len == 0 || ps_len > DXBC_MAX_BLOB_BYTES || ps_hdr + 4 + ps_len != bytes.len() {
+        return None;
+    }
+    let vs = bytes[8..ps_hdr].to_vec();
+    let ps = bytes[ps_hdr + 4..].to_vec();
+    Some((vs, ps))
+}
+
+fn save_cached_dxbc(dir: &std::path::Path, h: (u64, u64, usize), vs: &[u8], ps: &[u8]) {
+    if vs.is_empty()
+        || ps.is_empty()
+        || vs.len() > DXBC_MAX_BLOB_BYTES
+        || ps.len() > DXBC_MAX_BLOB_BYTES
+    {
+        return;
+    }
+    let mut out = Vec::with_capacity(12 + vs.len() + ps.len());
+    out.extend_from_slice(DXBC_CACHE_MAGIC);
+    out.extend_from_slice(&(vs.len() as u32).to_le_bytes());
+    out.extend_from_slice(vs);
+    out.extend_from_slice(&(ps.len() as u32).to_le_bytes());
+    out.extend_from_slice(ps);
+    let dest = dxbc_cache_path(dir, h);
+    let tmp = dir.join(format!(
+        "{:016x}_{:016x}_{}.{}.tmp",
+        h.0,
+        h.1,
+        h.2,
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, &out).is_ok() {
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CxOsDrawShader {
     pub hlsl_hash: (u64, u64, usize),
@@ -1669,10 +1871,8 @@ pub struct CxOsDrawShader {
 }
 
 impl CxOsDrawShader {
-    
-    fn new(d3d11_cx: &D3d11Cx, hlsl: &str, hlsl_hash: (u64, u64, usize), mapping: &CxDrawShaderMapping) -> Option<Self> {
-        
-        fn compile_shader(target: &str, entry: &str, shader: &str) -> Result<ID3DBlob, String> {
+    fn compile_hlsl_pair(hlsl: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+        fn compile_shader(target: &str, entry: &str, shader: &str) -> Result<Vec<u8>, String> {
             unsafe {
                 let shader_bytes = shader.as_bytes();
                 let mut blob = None;
@@ -1680,39 +1880,65 @@ impl CxOsDrawShader {
                 if D3DCompile(
                     shader_bytes.as_ptr() as *const _,
                     shader_bytes.len(),
-                    PCSTR("makepad_shader\0".as_ptr()), // sourcename
-                    None, // defines
-                    None, // include
-                    PCSTR(entry.as_ptr()), // entry point
-                    PCSTR(target.as_ptr()), // target
-                    0, // flags1
-                    0, // flags2
+                    PCSTR("makepad_shader\0".as_ptr()),
+                    None,
+                    None,
+                    PCSTR(entry.as_ptr()),
+                    PCSTR(target.as_ptr()),
+                    0,
+                    0,
                     &mut blob,
                     Some(&mut errors)
                 ).is_ok() {
-                    return Ok(blob.unwrap());
+                    let b = blob.unwrap();
+                    let slice = std::slice::from_raw_parts(
+                        b.GetBufferPointer() as *const u8,
+                        b.GetBufferSize() as usize,
+                    );
+                    return Ok(slice.to_vec());
                 };
                 let error = errors.unwrap();
                 let pointer = error.GetBufferPointer();
                 let size = error.GetBufferSize();
                 let slice = std::slice::from_raw_parts(pointer as *const u8, size as usize);
-                return Err(String::from_utf8_lossy(slice).into_owned());
+                Err(String::from_utf8_lossy(slice).into_owned())
             }
         }
         fn split_source(src: &str) -> String {
             let mut r = String::new();
-            let split = src.split("\n");
-            for (line, chunk) in split.enumerate() {
+            for (line, chunk) in src.split('\n').enumerate() {
                 r.push_str(&(line + 1).to_string());
-                r.push_str(":");
+                r.push(':');
                 r.push_str(chunk);
-                r.push_str("\n");
+                r.push('\n');
             }
-            return r
+            r
         }
-        
+        let vs_bytes = match compile_shader("vs_5_0\0", "vertex_main\0", hlsl) {
+            Err(msg) => {
+                println!("Cannot compile vertexshader\n{}\n{}", msg, split_source(hlsl));
+                return None;
+            }
+            Ok(b) => b,
+        };
+        let ps_bytes = match compile_shader("ps_5_0\0", "pixel_main\0", hlsl) {
+            Err(msg) => {
+                println!("Cannot compile pixelshader\n{}\n{}", msg, split_source(hlsl));
+                return None;
+            }
+            Ok(b) => b,
+        };
+        Some((vs_bytes, ps_bytes))
+    }
+
+    fn from_bytecode(
+        d3d11_cx: &D3d11Cx,
+        hlsl_hash: (u64, u64, usize),
+        vs_bytes: &[u8],
+        ps_bytes: &[u8],
+        mapping: &CxDrawShaderMapping,
+    ) -> Option<Self> {
         fn slots_to_dxgi_format(slots: usize) -> DXGI_FORMAT {
-            
             match slots {
                 1 => DXGI_FORMAT_R32_FLOAT,
                 2 => DXGI_FORMAT_R32G32_FLOAT,
@@ -1721,48 +1947,22 @@ impl CxOsDrawShader {
                 _ => panic!("slots_to_dxgi_format unsupported slotcount {}", slots)
             }
         }
-        
-        let vs_blob = match compile_shader("vs_5_0\0", "vertex_main\0", &hlsl) {
-            Err(msg) => {
-                println!("Cannot compile vertexshader\n{}\n{}", msg, split_source(&hlsl));
-                return None
-            },
-            Ok(blob) => {
-                blob
-            }
-        };
-        
-        let ps_blob = match compile_shader("ps_5_0\0", "pixel_main\0", &hlsl) {
-            Err(msg) => {
-                println!("Cannot compile pixelshader\n{}\n{}", msg, split_source(&hlsl));
-                return None
-            },
-            Ok(blob) => {
-                blob
-            }
-        };
-        
+
         let mut vs = None;
-        unsafe {d3d11_cx.device.CreateVertexShader(
-            std::slice::from_raw_parts(vs_blob.GetBufferPointer() as *const u8, vs_blob.GetBufferSize() as usize),
-            None,
-            Some(&mut vs)
-        ).unwrap()};
-        
+        unsafe {
+            d3d11_cx.device.CreateVertexShader(vs_bytes, None, Some(&mut vs)).ok()?;
+        }
+
         let mut ps = None;
-        unsafe {d3d11_cx.device.CreatePixelShader(
-            std::slice::from_raw_parts(ps_blob.GetBufferPointer() as *const u8, ps_blob.GetBufferSize() as usize),
-            None,
-            Some(&mut ps)
-        ).unwrap()};
-        
+        unsafe {
+            d3d11_cx.device.CreatePixelShader(ps_bytes, None, Some(&mut ps)).ok()?;
+        }
+
         let mut layout_desc = Vec::new();
         let mut strings = Vec::new();
-        
+
         for (index, geom) in mapping.geometries.inputs.iter().enumerate() {
-            
-            strings.push(format!("GEOM{}\0", generate_hlsl::index_to_char(index))); //std::char::from_u32(index as u32 + 65).unwrap())).unwrap());
-            
+            strings.push(format!("GEOM{}\0", generate_hlsl::index_to_char(index)));
             layout_desc.push(D3D11_INPUT_ELEMENT_DESC {
                 SemanticName: PCSTR(strings.last().unwrap().as_ptr()),
                 SemanticIndex: 0,
@@ -1773,12 +1973,12 @@ impl CxOsDrawShader {
                 InstanceDataStepRate: 0
             })
         }
-        
+
         let mut index = 0;
         for inst in &mapping.instances.inputs {
             if inst.slots == 16 {
                 for i in 0..4 {
-                    strings.push(format!("INST{}\0", generate_hlsl::index_to_char(index))); //std::char::from_u32(index as u32 + 65).unwrap())).unwrap());
+                    strings.push(format!("INST{}\0", generate_hlsl::index_to_char(index)));
                     layout_desc.push(D3D11_INPUT_ELEMENT_DESC {
                         SemanticName: PCSTR(strings.last().unwrap().as_ptr()),
                         SemanticIndex: 0,
@@ -1793,7 +1993,7 @@ impl CxOsDrawShader {
             }
             else if inst.slots == 9 {
                 for i in 0..3 {
-                    strings.push(format!("INST{}\0", generate_hlsl::index_to_char(index))); //std::char::from_u32(index as u32 + 65).unwrap())).unwrap());
+                    strings.push(format!("INST{}\0", generate_hlsl::index_to_char(index)));
                     layout_desc.push(D3D11_INPUT_ELEMENT_DESC {
                         SemanticName: PCSTR(strings.last().unwrap().as_ptr()),
                         SemanticIndex: 0,
@@ -1807,7 +2007,7 @@ impl CxOsDrawShader {
                 }
             }
             else {
-                strings.push(format!("INST{}\0", generate_hlsl::index_to_char(index))); //std::char::from_u32(index as u32 + 65).unwrap())).unwrap());
+                strings.push(format!("INST{}\0", generate_hlsl::index_to_char(index)));
                 layout_desc.push(D3D11_INPUT_ELEMENT_DESC {
                     SemanticName: PCSTR(strings.last().unwrap().as_ptr()),
                     SemanticIndex: 0,
@@ -1820,32 +2020,28 @@ impl CxOsDrawShader {
                 index += 1;
             }
         }
-        
+
         let mut input_layout = None;
         unsafe {
-            d3d11_cx.device.CreateInputLayout(
-                &layout_desc,
-                std::slice::from_raw_parts(vs_blob.GetBufferPointer() as *const u8, vs_blob.GetBufferSize() as usize),
-                Some(&mut input_layout)
-            ).unwrap()
-        };
-        
+            d3d11_cx
+                .device
+                .CreateInputLayout(&layout_desc, vs_bytes, Some(&mut input_layout))
+                .ok()?;
+        }
+
         let mut live_uniforms = D3d11Buffer::default();
         live_uniforms.update_with_f32_constant_data(d3d11_cx, mapping.live_uniforms_buf.as_ref());
-        
+
         let mut const_table_uniforms = D3d11Buffer::default();
         const_table_uniforms.update_with_f32_constant_data(d3d11_cx, mapping.const_table.table.as_ref());
-        
-        // Drop compiled DXBC blobs right after creating shader & input layout to free startup RAM.
-        drop(ps_blob);
-        drop(vs_blob);
+
         Some(Self {
             hlsl_hash,
             const_table_uniforms,
             live_uniforms,
-            pixel_shader: ps.unwrap(),
-            vertex_shader: vs.unwrap(),
-            input_layout: input_layout.unwrap()
+            pixel_shader: ps?,
+            vertex_shader: vs?,
+            input_layout: input_layout?
         })
     }
 }

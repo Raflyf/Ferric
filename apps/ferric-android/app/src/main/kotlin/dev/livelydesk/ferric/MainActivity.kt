@@ -152,6 +152,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import uniffi.ferric_mobile_ffi.FfiCardKind
 import uniffi.ferric_mobile_ffi.FfiCollectionDetail
 import uniffi.ferric_mobile_ffi.FfiTrack
 
@@ -1435,6 +1436,7 @@ private fun FerricMainShell(
                 social = socialState,
                 currentTrack = state.currentTrack,
                 myPlaylists = state.playlists,
+                mySpotifyUserId = state.accountStatus.spotifyUserId,
                 onRefreshAll = { store.refreshSocialAll() },
                 onUpdateProfile = { req -> store.updateSocialProfile(req) },
                 onSearchProfiles = { q -> store.searchSocialProfiles(q) },
@@ -1450,7 +1452,15 @@ private fun FerricMainShell(
                 },
                 onCloseFollowList = { store.closeSocialFollowList() },
                 onPublishPlaylist = { pid -> store.publishPlaylistToSocial(pid) },
+                onPreviewSharedPlaylist = { pid ->
+                    showSocialSheet = false
+                    store.openBrowseDetail("social:playlist:$pid", FfiCardKind.PLAYLIST)
+                },
                 onSaveSharedPlaylist = { pid -> store.saveSocialSharedPlaylist(pid) },
+                onPreviewSpotifyPlaylist = { pid ->
+                    showSocialSheet = false
+                    store.openBrowseDetail("sp:playlist:$pid", FfiCardKind.PLAYLIST)
+                },
                 onFollowAndImportSpotifyPlaylist = { pid -> store.followAndImportSpotifyPlaylist(pid) },
                 onCreateBlend = { handle -> store.createSocialBlend(handle) },
                 onClearBlend = { store.clearSocialBlend() },

@@ -14,7 +14,9 @@ use ferric_providers::public_sync::{
     parse_youtube_target, search_youtube_public,
 };
 use ferric_providers::spotify_web::{
-    SpotifyWebSyncError, fetch_spotify_playlist_by_id, fetch_spotify_recommended_stations,
+    SpotifyHomeCard, SpotifyHomeCardKind, SpotifyWebSyncError, fetch_spotify_album_by_id,
+    fetch_spotify_artist_top_tracks, fetch_spotify_playlist_by_id, fetch_spotify_quick_picks,
+    fetch_spotify_rich_home,
 };
 use ferric_providers::ytmusic::{
     RecommendedStation, YtmHomeTasteProfile, build_algorithmic_recommended_stations_rotated,
@@ -277,6 +279,24 @@ fn build_home_taste_profile_from_parts(
     }
 }
 
+fn spotify_card_to_snapshot(c: SpotifyHomeCard) -> ShelfCardSnapshot {
+    let kind = match c.kind {
+        SpotifyHomeCardKind::Playlist => CardKind::Playlist,
+        SpotifyHomeCardKind::Album => CardKind::Album,
+        SpotifyHomeCardKind::Artist => CardKind::Artist,
+        SpotifyHomeCardKind::Track => CardKind::Song,
+    };
+    ShelfCardSnapshot {
+        id: c.id,
+        title: c.title,
+        subtitle: c.subtitle,
+        kind,
+        browse_id: Some(c.browse_id),
+        video_id: None,
+        thumbnail_url: c.thumbnail_url,
+    }
+}
+
 fn track_share_url_for_browse(browse_id: &str, kind: CardKind) -> Option<String> {
     let bid = browse_id.trim();
     if bid.is_empty() {
@@ -336,6 +356,7 @@ impl FerricController {
             gen_id,
             session,
             spotify_token,
+            liked_spotify_ids,
             taste_session,
             taste_exclusions,
             library_tracks,
@@ -383,12 +404,18 @@ impl FerricController {
             let sess = active_ytm_session(&st.accounts);
             let sp_tok = active_spotify_token(&st.accounts);
             let rot = st.station_rotation_epoch;
+            let liked_sp: HashSet<String> = if sp_tok.is_some() {
+                st.db.list_liked_spotify_ids().unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
             drop(st);
             self.sink.on_home_updated(loading_snap);
             (
                 gen_val,
                 sess,
                 sp_tok,
+                liked_sp,
                 taste_session,
                 taste_exclusions,
                 lib,
@@ -415,18 +442,64 @@ impl FerricController {
                 let ytm_res =
                     fetch_rich_home(&session, mood_params.as_deref(), force_refresh, &taste);
 
-                let sp_cards = if let Some(tok) = spotify_token.as_deref() {
-                    match fetch_spotify_recommended_stations(tok) {
-                        Ok(cards) => cards,
+                let (sp_rich_home, sp_quick_picks) = if let Some(tok) = spotify_token.as_deref() {
+                    let rich_opt = match fetch_spotify_rich_home(tok, force_refresh) {
+                        Ok(r) => Some(r),
                         Err(SpotifyWebSyncError::AuthExpired) => {
                             this.sink.on_spotify_auth_expired();
-                            Vec::new()
+                            None
                         }
-                        Err(_) => Vec::new(),
-                    }
+                        Err(_) => None,
+                    };
+                    let picks = if mood_params.is_none() {
+                        match fetch_spotify_quick_picks(
+                            tok,
+                            rotation_epoch,
+                            &taste.top_tracks,
+                            &liked_spotify_ids,
+                        ) {
+                            Ok(p) => p,
+                            Err(SpotifyWebSyncError::AuthExpired) => {
+                                this.sink.on_spotify_auth_expired();
+                                Vec::new()
+                            }
+                            Err(_) => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    (rich_opt, picks)
                 } else {
-                    Vec::new()
+                    (None, Vec::new())
                 };
+                let sp_cards = sp_rich_home
+                    .as_ref()
+                    .map(|r| r.stations.clone())
+                    .unwrap_or_default();
+
+                let mut sp_shelves: Vec<HomeShelfSnapshot> = Vec::new();
+                if mood_params.is_none()
+                    && let Some(sp_home) = sp_rich_home
+                {
+                    if sp_home.shortcuts.len() >= 2 {
+                        sp_shelves.push(HomeShelfSnapshot {
+                            title: "Jump back in".to_string(),
+                            cards: sp_home
+                                .shortcuts
+                                .into_iter()
+                                .map(spotify_card_to_snapshot)
+                                .collect(),
+                        });
+                    }
+                    for sh in sp_home.shelves {
+                        if sh.cards.len() >= 2 {
+                            sp_shelves.push(HomeShelfSnapshot {
+                                title: sh.title,
+                                cards: sh.cards.into_iter().map(spotify_card_to_snapshot).collect(),
+                            });
+                        }
+                    }
+                }
 
                 match ytm_res {
                     Ok(rich) => {
@@ -450,17 +523,41 @@ impl FerricController {
                         } else {
                             rich.chips.into_iter().map(Into::into).collect()
                         };
-                        let cleaned_picks = clean_home_tracks(rich.quick_picks);
-                        let quick_picks = if cleaned_picks.is_empty() {
+                        let ytm_picks = clean_home_tracks(rich.quick_picks);
+                        let quick_picks = if !sp_quick_picks.is_empty() {
+                            let mut merged = sp_quick_picks;
+                            let mut seen: HashSet<String> = merged
+                                .iter()
+                                .map(|t| t.title.trim().to_ascii_lowercase())
+                                .collect();
+                            for t in ytm_picks {
+                                if merged.len() >= 28 {
+                                    break;
+                                }
+                                if seen.insert(t.title.trim().to_ascii_lowercase()) {
+                                    merged.push(t);
+                                }
+                            }
+                            merged
+                        } else if !ytm_picks.is_empty() {
+                            ytm_picks
+                        } else {
                             clean_home_tracks(taste.top_tracks)
                                 .into_iter()
                                 .take(24)
                                 .collect()
-                        } else {
-                            cleaned_picks
                         };
-                        let shelves: Vec<HomeShelfSnapshot> =
-                            rich.shelves.into_iter().map(Into::into).collect();
+                        let mut shelves: Vec<HomeShelfSnapshot> = sp_shelves;
+                        let mut seen_titles: HashSet<String> = shelves
+                            .iter()
+                            .map(|s| s.title.to_ascii_lowercase())
+                            .collect();
+                        for sh in rich.shelves {
+                            let snap: HomeShelfSnapshot = sh.into();
+                            if seen_titles.insert(snap.title.to_ascii_lowercase()) {
+                                shelves.push(snap);
+                            }
+                        }
                         let station_snaps: Vec<StationCardSnapshot> =
                             stations.iter().map(Into::into).collect();
 
@@ -556,17 +653,23 @@ impl FerricController {
                         );
                         let station_snaps: Vec<StationCardSnapshot> =
                             stations.iter().map(Into::into).collect();
+                        let has_sp_content = !sp_quick_picks.is_empty() || !sp_shelves.is_empty();
                         let fallback_snap = {
                             let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
                             if st.home_gen != gen_id {
                                 return;
                             }
                             st.stations_cache = stations;
-                            if st.home_cache.quick_picks.is_empty() {
+                            if !sp_quick_picks.is_empty() {
+                                st.home_cache.quick_picks = sp_quick_picks;
+                            } else if st.home_cache.quick_picks.is_empty() {
                                 st.home_cache.quick_picks = clean_home_tracks(taste.top_tracks)
                                     .into_iter()
                                     .take(24)
                                     .collect();
+                            }
+                            if !sp_shelves.is_empty() {
+                                st.home_cache.shelves = sp_shelves;
                             }
                             st.home_cache.stations = station_snaps;
                             st.home_cache.is_loading = false;
@@ -574,12 +677,14 @@ impl FerricController {
                             st.home_cache.clone()
                         };
                         this.sink.on_home_updated(fallback_snap);
-                        let clean = ferric_core::errors::humanize_error(
-                            &err.to_string(),
-                            Some("refresh Home"),
-                        );
-                        this.sink
-                            .on_toast(format!("Showing offline Home · {clean}"));
+                        if !has_sp_content {
+                            let clean = ferric_core::errors::humanize_error(
+                                &err.to_string(),
+                                Some("refresh Home"),
+                            );
+                            this.sink
+                                .on_toast(format!("Showing offline Home · {clean}"));
+                        }
                     }
                 }
             });
@@ -1000,7 +1105,7 @@ impl FerricController {
         Ok(())
     }
 
-    /// Fetch an online YouTube Music Album, Playlist, or Artist detail off-thread.
+    /// Fetch an online Spotify, Ferric Social, or YouTube Music Album, Playlist, or Artist detail off-thread.
     pub fn open_browse_detail(
         self: &Arc<Self>,
         browse_id: String,
@@ -1012,54 +1117,266 @@ impl FerricController {
                 "browse_id cannot be empty".to_string(),
             ));
         }
-        let (session, gen_id) = {
+        let (session, spotify_token, liked_ids, gen_id) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.detail_gen = st.detail_gen.wrapping_add(1);
-            (active_ytm_session(&st.accounts), st.detail_gen)
+            let sp_tok = active_spotify_token(&st.accounts);
+            let liked = if bid.starts_with("sp:") {
+                st.db.list_liked_spotify_ids().unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+            (
+                active_ytm_session(&st.accounts),
+                sp_tok,
+                liked,
+                st.detail_gen,
+            )
         };
 
         let this = Arc::clone(self);
         let _ = thread::Builder::new()
             .name("ferric-browse-detail".to_string())
-            .spawn(move || match fetch_browse_detail(&session, &bid) {
-                Ok(detail) => {
-                    let still_active = {
-                        let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                        st.detail_gen == gen_id
-                    };
-                    if still_active {
-                        let resolved_kind: CardKind = detail.kind.into();
-                        let share_url =
-                            track_share_url_for_browse(&detail.browse_id, resolved_kind);
-                        this.sink.on_detail_loaded(CollectionDetailSnapshot {
-                            id: detail.browse_id,
-                            title: detail.title,
-                            subtitle: detail.subtitle,
-                            description: detail.description,
-                            kind: if resolved_kind == CardKind::Song {
-                                kind_hint
-                            } else {
-                                resolved_kind
+            .spawn(move || {
+                let is_still_active = || {
+                    let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.detail_gen == gen_id
+                };
+
+                // 1. Spotify Playlist / Album / Artist detail (`sp:playlist:<id>`, `sp:album:<id>`, `sp:artist:<id>`)
+                if let Some(pid) = bid.strip_prefix("sp:playlist:") {
+                    let share_url = Some(format!("https://open.spotify.com/playlist/{pid}"));
+                    let res = if let Some(tok) = spotify_token.as_deref() {
+                        match fetch_spotify_playlist_by_id(tok, pid, &liked_ids) {
+                            Ok(b) if !b.tracks.is_empty() => Ok(b),
+                            Err(SpotifyWebSyncError::AuthExpired) => {
+                                this.sink.on_spotify_auth_expired();
+                                import_spotify_public_url(&format!(
+                                    "https://open.spotify.com/playlist/{pid}"
+                                ))
+                                .map(|(playlist, tracks)| {
+                                    ferric_providers::oauth::SyncedPlaylistBundle {
+                                        playlist,
+                                        tracks,
+                                    }
+                                })
+                                .map_err(|e| e.to_string())
+                            }
+                            _ => import_spotify_public_url(&format!(
+                                "https://open.spotify.com/playlist/{pid}"
+                            ))
+                            .map(|(playlist, tracks)| {
+                                ferric_providers::oauth::SyncedPlaylistBundle { playlist, tracks }
+                            })
+                            .map_err(|e| e.to_string()),
+                        }
+                    } else {
+                        import_spotify_public_url(&format!(
+                            "https://open.spotify.com/playlist/{pid}"
+                        ))
+                        .map(
+                            |(playlist, tracks)| ferric_providers::oauth::SyncedPlaylistBundle {
+                                playlist,
+                                tracks,
                             },
-                            source: TrackSource::YouTubeMusic,
-                            thumbnail_url: detail.thumbnail_url,
-                            share_url,
-                            can_sync_to_account: false,
-                            is_editable_playlist: false,
-                            tracks: detail.tracks,
-                        });
-                    }
-                }
-                Err(err) => {
-                    let still_active = {
-                        let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                        st.detail_gen == gen_id
+                        )
+                        .map_err(|e| e.to_string())
                     };
-                    if still_active {
-                        this.sink.on_toast(ferric_core::errors::humanize_error(
-                            &err.to_string(),
-                            Some("load this collection"),
-                        ));
+                    if is_still_active() {
+                        match res {
+                            Ok(b) => {
+                                let n = b.tracks.len();
+                                this.sink.on_detail_loaded(CollectionDetailSnapshot {
+                                    id: bid,
+                                    title: b.playlist.name,
+                                    subtitle: format!("Spotify Playlist · {n} songs"),
+                                    description: b.playlist.description,
+                                    kind: CardKind::Playlist,
+                                    source: TrackSource::Spotify,
+                                    thumbnail_url: b.playlist.thumbnail_url,
+                                    share_url,
+                                    can_sync_to_account: false,
+                                    is_editable_playlist: false,
+                                    tracks: b.tracks,
+                                });
+                            }
+                            Err(err) => this.sink.on_toast(ferric_core::errors::humanize_error(
+                                &err,
+                                Some("load Spotify playlist"),
+                            )),
+                        }
+                    }
+                    return;
+                }
+
+                if let Some(aid) = bid.strip_prefix("sp:album:") {
+                    let share_url = Some(format!("https://open.spotify.com/album/{aid}"));
+                    let res = if let Some(tok) = spotify_token.as_deref() {
+                        fetch_spotify_album_by_id(tok, aid, &liked_ids).map_err(|e| match e {
+                            SpotifyWebSyncError::AuthExpired => {
+                                this.sink.on_spotify_auth_expired();
+                                "Spotify session expired".to_string()
+                            }
+                            SpotifyWebSyncError::FallbackToRest(m) => m,
+                        })
+                    } else {
+                        import_spotify_public_url(&format!("https://open.spotify.com/album/{aid}"))
+                            .map(|(playlist, tracks)| {
+                                ferric_providers::oauth::SyncedPlaylistBundle { playlist, tracks }
+                            })
+                            .map_err(|e| e.to_string())
+                    };
+                    if is_still_active() {
+                        match res {
+                            Ok(b) => {
+                                let n = b.tracks.len();
+                                this.sink.on_detail_loaded(CollectionDetailSnapshot {
+                                    id: bid,
+                                    title: b.playlist.name,
+                                    subtitle: if b.playlist.description.is_empty() {
+                                        format!("Album · {n} songs")
+                                    } else {
+                                        b.playlist.description.clone()
+                                    },
+                                    description: b.playlist.description,
+                                    kind: CardKind::Album,
+                                    source: TrackSource::Spotify,
+                                    thumbnail_url: b.playlist.thumbnail_url,
+                                    share_url,
+                                    can_sync_to_account: false,
+                                    is_editable_playlist: false,
+                                    tracks: b.tracks,
+                                });
+                            }
+                            Err(err) => this.sink.on_toast(ferric_core::errors::humanize_error(
+                                &err,
+                                Some("load Spotify album"),
+                            )),
+                        }
+                    }
+                    return;
+                }
+
+                if let Some(art_id) = bid.strip_prefix("sp:artist:") {
+                    let share_url = Some(format!("https://open.spotify.com/artist/{art_id}"));
+                    let res =
+                        if let Some(tok) = spotify_token.as_deref() {
+                            fetch_spotify_artist_top_tracks(tok, art_id, &liked_ids).map_err(|e| {
+                                match e {
+                                    SpotifyWebSyncError::AuthExpired => {
+                                        this.sink.on_spotify_auth_expired();
+                                        "Spotify session expired".to_string()
+                                    }
+                                    SpotifyWebSyncError::FallbackToRest(m) => m,
+                                }
+                            })
+                        } else {
+                            import_spotify_public_url(&format!(
+                                "https://open.spotify.com/artist/{art_id}"
+                            ))
+                            .map(|(playlist, tracks)| {
+                                ferric_providers::oauth::SyncedPlaylistBundle { playlist, tracks }
+                            })
+                            .map_err(|e| e.to_string())
+                        };
+                    if is_still_active() {
+                        match res {
+                            Ok(b) => {
+                                let n = b.tracks.len();
+                                this.sink.on_detail_loaded(CollectionDetailSnapshot {
+                                    id: bid,
+                                    title: b.playlist.name,
+                                    subtitle: format!("Artist · {n} top tracks"),
+                                    description: b.playlist.description,
+                                    kind: CardKind::Artist,
+                                    source: TrackSource::Spotify,
+                                    thumbnail_url: b.playlist.thumbnail_url,
+                                    share_url,
+                                    can_sync_to_account: false,
+                                    is_editable_playlist: false,
+                                    tracks: b.tracks,
+                                });
+                            }
+                            Err(err) => this.sink.on_toast(ferric_core::errors::humanize_error(
+                                &err,
+                                Some("load Spotify artist"),
+                            )),
+                        }
+                    }
+                    return;
+                }
+
+                // 2. Ferric Social shared playlist preview (`social:playlist:<id>`) without forced save
+                if let Some(social_pid) = bid.strip_prefix("social:playlist:") {
+                    let res = this.social_get_playlist(social_pid.to_string(), false);
+                    if is_still_active() {
+                        match res {
+                            Ok(pl) => {
+                                let tracks: Vec<Track> = pl
+                                    .tracks
+                                    .iter()
+                                    .map(ferric_providers::social::SocialSharedTrack::into_track)
+                                    .collect();
+                                let n = tracks.len();
+                                this.sink.on_detail_loaded(CollectionDetailSnapshot {
+                                    id: bid,
+                                    title: pl.playlist.title,
+                                    subtitle: format!(
+                                        "By @{} · {n} songs",
+                                        pl.playlist.owner_handle
+                                    ),
+                                    description: pl.playlist.description,
+                                    kind: CardKind::Playlist,
+                                    source: TrackSource::Spotify,
+                                    thumbnail_url: pl.playlist.cover_url,
+                                    share_url: None,
+                                    can_sync_to_account: false,
+                                    is_editable_playlist: false,
+                                    tracks,
+                                });
+                            }
+                            Err(err) => this.sink.on_toast(ferric_core::errors::humanize_error(
+                                &err.to_string(),
+                                Some("preview shared playlist"),
+                            )),
+                        }
+                    }
+                    return;
+                }
+
+                // 3. YouTube Music browse detail
+                match fetch_browse_detail(&session, &bid) {
+                    Ok(detail) => {
+                        if is_still_active() {
+                            let resolved_kind: CardKind = detail.kind.into();
+                            let share_url =
+                                track_share_url_for_browse(&detail.browse_id, resolved_kind);
+                            this.sink.on_detail_loaded(CollectionDetailSnapshot {
+                                id: detail.browse_id,
+                                title: detail.title,
+                                subtitle: detail.subtitle,
+                                description: detail.description,
+                                kind: if resolved_kind == CardKind::Song {
+                                    kind_hint
+                                } else {
+                                    resolved_kind
+                                },
+                                source: TrackSource::YouTubeMusic,
+                                thumbnail_url: detail.thumbnail_url,
+                                share_url,
+                                can_sync_to_account: false,
+                                is_editable_playlist: false,
+                                tracks: detail.tracks,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if is_still_active() {
+                            this.sink.on_toast(ferric_core::errors::humanize_error(
+                                &err.to_string(),
+                                Some("load this collection"),
+                            ));
+                        }
                     }
                 }
             });

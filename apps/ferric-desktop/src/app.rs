@@ -16,6 +16,7 @@ use crate::shell::{
     win32_update_taskbar_playback, win32_update_tray_tooltip,
 };
 use crate::smtc::{SmtcBridge, SmtcCommand};
+use crate::social_chat_list::{SocialChatListWidgetRefExt, SocialChatTheme};
 use crate::state::{
     BgMessage, CollectionGroup, DetailSortOrder, DetailViewState, LibraryFilter, MainPage,
     NavEntry, NavHistory, PlaylistSortOrder, PlaylistSourceFilter, SearchFilter, SettingsTab,
@@ -57,10 +58,12 @@ use ferric_providers::public_sync::{
     parse_youtube_target,
 };
 use ferric_providers::spotify_web::{
-    add_tracks_to_spotify_playlist, create_spotify_playlist, fetch_spotify_playlist_by_id,
-    fetch_spotify_recommended_stations, remove_tracks_from_spotify_playlist,
-    rename_spotify_playlist, replace_spotify_playlist_tracks, search_spotify_track_uri,
-    set_spotify_track_liked, unfollow_spotify_playlist,
+    SpotifyHomeCardKind, add_tracks_to_spotify_playlist, create_spotify_playlist,
+    fetch_spotify_album_by_id, fetch_spotify_artist_top_tracks, fetch_spotify_playlist_by_id,
+    fetch_spotify_quick_picks, fetch_spotify_radio_for_track, fetch_spotify_recommended_stations,
+    fetch_spotify_rich_home, remove_tracks_from_spotify_playlist, rename_spotify_playlist,
+    replace_spotify_playlist_tracks, search_spotify_track_uri, set_spotify_track_liked,
+    unfollow_spotify_playlist,
 };
 use ferric_providers::subsonic::{
     SubsonicCredentials, download_and_cache_subsonic_stream, sync_subsonic_catalog,
@@ -70,15 +73,15 @@ use ferric_providers::updater::{
     format_check_status, release_page_url,
 };
 use ferric_providers::ytmusic::{
-    MusicLocale, RecommendedStation, VideoStreamOption, YtmCardKind, YtmHomeTasteProfile,
-    YtmRichHome, YtmRichSearch, YtmSession, YtmShelfCard, add_videos_to_ytm_playlist,
-    build_algorithmic_recommended_stations_rotated, create_ytm_playlist, delete_ytm_playlist,
-    detect_track_locale, expand_recommended_station_tracks, fetch_account_library,
-    fetch_browse_detail, fetch_home_continuation, fetch_radio_up_next_for_track, fetch_rich_home,
-    fetch_rich_search, normalize_ytm_thumbnail_url, remove_video_from_ytm_playlist,
-    rename_ytm_playlist, resolve_and_cache_audio_stream_with_quality,
-    resolve_best_video_id_for_track_with_duration, resolve_music_video_streams,
-    set_ytm_track_liked,
+    MusicLocale, RecommendedStation, VideoStreamOption, YtmCardKind, YtmHomeShelf,
+    YtmHomeTasteProfile, YtmRichHome, YtmRichSearch, YtmSession, YtmShelfCard,
+    add_videos_to_ytm_playlist, build_algorithmic_recommended_stations_rotated,
+    create_ytm_playlist, delete_ytm_playlist, detect_track_locale,
+    expand_recommended_station_tracks, fetch_account_library, fetch_browse_detail,
+    fetch_home_continuation, fetch_radio_up_next_for_track, fetch_rich_home, fetch_rich_search,
+    normalize_ytm_thumbnail_url, remove_video_from_ytm_playlist, rename_ytm_playlist,
+    resolve_and_cache_audio_stream_with_quality, resolve_best_video_id_for_track_with_duration,
+    resolve_music_video_streams, set_ytm_track_liked,
 };
 use ferric_sync::{
     ConnectConfig, ConnectEngine, ConnectEvent, ConnectSnapshot, DeviceKind, LocalPlaybackSnapshot,
@@ -104,6 +107,7 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::widgets::*;
+    use crate::social_chat_list::SocialChatList;
     use crate::track_list::TrackList;
 
     // Smooth-scrolling vertical container (60 FPS damped mouse-wheel interpolation)
@@ -215,14 +219,15 @@ live_design! {
                 let acr_tint_rgb = clamp(self.tint_col.xyz * 1.40 + vec3(0.08, 0.08, 0.08), 0.0, 1.0);
                 let acr_rgb = mix(ink, acr_tint_rgb, 0.42 * (1.0 - self.light_mode));
                 let card_acr_fill = vec4(acr_rgb, 0.075 + 0.035 * self.light_mode);
-                let modal_acr_dark = clamp(self.tint_col.xyz * 0.92 + vec3(0.045, 0.048, 0.062), 0.0, 1.0);
-                let modal_acr_rgb = mix(modal_acr_dark, vec3(0.955, 0.935, 0.895), self.light_mode);
-                let modal_acr_a = 0.58 + 0.16 * self.light_mode;
+                let modal_acr_dark = clamp(self.tint_col.xyz * 0.90 + vec3(0.048, 0.052, 0.068), 0.0, 1.0);
+                let modal_acr_rgb = mix(modal_acr_dark, vec3(0.958, 0.940, 0.904), self.light_mode);
+                let popup_t = clamp((self.modal_mode - 0.5) * 2.0, 0.0, 1.0);
+                let modal_acr_a = mix(0.56 + 0.16 * self.light_mode, 0.88 + 0.06 * self.light_mode, popup_t);
                 let modal_acr_fill = vec4(modal_acr_rgb, modal_acr_a);
-                let acrylic_fill = mix(card_acr_fill, modal_acr_fill, self.modal_mode);
+                let acrylic_fill = mix(card_acr_fill, modal_acr_fill, clamp(self.modal_mode * 2.0, 0.0, 1.0));
                 sdf.fill_keep(mix(solid_fill, acrylic_fill, self.acrylic_on));
                 let solid_border = mix(self.border_col, vec4(0.80, 0.76, 0.69, 1.0), self.light_mode);
-                let acr_b_alpha = mix(0.085 + 0.085 * self.light_mode, 0.20 + 0.08 * self.light_mode, self.modal_mode);
+                let acr_b_alpha = mix(0.085 + 0.085 * self.light_mode, 0.22 + 0.08 * self.light_mode, clamp(self.modal_mode, 0.0, 1.0));
                 let acrylic_border = vec4(ink, acr_b_alpha);
                 sdf.stroke(mix(solid_border, acrylic_border, self.acrylic_on), 1.0);
                 return sdf.result;
@@ -313,6 +318,74 @@ live_design! {
                 on = { from: { all: Forward { duration: 0.20 } } apply: { draw_bg: { down: 0.0, hover: 1.0 }, draw_text: { down: 0.0, hover: 1.0 } } }
                 down = { from: { all: Forward { duration: 0.10 } } apply: { draw_bg: { down: 1.0, hover: 1.0 }, draw_text: { down: 1.0, hover: 1.0 } } }
             }
+        }
+    }
+
+    SocialPlaylistRow = <View> {
+        visible: false,
+        width: Fill,
+        height: 58,
+        padding: { left: 8, right: 9, top: 6, bottom: 6 }
+        flow: Right,
+        align: { y: 0.5 }
+        spacing: 10,
+        cursor: Hand,
+        show_bg: true,
+        draw_bg: {
+            instance hover: 0.0
+            uniform acrylic_on: 0.0
+            uniform accent_col: #E86A2C
+            uniform surface_col: #151722
+            uniform border_col: #252838
+            uniform tint_col: #0B0D14
+            uniform light_mode: 0.0
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 9.0);
+                let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
+                let hov_dark = vec4(clamp(self.surface_col.xyz + vec3(0.05, 0.052, 0.068), 0.0, 1.0), 1.0);
+                let solid_bg = mix(mix(self.surface_col, hov_dark, self.hover), mix(#EAE3D6, #DFD6C6, self.hover), self.light_mode);
+                let acr_rgb = mix(clamp(self.tint_col.xyz + vec3(0.075, 0.08, 0.098), 0.0, 1.0), vec3(0.98, 0.96, 0.93), self.light_mode);
+                let acr_bg = vec4(acr_rgb, 0.18 + 0.14 * self.hover + 0.18 * self.light_mode);
+                sdf.fill_keep(mix(solid_bg, acr_bg, self.acrylic_on));
+                let solid_b = mix(self.border_col, vec4(0.76, 0.72, 0.65, 1.0), self.light_mode);
+                let acr_b = vec4(ink, 0.10 + 0.10 * self.hover + 0.06 * self.light_mode);
+                sdf.stroke(mix(solid_b, acr_b, self.acrylic_on), 1.0);
+                return sdf.result;
+            }
+        }
+        animator: {
+            hover = {
+                default: off,
+                off = { from: { all: Forward { duration: 0.18 } } apply: { draw_bg: { hover: 0.0 } } }
+                on = { from: { all: Forward { duration: 0.10 } } apply: { draw_bg: { hover: 1.0 } } }
+            }
+        }
+        art = <FerricCoverArt> {
+            width: 46,
+            height: 46,
+            draw_bg: { radius: 6.0 }
+        }
+        <View> {
+            width: Fill,
+            height: Fit,
+            flow: Down,
+            spacing: 2,
+            title = <Label> {
+                width: Fill,
+                draw_text: { color: #F4F4F7, text_style: <THEME_FONT_BOLD> { font_size: 9.3, line_spacing: 1.05 } }
+                text: ""
+            }
+            sub = <Label> {
+                width: Fill,
+                draw_text: { color: #9A9CA8, text_style: <THEME_FONT_REGULAR> { font_size: 8.0, line_spacing: 1.05 } }
+                text: ""
+            }
+        }
+        save_btn = <FerricBtn> {
+            height: 28,
+            padding: { left: 10, right: 10 },
+            text: "+ Save"
         }
     }
 
@@ -4643,29 +4716,10 @@ live_design! {
                                         }
                                     }
 
-                                    // Scrollable Message Stream (height: Fill + ScrollBars -> NEVER pushes composer off-screen!)
-                                    <View> {
-                                        width: Fill, height: Fill, flow: Down, spacing: 7,
-                                        scroll_bars: <ScrollBars> { show_scroll_y: true, show_scroll_x: false }
-
-                                        social_msg_empty_wrap = <View> {
-                                            width: Fill, height: Fit, padding: { top: 20, bottom: 12, left: 6, right: 6 }
-                                            social_msg_empty_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 9.1, line_spacing: 1.44 } }, text: "Pick a chat or create a group on the left. Click any bubble to react, edit/delete your own message, or play attached songs and playlists." }
-                                        }
-
-                                        social_msg_wrap_0 = <View> { visible: false, width: Fill, height: Fit, flow: Right, social_msg_lpad_0 = <View> { visible: false, width: 92, height: 1 } social_msg_row_0 = <SocialBubbleBtn> { width: Fill, height: Fit, text: "" } social_msg_rpad_0 = <View> { visible: false, width: 92, height: 1 } }
-                                        social_msg_wrap_1 = <View> { visible: false, width: Fill, height: Fit, flow: Right, social_msg_lpad_1 = <View> { visible: false, width: 92, height: 1 } social_msg_row_1 = <SocialBubbleBtn> { width: Fill, height: Fit, text: "" } social_msg_rpad_1 = <View> { visible: false, width: 92, height: 1 } }
-                                        social_msg_wrap_2 = <View> { visible: false, width: Fill, height: Fit, flow: Right, social_msg_lpad_2 = <View> { visible: false, width: 92, height: 1 } social_msg_row_2 = <SocialBubbleBtn> { width: Fill, height: Fit, text: "" } social_msg_rpad_2 = <View> { visible: false, width: 92, height: 1 } }
-                                        social_msg_wrap_3 = <View> { visible: false, width: Fill, height: Fit, flow: Right, social_msg_lpad_3 = <View> { visible: false, width: 92, height: 1 } social_msg_row_3 = <SocialBubbleBtn> { width: Fill, height: Fit, text: "" } social_msg_rpad_3 = <View> { visible: false, width: 92, height: 1 } }
-                                        social_msg_wrap_4 = <View> { visible: false, width: Fill, height: Fit, flow: Right, social_msg_lpad_4 = <View> { visible: false, width: 92, height: 1 } social_msg_row_4 = <SocialBubbleBtn> { width: Fill, height: Fit, text: "" } social_msg_rpad_4 = <View> { visible: false, width: 92, height: 1 } }
-                                        social_msg_wrap_5 = <View> { visible: false, width: Fill, height: Fit, flow: Right, social_msg_lpad_5 = <View> { visible: false, width: 92, height: 1 } social_msg_row_5 = <SocialBubbleBtn> { width: Fill, height: Fit, text: "" } social_msg_rpad_5 = <View> { visible: false, width: 92, height: 1 } }
-
-                                        <View> {
-                                            width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 6, padding: { top: 2 }
-                                            social_msg_prev_btn = <FerricBtn> { visible: false, height: 23, padding: { left: 9, right: 9 }, text: "Older" }
-                                            social_msg_page_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_MEDIUM> { font_size: 8.0 } }, text: "" }
-                                            social_msg_next_btn = <FerricBtn> { visible: false, height: 23, padding: { left: 9, right: 9 }, text: "Newer" }
-                                        }
+                                    // Continuous WhatsApp-style virtualized Message Stream (height: Fill -> NEVER pushes composer off-screen!)
+                                    social_chat_list = <SocialChatList> {
+                                        width: Fill,
+                                        height: Fill
                                     }
 
                                     // Contextual Selected Bubble Action, Reaction & CRUD Strip (only shown when a bubble is clicked!)
@@ -4758,10 +4812,22 @@ live_design! {
                                     }
 
                                     social_pane_disc_detail = <SocialPane> {
-                                        width: Fill, height: Fill, flow: Down, spacing: 8,
+                                        width: Fill, height: Fill, flow: Down, spacing: 10,
                                         scroll_bars: <ScrollBars> { show_scroll_y: true, show_scroll_x: false }
-                                        social_prof_name_lbl = <Label> { width: Fill, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_DISPLAY> { font_size: 13.8 } }, text: "Select a listener or search Spotify users" }
-                                        social_prof_meta_lbl = <Label> { width: Fill, draw_text: { color: #B4B8C8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 9.0, line_spacing: 1.42 } }, text: "Search Ferric @handles or any Spotify display name directly, follow friends, save public playlists in 1 click, or generate a Ferric Blend." }
+                                        <View> {
+                                            width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 14,
+                                            social_prof_avatar = <FerricCoverArt> {
+                                                visible: false,
+                                                width: 64,
+                                                height: 64,
+                                                draw_bg: { radius: 32.0, circle: 1.0 }
+                                            }
+                                            <View> {
+                                                width: Fill, height: Fit, flow: Down, spacing: 4,
+                                                social_prof_name_lbl = <Label> { width: Fill, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_DISPLAY> { font_size: 15.2 } }, text: "Select a listener or search Spotify users" }
+                                                social_prof_meta_lbl = <Label> { width: Fill, draw_text: { color: #B4B8C8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 8.9, line_spacing: 1.40 } }, text: "Search Ferric @handles or any Spotify display name directly, inspect public playlists with full tracklists, follow friends, or generate a Ferric Blend." }
+                                            }
+                                        }
                                         social_prof_rel_row = <View> {
                                             visible: false, width: Fill, height: Fit, flow: Right, spacing: 6,
                                             social_prof_friends_btn = <FerricBtn> { height: 26, padding: { left: 9, right: 9 }, text: "Friends" }
@@ -4770,25 +4836,34 @@ live_design! {
                                         }
                                         <View> {
                                             width: Fill, height: Fit, flow: Right, spacing: 6,
-                                            social_prof_follow_btn = <FerricPrimaryBtn> { visible: false, height: 29, padding: { left: 12, right: 12 }, text: "Follow" }
-                                            social_prof_blend_btn = <FerricBtn> { visible: false, height: 29, padding: { left: 10, right: 10 }, text: "Blend" }
-                                            social_prof_drop_btn = <FerricBtn> { visible: false, height: 29, padding: { left: 10, right: 10 }, text: "Message" }
-                                            social_prof_invite_jam_btn = <FerricBtn> { visible: false, height: 29, padding: { left: 10, right: 10 }, text: "Invite Jam" }
-                                            social_prof_play_np_btn = <FerricBtn> { visible: false, height: 29, padding: { left: 10, right: 10 }, text: "Play Live" }
+                                            social_prof_follow_btn = <FerricPrimaryBtn> { visible: false, height: 30, padding: { left: 14, right: 14 }, text: "Follow" }
+                                            social_prof_blend_btn = <FerricBtn> { visible: false, height: 30, padding: { left: 10, right: 10 }, text: "Blend" }
+                                            social_prof_drop_btn = <FerricBtn> { visible: false, height: 30, padding: { left: 10, right: 10 }, text: "Message" }
+                                            social_prof_invite_jam_btn = <FerricBtn> { visible: false, height: 30, padding: { left: 10, right: 10 }, text: "Invite Jam" }
+                                            social_prof_play_np_btn = <FerricBtn> { visible: false, height: 30, padding: { left: 10, right: 10 }, text: "Play Live" }
                                         }
                                         social_prof_pl_hdr_wrap = <View> {
                                             visible: false, width: Fill, height: Fit, padding: { top: 4 }
-                                            social_prof_pl_hdr_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 8.4 } }, text: "PUBLIC PLAYLISTS (1-CLICK SAVE TO LIBRARY)" }
+                                            social_prof_pl_hdr_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 8.6 } }, text: "PUBLIC PLAYLISTS · CLICK ANY PLAYLIST TO BROWSE SONGS" }
                                         }
+                                        social_prof_pl_row_0 = <SocialPlaylistRow> {}
+                                        social_prof_pl_row_1 = <SocialPlaylistRow> {}
+                                        social_prof_pl_row_2 = <SocialPlaylistRow> {}
+                                        social_prof_pl_row_3 = <SocialPlaylistRow> {}
+                                        social_prof_pl_row_4 = <SocialPlaylistRow> {}
+                                        social_prof_pl_row_5 = <SocialPlaylistRow> {}
+                                        social_prof_pl_row_6 = <SocialPlaylistRow> {}
+                                        social_prof_pl_row_7 = <SocialPlaylistRow> {}
+                                        social_prof_pl_row_8 = <SocialPlaylistRow> {}
+                                        social_prof_pl_row_9 = <SocialPlaylistRow> {}
+                                        social_prof_pl_row_10 = <SocialPlaylistRow> {}
+                                        social_prof_pl_row_11 = <SocialPlaylistRow> {}
                                         social_prof_pl_pager_row = <View> {
-                                            visible: false, width: Fill, height: Fit, flow: Right, spacing: 6, align: { y: 0.5 },
-                                            social_prof_pl_prev_btn = <FerricBtn> { height: 23, padding: { left: 8, right: 8 }, text: "<" }
+                                            visible: false, width: Fill, height: Fit, flow: Right, spacing: 6, align: { y: 0.5 }, padding: { top: 2 }
+                                            social_prof_pl_prev_btn = <FerricBtn> { height: 24, padding: { left: 9, right: 9 }, text: "< Prev" }
                                             social_prof_pl_page_lbl = <Label> { width: Fill, align: { x: 0.5 }, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_MEDIUM> { font_size: 8.0 } }, text: "Page 1/1" }
-                                            social_prof_pl_next_btn = <FerricBtn> { height: 23, padding: { left: 8, right: 8 }, text: ">" }
+                                            social_prof_pl_next_btn = <FerricBtn> { height: 24, padding: { left: 9, right: 9 }, text: "Next >" }
                                         }
-                                        social_prof_pl_0 = <SocialRowBtn> { visible: false, width: Fill, height: 34, text: "" }
-                                        social_prof_pl_1 = <SocialRowBtn> { visible: false, width: Fill, height: 34, text: "" }
-                                        social_prof_pl_2 = <SocialRowBtn> { visible: false, width: Fill, height: 34, text: "" }
 
                                         social_blend_box = <View> {
                                             visible: false,
@@ -5646,7 +5721,7 @@ pub struct App {
     #[rust]
     social_thread: Option<ferric_providers::social::SocialThreadBundle>,
     #[rust]
-    social_msg_page: usize,
+    social_msg_last_sent: Option<(String, Instant)>,
     #[rust]
     social_selected_msg_id: Option<i64>,
     #[rust]
@@ -5751,18 +5826,10 @@ pub struct App {
     bg_tx: Option<mpsc::Sender<BgMessage>>,
     #[rust]
     initialized: bool,
-}
-
-fn reaction_label(key: &str) -> &'static str {
-    match key {
-        "love" => "Love",
-        "fire" => "Fire",
-        "vibe" => "Vibe",
-        "wow" => "Wow",
-        "cry" => "Sad",
-        "replay" => "Replay",
-        _ => "React",
-    }
+    #[rust]
+    deferred_startup_done: bool,
+    #[rust]
+    spotify_home_applied_seq: u64,
 }
 
 fn station_pastel_vec4(idx: u8) -> Vec4 {
@@ -5785,6 +5852,7 @@ impl LiveRegister for App {
         crate::theme::live_design(cx);
         cx.link(live_id!(theme), live_id!(ferric_theme));
         crate::widgets::live_design(cx);
+        crate::social_chat_list::live_design(cx);
         crate::track_list::live_design(cx);
     }
 }
@@ -5995,15 +6063,11 @@ impl App {
             let top_pad = 24.0 + 18.0 * (1.0 - ease);
             let bot_pad = 24.0 - 18.0 * (1.0 - ease);
             let scrim_a = if self.theme.acrylic_enabled {
-                if self.theme.is_light_surface() {
-                    0.22
-                } else {
-                    0.36
-                }
+                0.0
             } else if self.theme.is_light_surface() {
-                0.40
+                0.42
             } else {
-                0.64
+                0.72
             };
             let scrim = vec4(0.0, 0.0, 0.0, (scrim_a * ease) as f32);
             self.ui.view(id!(social_modal)).apply_over(
@@ -6017,6 +6081,9 @@ impl App {
                 self.social_reveal_t = self.social_reveal_target;
                 if self.social_reveal_target <= 0.001 {
                     self.ui.view(id!(social_modal)).set_visible(cx, false);
+                    if !self.fullscreen_open && !self.recap_open {
+                        self.ui.view(id!(shell_col)).set_visible(cx, true);
+                    }
                     self.sync_video_bounds(cx);
                 }
             } else {
@@ -6036,6 +6103,9 @@ impl App {
                 self.recap_reveal_t = self.recap_reveal_target;
                 if self.recap_reveal_target <= 0.001 {
                     self.ui.view(id!(recap_modal)).set_visible(cx, false);
+                    if !self.fullscreen_open && !self.social_open {
+                        self.ui.view(id!(shell_col)).set_visible(cx, true);
+                    }
                     self.sync_video_bounds(cx);
                 }
             } else {
@@ -7148,7 +7218,6 @@ impl App {
             }
             self.update_settings = store.load_update_settings().unwrap_or_default();
             self.session_state = store.load_session_state().unwrap_or_default();
-            let _ = store.prune_ephemeral_discovery_bloat(&self.session_state.recent_track_ids);
             self.all_tracks = store.list_tracks("").unwrap_or_default();
             self.playlists = store.list_playlists().unwrap_or_default();
         }
@@ -7164,16 +7233,14 @@ impl App {
         self.queue.repeat = self.session_state.repeat;
         self.db = db;
 
-        self.output_devices = list_output_devices();
+        // Start audio engine immediately; defer slow WASAPI device enumeration, SMTC/COM,
+        // Discord RPC, LAN IP probe, Connect engine, cloud history sync, cache size walks,
+        // and DB bloat pruning to `run_deferred_startup` (post-Frame-0) for snappy cold start.
         let audio = AudioEngine::start_with_device(self.eq.clone(), self.dsp.output_device.clone())
             .unwrap_or_else(|_| AudioEngine::start_headless(self.eq.clone()));
         audio.send(EngineCommand::SetDspSettings(self.dsp.clone()));
         audio.send(EngineCommand::SetVolume(self.session_state.volume));
         self.audio = Some(audio);
-
-        self.smtc = Some(SmtcBridge::try_init());
-        self.discord_rpc = Some(DiscordRpcBridge::start(self.discord_settings.clone()));
-        self.lan_ip = detect_local_lan_ip();
 
         let (tx, rx) = mpsc::channel();
         self.bg_tx = Some(tx);
@@ -7184,10 +7251,6 @@ impl App {
             .as_ref()
             .and_then(|db| db.load_connect_enabled().ok())
             .unwrap_or(true);
-        if self.connect_enabled {
-            self.start_connect_engine();
-        }
-        self.spawn_cloud_history_sync(false, false);
 
         if let Some(brand_buf) = decode_and_downscale_image(BRAND_ICON_PNG, 128) {
             let tex = brand_buf.into_new_texture(cx);
@@ -7269,7 +7332,6 @@ impl App {
         self.apply_ui_zoom(cx);
         self.refresh_home_ui(cx);
         self.refresh_right_sidebar(cx);
-        self.refresh_storage_stats(cx);
         self.tick_interval_ms = 100;
         self.tick_timer = cx.start_interval(0.10);
 
@@ -7298,7 +7360,46 @@ impl App {
 
         if let Some(page_arg) = startup_page_override() {
             self.apply_startup_page_override(cx, page_arg);
-        } else if self.update_settings.auto_check_on_startup {
+        }
+    }
+
+    fn run_deferred_startup(&mut self, cx: &mut Cx) {
+        if self.deferred_startup_done {
+            return;
+        }
+        self.deferred_startup_done = true;
+
+        if let Some(db) = &mut self.db {
+            let pruned = db
+                .prune_ephemeral_discovery_bloat(&self.session_state.recent_track_ids)
+                .unwrap_or(0);
+            if pruned > 0 {
+                self.all_tracks = db.list_tracks("").unwrap_or_default();
+            }
+        }
+
+        if let Some(tx) = self.bg_tx.clone() {
+            let _ = thread::Builder::new()
+                .name("ferric-hw-probe".to_string())
+                .spawn(move || {
+                    let output_devices = list_output_devices();
+                    let lan_ip = detect_local_lan_ip();
+                    let _ = tx.send(BgMessage::DeferredHardwareReady {
+                        output_devices,
+                        lan_ip,
+                    });
+                    SignalToUI::set_ui_signal();
+                });
+        }
+
+        self.smtc = Some(SmtcBridge::try_init());
+        self.discord_rpc = Some(DiscordRpcBridge::start(self.discord_settings.clone()));
+        if self.connect_enabled {
+            self.start_connect_engine();
+        }
+        self.spawn_cloud_history_sync(false, false);
+        self.refresh_storage_stats(cx);
+        if startup_page_override().is_none() && self.update_settings.auto_check_on_startup {
             self.spawn_update_check(cx, false);
         }
     }
@@ -7758,16 +7859,19 @@ impl App {
         let clamped = f64::from(t.clamp(0.0, 1.0));
         let ease = 1.0 - (1.0 - clamped).powi(3);
         let y_align = base_y + 0.036 * (1.0 - ease);
-        let scrim_alpha = if self.theme.acrylic_enabled {
+        let is_recap = modal_id.first() == Some(&live_id!(recap_modal));
+        let scrim_alpha = if is_recap && self.theme.acrylic_enabled {
+            0.0
+        } else if self.theme.acrylic_enabled {
             if self.theme.is_light_surface() {
-                0.22
+                0.34
             } else {
-                0.36
+                0.56
             }
         } else if self.theme.is_light_surface() {
-            0.40
+            0.44
         } else {
-            0.64
+            0.68
         };
         let scrim = vec4(0.0, 0.0, 0.0, (scrim_alpha * ease) as f32);
         self.ui.view(modal_id).apply_over(
@@ -7835,16 +7939,26 @@ impl App {
         };
         let (card_col, btn_col, card_border, acrylic_tint) = self.theme_surface_tokens();
         let is_amoled = self.theme.canvas_hex.eq_ignore_ascii_case("#000000");
-        let backdrop_alpha = if self.theme.acrylic_enabled {
-            if pal.is_light { 0.22_f32 } else { 0.36_f32 }
+        let popup_backdrop_alpha = if self.theme.acrylic_enabled {
+            if pal.is_light { 0.34_f32 } else { 0.56_f32 }
         } else if pal.is_light {
-            0.40_f32
+            0.44_f32
         } else {
-            0.64_f32
+            0.68_f32
         };
-        let modal_backdrop = vec4(0.0, 0.0, 0.0, backdrop_alpha);
+        let social_backdrop_alpha = if self.theme.acrylic_enabled {
+            0.0_f32
+        } else if pal.is_light {
+            0.42_f32
+        } else {
+            0.72_f32
+        };
+        let popup_backdrop = vec4(0.0, 0.0, 0.0, popup_backdrop_alpha);
+        let social_backdrop = vec4(0.0, 0.0, 0.0, social_backdrop_alpha);
+        self.ui
+            .view(id!(social_modal))
+            .apply_over(cx, live! { draw_bg: { color: (social_backdrop) } });
         for backdrop_id in [
-            id!(social_modal),
             id!(cmdk_modal),
             id!(update_popup),
             id!(track_menu_modal),
@@ -7852,7 +7966,7 @@ impl App {
         ] {
             self.ui
                 .view(backdrop_id)
-                .apply_over(cx, live! { draw_bg: { color: (modal_backdrop) } });
+                .apply_over(cx, live! { draw_bg: { color: (popup_backdrop) } });
         }
         let modal_card_col = if pal.is_light {
             card_col
@@ -7889,19 +8003,19 @@ impl App {
                 1.0,
             )
         };
-        for modal_card_id in [
-            id!(card_cmdk),
-            id!(card_social_modal),
-            id!(card_update_popup),
-            id!(card_track_menu),
-            id!(card_quality_menu),
+        for (modal_card_id, mode_val) in [
+            (id!(card_cmdk), 1.0_f32),
+            (id!(card_social_modal), 0.5_f32),
+            (id!(card_update_popup), 1.0_f32),
+            (id!(card_track_menu), 1.0_f32),
+            (id!(card_quality_menu), 1.0_f32),
         ] {
             self.ui.view(modal_card_id).apply_over(
                 cx,
                 live! {
                     draw_bg: {
                         acrylic_on: (acr),
-                        modal_mode: 1.0,
+                        modal_mode: (mode_val),
                         accent_col: (accent),
                         card_col: (modal_card_col),
                         border_col: (modal_border),
@@ -8044,14 +8158,6 @@ impl App {
             id!(social_grp_add_pick_1),
             id!(social_grp_add_pick_2),
             id!(social_grp_add_pick_3),
-            id!(social_msg_row_0),
-            id!(social_msg_row_1),
-            id!(social_msg_row_2),
-            id!(social_msg_row_3),
-            id!(social_msg_row_4),
-            id!(social_msg_row_5),
-            id!(social_msg_prev_btn),
-            id!(social_msg_next_btn),
             id!(social_react_love_btn),
             id!(social_react_fire_btn),
             id!(social_react_vibe_btn),
@@ -8088,9 +8194,6 @@ impl App {
             id!(social_prof_play_np_btn),
             id!(social_prof_pl_prev_btn),
             id!(social_prof_pl_next_btn),
-            id!(social_prof_pl_0),
-            id!(social_prof_pl_1),
-            id!(social_prof_pl_2),
             id!(social_blend_save_btn),
             id!(social_blend_share_btn),
             id!(social_jam_join_btn),
@@ -8227,8 +8330,6 @@ impl App {
             id!(social_chat_empty_lbl),
             id!(social_chat_page_lbl),
             id!(social_thread_status_lbl),
-            id!(social_msg_empty_lbl),
-            id!(social_msg_page_lbl),
             id!(social_results_hdr_lbl),
             id!(social_res_page_lbl),
             id!(social_prof_meta_lbl),
@@ -8262,6 +8363,53 @@ impl App {
         self.ui
             .label(id!(social_blend_hdr_lbl))
             .apply_over(cx, live! { draw_text: { color: (blend_hdr_col) } });
+        self.ui.social_chat_list(id!(social_chat_list)).set_theme(
+            cx,
+            SocialChatTheme {
+                accent,
+                acrylic_on: acr,
+                light_mode: lm,
+                surface_col: modal_btn_col,
+                border_col: modal_border,
+                tint_col: acrylic_tint,
+                text_primary,
+                text_muted: text_secondary,
+            },
+        );
+        for row_id in social_prof_pl_row_ids() {
+            let rv = self.ui.view(row_id);
+            rv.apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        acrylic_on: (acr),
+                        accent_col: (accent),
+                        surface_col: (modal_btn_col),
+                        border_col: (modal_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                },
+            );
+            rv.label(id!(title))
+                .apply_over(cx, live! { draw_text: { color: (text_primary) } });
+            rv.label(id!(sub))
+                .apply_over(cx, live! { draw_text: { color: (text_secondary) } });
+            rv.button(id!(save_btn)).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        acrylic_on: (acr),
+                        accent_col: (accent),
+                        surface_col: (modal_btn_col),
+                        border_col: (modal_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
+                    draw_text: { color: (text_primary), color_hover: (icon_hover), color_focus: (icon_hover), color_down: (icon_hover) }
+                },
+            );
+        }
         self.ui
             .view(id!(qm_div_1))
             .apply_over(cx, live! { draw_bg: { color: (modal_border) } });
@@ -8451,7 +8599,9 @@ impl App {
         self.last_fs_backdrop_playing = None;
         self.ui.view(id!(fullscreen_overlay)).set_visible(cx, false);
         self.ui.view(id!(fs_stage_content)).set_visible(cx, true);
-        self.ui.view(id!(shell_col)).set_visible(cx, true);
+        if !self.social_open && !self.recap_open {
+            self.ui.view(id!(shell_col)).set_visible(cx, true);
+        }
         let accent = self.current_accent();
         let acr = if self.theme.acrylic_enabled {
             1.0_f32
@@ -8987,7 +9137,10 @@ impl App {
             );
         }
         self.sync_fullscreen_backdrop_artwork(cx);
-        self.ui.redraw(cx);
+        if self.social_open {
+            self.refresh_social_profile_artwork(cx);
+        }
+        cx.redraw_all();
     }
 
     fn sync_fullscreen_backdrop_artwork(&self, cx: &mut Cx) {
@@ -10075,15 +10228,8 @@ impl App {
 
         self.filtered_tracks = Rc::new(list.into_iter().cloned().collect());
 
-        // Recents chronological list (O(1) lookup by ID instead of O(R*N) scan)
-        let track_by_id: HashMap<&str, &Track> =
-            self.all_tracks.iter().map(|t| (t.id.as_str(), t)).collect();
-        let recents: Vec<Track> = self
-            .session_state
-            .recent_track_ids
-            .iter()
-            .filter_map(|id| track_by_id.get(id.as_str()).map(|&t| t.clone()))
-            .collect();
+        // Recents chronological list merged from session IDs + cloud/local play_history + recent_track_meta
+        let recents = self.resolve_recent_tracks(60);
         self.ui.label(id!(recents_sub_lbl)).set_text(
             cx,
             &format!(
@@ -10355,11 +10501,24 @@ impl App {
                 }
                 let sub = format_pl_sub(pl, true);
                 if matches_query(&pl.name, &sub) && seen.insert(pl.id.clone()) {
+                    let thumb = pl
+                        .thumbnail_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            self.db.as_ref().and_then(|d| {
+                                d.list_playlist_tracks(&pl.id).ok().and_then(|ts| {
+                                    ts.into_iter().find_map(|t| ArtworkCache::key_for_track(&t))
+                                })
+                            })
+                        });
                     out.push(SidebarLibraryEntry {
                         id: pl.id.clone(),
                         title: pl.name.clone(),
                         subtitle: sub,
-                        thumbnail_url: pl.thumbnail_url.clone(),
+                        thumbnail_url: thumb,
                         is_circle: false,
                     });
                 }
@@ -11019,6 +11178,24 @@ impl App {
         );
     }
 
+    fn resolve_recent_tracks(&self, limit: usize) -> Vec<Track> {
+        if let Some(db) = &self.db
+            && let Ok(merged) =
+                db.list_recent_tracks_merged(&self.session_state.recent_track_ids, limit)
+            && !merged.is_empty()
+        {
+            return merged;
+        }
+        let track_by_id: HashMap<&str, &Track> =
+            self.all_tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+        self.session_state
+            .recent_track_ids
+            .iter()
+            .filter_map(|id| track_by_id.get(id.as_str()).map(|&t| t.clone()))
+            .take(limit)
+            .collect()
+    }
+
     fn refresh_right_sidebar(&mut self, cx: &mut Cx) {
         let is_remote = self.is_controlling_remote();
         let remote_peer = self.active_remote_peer().cloned();
@@ -11062,11 +11239,9 @@ impl App {
         let hist: Vec<Track> = if is_remote {
             Vec::new()
         } else {
-            self.session_state
-                .recent_track_ids
-                .iter()
-                .filter(|id| cur_id.as_deref() != Some(id.as_str()))
-                .filter_map(|id| self.all_tracks.iter().find(|t| &t.id == id).cloned())
+            self.resolve_recent_tracks(12)
+                .into_iter()
+                .filter(|t| cur_id.as_deref() != Some(t.id.as_str()))
                 .take(3)
                 .collect()
         };
@@ -12087,6 +12262,38 @@ impl App {
             }
             return;
         };
+        if let Some(sid) = bid.strip_prefix("spotify:")
+            && !sid.is_empty()
+            && !sid.contains(':')
+        {
+            let track = Track {
+                id: bid.clone(),
+                title: card.title.clone(),
+                artist: if card.subtitle.is_empty() {
+                    "Spotify".to_string()
+                } else {
+                    card.subtitle.clone()
+                },
+                album: String::new(),
+                duration_ms: 0,
+                path: None,
+                source: TrackSource::Spotify,
+                codec: "SPOTIFY".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                bitrate_kbps: 160,
+                isrc: None,
+                spotify_id: Some(sid.to_string()),
+                youtube_video_id: None,
+                thumbnail_url: card.thumbnail_url.clone(),
+                replay_gain_db: 0,
+                liked: false,
+            };
+            self.queue_context = card.title;
+            self.queue.set_tracks(vec![track.clone()], Some(0));
+            self.play_track(cx, track);
+            return;
+        }
         if let Some(url) = card.thumbnail_url.as_deref()
             && let Some(cache) = &mut self.artwork
         {
@@ -12116,6 +12323,158 @@ impl App {
         let Some(tx) = self.bg_tx.clone() else {
             return;
         };
+        if bid.starts_with("sp:playlist:")
+            || bid.starts_with("sp:album:")
+            || bid.starts_with("sp:artist:")
+        {
+            let sp_tok = self.active_spotify_write_token();
+            let liked_ids: std::collections::HashSet<String> = self
+                .all_tracks
+                .iter()
+                .filter(|t| t.liked)
+                .filter_map(|t| t.spotify_id.clone())
+                .collect();
+            let fallback_title = self.detail_state.title.clone();
+            let fallback_sub = self.detail_state.subtitle.clone();
+            let fallback_thumb = self.detail_state.thumbnail_url.clone();
+            let kind = self.detail_state.kind;
+            let _ = thread::Builder::new()
+                .name("ferric-sp-detail".to_string())
+                .spawn(move || {
+                    let resolved: Result<ferric_providers::ytmusic::YtmBrowseDetail, String> =
+                        if let Some(pid) = bid.strip_prefix("sp:playlist:") {
+                            let bundle = sp_tok
+                                .as_deref()
+                                .and_then(|t| fetch_spotify_playlist_by_id(t, pid, &liked_ids).ok())
+                                .filter(|b| !b.tracks.is_empty());
+                            if let Some(b) = bundle {
+                                let n = b.tracks.len();
+                                Ok(ferric_providers::ytmusic::YtmBrowseDetail {
+                                    browse_id: bid.clone(),
+                                    title: if b.playlist.name.trim().is_empty() {
+                                        fallback_title
+                                    } else {
+                                        b.playlist.name
+                                    },
+                                    subtitle: format!("Spotify Playlist · {n} songs"),
+                                    description: b.playlist.description,
+                                    thumbnail_url: b.playlist.thumbnail_url.or(fallback_thumb),
+                                    kind: YtmCardKind::Playlist,
+                                    tracks: b.tracks,
+                                })
+                            } else {
+                                let url = format!("https://open.spotify.com/playlist/{pid}");
+                                import_spotify_public_url(&url)
+                                    .map(|(pl, tracks)| {
+                                        let n = tracks.len();
+                                        ferric_providers::ytmusic::YtmBrowseDetail {
+                                            browse_id: bid.clone(),
+                                            title: if pl.name.trim().is_empty() {
+                                                fallback_title
+                                            } else {
+                                                pl.name
+                                            },
+                                            subtitle: format!("Spotify Playlist · {n} songs"),
+                                            description: pl.description,
+                                            thumbnail_url: pl.thumbnail_url.or(fallback_thumb),
+                                            kind: YtmCardKind::Playlist,
+                                            tracks,
+                                        }
+                                    })
+                                    .map_err(|e| e.to_string())
+                            }
+                        } else if let Some(aid) = bid.strip_prefix("sp:album:") {
+                            let tok = sp_tok.as_deref().unwrap_or("");
+                            let bundle = if !tok.is_empty() {
+                                fetch_spotify_album_by_id(tok, aid, &liked_ids).ok()
+                            } else {
+                                None
+                            };
+                            if let Some(b) = bundle {
+                                let n = b.tracks.len();
+                                Ok(ferric_providers::ytmusic::YtmBrowseDetail {
+                                    browse_id: bid.clone(),
+                                    title: if b.playlist.name.trim().is_empty() {
+                                        fallback_title
+                                    } else {
+                                        b.playlist.name
+                                    },
+                                    subtitle: if fallback_sub.is_empty() {
+                                        format!("Spotify Album · {n} songs")
+                                    } else {
+                                        format!("{fallback_sub} · {n} songs")
+                                    },
+                                    description: b.playlist.description,
+                                    thumbnail_url: b.playlist.thumbnail_url.or(fallback_thumb),
+                                    kind: YtmCardKind::Album,
+                                    tracks: b.tracks,
+                                })
+                            } else {
+                                let url = format!("https://open.spotify.com/album/{aid}");
+                                import_spotify_public_url(&url)
+                                    .map(|(pl, tracks)| {
+                                        let n = tracks.len();
+                                        ferric_providers::ytmusic::YtmBrowseDetail {
+                                            browse_id: bid.clone(),
+                                            title: if pl.name.trim().is_empty() {
+                                                fallback_title
+                                            } else {
+                                                pl.name
+                                            },
+                                            subtitle: format!("Spotify Album · {n} songs"),
+                                            description: pl.description,
+                                            thumbnail_url: pl.thumbnail_url.or(fallback_thumb),
+                                            kind: YtmCardKind::Album,
+                                            tracks,
+                                        }
+                                    })
+                                    .map_err(|e| e.to_string())
+                            }
+                        } else if let Some(arid) = bid.strip_prefix("sp:artist:") {
+                            let tok = sp_tok.as_deref().unwrap_or("");
+                            if tok.is_empty() {
+                                Err("Sign in to Spotify to view artist top songs".to_string())
+                            } else {
+                                fetch_spotify_artist_top_tracks(tok, arid, &liked_ids)
+                                    .map(|b| {
+                                        let n = b.tracks.len();
+                                        ferric_providers::ytmusic::YtmBrowseDetail {
+                                            browse_id: bid.clone(),
+                                            title: if b.playlist.name.trim().is_empty() {
+                                                fallback_title
+                                            } else {
+                                                b.playlist.name
+                                            },
+                                            subtitle: format!("Spotify Artist · {n} top tracks"),
+                                            description: b.playlist.description,
+                                            thumbnail_url: b
+                                                .playlist
+                                                .thumbnail_url
+                                                .or(fallback_thumb),
+                                            kind,
+                                            tracks: b.tracks,
+                                        }
+                                    })
+                                    .map_err(|e| Self::format_spotify_web_err(&e))
+                            }
+                        } else {
+                            Err("Unsupported Spotify browse target".to_string())
+                        };
+                    match resolved {
+                        Ok(detail) => {
+                            let _ = tx.send(BgMessage::YtmBrowseDetailLoaded(Box::new(detail)));
+                        }
+                        Err(error) => {
+                            let _ = tx.send(BgMessage::YtmBrowseDetailFailed {
+                                browse_id: bid,
+                                error,
+                            });
+                        }
+                    }
+                    SignalToUI::set_ui_signal();
+                });
+            return;
+        }
         let session = self.current_ytm_session();
         thread::spawn(move || match fetch_browse_detail(&session, &bid) {
             Ok(detail) => {
@@ -12131,16 +12490,24 @@ impl App {
     }
 
     fn refresh_storage_stats(&self, cx: &mut Cx) {
-        let audio_sz = dir_size_bytes(&app_data_dir().join("stream_cache"));
-        let art_sz = dir_size_bytes(&app_data_dir().join("artwork_cache"));
         self.ui.label(id!(cache_stats_lbl)).set_text(
             cx,
-            &format!(
-                "Audio Stream Cache: {} / 512 MB (auto-clean) · Artwork Cache: {} / 128 MB (auto-clean)",
-                format_bytes_mb(audio_sz),
-                format_bytes_mb(art_sz)
-            ),
+            "Audio Stream Cache: calculating... · Artwork Cache: calculating...",
         );
+        let Some(tx) = self.bg_tx.clone() else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-storage-stats".to_string())
+            .spawn(move || {
+                let audio_bytes = dir_size_bytes(&app_data_dir().join("stream_cache"));
+                let art_bytes = dir_size_bytes(&app_data_dir().join("artwork_cache"));
+                let _ = tx.send(BgMessage::StorageStatsLoaded {
+                    audio_bytes,
+                    art_bytes,
+                });
+                SignalToUI::set_ui_signal();
+            });
     }
 
     fn sync_controls_from_state(&self, cx: &mut Cx) {
@@ -12568,6 +12935,7 @@ impl App {
         self.recap_reveal_t = 0.0;
         self.recap_reveal_target = 1.0;
         self.apply_modal_theme_live(cx);
+        self.ui.view(id!(shell_col)).set_visible(cx, false);
         self.ui.view(id!(recap_modal)).set_visible(cx, true);
         self.apply_modal_reveal(cx, id!(recap_modal), 0.50, 0.0);
         self.start_motion(cx);
@@ -12578,6 +12946,9 @@ impl App {
     fn close_recap_modal(&mut self, cx: &mut Cx) {
         self.recap_open = false;
         self.recap_reveal_target = 0.0;
+        if !self.fullscreen_open && !self.social_open {
+            self.ui.view(id!(shell_col)).set_visible(cx, true);
+        }
         self.ui
             .ferric_recap_stage(id!(recap_stage))
             .set_state(cx, false, self.recap_slide, false);
@@ -12652,6 +13023,8 @@ impl App {
         self.social_reveal_t = 0.0;
         self.social_reveal_target = 1.0;
         self.apply_modal_theme_live(cx);
+        // Hide the main shell behind full-stage Social so Windows 11 Acrylic stays crisp with zero text bleed.
+        self.ui.view(id!(shell_col)).set_visible(cx, false);
         self.ui.view(id!(social_modal)).set_visible(cx, true);
         self.start_motion(cx);
         self.sync_video_bounds(cx);
@@ -12662,6 +13035,9 @@ impl App {
     fn close_social_modal(&mut self, cx: &mut Cx) {
         self.social_open = false;
         self.social_reveal_target = 0.0;
+        if !self.fullscreen_open && !self.recap_open {
+            self.ui.view(id!(shell_col)).set_visible(cx, true);
+        }
         if self.social_editing_msg_id.take().is_some() {
             self.ui
                 .text_input(id!(social_msg_body_input))
@@ -13126,7 +13502,6 @@ impl App {
         self.social_active_group_id = None;
         self.social_active_peer = Some(clean.clone());
         self.social_thread = None;
-        self.social_msg_page = 0;
         self.social_selected_msg_id = None;
         if self.social_editing_msg_id.take().is_some() {
             self.ui
@@ -13171,28 +13546,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    fn filtered_chat_messages_page(
-        &self,
-    ) -> (
-        Vec<&ferric_providers::social::SocialMessageItem>,
-        usize,
-        usize,
-    ) {
-        let Some(thr) = &self.social_thread else {
-            return (Vec::new(), 0, 1);
-        };
-        if thr.messages.is_empty() {
-            return (Vec::new(), 0, 1);
-        }
-        let per = 6usize;
-        let total_pages = thr.messages.len().div_ceil(per);
-        let page = self.social_msg_page.min(total_pages - 1);
-        let end = thr.messages.len().saturating_sub(page * per);
-        let start = end.saturating_sub(per);
-        let slice = thr.messages[start..end].iter().collect();
-        (slice, page, total_pages)
     }
 
     fn active_chat_selected_message(&self) -> Option<&ferric_providers::social::SocialMessageItem> {
@@ -13401,6 +13754,72 @@ impl App {
             });
     }
 
+    fn spawn_social_preview_playlist(
+        &mut self,
+        cx: &mut Cx,
+        pl: &ferric_providers::social::SocialSharedPlaylistSummary,
+    ) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        self.close_social_modal(cx);
+        let detail_id = format!("social:preview:{}", pl.playlist_id);
+        self.detail_filter_query.clear();
+        self.detail_sort_order = DetailSortOrder::Original;
+        self.ui
+            .text_input(id!(detail_filter_input))
+            .set_text(cx, "");
+        self.detail_tracks = Rc::new(Vec::new());
+        self.detail_state = DetailViewState {
+            id: detail_id,
+            title: pl.title.clone(),
+            subtitle: format!("By @{} · Loading songs...", pl.owner_handle),
+            description: pl.description.clone(),
+            kind: YtmCardKind::Playlist,
+            is_radio_station: false,
+            thumbnail_url: pl.cover_url.clone(),
+            share_url: None,
+            loading: true,
+            tracks: Vec::new(),
+        };
+        self.refresh_detail_hero(cx);
+        self.navigate_to(cx, MainPage::Detail, true);
+        let pid = pl.playlist_id.clone();
+        let _ = thread::Builder::new()
+            .name("ferric-social-prevpl".to_string())
+            .spawn(move || {
+                let res =
+                    ferric_providers::social::social_get_playlist(&proof, cached, &pid, false)
+                        .map(|(s, b)| Box::new((Some(s), b)))
+                        .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::SocialPlaylistPreviewLoaded(res));
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn open_spotify_playlist_preview(
+        &mut self,
+        cx: &mut Cx,
+        pl: &ferric_providers::spotify_web::SpotifyPublicPlaylistSummary,
+    ) {
+        self.close_social_modal(cx);
+        let card = YtmShelfCard {
+            id: format!("sp:playlist:{}", pl.id),
+            title: pl.title.clone(),
+            subtitle: if pl.track_count > 0 {
+                format!("{} · {} songs", pl.owner_name, pl.track_count)
+            } else {
+                format!("Spotify Playlist · {}", pl.owner_name)
+            },
+            kind: YtmCardKind::Playlist,
+            browse_id: Some(format!("sp:playlist:{}", pl.id)),
+            video_id: None,
+            thumbnail_url: pl.cover_url.clone(),
+        };
+        self.open_remote_card(cx, card);
+    }
+
     fn spawn_social_jam_state(&self, room_code: String) {
         let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
         else {
@@ -13451,15 +13870,11 @@ impl App {
     fn spawn_spotify_user_search(&mut self, cx: &mut Cx, raw_query: String) {
         let trimmed = raw_query.trim().to_string();
         if trimmed.is_empty() {
-            let self_uid = self.accounts.spotify_user_id.trim().to_string();
-            if !self_uid.is_empty() {
-                self.spawn_spotify_user_lookup(cx, self_uid);
-            } else {
-                self.show_toast(
-                    cx,
-                    "Type a Spotify display name, username, or paste open.spotify.com/user/<id>",
-                );
-            }
+            self.ui.widget(id!(social_search_input)).set_key_focus(cx);
+            self.show_toast(
+                cx,
+                "Type a Spotify display name, username, or paste open.spotify.com/user/<id>",
+            );
             return;
         }
         if trimmed.contains("open.spotify.com/user/") || trimmed.starts_with("spotify:user:") {
@@ -13752,6 +14167,62 @@ impl App {
             self.pending_handoff_seek_ms = Some(ms);
         }
         self.play_track(cx, track);
+    }
+
+    fn refresh_social_profile_artwork(&self, cx: &mut Cx) {
+        const PL_PER_PAGE: usize = 12;
+        let pl_rows = social_prof_pl_row_ids();
+        if let Some(sp) = &self.social_spotify_profile {
+            self.bind_cover_art_url(
+                cx,
+                self.ui.ferric_cover_art(id!(social_prof_avatar)),
+                sp.avatar_url.as_deref(),
+                None,
+                false,
+                0.4,
+                true,
+            );
+            let pages = sp.playlists.len().div_ceil(PL_PER_PAGE).max(1);
+            let page = self.social_prof_pl_page.min(pages - 1);
+            for (i, row_id) in pl_rows.into_iter().enumerate() {
+                if let Some(pl) = sp.playlists.get(page * PL_PER_PAGE + i) {
+                    self.bind_cover_art_url(
+                        cx,
+                        self.ui.view(row_id).ferric_cover_art(id!(art)),
+                        pl.cover_url.as_deref(),
+                        None,
+                        false,
+                        0.4,
+                        false,
+                    );
+                }
+            }
+        } else if let Some(det) = &self.social_selected_profile {
+            self.bind_cover_art_url(
+                cx,
+                self.ui.ferric_cover_art(id!(social_prof_avatar)),
+                det.profile.avatar_url.as_deref(),
+                None,
+                false,
+                0.4,
+                true,
+            );
+            let pages = det.published_playlists.len().div_ceil(PL_PER_PAGE).max(1);
+            let page = self.social_prof_pl_page.min(pages - 1);
+            for (i, row_id) in pl_rows.into_iter().enumerate() {
+                if let Some(pl) = det.published_playlists.get(page * PL_PER_PAGE + i) {
+                    self.bind_cover_art_url(
+                        cx,
+                        self.ui.view(row_id).ferric_cover_art(id!(art)),
+                        pl.cover_url.as_deref(),
+                        None,
+                        false,
+                        0.4,
+                        false,
+                    );
+                }
+            }
+        }
     }
 
     fn render_social_modal(&self, cx: &mut Cx) {
@@ -14239,122 +14710,27 @@ impl App {
             }
         }
 
-        let (page_msgs, msg_page, msg_total_pages) = self.filtered_chat_messages_page();
+        let thread_key = if let Some(gid) = &self.social_active_group_id {
+            format!("grp:{gid}")
+        } else if let Some(peer) = &self.social_active_peer {
+            format!("dm:{peer}")
+        } else {
+            String::new()
+        };
+        let has_active_thread = !thread_key.is_empty();
+        let all_msgs = self
+            .social_thread
+            .as_ref()
+            .map(|t| t.messages.clone())
+            .unwrap_or_default();
         let selected_id = self.active_chat_selected_message().map(|m| m.id);
-        self.ui
-            .view(id!(social_msg_empty_wrap))
-            .set_visible(cx, page_msgs.is_empty());
-        self.ui
-            .button(id!(social_msg_prev_btn))
-            .set_visible(cx, msg_total_pages > 1 && msg_page + 1 < msg_total_pages);
-        self.ui
-            .button(id!(social_msg_next_btn))
-            .set_visible(cx, msg_total_pages > 1 && msg_page > 0);
-        self.ui.label(id!(social_msg_page_lbl)).set_text(
+        self.ui.social_chat_list(id!(social_chat_list)).set_data(
             cx,
-            &if msg_total_pages > 1 {
-                format!("Page {}/{}", msg_page + 1, msg_total_pages)
-            } else {
-                String::new()
-            },
+            &thread_key,
+            all_msgs,
+            selected_id,
+            has_active_thread,
         );
-        let msg_slots = [
-            (
-                id!(social_msg_wrap_0),
-                id!(social_msg_lpad_0),
-                id!(social_msg_row_0),
-                id!(social_msg_rpad_0),
-            ),
-            (
-                id!(social_msg_wrap_1),
-                id!(social_msg_lpad_1),
-                id!(social_msg_row_1),
-                id!(social_msg_rpad_1),
-            ),
-            (
-                id!(social_msg_wrap_2),
-                id!(social_msg_lpad_2),
-                id!(social_msg_row_2),
-                id!(social_msg_rpad_2),
-            ),
-            (
-                id!(social_msg_wrap_3),
-                id!(social_msg_lpad_3),
-                id!(social_msg_row_3),
-                id!(social_msg_rpad_3),
-            ),
-            (
-                id!(social_msg_wrap_4),
-                id!(social_msg_lpad_4),
-                id!(social_msg_row_4),
-                id!(social_msg_rpad_4),
-            ),
-            (
-                id!(social_msg_wrap_5),
-                id!(social_msg_lpad_5),
-                id!(social_msg_row_5),
-                id!(social_msg_rpad_5),
-            ),
-        ];
-        for (slot, (wrap_id, lpad_id, btn_id, rpad_id)) in msg_slots.into_iter().enumerate() {
-            if let Some(m) = page_msgs.get(slot) {
-                let is_sel = selected_id == Some(m.id);
-                let who = if m.is_mine {
-                    "You".to_string()
-                } else {
-                    format!("@{}", m.sender_handle)
-                };
-                let mut lines = Vec::new();
-                lines.push(who);
-                if !m.body.is_empty() {
-                    lines.push(clip_text(&m.body, 140));
-                }
-                if let Some(t) = m.track_title.as_deref().filter(|s| !s.is_empty()) {
-                    let artist = m.track_artist.as_deref().unwrap_or("");
-                    if artist.is_empty() {
-                        lines.push(format!("Song Drop · {}", clip_text(t, 44)));
-                    } else {
-                        lines.push(format!(
-                            "Song Drop · {} — {}",
-                            clip_text(t, 34),
-                            clip_text(artist, 24)
-                        ));
-                    }
-                }
-                if let Some(pl) = m.playlist_title.as_deref().filter(|s| !s.is_empty()) {
-                    lines.push(format!("Playlist · {}", clip_text(pl, 38)));
-                }
-                if m.blend_friend_handle
-                    .as_deref()
-                    .is_some_and(|s| !s.is_empty())
-                {
-                    lines.push(format!("Ferric Blend · {}% match", m.blend_score));
-                }
-                if let Some(c) = m.jam_room_code.as_deref().filter(|s| s.len() == 6) {
-                    lines.push(format!("Jam Invite · Code {c}"));
-                }
-                let rx: Vec<String> = m
-                    .reactions
-                    .iter()
-                    .map(|r| format!("{} {}", reaction_label(&r.key), r.count))
-                    .collect();
-                if !rx.is_empty() {
-                    lines.push(rx.join("  ·  "));
-                }
-                self.ui.view(wrap_id).set_visible(cx, true);
-                self.ui.view(lpad_id).set_visible(cx, m.is_mine);
-                self.ui.view(rpad_id).set_visible(cx, !m.is_mine);
-                self.ui.button(btn_id).set_text(cx, &lines.join("\n"));
-                let mine_f = if m.is_mine { 1.0_f64 } else { 0.0_f64 };
-                let sel_f = if is_sel { 1.0_f64 } else { 0.0_f64 };
-                self.ui.button(btn_id).apply_over(
-                    cx,
-                    live! { draw_bg: { is_mine: (mine_f), selected: (sel_f) } },
-                );
-            } else {
-                self.ui.view(wrap_id).set_visible(cx, false);
-            }
-        }
         if let Some(sel) = self.active_chat_selected_message() {
             self.ui
                 .view(id!(social_msg_actions_row))
@@ -14565,23 +14941,37 @@ impl App {
             }
         }
 
-        let pl_ids = [
-            id!(social_prof_pl_0),
-            id!(social_prof_pl_1),
-            id!(social_prof_pl_2),
-        ];
+        let pl_rows = social_prof_pl_row_ids();
+        const PL_PER_PAGE: usize = 12;
         if let Some(sp) = &self.social_spotify_profile {
-            self.ui.label(id!(social_prof_name_lbl)).set_text(
+            let my_sp_uid = self.accounts.spotify_user_id.trim();
+            let is_self_sp = !my_sp_uid.is_empty() && sp.user_id.eq_ignore_ascii_case(my_sp_uid);
+            self.ui
+                .ferric_cover_art(id!(social_prof_avatar))
+                .set_visible(cx, true);
+            self.bind_cover_art_url(
                 cx,
-                &format!("{} (Spotify · {})", sp.display_name, sp.user_id),
+                self.ui.ferric_cover_art(id!(social_prof_avatar)),
+                sp.avatar_url.as_deref(),
+                None,
+                false,
+                0.4,
+                true,
             );
+            self.ui
+                .label(id!(social_prof_name_lbl))
+                .set_text(cx, &sp.display_name);
+            let meta_prefix = if is_self_sp {
+                "Your Spotify account · "
+            } else {
+                "Spotify Profile · "
+            };
             self.ui.label(id!(social_prof_meta_lbl)).set_text(
                 cx,
                 &format!(
-                    "{} Spotify followers · {} public playlists\nProfile: {}",
+                    "{meta_prefix}{} followers · {} public playlists",
                     sp.followers_count,
-                    sp.playlists.len(),
-                    sp.profile_url
+                    sp.playlists.len()
                 ),
             );
             self.ui
@@ -14589,7 +14979,7 @@ impl App {
                 .set_visible(cx, false);
             self.ui
                 .button(id!(social_prof_follow_btn))
-                .set_visible(cx, true);
+                .set_visible(cx, !is_self_sp);
             self.ui.button(id!(social_prof_follow_btn)).set_text(
                 cx,
                 if sp.is_following {
@@ -14614,30 +15004,55 @@ impl App {
                 .view(id!(social_prof_pl_hdr_wrap))
                 .set_visible(cx, !sp.playlists.is_empty());
             let sp_total = sp.playlists.len();
-            let sp_pages = sp_total.div_ceil(3).max(1);
+            let sp_pages = sp_total.div_ceil(PL_PER_PAGE).max(1);
             let sp_page = self.social_prof_pl_page.min(sp_pages - 1);
             self.ui
                 .view(id!(social_prof_pl_pager_row))
-                .set_visible(cx, sp_total > 3);
+                .set_visible(cx, sp_total > PL_PER_PAGE);
             self.ui.label(id!(social_prof_pl_page_lbl)).set_text(
                 cx,
                 &format!("Page {}/{sp_pages} ({sp_total} playlists)", sp_page + 1),
             );
-            for (i, btn_id) in pl_ids.into_iter().enumerate() {
-                if let Some(pl) = sp.playlists.get(sp_page * 3 + i) {
-                    self.ui.button(btn_id).set_visible(cx, true);
-                    let label = if pl.track_count > 0 {
-                        format!("+ Follow & Save: {} ({} songs)", pl.title, pl.track_count)
+            for (i, row_id) in pl_rows.into_iter().enumerate() {
+                let rv = self.ui.view(row_id);
+                if let Some(pl) = sp.playlists.get(sp_page * PL_PER_PAGE + i) {
+                    rv.set_visible(cx, true);
+                    rv.label(id!(title)).set_text(cx, &clip_text(&pl.title, 46));
+                    let sub = if pl.track_count > 0 {
+                        format!("{} songs · Click to view tracks", pl.track_count)
                     } else {
-                        format!("+ Follow & Save: {} (Public playlist)", pl.title)
+                        "Public playlist · Click to view tracks".to_string()
                     };
-                    self.ui.button(btn_id).set_text(cx, &label);
+                    rv.label(id!(sub)).set_text(cx, &sub);
+                    rv.button(id!(save_btn)).set_visible(cx, !is_self_sp);
+                    rv.button(id!(save_btn)).set_text(cx, "+ Save");
+                    self.bind_cover_art_url(
+                        cx,
+                        rv.ferric_cover_art(id!(art)),
+                        pl.cover_url.as_deref(),
+                        None,
+                        false,
+                        0.4,
+                        false,
+                    );
                 } else {
-                    self.ui.button(btn_id).set_visible(cx, false);
+                    rv.set_visible(cx, false);
                 }
             }
         } else if let Some(det) = &self.social_selected_profile {
             let p = &det.profile;
+            self.ui
+                .ferric_cover_art(id!(social_prof_avatar))
+                .set_visible(cx, true);
+            self.bind_cover_art_url(
+                cx,
+                self.ui.ferric_cover_art(id!(social_prof_avatar)),
+                p.avatar_url.as_deref(),
+                None,
+                false,
+                0.4,
+                true,
+            );
             let badge = if p.is_friend {
                 " · Mutual Friend"
             } else if p.follows_you && !p.is_following {
@@ -14698,30 +15113,46 @@ impl App {
                 .view(id!(social_prof_pl_hdr_wrap))
                 .set_visible(cx, !det.published_playlists.is_empty());
             let det_total = det.published_playlists.len();
-            let det_pages = det_total.div_ceil(3).max(1);
+            let det_pages = det_total.div_ceil(PL_PER_PAGE).max(1);
             let det_page = self.social_prof_pl_page.min(det_pages - 1);
             self.ui
                 .view(id!(social_prof_pl_pager_row))
-                .set_visible(cx, det_total > 3);
+                .set_visible(cx, det_total > PL_PER_PAGE);
             self.ui.label(id!(social_prof_pl_page_lbl)).set_text(
                 cx,
                 &format!("Page {}/{det_pages} ({det_total} playlists)", det_page + 1),
             );
-            for (i, btn_id) in pl_ids.into_iter().enumerate() {
-                if let Some(pl) = det.published_playlists.get(det_page * 3 + i) {
-                    self.ui.button(btn_id).set_visible(cx, true);
-                    self.ui.button(btn_id).set_text(
+            for (i, row_id) in pl_rows.into_iter().enumerate() {
+                let rv = self.ui.view(row_id);
+                if let Some(pl) = det.published_playlists.get(det_page * PL_PER_PAGE + i) {
+                    rv.set_visible(cx, true);
+                    rv.label(id!(title)).set_text(cx, &clip_text(&pl.title, 46));
+                    rv.label(id!(sub)).set_text(
                         cx,
                         &format!(
-                            "+ Save: {} ({} songs · {} saves)",
-                            pl.title, pl.track_count, pl.saves_count
+                            "{} songs · {} saves · Click to view tracks",
+                            pl.track_count, pl.saves_count
                         ),
                     );
+                    rv.button(id!(save_btn)).set_visible(cx, true);
+                    rv.button(id!(save_btn)).set_text(cx, "+ Save");
+                    self.bind_cover_art_url(
+                        cx,
+                        rv.ferric_cover_art(id!(art)),
+                        pl.cover_url.as_deref(),
+                        None,
+                        false,
+                        0.4,
+                        false,
+                    );
                 } else {
-                    self.ui.button(btn_id).set_visible(cx, false);
+                    rv.set_visible(cx, false);
                 }
             }
         } else {
+            self.ui
+                .ferric_cover_art(id!(social_prof_avatar))
+                .set_visible(cx, false);
             self.ui
                 .view(id!(social_prof_rel_row))
                 .set_visible(cx, false);
@@ -14746,8 +15177,8 @@ impl App {
             self.ui
                 .view(id!(social_prof_pl_pager_row))
                 .set_visible(cx, false);
-            for btn_id in pl_ids {
-                self.ui.button(btn_id).set_visible(cx, false);
+            for row_id in pl_rows {
+                self.ui.view(row_id).set_visible(cx, false);
             }
         }
 
@@ -17078,49 +17509,67 @@ impl App {
         if !force && self.last_radio_seed_id.as_deref() == Some(track.id.as_str()) {
             return;
         }
-        let Some(vid) = track.youtube_video_id.clone() else {
-            if self.queue.peek_upcoming(5).is_empty() {
-                let seed_locale = detect_track_locale(&track.title, &track.artist, &track.album);
-                let pool = self.home_quick_picks_pool();
-                let mut fallback: Vec<Track> = pool
-                    .iter()
-                    .filter(|t| {
-                        t.id != track.id && {
-                            let loc = detect_track_locale(&t.title, &t.artist, &t.album);
-                            loc == seed_locale
-                                || (seed_locale == MusicLocale::Indonesian
-                                    && loc == MusicLocale::GlobalEn)
-                        }
-                    })
-                    .take(15)
-                    .cloned()
-                    .collect();
-                if fallback.is_empty() {
-                    fallback = pool
-                        .into_iter()
-                        .filter(|t| t.id != track.id)
-                        .take(15)
-                        .collect();
-                }
-                if !fallback.is_empty() {
-                    self.queue.append_tracks(fallback);
-                    self.sync_next_deck_to_engine();
-                    self.prefetch_next_online_track();
-                }
-            }
-            return;
-        };
         let Some(tx) = self.bg_tx.clone() else {
             return;
         };
         self.last_radio_seed_id = Some(track.id.clone());
         self.radio_loading = true;
         let session = self.current_ytm_session();
+        let sp_tok = self.active_spotify_write_token();
+        let liked_ids: std::collections::HashSet<String> = self
+            .all_tracks
+            .iter()
+            .filter(|t| t.liked)
+            .filter_map(|t| t.spotify_id.clone())
+            .collect();
+        let exclude_sids: Vec<String> = self
+            .queue
+            .tracks()
+            .iter()
+            .filter_map(|t| t.spotify_id.clone())
+            .take(30)
+            .collect();
+        let seed_track = track.clone();
         let seed_track_id = track.id.clone();
         let seed_title = track.title.clone();
         let seed_artist = track.artist.clone();
         let seed_album = track.album.clone();
+        let seed_vid = track.youtube_video_id.clone();
+        let seed_dur = track.duration_ms;
         thread::spawn(move || {
+            // 1. Spotify-parity Song Radio first when Spotify is signed in
+            if let Some(tok) = sp_tok.as_deref()
+                && let Ok(sp_tracks) =
+                    fetch_spotify_radio_for_track(tok, &seed_track, &exclude_sids, &liked_ids, 20)
+                && !sp_tracks.is_empty()
+            {
+                let _ = tx.send(BgMessage::RadioLoaded {
+                    seed_track_id,
+                    seed_title,
+                    tracks: sp_tracks,
+                });
+                SignalToUI::set_ui_signal();
+                return;
+            }
+            // 2. YouTube Music Song Radio fallback (resolves video ID on-demand for Spotify/local seeds)
+            let resolved_vid = seed_vid.or_else(|| {
+                resolve_best_video_id_for_track_with_duration(
+                    &session,
+                    &seed_title,
+                    &seed_artist,
+                    seed_dur,
+                )
+                .ok()
+                .flatten()
+            });
+            let Some(vid) = resolved_vid else {
+                let _ = tx.send(BgMessage::RadioFailed {
+                    seed_track_id,
+                    error: "No radio seed available".to_string(),
+                });
+                SignalToUI::set_ui_signal();
+                return;
+            };
             match fetch_radio_up_next_for_track(
                 &session,
                 &vid,
@@ -17150,6 +17599,7 @@ impl App {
                     });
                 }
             }
+            SignalToUI::set_ui_signal();
         });
     }
 
@@ -19018,13 +19468,8 @@ impl App {
         }
 
         self.load_lyrics_for_track(cx, track);
-        // Fast O(recents) recents refresh instead of rebuilding all Album/Artist groups on every Next press
-        let recents: Vec<Track> = self
-            .session_state
-            .recent_track_ids
-            .iter()
-            .filter_map(|id| self.all_tracks.iter().find(|t| &t.id == id).cloned())
-            .collect();
+        // Fast merged recents refresh (session + cloud/local play_history + recent_track_meta)
+        let recents = self.resolve_recent_tracks(60);
         self.ui.label(id!(recents_sub_lbl)).set_text(
             cx,
             &format!(
@@ -19530,12 +19975,54 @@ impl App {
                 self.rich_home.shelves.rotate_left(2);
             }
         }
+        let sp_tok = (mood_index == 0)
+            .then(|| self.active_spotify_write_token())
+            .flatten();
+        let status_txt = if sp_tok.is_some() {
+            "Refreshing Spotify & YouTube Music..."
+        } else {
+            "Refreshing YouTube Music..."
+        };
         self.ui.button(id!(home_retry_btn)).set_visible(cx, false);
-        self.ui
-            .label(id!(home_status_lbl))
-            .set_text(cx, "Refreshing YouTube Music...");
+        self.ui.label(id!(home_status_lbl)).set_text(cx, status_txt);
         self.refresh_home_ui(cx);
         self.ui.redraw(cx);
+
+        if let Some(tok) = sp_tok {
+            let tx_sp = tx.clone();
+            let rot_epoch = self.home_more_cycle;
+            let liked_ids: std::collections::HashSet<String> = self
+                .all_tracks
+                .iter()
+                .filter(|t| t.liked)
+                .filter_map(|t| t.spotify_id.clone())
+                .collect();
+            let fallback_seeds: Vec<Track> = self
+                .resolve_recent_tracks(16)
+                .into_iter()
+                .chain(self.all_tracks.iter().filter(|t| t.liked).take(16).cloned())
+                .take(24)
+                .collect();
+            let _ = thread::Builder::new()
+                .name("ferric-sp-home".to_string())
+                .spawn(move || {
+                    let home = fetch_spotify_rich_home(&tok, fresh_seed).unwrap_or_default();
+                    let quick_picks =
+                        fetch_spotify_quick_picks(&tok, rot_epoch, &fallback_seeds, &liked_ids)
+                            .unwrap_or_default();
+                    if !home.shortcuts.is_empty()
+                        || !home.shelves.is_empty()
+                        || !quick_picks.is_empty()
+                    {
+                        let _ = tx_sp.send(BgMessage::SpotifyRichHomeLoaded {
+                            seq,
+                            home: Box::new(home),
+                            quick_picks,
+                        });
+                        SignalToUI::set_ui_signal();
+                    }
+                });
+        }
 
         thread::spawn(move || {
             match fetch_rich_home(&session, mood_params.as_deref(), fresh_seed, &taste) {
@@ -19553,6 +20040,7 @@ impl App {
                     });
                 }
             }
+            SignalToUI::set_ui_signal();
         });
     }
 
@@ -21817,6 +22305,9 @@ impl App {
         // 0a. Guarantee Win32 subclass hook is attached to the real MakepadWindow HWND
         // (no-op single atomic load once installed).
         win32_install_window_hooks();
+        if !self.deferred_startup_done {
+            self.run_deferred_startup(cx);
+        }
 
         // 0b. Multi-stage & idle working-set / DXGI trim (releases DX11 shader/staging pools,
         // SQLite page cache, and artwork decode scratch so Ferric stays lean open and in tray).
@@ -22299,8 +22790,6 @@ impl App {
                         continue;
                     }
                     let home = *home;
-                    let pick_n = home.quick_picks.len();
-                    let shelf_n = home.shelves.len();
                     if !home.visitor_data.is_empty() {
                         self.accounts.youtube_visitor_data = home.visitor_data.clone();
                     }
@@ -22312,6 +22801,32 @@ impl App {
                     };
                     let mut merged = home;
                     merged.chips = saved_chips;
+                    // If Spotify Home already arrived for this `seq`, keep Spotify Shortcuts/Shelves/Picks
+                    // at the top and append YTM shelves/picks behind them without duplicates.
+                    if mood_index == 0 && self.spotify_home_applied_seq == seq {
+                        let mut picks = self.rich_home.quick_picks.clone();
+                        let mut seen_p: std::collections::HashSet<String> =
+                            picks.iter().map(|t| t.id.clone()).collect();
+                        for t in merged.quick_picks {
+                            if seen_p.insert(t.id.clone()) {
+                                picks.push(t);
+                            }
+                        }
+                        let mut shelves = self.rich_home.shelves.clone();
+                        for s in merged.shelves {
+                            if !s.cards.is_empty()
+                                && !shelves
+                                    .iter()
+                                    .any(|e| e.title.eq_ignore_ascii_case(&s.title))
+                            {
+                                shelves.push(s);
+                            }
+                        }
+                        merged.quick_picks = picks;
+                        merged.shelves = shelves;
+                    }
+                    let pick_n = merged.quick_picks.len();
+                    let shelf_n = merged.shelves.len();
                     self.active_mood_idx = mood_index;
                     self.home_loading_more = false;
                     self.ui.button(id!(home_retry_btn)).set_visible(cx, false);
@@ -22356,6 +22871,118 @@ impl App {
                             .set_tracks(self.rich_home.quick_picks.clone(), Some(0));
                         self.play_track(cx, first);
                     }
+                }
+                BgMessage::SpotifyRichHomeLoaded {
+                    seq,
+                    home,
+                    quick_picks,
+                } => {
+                    if seq != self.home_request_seq || self.active_mood_idx != 0 {
+                        continue;
+                    }
+                    let sp_home = *home;
+                    self.spotify_home_applied_seq = seq;
+                    let map_card =
+                        |c: &ferric_providers::spotify_web::SpotifyHomeCard| YtmShelfCard {
+                            id: c.id.clone(),
+                            title: c.title.clone(),
+                            subtitle: c.subtitle.clone(),
+                            kind: match c.kind {
+                                SpotifyHomeCardKind::Playlist => YtmCardKind::Playlist,
+                                SpotifyHomeCardKind::Album => YtmCardKind::Album,
+                                SpotifyHomeCardKind::Artist => YtmCardKind::Artist,
+                                SpotifyHomeCardKind::Track => YtmCardKind::Song,
+                            },
+                            browse_id: Some(c.browse_id.clone()),
+                            video_id: None,
+                            thumbnail_url: c.thumbnail_url.clone(),
+                        };
+                    let mut sp_shelves: Vec<YtmHomeShelf> = Vec::new();
+                    if !sp_home.shortcuts.is_empty() {
+                        sp_shelves.push(YtmHomeShelf {
+                            title: "Jump back in".to_string(),
+                            cards: sp_home.shortcuts.iter().map(map_card).collect(),
+                        });
+                    }
+                    for shelf in &sp_home.shelves {
+                        if !shelf.cards.is_empty() {
+                            sp_shelves.push(YtmHomeShelf {
+                                title: shelf.title.clone(),
+                                cards: shelf.cards.iter().map(map_card).collect(),
+                            });
+                        }
+                    }
+                    if !quick_picks.is_empty() {
+                        let mut merged_picks = quick_picks;
+                        let mut seen: std::collections::HashSet<String> =
+                            merged_picks.iter().map(|t| t.id.clone()).collect();
+                        for t in &self.rich_home.quick_picks {
+                            if seen.insert(t.id.clone()) {
+                                merged_picks.push(t.clone());
+                            }
+                        }
+                        self.rich_home.quick_picks = merged_picks;
+                    }
+                    if !sp_shelves.is_empty() {
+                        let mut merged_shelves = sp_shelves;
+                        for s in &self.rich_home.shelves {
+                            if !s.cards.is_empty()
+                                && !merged_shelves
+                                    .iter()
+                                    .any(|e| e.title.eq_ignore_ascii_case(&s.title))
+                            {
+                                merged_shelves.push(s.clone());
+                            }
+                        }
+                        self.rich_home.shelves = merged_shelves;
+                    }
+                    self.request_artwork_for_tracks(&self.rich_home.quick_picks.clone());
+                    let all_cards: Vec<YtmShelfCard> = self
+                        .rich_home
+                        .shelves
+                        .iter()
+                        .flat_map(|s| s.cards.iter().take(5).cloned())
+                        .collect();
+                    self.request_artwork_for_cards(&all_cards);
+                    self.record_home_shown_items();
+                    if !window_hidden {
+                        self.ui.label(id!(home_status_lbl)).set_text(
+                            cx,
+                            &format!(
+                                "Spotify + YTM · {} picks · {} shelves",
+                                self.rich_home.quick_picks.len(),
+                                self.rich_home.shelves.len()
+                            ),
+                        );
+                        self.refresh_home_ui(cx);
+                        cx.redraw_all();
+                    } else {
+                        self.ui_dirty_while_hidden = true;
+                    }
+                }
+                BgMessage::StorageStatsLoaded {
+                    audio_bytes,
+                    art_bytes,
+                } => {
+                    self.ui.label(id!(cache_stats_lbl)).set_text(
+                        cx,
+                        &format!(
+                            "Audio Stream Cache: {} / 512 MB (auto-clean) · Artwork Cache: {} / 128 MB (auto-clean)",
+                            format_bytes_mb(audio_bytes),
+                            format_bytes_mb(art_bytes)
+                        ),
+                    );
+                }
+                BgMessage::DeferredHardwareReady {
+                    output_devices,
+                    lan_ip,
+                } => {
+                    self.output_devices = output_devices;
+                    if !lan_ip.is_empty() {
+                        self.lan_ip = lan_ip;
+                    }
+                    self.refresh_output_device_ui(cx);
+                    self.refresh_connect_panel(cx);
                 }
                 BgMessage::YtmRichHomeFailed { seq, error: err } => {
                     if seq != self.home_request_seq {
@@ -22562,7 +23189,11 @@ impl App {
                             .collect::<VecDeque<_>>();
                         let mut blended: Vec<Track> =
                             Vec::with_capacity(radio_iter.len() + personal_pool.len());
-                        let mut last_artist = seed_artist;
+                        let mut recent_artists: VecDeque<String> = VecDeque::with_capacity(4);
+                        if !seed_artist.is_empty() {
+                            recent_artists.push_back(seed_artist);
+                        }
+                        let mut last_album = cur.album.trim().to_ascii_lowercase();
                         let mut slot = 0usize;
                         let mut deferrals = 0usize;
                         let max_deferrals = radio_iter.len().saturating_add(personal_pool.len());
@@ -22579,8 +23210,11 @@ impl App {
                                 break;
                             };
                             let ak = primary_artist_key(&t.artist);
-                            if !ak.is_empty()
-                                && ak == last_artist
+                            let alb = t.album.trim().to_ascii_lowercase();
+                            let artist_cooling =
+                                !ak.is_empty() && recent_artists.iter().any(|r| r == &ak);
+                            let same_album = !alb.is_empty() && alb == last_album;
+                            if (artist_cooling || same_album)
                                 && !radio_iter.is_empty()
                                 && deferrals < max_deferrals
                             {
@@ -22591,8 +23225,12 @@ impl App {
                             }
                             deferrals = 0;
                             if !ak.is_empty() {
-                                last_artist = ak;
+                                if recent_artists.len() >= 3 {
+                                    recent_artists.pop_front();
+                                }
+                                recent_artists.push_back(ak);
                             }
+                            last_album = alb;
                             blended.push(t);
                             slot += 1;
                         }
@@ -23221,6 +23859,16 @@ impl App {
                     Ok(boxed) => {
                         let (sess, detail) = *boxed;
                         self.cloud_sync_session = Some(sess);
+                        if let Some(cache) = &mut self.artwork {
+                            if let Some(av) = detail.profile.avatar_url.as_deref() {
+                                let _ = cache.request_url(av);
+                            }
+                            for pl in &detail.published_playlists {
+                                if let Some(cv) = pl.cover_url.as_deref() {
+                                    let _ = cache.request_url(cv);
+                                }
+                            }
+                        }
                         self.social_spotify_profile = None;
                         self.social_blend = None;
                         self.social_prof_pl_page = 0;
@@ -23365,7 +24013,6 @@ impl App {
                         self.social_active_peer = None;
                         self.social_active_group_id = Some(grp.group_id.clone());
                         self.social_thread = None;
-                        self.social_msg_page = 0;
                         self.social_selected_msg_id = None;
                         if self.social_editing_msg_id.take().is_some() {
                             self.ui
@@ -23482,7 +24129,6 @@ impl App {
                         self.ui
                             .text_input(id!(social_msg_body_input))
                             .set_text(cx, "");
-                        self.social_msg_page = 0;
                         self.show_toast(cx, "Sent!");
                         self.spawn_social_inbox();
                         if let Some(gid) = self.social_active_group_id.clone() {
@@ -23492,6 +24138,58 @@ impl App {
                         }
                     }
                     Err(e) => self.handle_social_error(cx, "Send failed", &e),
+                },
+                BgMessage::SocialPlaylistPreviewLoaded(res) => match res {
+                    Ok(boxed) => {
+                        let (sess_opt, bundle) = *boxed;
+                        if let Some(sess) = sess_opt {
+                            self.cloud_sync_session = Some(sess);
+                        }
+                        let detail_id = format!("social:preview:{}", bundle.playlist.playlist_id);
+                        if self.detail_state.id == detail_id {
+                            let tracks: Vec<Track> = bundle
+                                .tracks
+                                .iter()
+                                .map(ferric_providers::social::SocialSharedTrack::into_track)
+                                .collect();
+                            let n = tracks.len();
+                            self.request_artwork_for_tracks(&tracks);
+                            if let Some(url) = bundle.playlist.cover_url.as_deref()
+                                && let Some(cache) = &mut self.artwork
+                            {
+                                let _ = cache.request_url(url);
+                            }
+                            self.detail_tracks = Rc::new(tracks.clone());
+                            self.detail_state = DetailViewState {
+                                id: detail_id,
+                                title: bundle.playlist.title,
+                                subtitle: format!(
+                                    "By @{} · {n} songs · {} saves",
+                                    bundle.playlist.owner_handle, bundle.playlist.saves_count
+                                ),
+                                description: bundle.playlist.description,
+                                kind: YtmCardKind::Playlist,
+                                is_radio_station: false,
+                                thumbnail_url: bundle.playlist.cover_url.or_else(|| {
+                                    tracks.first().and_then(|t| t.thumbnail_url.clone())
+                                }),
+                                share_url: None,
+                                loading: false,
+                                tracks,
+                            };
+                            self.rebuild_detail_tracks_view();
+                            if let Some(hist) = &mut self.nav_history {
+                                hist.update_current_detail(&self.detail_state);
+                            }
+                            self.refresh_detail_hero(cx);
+                            cx.redraw_all();
+                        }
+                    }
+                    Err(e) => {
+                        self.detail_state.loading = false;
+                        self.detail_state.subtitle = format!("Could not load playlist: {e}");
+                        self.refresh_detail_hero(cx);
+                    }
                 },
                 BgMessage::SocialPlaylistPublished(res) => match res {
                     Ok(boxed) => {
@@ -23592,10 +24290,21 @@ impl App {
                 }
                 BgMessage::SpotifyProfileLoaded(res) => match res {
                     Ok(prof) => {
+                        let prof = *prof;
+                        if let Some(cache) = &mut self.artwork {
+                            if let Some(av) = prof.avatar_url.as_deref() {
+                                let _ = cache.request_url(av);
+                            }
+                            for pl in &prof.playlists {
+                                if let Some(cv) = pl.cover_url.as_deref() {
+                                    let _ = cache.request_url(cv);
+                                }
+                            }
+                        }
                         self.social_selected_profile = None;
                         self.social_blend = None;
                         self.social_prof_pl_page = 0;
-                        self.social_spotify_profile = Some(*prof);
+                        self.social_spotify_profile = Some(prof);
                         if self.social_open {
                             self.render_social_modal(cx);
                         }
@@ -25045,7 +25754,6 @@ impl App {
                             self.social_active_peer = None;
                             self.social_active_group_id = Some(g.group_id.clone());
                             self.social_thread = None;
-                            self.social_msg_page = 0;
                             self.social_selected_msg_id = None;
                             if self.social_editing_msg_id.take().is_some() {
                                 self.ui
@@ -25263,39 +25971,17 @@ impl App {
         {
             self.spawn_social_group_delete(gid);
         }
-        if self.ui.button(id!(social_msg_prev_btn)).clicked(actions) {
-            let total_pages = self.filtered_chat_messages_page().2;
-            if self.social_msg_page + 1 < total_pages {
-                self.social_msg_page += 1;
-                self.render_social_modal(cx);
-            }
-        }
-        if self.ui.button(id!(social_msg_next_btn)).clicked(actions) {
-            self.social_msg_page = self.social_msg_page.saturating_sub(1);
-            self.render_social_modal(cx);
-        }
-        for (slot, btn_id) in [
-            id!(social_msg_row_0),
-            id!(social_msg_row_1),
-            id!(social_msg_row_2),
-            id!(social_msg_row_3),
-            id!(social_msg_row_4),
-            id!(social_msg_row_5),
-        ]
-        .into_iter()
-        .enumerate()
+        if let Some(picked_id) = self
+            .ui
+            .social_chat_list(id!(social_chat_list))
+            .selected_message(actions)
         {
-            if self.ui.button(btn_id).clicked(actions) {
-                let picked_id = self.filtered_chat_messages_page().0.get(slot).map(|m| m.id);
-                if let Some(id) = picked_id {
-                    self.social_selected_msg_id = if self.social_selected_msg_id == Some(id) {
-                        None
-                    } else {
-                        Some(id)
-                    };
-                    self.render_social_modal(cx);
-                }
-            }
+            self.social_selected_msg_id = if self.social_selected_msg_id == Some(picked_id) {
+                None
+            } else {
+                Some(picked_id)
+            };
+            self.render_social_modal(cx);
         }
         if self
             .ui
@@ -25425,30 +26111,49 @@ impl App {
                 .is_some()
         {
             let body = self.ui.text_input(id!(social_msg_body_input)).text();
-            if body.trim().is_empty() {
+            let trimmed = body.trim().to_string();
+            if trimmed.is_empty() {
                 self.show_toast(cx, "Write a message first");
             } else if let Some((edit_id, is_grp)) = self.social_editing_msg_id.take() {
                 self.ui
                     .text_input(id!(social_msg_body_input))
                     .set_text(cx, "");
-                self.spawn_social_message_edit(edit_id, is_grp, body);
+                self.spawn_social_message_edit(edit_id, is_grp, trimmed);
                 self.render_social_modal(cx);
-            } else if let Some(gid) = self.social_active_group_id.clone() {
-                self.spawn_social_send_message(
-                    ferric_providers::social::SocialSendMessageRequest {
-                        group_id: Some(gid),
-                        body,
-                        ..Default::default()
-                    },
-                );
-            } else if let Some(peer) = self.social_active_peer.clone() {
-                self.spawn_social_send_message(
-                    ferric_providers::social::SocialSendMessageRequest {
-                        recipient_handle: peer,
-                        body,
-                        ..Default::default()
-                    },
-                );
+            } else if self.social_active_group_id.is_some() || self.social_active_peer.is_some() {
+                let target_key = self
+                    .social_active_group_id
+                    .as_deref()
+                    .or(self.social_active_peer.as_deref())
+                    .unwrap_or("");
+                let dedup_key = format!("{target_key}|{trimmed}");
+                let is_rapid_dup = self.social_msg_last_sent.as_ref().is_some_and(|(k, at)| {
+                    k == &dedup_key && at.elapsed() < Duration::from_millis(1500)
+                });
+                if !is_rapid_dup {
+                    self.social_msg_last_sent = Some((dedup_key, Instant::now()));
+                    // Clear input immediately BEFORE network send so rapid Enter taps can never duplicate!
+                    self.ui
+                        .text_input(id!(social_msg_body_input))
+                        .set_text(cx, "");
+                    if let Some(gid) = self.social_active_group_id.clone() {
+                        self.spawn_social_send_message(
+                            ferric_providers::social::SocialSendMessageRequest {
+                                group_id: Some(gid),
+                                body: trimmed,
+                                ..Default::default()
+                            },
+                        );
+                    } else if let Some(peer) = self.social_active_peer.clone() {
+                        self.spawn_social_send_message(
+                            ferric_providers::social::SocialSendMessageRequest {
+                                recipient_handle: peer,
+                                body: trimmed,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
             } else {
                 self.show_toast(cx, "Open a chat or group first");
             }
@@ -25763,7 +26468,10 @@ impl App {
         }
         if self.ui.button(id!(social_prof_follow_btn)).clicked(actions) {
             if let Some(sp) = self.social_spotify_profile.clone() {
-                if let (Some(tok), Some(tx)) =
+                let my_sp_uid = self.accounts.spotify_user_id.trim();
+                if !my_sp_uid.is_empty() && sp.user_id.eq_ignore_ascii_case(my_sp_uid) {
+                    self.show_toast(cx, "That is your own Spotify account");
+                } else if let (Some(tok), Some(tx)) =
                     (self.active_spotify_write_token(), self.bg_tx.clone())
                 {
                     let uid = sp.user_id;
@@ -25859,32 +26567,37 @@ impl App {
             } else {
                 0
             };
-            let pages = total.div_ceil(3).max(1);
+            let pages = total.div_ceil(12).max(1);
             if self.social_prof_pl_page + 1 < pages {
                 self.social_prof_pl_page += 1;
                 self.render_social_modal(cx);
             }
         }
-        for (i, btn_id) in [
-            id!(social_prof_pl_0),
-            id!(social_prof_pl_1),
-            id!(social_prof_pl_2),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if self.ui.button(btn_id).clicked(actions) {
+        for (i, row_id) in social_prof_pl_row_ids().into_iter().enumerate() {
+            let rv = self.ui.view(row_id);
+            let save_clicked = rv.button(id!(save_btn)).clicked(actions);
+            let open_clicked = !save_clicked
+                && (rv.ferric_cover_art(id!(art)).clicked(actions) || view_clicked(&rv, actions));
+            if save_clicked || open_clicked {
                 if let Some(sp) = self.social_spotify_profile.clone() {
-                    let pages = sp.playlists.len().div_ceil(3).max(1);
+                    let pages = sp.playlists.len().div_ceil(12).max(1);
                     let page = self.social_prof_pl_page.min(pages - 1);
-                    if let Some(pl) = sp.playlists.get(page * 3 + i) {
-                        self.spawn_spotify_playlist_save(pl.id.clone());
+                    if let Some(pl) = sp.playlists.get(page * 12 + i) {
+                        if save_clicked {
+                            self.spawn_spotify_playlist_save(pl.id.clone());
+                        } else {
+                            self.open_spotify_playlist_preview(cx, pl);
+                        }
                     }
                 } else if let Some(det) = self.social_selected_profile.clone() {
-                    let pages = det.published_playlists.len().div_ceil(3).max(1);
+                    let pages = det.published_playlists.len().div_ceil(12).max(1);
                     let page = self.social_prof_pl_page.min(pages - 1);
-                    if let Some(pl) = det.published_playlists.get(page * 3 + i) {
-                        self.spawn_social_fetch_playlist(pl.playlist_id.clone());
+                    if let Some(pl) = det.published_playlists.get(page * 12 + i) {
+                        if save_clicked {
+                            self.spawn_social_fetch_playlist(pl.playlist_id.clone());
+                        } else {
+                            self.spawn_social_preview_playlist(cx, pl);
+                        }
                     }
                 }
             }
@@ -27925,11 +28638,9 @@ impl App {
         // History clicks in Right Sidebar
         let cur_id = self.queue.current().map(|t| t.id.clone());
         let hist_tracks: Vec<Track> = self
-            .session_state
-            .recent_track_ids
-            .iter()
-            .filter(|id| cur_id.as_deref() != Some(id.as_str()))
-            .filter_map(|id| self.all_tracks.iter().find(|t| &t.id == id).cloned())
+            .resolve_recent_tracks(12)
+            .into_iter()
+            .filter(|t| cur_id.as_deref() != Some(t.id.as_str()))
             .take(3)
             .collect();
         for (i, rid) in [id!(qh_0), id!(qh_1), id!(qh_2)].into_iter().enumerate() {
@@ -30824,6 +31535,23 @@ fn sidebar_pin_slot_ids() -> [&'static [LiveId]; 40] {
         id!(pin_slot_37),
         id!(pin_slot_38),
         id!(pin_slot_39),
+    ]
+}
+
+fn social_prof_pl_row_ids() -> [&'static [LiveId]; 12] {
+    [
+        id!(social_prof_pl_row_0),
+        id!(social_prof_pl_row_1),
+        id!(social_prof_pl_row_2),
+        id!(social_prof_pl_row_3),
+        id!(social_prof_pl_row_4),
+        id!(social_prof_pl_row_5),
+        id!(social_prof_pl_row_6),
+        id!(social_prof_pl_row_7),
+        id!(social_prof_pl_row_8),
+        id!(social_prof_pl_row_9),
+        id!(social_prof_pl_row_10),
+        id!(social_prof_pl_row_11),
     ]
 }
 

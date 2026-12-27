@@ -1414,6 +1414,166 @@ impl LibraryDb {
         Ok(out)
     }
 
+    /// Return the unified Recently Played list ordered newest-first, merging:
+    /// 1. Live `session_recent_ids` played on this device,
+    /// 2. Chronological `play_history` (including cloud-synced plays from other devices),
+    /// 3. `recent_track_meta` entries started recently even if skipped before scrobble threshold.
+    ///
+    /// Hydrates full `Track` records from `tracks` -> `recent_track_meta` -> `play_history` metadata.
+    pub fn list_recent_tracks_merged(
+        &self,
+        session_recent_ids: &[String],
+        limit: usize,
+    ) -> CoreResult<Vec<Track>> {
+        let cap = limit.clamp(1, 200);
+        let mut ordered_ids: Vec<String> = Vec::with_capacity(cap);
+        let mut seen = std::collections::HashSet::with_capacity(cap * 2);
+
+        for raw in session_recent_ids {
+            let id = raw.trim();
+            if !id.is_empty() && seen.insert(id.to_string()) {
+                ordered_ids.push(id.to_string());
+                if ordered_ids.len() >= cap {
+                    break;
+                }
+            }
+        }
+
+        let mut ph_fallback: HashMap<String, Track> = HashMap::new();
+        {
+            let fetch_lim = (cap as i64).saturating_mul(2).max(80);
+            let mut stmt = self.conn.prepare(
+                "SELECT track_id, title, artist, album, duration_ms, source, thumbnail_url \
+                 FROM play_history \
+                 WHERE id IN (\
+                     SELECT MAX(id) FROM play_history \
+                     WHERE trim(track_id) != '' \
+                     GROUP BY track_id\
+                 ) \
+                 ORDER BY played_at DESC, id DESC \
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([fetch_lim], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
+                    r.get::<_, String>(5).unwrap_or_default(),
+                    r.get::<_, Option<String>>(6).unwrap_or(None),
+                ))
+            })?;
+            for item in rows {
+                let (track_id, title, artist, album, duration_ms, source_raw, thumb) = item?;
+                let tid = track_id.trim();
+                if tid.is_empty() {
+                    continue;
+                }
+                if ordered_ids.len() < cap && seen.insert(tid.to_string()) {
+                    ordered_ids.push(tid.to_string());
+                }
+                if !title.trim().is_empty() {
+                    let src = if source_raw.eq_ignore_ascii_case("spotify")
+                        || tid.starts_with("spotify:")
+                    {
+                        TrackSource::Spotify
+                    } else if source_raw.eq_ignore_ascii_case("local") {
+                        TrackSource::Local
+                    } else if source_raw.eq_ignore_ascii_case("subsonic")
+                        || tid.starts_with("subsonic:")
+                    {
+                        TrackSource::Subsonic
+                    } else {
+                        TrackSource::YouTubeMusic
+                    };
+                    let spotify_id = tid
+                        .strip_prefix("spotify:")
+                        .filter(|s| !s.is_empty() && !s.contains(':'))
+                        .map(ToOwned::to_owned);
+                    let youtube_video_id = tid
+                        .strip_prefix("yt:video:")
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    ph_fallback.insert(
+                        tid.to_string(),
+                        Track {
+                            id: tid.to_string(),
+                            title: title.trim().to_string(),
+                            artist: if artist.trim().is_empty() {
+                                "Unknown Artist".to_string()
+                            } else {
+                                artist.trim().to_string()
+                            },
+                            album: album.trim().to_string(),
+                            duration_ms,
+                            path: None,
+                            source: src,
+                            codec: if src == TrackSource::Spotify {
+                                "SPOTIFY".to_string()
+                            } else {
+                                "YT OPUS".to_string()
+                            },
+                            sample_rate: 48_000,
+                            bit_depth: 16,
+                            bitrate_kbps: 160,
+                            isrc: None,
+                            spotify_id,
+                            youtube_video_id,
+                            thumbnail_url: thumb
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty()),
+                            replay_gain_db: 0,
+                            liked: false,
+                        },
+                    );
+                }
+            }
+        }
+
+        if ordered_ids.len() < cap {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM recent_track_meta \
+                 WHERE trim(id) != '' \
+                 ORDER BY updated_at DESC \
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([cap as i64], |r| r.get::<_, String>(0))?;
+            for item in rows {
+                let id = item?;
+                let tid = id.trim();
+                if !tid.is_empty() && seen.insert(tid.to_string()) {
+                    ordered_ids.push(tid.to_string());
+                    if ordered_ids.len() >= cap {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if ordered_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let hydrated = self.list_recent_tracks_by_ids(&ordered_ids)?;
+        let mut by_id: HashMap<String, Track> =
+            hydrated.into_iter().map(|t| (t.id.clone(), t)).collect();
+
+        let mut out = Vec::with_capacity(ordered_ids.len());
+        for id in ordered_ids {
+            if let Some(track) = by_id.remove(&id) {
+                out.push(track);
+            } else if let Some(fb) = ph_fallback.remove(&id) {
+                out.push(fb);
+            }
+        }
+        if out.iter().any(|t| !t.id.starts_with("demo:")) {
+            out.retain(|t| !t.id.starts_with("demo:"));
+        }
+        out.truncate(cap);
+        Ok(out)
+    }
+
     pub fn list_tracks_by_ids(&self, ids: &[String]) -> CoreResult<Vec<Track>> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -4291,5 +4451,41 @@ mod tests {
         let rewound = fresh.get_cloud_sync_cursor("spotify:user42");
         assert_eq!(rewound.push_played_at, ts - 501);
         assert_eq!(rewound.push_row_id, 0);
+
+        let recent_meta_track = Track {
+            id: "yt:video:skipped_early".to_string(),
+            title: "La Vie En Rose".to_string(),
+            artist: "Elise Azkoul".to_string(),
+            album: "Single".to_string(),
+            duration_ms: 190_000,
+            path: None,
+            source: TrackSource::YouTubeMusic,
+            codec: "YT OPUS".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 160,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: Some("skipped_early".to_string()),
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+        fresh
+            .upsert_recent_track_meta(&recent_meta_track)
+            .expect("upsert recent meta");
+        let merged = fresh
+            .list_recent_tracks_merged(&["yt:video:skipped_early".to_string()], 20)
+            .expect("merged recents");
+        assert!(
+            merged.len() >= 3,
+            "expected session + play_history + recent_track_meta tracks, got {}",
+            merged.len()
+        );
+        assert_eq!(merged[0].id, "yt:video:skipped_early");
+        assert!(
+            merged.iter().any(|t| t.id == "yt:video:abc"),
+            "cloud/remote play_history track must appear in merged recents"
+        );
     }
 }

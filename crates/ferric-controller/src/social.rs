@@ -542,6 +542,21 @@ impl FerricController {
         Ok(summary)
     }
 
+    pub fn social_get_playlist(
+        &self,
+        playlist_id: String,
+        record_save: bool,
+    ) -> ControllerResult<ferric_providers::social::SocialSharedPlaylistBundle> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let res = ferric_providers::social::social_get_playlist(
+            &proof,
+            cached,
+            &playlist_id,
+            record_save,
+        );
+        self.finish_social_call(&proof, res)
+    }
+
     pub fn social_save_shared_playlist(&self, playlist_id: String) -> ControllerResult<Playlist> {
         let (proof, cached) = self.extract_social_auth()?;
         let bundle = self.finish_social_call(
@@ -912,13 +927,25 @@ impl FerricController {
 
     /// Spotify-Native Social: follow or unfollow another Spotify user on the signed-in account.
     pub fn spotify_follow_user(&self, raw_user_id: String, follow: bool) -> ControllerResult<()> {
-        let tok = {
+        let (tok, self_sp_id) = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            active_spotify_token(&st.accounts)
+            (
+                active_spotify_token(&st.accounts),
+                st.accounts.spotify_user_id.trim().to_string(),
+            )
+        };
+        let Some(tok) = tok else {
+            return Err(ControllerError::State(
+                "Sign in to Spotify first to follow Spotify users".to_string(),
+            ));
+        };
+        let target_clean =
+            ferric_providers::spotify_web::parse_spotify_user_id(&raw_user_id).unwrap_or_default();
+        if !self_sp_id.is_empty() && target_clean.eq_ignore_ascii_case(&self_sp_id) {
+            return Err(ControllerError::State(
+                "You cannot follow your own Spotify account".to_string(),
+            ));
         }
-        .ok_or_else(|| {
-            ControllerError::State("Sign in to Spotify first to follow Spotify users".to_string())
-        })?;
         match set_spotify_follow_user(&tok, &raw_user_id, follow) {
             Ok(()) => {
                 self.sink.on_toast(if follow {

@@ -10,7 +10,7 @@ pub mod offline;
 pub mod social;
 pub mod types;
 
-use crate::accounts::active_ytm_session;
+use crate::accounts::{active_spotify_token, active_ytm_session};
 use crate::events::ControllerEventSink;
 use crate::types::{HomeSnapshot, LyricsSnapshot};
 use ferric_audio::engine::{AudioEngine, EngineCommand, TelemetrySnapshot};
@@ -23,6 +23,7 @@ use ferric_core::models::{
 use ferric_core::queue::PlayQueue;
 use ferric_core::recap::AnnualRecap;
 use ferric_core::theme::ThemeConfig;
+use ferric_providers::spotify_web::{SpotifyWebSyncError, fetch_spotify_radio_for_track};
 use ferric_providers::subsonic::{SubsonicCredentials, download_and_cache_subsonic_stream};
 use ferric_providers::ytmusic::{
     MusicLocale, RecommendedStation, detect_track_locale, fetch_radio_up_next_for_track,
@@ -665,8 +666,18 @@ impl FerricController {
             return;
         }
         let _ = st.db.upsert_recent_track_meta(track);
+        let mut dirty = false;
         if st.session.last_track_id.as_deref() != Some(track.id.as_str()) {
             st.session.last_track_id = Some(track.id.clone());
+            dirty = true;
+        }
+        if st.session.recent_track_ids.first().map(String::as_str) != Some(track.id.as_str()) {
+            st.session.recent_track_ids.retain(|id| id != &track.id);
+            st.session.recent_track_ids.insert(0, track.id.clone());
+            st.session.recent_track_ids.truncate(60);
+            dirty = true;
+        }
+        if dirty {
             let _ = st.db.save_session_state(&st.session);
         }
     }
@@ -1545,6 +1556,8 @@ impl FerricController {
             horizon_seed,
             seed_locale,
             session,
+            spotify_token,
+            liked_spotify_ids,
             existing_ids,
             existing_cores,
             tail_artists,
@@ -1665,11 +1678,19 @@ impl FerricController {
 
             st.extend_queue_gen = st.extend_queue_gen.wrapping_add(1);
             st.is_extending_queue = true;
+            let sp_tok = active_spotify_token(&st.accounts);
+            let liked_sp = if sp_tok.is_some() {
+                st.db.list_liked_spotify_ids().unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
             (
                 anchor,
                 horizon,
                 locale,
                 active_ytm_session(&st.accounts),
+                sp_tok,
+                liked_sp,
                 existing,
                 cores,
                 recent_tail_artists,
@@ -1689,6 +1710,12 @@ impl FerricController {
                 if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
                     return;
                 }
+                let exclude_sp_ids: Vec<String> = existing_ids
+                    .iter()
+                    .filter_map(|id| id.strip_prefix("spotify:"))
+                    .map(ToOwned::to_owned)
+                    .take(40)
+                    .collect();
                 let mut radio_pools: Vec<Vec<Track>> = Vec::with_capacity(2);
                 for (pool_idx, seed_opt) in [Some(anchor_seed.clone()), horizon_seed]
                     .into_iter()
@@ -1700,6 +1727,29 @@ impl FerricController {
                     let Some(candidate) = seed_opt else {
                         continue;
                     };
+                    let fetch_limit = if pool_idx == 0 { 28 } else { 18 };
+                    let mut got_pool = false;
+                    if let Some(tok) = spotify_token.as_deref() {
+                        match fetch_spotify_radio_for_track(
+                            tok,
+                            &candidate,
+                            &exclude_sp_ids,
+                            &liked_spotify_ids,
+                            fetch_limit,
+                        ) {
+                            Ok(batch) if !batch.is_empty() => {
+                                radio_pools.push(batch);
+                                got_pool = true;
+                            }
+                            Err(SpotifyWebSyncError::AuthExpired) => {
+                                this.sink.on_spotify_auth_expired();
+                            }
+                            _ => {}
+                        }
+                    }
+                    if got_pool || this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let vid = candidate
                         .youtube_video_id
                         .clone()
@@ -1719,7 +1769,6 @@ impl FerricController {
                             .ok()
                             .flatten()
                         });
-                    let fetch_limit = if pool_idx == 0 { 28 } else { 18 };
                     if let Some(video_id) = vid
                         && let Ok(batch) = fetch_radio_up_next_for_track(
                             &session,

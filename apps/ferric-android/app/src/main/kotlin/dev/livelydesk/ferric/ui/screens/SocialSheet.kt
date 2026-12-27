@@ -57,6 +57,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -94,10 +95,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -126,8 +129,13 @@ import coil3.compose.AsyncImage
 import dev.livelydesk.ferric.core.SocialUiState
 import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
+import dev.livelydesk.ferric.ui.theme.GlassTier
+import dev.livelydesk.ferric.ui.theme.LocalBackdropState
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
+import dev.livelydesk.ferric.ui.theme.ferricBackdropSource
+import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
 import dev.livelydesk.ferric.ui.theme.ferricPressableScale
+import dev.livelydesk.ferric.ui.theme.rememberFerricBackdropState
 import kotlinx.coroutines.delay
 import uniffi.ferric_mobile_ffi.FfiPlaylist
 import uniffi.ferric_mobile_ffi.FfiSocialBlendBundle
@@ -220,6 +228,7 @@ fun SocialSheet(
     social: SocialUiState,
     currentTrack: FfiTrack?,
     myPlaylists: List<FfiPlaylist>,
+    mySpotifyUserId: String = "",
     onRefreshAll: () -> Unit,
     onUpdateProfile: (FfiSocialUpdateProfileRequest) -> Unit,
     onSearchProfiles: (String) -> Unit,
@@ -233,7 +242,9 @@ fun SocialSheet(
     onLoadFollowList: (String?, Boolean, String, Boolean) -> Unit,
     onCloseFollowList: () -> Unit,
     onPublishPlaylist: (String) -> Unit,
+    onPreviewSharedPlaylist: (String) -> Unit = {},
     onSaveSharedPlaylist: (String) -> Unit,
+    onPreviewSpotifyPlaylist: (String) -> Unit = {},
     onFollowAndImportSpotifyPlaylist: (String) -> Unit,
     onCreateBlend: (String) -> Unit,
     onClearBlend: () -> Unit,
@@ -334,17 +345,18 @@ fun SocialSheet(
         }
     }
 
+    val socialBackdrop = rememberFerricBackdropState()
     val surfaceBg = if (palette.isLight) {
         palette.canvas
     } else if (palette.isLiquidGlass) {
-        palette.glassTint.copy(alpha = 0.96f)
+        palette.canvas
     } else {
         palette.canvas
     }
     val cardBg = if (palette.isLight) {
         palette.surface.copy(alpha = 0.96f)
     } else if (palette.isLiquidGlass) {
-        palette.elevated.copy(alpha = 0.72f)
+        palette.glassTint.copy(alpha = 0.42f)
     } else {
         palette.surface
     }
@@ -357,18 +369,68 @@ fun SocialSheet(
         )
     }
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = surfaceBg,
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(surfaceBg),
     ) {
-        Column(
+        // Isolated luminous ambient backdrop captured solely for SocialSheet's Liquid Glass cards & pills
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(headerGlowBrush)
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding(),
+                .ferricBackdropSource(socialBackdrop, enabled = palette.isLiquidGlass),
         ) {
+            if (palette.isLiquidGlass) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawRect(color = surfaceBg)
+                    val orbAlpha = if (palette.isLight) 0.24f else 0.30f
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(palette.accent.copy(alpha = orbAlpha), Color.Transparent),
+                            center = androidx.compose.ui.geometry.Offset(size.width * 0.16f, size.height * 0.10f),
+                            radius = size.width * 0.78f,
+                        ),
+                        center = androidx.compose.ui.geometry.Offset(size.width * 0.16f, size.height * 0.10f),
+                        radius = size.width * 0.78f,
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(BLEND_NEON_B.copy(alpha = orbAlpha * 0.72f), Color.Transparent),
+                            center = androidx.compose.ui.geometry.Offset(size.width * 0.88f, size.height * 0.36f),
+                            radius = size.width * 0.72f,
+                        ),
+                        center = androidx.compose.ui.geometry.Offset(size.width * 0.88f, size.height * 0.36f),
+                        radius = size.width * 0.72f,
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(BLEND_NEON_C.copy(alpha = orbAlpha * 0.52f), Color.Transparent),
+                            center = androidx.compose.ui.geometry.Offset(size.width * 0.24f, size.height * 0.82f),
+                            radius = size.width * 0.76f,
+                        ),
+                        center = androidx.compose.ui.geometry.Offset(size.width * 0.24f, size.height * 0.82f),
+                        radius = size.width * 0.76f,
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(headerGlowBrush),
+                )
+            }
+        }
+
+        CompositionLocalProvider(
+            LocalBackdropState provides if (palette.isLiquidGlass) socialBackdrop else null,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding(),
+            ) {
             // Top editorial header synced to active theme palette
             val me = social.myProfile?.profile
             Row(
@@ -418,39 +480,45 @@ fun SocialSheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Surface(
-                    shape = CircleShape,
-                    color = cardBg,
-                    border = BorderStroke(1.dp, cardBorder),
+                Box(
                     modifier = Modifier
                         .size(38.dp)
-                        .ferricPressableScale(0.90f),
-                ) {
-                    IconButton(onClick = onRefreshAll) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh Social",
-                            tint = palette.textPrimary,
-                            modifier = Modifier.size(19.dp),
+                        .ferricPressableScale(0.90f)
+                        .ferricGlassSurface(
+                            palette = palette,
+                            cornerRadius = 999.dp,
+                            tier = GlassTier.HERO_LENS,
+                            fallbackColor = cardBg,
                         )
-                    }
+                        .clickable(onClick = onRefreshAll),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Refresh Social",
+                        tint = palette.textPrimary,
+                        modifier = Modifier.size(19.dp),
+                    )
                 }
-                Surface(
-                    shape = CircleShape,
-                    color = cardBg,
-                    border = BorderStroke(1.dp, cardBorder),
+                Box(
                     modifier = Modifier
                         .size(38.dp)
-                        .ferricPressableScale(0.90f),
-                ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close Social",
-                            tint = palette.textPrimary,
-                            modifier = Modifier.size(19.dp),
+                        .ferricPressableScale(0.90f)
+                        .ferricGlassSurface(
+                            palette = palette,
+                            cornerRadius = 999.dp,
+                            tier = GlassTier.HERO_LENS,
+                            fallbackColor = cardBg,
                         )
-                    }
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close Social",
+                        tint = palette.textPrimary,
+                        modifier = Modifier.size(19.dp),
+                    )
                 }
             }
 
@@ -466,7 +534,7 @@ fun SocialSheet(
                 HorizontalDivider(color = cardBorder)
             }
 
-            // 6-tab pill bar
+            // 6-tab pill bar (optical Liquid Glass capsules in Liquid Glass theme)
             LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -482,26 +550,37 @@ fun SocialSheet(
                         tab.label
                     }
                     val pillBg by animateColorAsState(
-                        targetValue = if (selected) palette.accent else cardBg,
+                        targetValue = when {
+                            selected && palette.isLiquidGlass -> palette.accent.copy(alpha = 0.72f)
+                            selected -> palette.accent
+                            palette.isLiquidGlass -> Color.Transparent
+                            else -> cardBg
+                        },
                         animationSpec = tween(durationMillis = 300, easing = FerricEaseOut),
                         label = "social_tab_bg",
-                    )
-                    val pillBorder by animateColorAsState(
-                        targetValue = if (selected) palette.accent else cardBorder,
-                        animationSpec = tween(durationMillis = 300, easing = FerricEaseOut),
-                        label = "social_tab_border",
                     )
                     val pillContent by animateColorAsState(
                         targetValue = if (selected) Color.White else palette.textPrimary,
                         animationSpec = tween(durationMillis = 280, easing = FerricEaseOut),
                         label = "social_tab_fg",
                     )
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = pillBg,
-                        border = BorderStroke(1.dp, pillBorder),
+                    Box(
                         modifier = Modifier
                             .ferricPressableScale(0.94f)
+                            .ferricGlassSurface(
+                                palette = palette,
+                                cornerRadius = 999.dp,
+                                tier = GlassTier.HERO_LENS,
+                                accentGlow = if (selected) palette.accent else Color.Unspecified,
+                                fallbackColor = pillBg,
+                            )
+                            .then(
+                                if (palette.isLiquidGlass && selected) {
+                                    Modifier.background(pillBg, RoundedCornerShape(999.dp))
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .clickable { activeTabIdx = idx },
                     ) {
                         Row(
@@ -658,6 +737,7 @@ fun SocialSheet(
 
                     SocialTab.DISCOVER -> DiscoverAndProfilesTab(
                         social = social,
+                        mySpotifyUserId = mySpotifyUserId,
                         cardBg = cardBg,
                         cardBorder = cardBorder,
                         onSearchProfiles = onSearchProfiles,
@@ -670,7 +750,9 @@ fun SocialSheet(
                         onLoadFriendsList = { h, title -> onLoadFriendsList(h, title, true) },
                         onLoadFollowList = { h, followers, title -> onLoadFollowList(h, followers, title, true) },
                         onCloseFollowList = onCloseFollowList,
+                        onPreviewSharedPlaylist = onPreviewSharedPlaylist,
                         onSaveSharedPlaylist = onSaveSharedPlaylist,
+                        onPreviewSpotifyPlaylist = onPreviewSpotifyPlaylist,
                         onFollowAndImportSpotifyPlaylist = onFollowAndImportSpotifyPlaylist,
                         onCreateBlend = onCreateBlend,
                         onClearBlend = onClearBlend,
@@ -756,6 +838,7 @@ fun SocialSheet(
                         },
                     )
                 }
+            }
             }
         }
     }
@@ -1027,38 +1110,47 @@ private fun FriendActivityCard(
                 )
             }
             if (!isSpotify) {
-                Surface(
-                    shape = CircleShape,
-                    color = palette.elevated,
+                Box(
                     modifier = Modifier
                         .size(36.dp)
-                        .clickable(onClick = onChat),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Chat,
-                            contentDescription = "Chat",
-                            tint = palette.textPrimary,
-                            modifier = Modifier.size(17.dp),
+                        .ferricPressableScale(0.90f)
+                        .ferricGlassSurface(
+                            palette = palette,
+                            cornerRadius = 999.dp,
+                            tier = GlassTier.FROSTED_PANEL,
+                            fallbackColor = palette.elevated,
                         )
-                    }
-                }
-            }
-            Surface(
-                shape = CircleShape,
-                color = palette.accent.copy(alpha = 0.16f),
-                modifier = Modifier
-                    .size(36.dp)
-                    .clickable(onClick = onPlay),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
+                        .clickable(onClick = onChat),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "Play Along",
-                        tint = palette.accent,
-                        modifier = Modifier.size(20.dp),
+                        imageVector = Icons.AutoMirrored.Rounded.Chat,
+                        contentDescription = "Chat",
+                        tint = palette.textPrimary,
+                        modifier = Modifier.size(17.dp),
                     )
                 }
+            }
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .ferricPressableScale(0.90f)
+                    .ferricGlassSurface(
+                        palette = palette,
+                        cornerRadius = 999.dp,
+                        tier = GlassTier.FROSTED_PANEL,
+                        accentGlow = palette.accent,
+                        fallbackColor = palette.accent.copy(alpha = 0.16f),
+                    )
+                    .clickable(onClick = onPlay),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Play Along",
+                    tint = palette.accent,
+                    modifier = Modifier.size(20.dp),
+                )
             }
         }
     }
@@ -1453,13 +1545,16 @@ private fun GroupMemberPickerPanel(
                         prof.followsYou -> "Follower"
                         else -> "Ferric"
                     }
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = palette.elevated.copy(alpha = if (palette.isLight) 0.85f else 0.65f),
-                        border = BorderStroke(1.dp, cardBorder),
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .ferricPressableScale(0.975f)
+                            .ferricGlassSurface(
+                                palette = palette,
+                                cornerRadius = 14.dp,
+                                tier = GlassTier.FROSTED_PANEL,
+                                fallbackColor = palette.elevated.copy(alpha = if (palette.isLight) 0.85f else 0.65f),
+                            )
                             .clickable { onSelectHandle(prof.handle) },
                     ) {
                         Row(
@@ -1743,9 +1838,15 @@ private fun ChatThreadView(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .ferricGlassSurface(
+                        palette = palette,
+                        cornerRadius = 18.dp,
+                        tier = GlassTier.FROSTED_PANEL,
+                        fallbackColor = cardBg,
+                    )
                     .heightIn(max = 320.dp)
                     .verticalScroll(rememberScrollState())
-                    .background(cardBg)
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -2130,6 +2231,8 @@ private fun ChatThreadView(
         }
 
         // Composer Text Input
+        var lastSentSig by remember(peerHandle, groupId) { mutableStateOf("") }
+        var lastSentAtMs by remember(peerHandle, groupId) { mutableLongStateOf(0L) }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2141,13 +2244,19 @@ private fun ChatThreadView(
                 val trimmed = draftText.trim()
                 val editId = editingMsgId
                 if (trimmed.isNotEmpty()) {
+                    val nowMs = System.currentTimeMillis()
                     if (editId != null) {
-                        onEditMessage(editId, isGroup, trimmed)
+                        draftText = ""
                         editingMsgId = null
-                    } else {
+                        onEditMessage(editId, isGroup, trimmed)
+                    } else if (trimmed != lastSentSig || (nowMs - lastSentAtMs) > 1200L) {
+                        lastSentSig = trimmed
+                        lastSentAtMs = nowMs
+                        draftText = ""
                         onSendMessage(emptySendRequest(recipientHandle = peerHandle, groupId = groupId, body = trimmed))
+                    } else {
+                        draftText = ""
                     }
-                    draftText = ""
                 }
             }
             OutlinedTextField(
@@ -2222,17 +2331,29 @@ private fun ChatBubbleRow(
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             )
         }
-        Surface(
-            shape = RoundedCornerShape(
-                topStart = 16.dp,
-                topEnd = 16.dp,
-                bottomStart = if (msg.isMine) 16.dp else 4.dp,
-                bottomEnd = if (msg.isMine) 4.dp else 16.dp,
-            ),
-            color = bubbleColor,
-            border = BorderStroke(1.dp, bubbleBorder),
+        val bubbleShape = RoundedCornerShape(
+            topStart = 16.dp,
+            topEnd = 16.dp,
+            bottomStart = if (msg.isMine) 16.dp else 4.dp,
+            bottomEnd = if (msg.isMine) 4.dp else 16.dp,
+        )
+        Box(
             modifier = Modifier
                 .widthIn(max = 310.dp)
+                .ferricGlassSurface(
+                    palette = palette,
+                    cornerRadius = 16.dp,
+                    tier = GlassTier.FROSTED_PANEL,
+                    accentGlow = if (msg.isMine) palette.accent else Color.Unspecified,
+                    fallbackColor = bubbleColor,
+                )
+                .then(
+                    if (palette.isLiquidGlass && msg.isMine) {
+                        Modifier.background(palette.accent.copy(alpha = 0.22f), bubbleShape)
+                    } else {
+                        Modifier
+                    },
+                )
                 .clickable(onClick = onTogglePicker),
         ) {
             Column(
@@ -2687,6 +2808,7 @@ private fun FriendActionRowCard(
 @Composable
 private fun DiscoverAndProfilesTab(
     social: SocialUiState,
+    mySpotifyUserId: String,
     cardBg: Color,
     cardBorder: Color,
     onSearchProfiles: (String) -> Unit,
@@ -2699,7 +2821,9 @@ private fun DiscoverAndProfilesTab(
     onLoadFriendsList: (String?, String) -> Unit,
     onLoadFollowList: (String?, Boolean, String) -> Unit,
     onCloseFollowList: () -> Unit,
+    onPreviewSharedPlaylist: (String) -> Unit,
     onSaveSharedPlaylist: (String) -> Unit,
+    onPreviewSpotifyPlaylist: (String) -> Unit,
     onFollowAndImportSpotifyPlaylist: (String) -> Unit,
     onCreateBlend: (String) -> Unit,
     onClearBlend: () -> Unit,
@@ -2737,12 +2861,16 @@ private fun DiscoverAndProfilesTab(
         when (stage) {
             3 -> {
                 val spProf = social.spotifyProfile ?: return@AnimatedContent
+                val isSelfSp = mySpotifyUserId.isNotBlank() &&
+                    spProf.userId.equals(mySpotifyUserId, ignoreCase = true)
                 SpotifyProfileDetailView(
                     profile = spProf,
+                    isSelfAccount = isSelfSp,
                     cardBg = cardBg,
                     cardBorder = cardBorder,
                     onBack = onClearSelectedProfile,
                     onToggleFollow = { onToggleSpotifyFollow(spProf.userId, !spProf.isFollowing) },
+                    onPreviewPlaylist = onPreviewSpotifyPlaylist,
                     onSavePlaylist = onFollowAndImportSpotifyPlaylist,
                 )
             }
@@ -2810,6 +2938,7 @@ private fun DiscoverAndProfilesTab(
                     onClearBlend = onClearBlend,
                     onSaveBlendPlaylist = onSaveBlendPlaylist,
                     onShareBlendInChat = onShareBlendInChat,
+                    onPreviewSharedPlaylist = onPreviewSharedPlaylist,
                     onSaveSharedPlaylist = onSaveSharedPlaylist,
                     onPlaySharedTracks = onPlaySharedTracks,
                     onMessage = { onMessageHandle(selected.profile.handle) },
@@ -2961,6 +3090,7 @@ private fun FerricProfileDetailView(
     onClearBlend: () -> Unit,
     onSaveBlendPlaylist: (FfiSocialBlendBundle) -> Unit,
     onShareBlendInChat: (FfiSocialBlendBundle) -> Unit,
+    onPreviewSharedPlaylist: (String) -> Unit,
     onSaveSharedPlaylist: (String) -> Unit,
     onPlaySharedTracks: (List<FfiSocialSharedTrack>, Int, String, Long?) -> Unit,
     onMessage: () -> Unit,
@@ -3146,13 +3276,15 @@ private fun FerricProfileDetailView(
             itemsIndexed(detail.publishedPlaylists, key = { idx, pl -> "${idx}_${pl.playlistId}" }) { _, pl ->
                 SocialCard(cardBg, cardBorder) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onPreviewSharedPlaylist(pl.playlistId) },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(48.dp)
+                                .size(52.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(palette.accent.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center,
@@ -3178,9 +3310,11 @@ private fun FerricProfileDetailView(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${pl.trackCount} songs · ${pl.savesCount} saves",
+                                text = "${pl.trackCount} songs · ${pl.savesCount} saves · Tap to view",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Button(
@@ -3383,10 +3517,12 @@ private fun BlendStoryCard(
 @Composable
 private fun SpotifyProfileDetailView(
     profile: FfiSpotifyPublicProfile,
+    isSelfAccount: Boolean,
     cardBg: Color,
     cardBorder: Color,
     onBack: () -> Unit,
     onToggleFollow: () -> Unit,
+    onPreviewPlaylist: (String) -> Unit,
     onSavePlaylist: (String) -> Unit,
 ) {
     val palette = LocalFerricPalette.current
@@ -3411,9 +3547,12 @@ private fun SpotifyProfileDetailView(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    ProfileAvatarCircle(profile.displayName, profile.avatarUrl, 58.dp)
+                    ProfileAvatarCircle(profile.displayName, profile.avatarUrl, 62.dp)
                     Column(modifier = Modifier.weight(1f)) {
-                        StatusBadge("SPOTIFY PROFILE", SPOTIFY_GREEN)
+                        StatusBadge(
+                            if (isSelfAccount) "YOUR SPOTIFY ACCOUNT" else "SPOTIFY PROFILE",
+                            SPOTIFY_GREEN,
+                        )
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = profile.displayName,
@@ -3428,32 +3567,47 @@ private fun SpotifyProfileDetailView(
                         )
                     }
                 }
-                Spacer(Modifier.height(12.dp))
-                Button(
-                    onClick = onToggleFollow,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (profile.isFollowing) palette.elevated else SPOTIFY_GREEN,
-                        contentColor = if (profile.isFollowing) palette.textPrimary else Color.Black,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = if (profile.isFollowing) "Following on Spotify" else "Follow on Spotify",
-                        fontWeight = FontWeight.Bold,
-                    )
+                if (!isSelfAccount) {
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = onToggleFollow,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (profile.isFollowing) palette.elevated else SPOTIFY_GREEN,
+                            contentColor = if (profile.isFollowing) palette.textPrimary else Color.Black,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = if (profile.isFollowing) "Following on Spotify" else "Follow on Spotify",
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                 }
+            }
+        }
+        if (profile.playlists.isNotEmpty()) {
+            item(key = "sp_pl_hdr") {
+                Text(
+                    text = "PUBLIC PLAYLISTS · TAP ANY PLAYLIST TO VIEW SONGS",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = SPOTIFY_GREEN,
+                    letterSpacing = 0.8.sp,
+                )
             }
         }
         itemsIndexed(profile.playlists, key = { idx, pl -> "${idx}_${pl.id}" }) { _, pl ->
             SocialCard(cardBg, cardBorder) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onPreviewPlaylist(pl.id) },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(54.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(SPOTIFY_GREEN.copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center,
@@ -3480,19 +3634,29 @@ private fun SpotifyProfileDetailView(
                         )
                         Text(
                             text = if (pl.trackCount > 0u) {
-                                "${pl.trackCount} songs · by ${pl.ownerName}"
+                                "${pl.trackCount} songs · Tap to view songs"
                             } else {
-                                "Public playlist · by ${pl.ownerName}"
+                                "Public playlist · Tap to view songs"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Button(
-                        onClick = { onSavePlaylist(pl.id) },
-                        colors = ButtonDefaults.buttonColors(containerColor = SPOTIFY_GREEN, contentColor = Color.Black),
-                    ) {
-                        Text("+ Save", fontWeight = FontWeight.Bold)
+                    if (!isSelfAccount) {
+                        Button(
+                            onClick = { onSavePlaylist(pl.id) },
+                            colors = ButtonDefaults.buttonColors(containerColor = SPOTIFY_GREEN, contentColor = Color.Black),
+                        ) {
+                            Text("+ Save", fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "Open",
+                            tint = palette.textSecondary,
+                        )
                     }
                 }
             }
@@ -3611,11 +3775,16 @@ private fun JamRoomTab(
             }
         } else {
             item(key = "jam_active_card") {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, BLEND_NEON_C.copy(alpha = 0.55f)),
-                    color = cardBg,
-                    modifier = Modifier.fillMaxWidth(),
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .ferricGlassSurface(
+                            palette = palette,
+                            cornerRadius = 20.dp,
+                            tier = GlassTier.FROSTED_PANEL,
+                            accentGlow = BLEND_NEON_C,
+                            fallbackColor = cardBg,
+                        ),
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -4180,26 +4349,36 @@ private fun FilterPill(
 ) {
     val palette = LocalFerricPalette.current
     val bg by animateColorAsState(
-        targetValue = if (selected) palette.accent else cardBg,
+        targetValue = when {
+            selected && palette.isLiquidGlass -> palette.accent.copy(alpha = 0.72f)
+            selected -> palette.accent
+            else -> cardBg
+        },
         animationSpec = tween(durationMillis = 280, easing = FerricEaseOut),
         label = "filter_pill_bg",
-    )
-    val border by animateColorAsState(
-        targetValue = if (selected) palette.accent else cardBorder,
-        animationSpec = tween(durationMillis = 280, easing = FerricEaseOut),
-        label = "filter_pill_border",
     )
     val fg by animateColorAsState(
         targetValue = if (selected) Color.White else palette.textPrimary,
         animationSpec = tween(durationMillis = 260, easing = FerricEaseOut),
         label = "filter_pill_fg",
     )
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = bg,
-        border = BorderStroke(1.dp, border),
+    Box(
         modifier = Modifier
             .ferricPressableScale(0.94f)
+            .ferricGlassSurface(
+                palette = palette,
+                cornerRadius = 999.dp,
+                tier = GlassTier.FROSTED_PANEL,
+                accentGlow = if (selected) palette.accent else Color.Unspecified,
+                fallbackColor = bg,
+            )
+            .then(
+                if (palette.isLiquidGlass && selected) {
+                    Modifier.background(bg, RoundedCornerShape(999.dp))
+                } else {
+                    Modifier
+                },
+            )
             .clickable(onClick = onClick),
     ) {
         Text(
@@ -4219,11 +4398,18 @@ private fun ComposerChip(
     tint: Color,
     onClick: () -> Unit,
 ) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = tint.copy(alpha = 0.14f),
-        border = BorderStroke(1.dp, tint.copy(alpha = 0.45f)),
-        modifier = Modifier.clickable(onClick = onClick),
+    val palette = LocalFerricPalette.current
+    Box(
+        modifier = Modifier
+            .ferricPressableScale(0.94f)
+            .ferricGlassSurface(
+                palette = palette,
+                cornerRadius = 999.dp,
+                tier = GlassTier.FROSTED_PANEL,
+                accentGlow = tint,
+                fallbackColor = tint.copy(alpha = 0.14f),
+            )
+            .clickable(onClick = onClick),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -4308,19 +4494,23 @@ private fun ProfileAvatarCircle(
 
 @Composable
 private fun StatusBadge(text: String, color: Color, onClick: (() -> Unit)? = null) {
-    val mod = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = color.copy(alpha = 0.16f),
-        border = BorderStroke(1.dp, color.copy(alpha = 0.48f)),
-        modifier = mod,
+    val palette = LocalFerricPalette.current
+    val mod = if (onClick != null) Modifier.ferricPressableScale(0.94f).clickable(onClick = onClick) else Modifier
+    Box(
+        modifier = mod.ferricGlassSurface(
+            palette = palette,
+            cornerRadius = 999.dp,
+            tier = GlassTier.FROSTED_PANEL,
+            accentGlow = color,
+            fallbackColor = color.copy(alpha = 0.16f),
+        ),
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
             color = color,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
 }
@@ -4333,6 +4523,7 @@ private fun SocialCard(
     onClick: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
+    val palette = LocalFerricPalette.current
     val clickMod = if (onClick != null) {
         Modifier
             .ferricPressableScale(0.975f)
@@ -4340,14 +4531,24 @@ private fun SocialCard(
     } else {
         Modifier
     }
-    Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = cardBg,
-        border = BorderStroke(1.dp, cardBorder),
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .animateContentSize(animationSpec = tween(durationMillis = 320, easing = FerricEaseOut))
-            .then(clickMod),
+            .then(clickMod)
+            .ferricGlassSurface(
+                palette = palette,
+                cornerRadius = 18.dp,
+                tier = GlassTier.FROSTED_PANEL,
+                fallbackColor = cardBg,
+            )
+            .then(
+                if (!palette.isLiquidGlass && cardBorder != palette.border) {
+                    Modifier.border(1.dp, cardBorder, RoundedCornerShape(18.dp))
+                } else {
+                    Modifier
+                },
+            ),
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             content()
@@ -4368,5 +4569,15 @@ private fun socialFieldColors(
     unfocusedBorderColor = borderColor,
     focusedLabelColor = accentColor,
     unfocusedLabelColor = mutedColor,
+    focusedContainerColor = if (LocalFerricPalette.current.isLiquidGlass) {
+        if (LocalFerricPalette.current.isLight) Color.White.copy(alpha = 0.56f) else Color.White.copy(alpha = 0.08f)
+    } else {
+        Color.Transparent
+    },
+    unfocusedContainerColor = if (LocalFerricPalette.current.isLiquidGlass) {
+        if (LocalFerricPalette.current.isLight) Color.White.copy(alpha = 0.40f) else Color.White.copy(alpha = 0.05f)
+    } else {
+        Color.Transparent
+    },
     cursorColor = accentColor,
 )

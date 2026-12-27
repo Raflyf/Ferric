@@ -3755,12 +3755,7 @@ class CoreStateStore(private val appContext: Context) {
     fun searchSpotifyUsers(query: String) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) {
-            val selfSp = _uiState.value.accountStatus.spotifyUserId.trim()
-            if (selfSp.isNotEmpty()) {
-                lookupSpotifyUserProfile(selfSp)
-            } else {
-                postToast("Enter a Spotify display name, username, or profile link")
-            }
+            postToast("Enter a Spotify display name, username, or profile link")
             return
         }
         if (trimmed.contains("open.spotify.com/user/", ignoreCase = true) ||
@@ -3800,13 +3795,11 @@ class CoreStateStore(private val appContext: Context) {
 
     fun lookupSpotifyUserProfile(rawInput: String) {
         val trimmed = rawInput.trim()
-        val effectiveInput = trimmed.ifEmpty {
-            _uiState.value.accountStatus.spotifyUserId.trim()
-        }
-        if (effectiveInput.isEmpty()) {
-            postToast("Paste a Spotify user link (open.spotify.com/user/<id>) or username first")
+        if (trimmed.isEmpty()) {
+            postToast("Enter a Spotify username or paste open.spotify.com/user/<id> first")
             return
         }
+        val effectiveInput = trimmed
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             _socialState.update { it.copy(isLoading = true) }

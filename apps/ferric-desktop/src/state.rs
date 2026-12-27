@@ -577,6 +577,28 @@ pub enum BgMessage {
         result: Result<(), String>,
     },
     SpotifyPlaylistImported(Result<Box<(Playlist, Vec<Track>)>, String>),
+    SocialPlaylistPreviewLoaded(
+        Result<
+            Box<(
+                Option<ferric_providers::cloud_sync::CloudSyncSession>,
+                ferric_providers::social::SocialSharedPlaylistBundle,
+            )>,
+            String,
+        >,
+    ),
+    SpotifyRichHomeLoaded {
+        seq: u64,
+        home: Box<ferric_providers::spotify_web::SpotifyRichHome>,
+        quick_picks: Vec<Track>,
+    },
+    StorageStatsLoaded {
+        audio_bytes: u64,
+        art_bytes: u64,
+    },
+    DeferredHardwareReady {
+        output_devices: Vec<String>,
+        lan_ip: String,
+    },
     Connect(Box<ferric_sync::ConnectEvent>),
 }
 

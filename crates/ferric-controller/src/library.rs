@@ -205,7 +205,7 @@ impl FerricController {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let rows = st
             .db
-            .list_recent_tracks_by_ids(&st.session.recent_track_ids)?;
+            .list_recent_tracks_merged(&st.session.recent_track_ids, 60)?;
         Ok(rows)
     }
 

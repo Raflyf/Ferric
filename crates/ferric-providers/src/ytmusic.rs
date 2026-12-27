@@ -102,6 +102,8 @@ pub fn is_allowed_artwork_url(raw: &str) -> bool {
         || host.ends_with(".scdn.co")
         || host == "spotifycdn.com"
         || host.ends_with(".spotifycdn.com")
+        || host == "spotifycdn.net"
+        || host.ends_with(".spotifycdn.net")
 }
 
 /// Strictly allowlist HTTPS media CDN hosts (`*.googlevideo.com`) for audio & video streams.
@@ -387,6 +389,20 @@ pub struct YtmRichSearch {
 pub fn normalize_ytm_thumbnail_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(hex) = trimmed.strip_prefix("spotify:image:") {
+        let id = hex.trim();
+        if !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return format!("https://i.scdn.co/image/{id}");
+        }
+        return String::new();
+    }
+    if let Some(hex) = trimmed.strip_prefix("spotify:mosaic:") {
+        let id = hex.trim();
+        if !id.is_empty() && id.len() <= 256 && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return format!("https://mosaic.scdn.co/640/{id}");
+        }
         return String::new();
     }
     let full = if let Some(rest) = trimmed.strip_prefix("//") {

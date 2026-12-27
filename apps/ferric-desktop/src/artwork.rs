@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const FAILED_TTL: Duration = Duration::from_secs(120);
+const FAILED_TTL: Duration = Duration::from_secs(20);
 const MAX_FAILED_ENTRIES: usize = 256;
 
 /// Decode pool (3 threads) keeps parallel HTTP/disk cover decodes responsive across grids and heroes
@@ -19,7 +19,7 @@ const MAX_FAILED_ENTRIES: usize = 256;
 const WORKER_THREADS: usize = 3;
 /// Hard LRU cap for 256x256 grid/sidebar/queue thumbnails. Hero 640x640 artwork lives in its own
 /// dedicated single slot (`hero_entry`) so high-res covers never accumulate across long sessions.
-const MAX_CACHED_TEXTURES: usize = 160;
+const MAX_CACHED_TEXTURES: usize = 320;
 /// Crisp card thumbnail size (area-box downscaled + hardware D3D11 linear filtering: sharp on
 /// Grid/Shelf/Station cards without stair-stepping or memory bloat).
 const THUMB_MAX_DIM: usize = 256;
@@ -315,10 +315,12 @@ impl ArtworkCache {
         let mut changed = false;
         let mut pinned_changed = false;
         let mut needs_free = false;
-        for _ in 0..24 {
+        let mut processed = 0usize;
+        for _ in 0..48 {
             let Ok(msg) = self.done_rx.try_recv() else {
                 break;
             };
+            processed += 1;
             match msg {
                 ArtworkDone::Loaded {
                     key,
@@ -343,6 +345,12 @@ impl ArtworkCache {
                         last_used: self.clock,
                     };
                     if high_res {
+                        // Also retain in `entries` so transitioning a track from Now Playing into
+                        // right-sidebar History never flashes a blank cover when `hero_entry` changes.
+                        if !self.entries.contains_key(&key) {
+                            self.entries.insert(key.clone(), item.clone());
+                            self.evict_lru_if_needed(cx);
+                        }
                         if self.hero_entry.replace((key, item)).is_some() {
                             needs_free = true;
                         }
@@ -377,6 +385,9 @@ impl ArtworkCache {
                     self.failed.insert(key, Instant::now());
                 }
             }
+        }
+        if processed == 48 {
+            SignalToUI::set_ui_signal();
         }
         if needs_free {
             cx.textures.free_unused_textures();

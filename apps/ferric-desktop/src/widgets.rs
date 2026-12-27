@@ -1995,84 +1995,75 @@ live_design! {
             fn pixel(self) -> vec4 {
                 let p = self.pos * self.rect_size;
                 let w = max(self.rect_size.x, 40.0);
-                let h = max(self.rect_size.y, 18.0);
-                let energy = clamp((self.s0 + self.s1 + self.s2 + self.s3) * 0.25, 0.0, 1.0);
-                let bass = clamp((self.s0 + self.s1) * 0.5, 0.0, 1.0);
+                let h = max(self.rect_size.y, 20.0);
+                let u = clamp(p.x / w, 0.0, 1.0);
+                let cy = h * 0.52;
 
-                // Luminous 32-bar mirrored studio equalizer + soft ambient glow + peak sparks
-                let pad_x = 8.0;
-                let span_x = max(w - pad_x * 2.0, 24.0);
-                let cy = h * 0.5;
-                let max_half = h * 0.44;
-                let bars = 32.0;
-                let cell_w = span_x / bars;
-                let bar_w = max(cell_w * 0.44, 2.4);
+                let sub = clamp((self.s0 + self.s1) * 0.5, 0.0, 1.0);
+                let mid = clamp((self.s2 + self.s3 + self.s4) * 0.3333, 0.0, 1.0);
+                let air = clamp((self.s5 + self.s6 + self.s7) * 0.3333, 0.0, 1.0);
+                let energy = clamp(sub * 0.45 + mid * 0.38 + air * 0.17, 0.0, 1.0);
+
+                // Smooth raised-cosine edge envelope so waves feather gracefully to zero at left/right edges
+                let env = sin(u * 3.14159265);
+                let env2 = env * env;
+                let max_amp = h * 0.34;
+
+                // Continuous 3-layer studio harmonic silk waves (fluid Siri / Apple Music oscilloscope feel, zero dots)
+                let amp1 = max_amp * (0.14 + 0.86 * (sub * 0.62 + mid * 0.38)) * env2;
+                let y1 = cy
+                    + sin(u * 6.2831853 * 1.45 - self.phase * 1.35) * amp1 * 0.72
+                    + sin(u * 6.2831853 * 2.85 + self.phase * 0.92) * amp1 * 0.28;
+
+                let amp2 = max_amp * (0.11 + 0.78 * (mid * 0.65 + air * 0.35)) * env2;
+                let y2 = cy
+                    + sin(u * 6.2831853 * 2.15 + self.phase * 1.68 + 1.15) * amp2 * 0.68
+                    + cos(u * 6.2831853 * 3.60 - self.phase * 1.12) * amp2 * 0.32;
+
+                let amp3 = max_amp * (0.08 + 0.62 * (air * 0.60 + sub * 0.40)) * env2;
+                let y3 = cy
+                    + sin(u * 6.2831853 * 3.10 - self.phase * 2.05 + 2.40) * amp3 * 0.64
+                    + sin(u * 6.2831853 * 1.20 + self.phase * 0.75) * amp3 * 0.36;
 
                 let mut col = vec4(0.0, 0.0, 0.0, 0.0);
 
-                // Subtle center harmonic ribbon glow across full width
-                let u_center = (p.x - pad_x) / span_x;
-                if (u_center >= 0.0 && u_center <= 1.0) {
-                    let edge_mask = sin(u_center * 3.14159265);
-                    let wave_y = sin(u_center * 11.0 + self.phase * 1.6) * (1.2 + 3.2 * bass) * edge_mask;
-                    let d_axis = abs((p.y - cy) - wave_y);
-                    let ribbon = exp(-d_axis * d_axis * 0.22) * edge_mask * (0.14 + 0.28 * energy);
-                    let rib_col = mix(self.accent.xyz, vec3(1.0, 1.0, 1.0), 0.38);
-                    col = self.over_pm(col.xyz, col.w, rib_col, ribbon * 0.62);
+                // 1. Soft translucent silk veil between primary wave and baseline
+                let y_lo = min(y1, cy);
+                let y_hi = max(y1, cy);
+                if (p.y >= y_lo - 4.0 && p.y <= y_hi + 4.0) {
+                    let inside = smoothstep(y_lo - 2.0, y_lo + 2.0, p.y) * (1.0 - smoothstep(y_hi - 2.0, y_hi + 2.0, p.y));
+                    let dist_from_curve = abs(p.y - y1) / max(abs(y1 - cy), 4.0);
+                    let veil_a = inside * (1.0 - dist_from_curve * 0.72) * (0.10 + 0.16 * energy) * env;
+                    let veil_col = mix(self.accent.xyz, vec3(1.0, 0.96, 0.92), 0.18);
+                    col = self.over_pm(col.xyz, col.w, veil_col, veil_a);
                 }
 
-                if (p.x >= pad_x && p.x <= (w - pad_x)) {
-                    let norm_x = (p.x - pad_x) / span_x;
-                    let slot = floor(norm_x * bars);
-                    let cell_local = (norm_x * bars - slot) * cell_w;
-                    let dist_center = abs(slot - (bars * 0.5 - 0.5)) / (bars * 0.5);
-                    let sym_f = dist_center * 7.0;
-                    let i0 = floor(sym_f);
-                    let i1 = min(i0 + 1.0, 7.0);
-                    let f = sym_f - i0;
-                    let raw_bv = mix(self.bin_val(i0), self.bin_val(i1), f);
-                    let bell = 1.0 - 0.24 * dist_center * dist_center;
-                    let harmonic = (0.09 * sin(self.phase * 2.1 + slot * 0.52)
-                        + 0.05 * cos(self.phase * 3.3 - slot * 0.85))
-                        * (0.28 + energy);
-                    let idle_breath = 0.09 + 0.06 * sin(self.phase * 1.4 + slot * 0.42);
-                    let bv = clamp(max(raw_bv * 1.32 * bell + harmonic, idle_breath), 0.08, 1.0);
-                    let half_h = max(max_half * bv, 2.4);
+                // 2. Back harmonic wave (cool luminous tint)
+                let d3 = abs(p.y - y3);
+                let glow3 = exp(-d3 * d3 * 0.09) * (0.10 + 0.14 * air) * env;
+                let line3 = exp(-d3 * d3 * 0.75) * (0.28 + 0.34 * air) * env;
+                let col3 = mix(self.accent.xyz, vec3(0.84, 0.92, 1.0), 0.56);
+                col = self.over_pm(col.xyz, col.w, col3, clamp(glow3 + line3, 0.0, 0.75));
 
-                    let cx_cell = cell_w * 0.5;
-                    let dx = abs(cell_local - cx_cell) - bar_w * 0.5;
-                    let dy = abs(p.y - cy) - half_h;
-                    let r_cap = bar_w * 0.5;
-                    let qx = max(dx + r_cap, 0.0);
-                    let qy = max(dy + r_cap, 0.0);
-                    let dist = length(vec2(qx, qy)) - r_cap;
+                // 3. Mid harmonic ribbon (warm theme accent)
+                let d2 = abs(p.y - y2);
+                let glow2 = exp(-d2 * d2 * 0.075) * (0.14 + 0.20 * mid) * env;
+                let line2 = exp(-d2 * d2 * 0.62) * (0.42 + 0.40 * mid) * env;
+                let col2 = mix(self.accent.xyz, vec3(1.0, 0.92, 0.84), 0.30);
+                col = self.over_pm(col.xyz, col.w, col2, clamp(glow2 + line2, 0.0, 0.88));
 
-                    // Soft luminous bloom halo hugging energetic bars
-                    let halo = exp(-max(dist, 0.0) * 0.55) * (0.12 + 0.26 * bv * bv);
-                    let halo_col = mix(self.accent.xyz, vec3(1.0, 0.94, 0.88), 0.28);
-                    col = self.over_pm(col.xyz, col.w, halo_col, halo * 0.52);
+                // 4. Lead studio silk wave (crisp luminous core + soft halo)
+                let d1 = abs(p.y - y1);
+                let glow1 = exp(-d1 * d1 * 0.055) * (0.18 + 0.28 * energy) * env;
+                let core1 = exp(-d1 * d1 * 0.55) * (0.64 + 0.34 * energy) * env;
+                let spec1 = exp(-d1 * d1 * 1.90) * (0.45 + 0.45 * energy) * env;
+                let col1_glow = mix(self.accent.xyz, vec3(1.0, 0.95, 0.90), 0.24);
+                let col1_core = mix(self.accent.xyz, vec3(1.0, 1.0, 1.0), 0.68);
+                col = self.over_pm(col.xyz, col.w, col1_glow, clamp(glow1, 0.0, 0.65));
+                col = self.over_pm(col.xyz, col.w, col1_core, clamp(core1, 0.0, 0.92));
+                col = self.over_pm(col.xyz, col.w, vec3(1.0, 1.0, 1.0), clamp(spec1 * 0.72, 0.0, 0.80));
 
-                    // Crisp gradient studio capsule bar (warm white core -> vivid theme accent tip)
-                    let alpha = 1.0 - smoothstep(-0.65, 0.65, dist);
-                    if (alpha > 0.01) {
-                        let t_v = clamp(abs(p.y - cy) / max(half_h, 1.0), 0.0, 1.0);
-                        let hot_core = mix(vec3(1.0, 1.0, 1.0), self.accent.xyz, 0.22 + 0.68 * t_v * t_v);
-                        let tip_lift = mix(hot_core, vec3(1.0, 1.0, 1.0), smoothstep(0.75, 1.0, t_v) * 0.32 * bv);
-                        let bar_a = alpha * (0.62 + 0.36 * bv);
-                        col = self.over_pm(col.xyz, col.w, tip_lift, bar_a);
-                    }
-
-                    // Floating mirrored peak-tip micro-sparks on energetic beats
-                    let peak_off = min(half_h + 2.8 + 1.4 * bv, h * 0.48);
-                    let d_top = length(vec2(cell_local - cx_cell, abs(p.y - cy) - peak_off));
-                    let spark = (1.0 - smoothstep(0.6, 1.75, d_top)) * smoothstep(0.28, 0.72, bv);
-                    if (spark > 0.01) {
-                        let spark_col = mix(self.accent.xyz, vec3(1.0, 1.0, 1.0), 0.76);
-                        col = self.over_pm(col.xyz, col.w, spark_col, spark * 0.82);
-                    }
-                }
-
-                return vec4(clamp(col.xyz, 0.0, 1.0), clamp(col.w, 0.0, 0.98));
+                return vec4(clamp(col.xyz, 0.0, 1.0), clamp(col.w, 0.0, 0.96));
             }
         }
     }
@@ -3414,7 +3405,11 @@ impl FerricCoverArtRef {
             }
             inner.texture = texture;
             inner.draw_bg.img_aspect = clamped;
-            inner.draw_bg.redraw(cx);
+            if inner.draw_bg.area().is_empty() {
+                cx.redraw_all();
+            } else {
+                inner.draw_bg.redraw(cx);
+            }
         }
     }
 

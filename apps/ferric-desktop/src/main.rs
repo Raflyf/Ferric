@@ -7,6 +7,7 @@ mod google_login;
 mod icons;
 mod shell;
 mod smtc;
+mod social_chat_list;
 #[cfg(target_os = "windows")]
 mod spotify_browser_login;
 mod state;

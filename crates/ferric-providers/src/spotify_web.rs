@@ -1394,7 +1394,7 @@ pub fn fetch_spotify_playlist_by_id(
     Ok(bundle)
 }
 
-fn clean_spotify_playlist_id(raw: &str) -> Option<&str> {
+pub fn clean_spotify_playlist_id(raw: &str) -> Option<&str> {
     let stripped = raw
         .trim()
         .strip_prefix("spotify:premium:playlist:")
@@ -1853,6 +1853,420 @@ pub fn set_spotify_track_liked(
     Ok(())
 }
 
+/// Summary of another user's public Spotify playlist returned via `/v1/users/{id}/playlists`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotifyPublicPlaylistSummary {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub cover_url: Option<String>,
+    pub track_count: u32,
+    pub owner_name: String,
+    pub external_url: String,
+}
+
+/// Public Spotify user profile fetched natively via Spotify Web API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotifyPublicProfile {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub followers_count: u64,
+    pub profile_url: String,
+    pub is_following: bool,
+    pub playlists: Vec<SpotifyPublicPlaylistSummary>,
+}
+
+/// Best-effort Spotify Friend Activity item from `presence-view/v1/buddylist`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotifyFriendActivity {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub context_name: String,
+    pub timestamp_secs: i64,
+}
+
+/// Parse a Spotify user ID from an `open.spotify.com/user/<id>` URL, `spotify:user:<id>` URI,
+/// or raw Spotify user identifier.
+#[must_use]
+pub fn parse_spotify_user_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let extracted = if let Some(rest) = trimmed.strip_prefix("spotify:user:") {
+        rest
+    } else if let Some(idx) = trimmed.find("/user/") {
+        &trimmed[idx + "/user/".len()..]
+    } else {
+        trimmed
+    };
+    let clean = extracted.split(['?', '#', '/']).next().unwrap_or("").trim();
+    if clean.is_empty()
+        || clean.len() > 64
+        || clean.contains("..")
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+fn pick_spotify_rest_image(images: Option<&Value>) -> Option<String> {
+    images?
+        .as_array()?
+        .iter()
+        .filter_map(|img| {
+            let url = img.get("url").and_then(Value::as_str)?.trim();
+            if url.starts_with("https://") {
+                let h = img.get("height").and_then(Value::as_u64).unwrap_or(0);
+                Some((h, url.to_string()))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(h, _)| *h)
+        .map(|(_, u)| u)
+}
+
+fn parse_spotify_user_profile_json(
+    user_id: &str,
+    user_val: &Value,
+    playlists_val: Option<&Value>,
+    is_following: bool,
+) -> SpotifyPublicProfile {
+    let resolved_id = user_val
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(user_id)
+        .to_string();
+    let display_name = user_val
+        .get("display_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&resolved_id)
+        .to_string();
+    let avatar_url = pick_spotify_rest_image(user_val.get("images"));
+    let followers_count = user_val
+        .pointer("/followers/total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let profile_url = user_val
+        .pointer("/external_urls/spotify")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("https://"))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("https://open.spotify.com/user/{resolved_id}"));
+
+    let mut playlists = Vec::new();
+    if let Some(items) = playlists_val
+        .and_then(|v| v.get("items"))
+        .and_then(Value::as_array)
+    {
+        for item in items.iter().take(30) {
+            let Some(pid) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(clean_spotify_playlist_id)
+            else {
+                continue;
+            };
+            let title = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Untitled Playlist")
+                .to_string();
+            let description = strip_html_tags(
+                item.get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            let cover_url = pick_spotify_rest_image(item.get("images"));
+            let track_count = item
+                .pointer("/tracks/total")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(u32::MAX as u64) as u32;
+            let owner_name = item
+                .pointer("/owner/display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&display_name)
+                .to_string();
+            let external_url = item
+                .pointer("/external_urls/spotify")
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("https://"))
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("https://open.spotify.com/playlist/{pid}"));
+            playlists.push(SpotifyPublicPlaylistSummary {
+                id: pid.to_string(),
+                title,
+                description,
+                cover_url,
+                track_count,
+                owner_name,
+                external_url,
+            });
+        }
+    }
+
+    SpotifyPublicProfile {
+        user_id: resolved_id,
+        display_name,
+        avatar_url,
+        followers_count,
+        profile_url,
+        is_following,
+        playlists,
+    }
+}
+
+/// Fetch any public Spotify user profile + their public playlists + current follow status.
+pub fn fetch_spotify_user_profile(
+    access_token: &str,
+    raw_user_or_url: &str,
+) -> Result<SpotifyPublicProfile, SpotifyWebSyncError> {
+    let uid = parse_spotify_user_id(raw_user_or_url).ok_or_else(|| {
+        SpotifyWebSyncError::FallbackToRest(
+            "Invalid Spotify user ID or profile link (expected open.spotify.com/user/<id>)"
+                .to_string(),
+        )
+    })?;
+    let agent = pathfinder_agent();
+    let mut client_token = fetch_client_token(&agent)?;
+    let encoded_uid = percent_encode_query(&uid);
+    let user_url = format!("https://api.spotify.com/v1/users/{encoded_uid}");
+    let user_val = spotify_rest_json(
+        &agent,
+        "GET",
+        &user_url,
+        access_token,
+        &mut client_token,
+        None,
+    )?;
+
+    let pl_url = format!("https://api.spotify.com/v1/users/{encoded_uid}/playlists?limit=30");
+    let playlists_val = spotify_rest_json(
+        &agent,
+        "GET",
+        &pl_url,
+        access_token,
+        &mut client_token,
+        None,
+    )
+    .ok();
+
+    let follow_url =
+        format!("https://api.spotify.com/v1/me/following/contains?type=user&ids={encoded_uid}");
+    let is_following = spotify_rest_json(
+        &agent,
+        "GET",
+        &follow_url,
+        access_token,
+        &mut client_token,
+        None,
+    )
+    .ok()
+    .and_then(|v| v.as_array()?.first()?.as_bool())
+    .unwrap_or(false);
+
+    Ok(parse_spotify_user_profile_json(
+        &uid,
+        &user_val,
+        playlists_val.as_ref(),
+        is_following,
+    ))
+}
+
+/// Follow or unfollow another Spotify user on the signed-in Spotify account.
+pub fn set_spotify_follow_user(
+    access_token: &str,
+    raw_user_or_url: &str,
+    follow: bool,
+) -> Result<(), SpotifyWebSyncError> {
+    let uid = parse_spotify_user_id(raw_user_or_url).ok_or_else(|| {
+        SpotifyWebSyncError::FallbackToRest("Invalid Spotify user ID".to_string())
+    })?;
+    let agent = pathfinder_agent();
+    let mut client_token = fetch_client_token(&agent)?;
+    let url = format!(
+        "https://api.spotify.com/v1/me/following?type=user&ids={}",
+        percent_encode_query(&uid)
+    );
+    let method = if follow { "PUT" } else { "DELETE" };
+    let body = if follow { Some(json!({})) } else { None };
+    let _ = spotify_rest_json(
+        &agent,
+        method,
+        &url,
+        access_token,
+        &mut client_token,
+        body.as_ref(),
+    )?;
+    Ok(())
+}
+
+/// Follow / save another user's public Spotify playlist directly into the signed-in user's Spotify library.
+pub fn follow_spotify_playlist(
+    access_token: &str,
+    playlist_id: &str,
+    public: bool,
+) -> Result<(), SpotifyWebSyncError> {
+    let pid = clean_spotify_playlist_id(playlist_id).ok_or_else(|| {
+        SpotifyWebSyncError::FallbackToRest("Invalid Spotify playlist ID".to_string())
+    })?;
+    let agent = pathfinder_agent();
+    let mut client_token = fetch_client_token(&agent)?;
+    let url = format!("https://api.spotify.com/v1/playlists/{pid}/followers");
+    let _ = spotify_rest_json(
+        &agent,
+        "PUT",
+        &url,
+        access_token,
+        &mut client_token,
+        Some(&json!({ "public": public })),
+    )?;
+    Ok(())
+}
+
+fn parse_spotify_friend_activity_json(val: &Value) -> Vec<SpotifyFriendActivity> {
+    let Some(friends) = val.get("friends").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in friends.iter().take(40) {
+        let user_uri = item
+            .pointer("/user/uri")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let user_id = parse_spotify_user_id(user_uri).unwrap_or_default();
+        let display_name = item
+            .pointer("/user/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&user_id)
+            .to_string();
+        let avatar_url = item
+            .pointer("/user/imageUrl")
+            .and_then(Value::as_str)
+            .filter(|s| s.starts_with("https://"))
+            .map(ToOwned::to_owned);
+        let track_uri = item
+            .pointer("/track/uri")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let clean_track = track_uri
+            .strip_prefix("spotify:track:")
+            .unwrap_or("")
+            .trim();
+        let title = item
+            .pointer("/track/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if title.is_empty() || display_name.is_empty() {
+            continue;
+        }
+        let artist = item
+            .pointer("/track/artist/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("Unknown Artist")
+            .to_string();
+        let album = item
+            .pointer("/track/album/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let context_name = item
+            .pointer("/track/context/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let ts_ms = item.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
+        let timestamp_secs = if ts_ms > 10_000_000_000 {
+            ts_ms / 1000
+        } else {
+            ts_ms
+        };
+        out.push(SpotifyFriendActivity {
+            user_id,
+            display_name,
+            avatar_url,
+            track_id: if clean_track.is_empty() {
+                String::new()
+            } else {
+                format!("spotify:{clean_track}")
+            },
+            title,
+            artist,
+            album,
+            context_name,
+            timestamp_secs,
+        });
+    }
+    out
+}
+
+/// Best-effort Spotify Friend Activity lookup (`presence-view/v1/buddylist`).
+/// Never errors or invalidates Spotify auth; returns empty when unavailable on web tokens.
+pub fn fetch_spotify_friend_activity_best_effort(access_token: &str) -> Vec<SpotifyFriendActivity> {
+    if access_token.trim().is_empty() {
+        return Vec::new();
+    }
+    let agent = pathfinder_agent();
+    for url in [
+        "https://guc-spclient.spotify.com/presence-view/v1/buddylist",
+        "https://spclient.wg.spotify.com/presence-view/v1/buddylist",
+    ] {
+        let Ok(resp) = agent
+            .get(url)
+            .header("Authorization", &format!("Bearer {}", access_token.trim()))
+            .header("Accept", "application/json")
+            .header("User-Agent", SPOTIFY_WEB_UA)
+            .call()
+        else {
+            continue;
+        };
+        if resp.status().as_u16() != 200 {
+            continue;
+        }
+        let Ok(bytes) = resp
+            .into_body()
+            .into_with_config()
+            .limit(1024 * 1024)
+            .read_to_vec()
+        else {
+            continue;
+        };
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            let parsed = parse_spotify_friend_activity_json(&val);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2195,5 +2609,60 @@ mod tests {
             Some("https://pickasso.spotifycdn.com/image/ab67c0de0000deef/jvke")
         );
         assert_eq!(stations[1].display_name, "Kill Bill");
+    }
+
+    #[test]
+    fn parses_spotify_social_user_ids_profiles_and_buddylist() {
+        assert_eq!(
+            parse_spotify_user_id("https://open.spotify.com/user/31abc_xyz?si=999").as_deref(),
+            Some("31abc_xyz")
+        );
+        assert_eq!(
+            parse_spotify_user_id("spotify:user:rafly.music").as_deref(),
+            Some("rafly.music")
+        );
+        assert_eq!(parse_spotify_user_id("../evil"), None);
+
+        let user = json!({
+            "id": "rafly123",
+            "display_name": "Rafly",
+            "followers": { "total": 42 },
+            "images": [{ "height": 300, "url": "https://i.scdn.co/image/avatar" }]
+        });
+        let pls = json!({
+            "items": [{
+                "id": "37i9dQZF1DXcBWIGoYBM5M",
+                "name": "Late Night Drive",
+                "description": "<i>Chill</i> vibes",
+                "tracks": { "total": 18 },
+                "owner": { "display_name": "Rafly" },
+                "images": [{ "height": 640, "url": "https://i.scdn.co/image/cover" }]
+            }]
+        });
+        let prof = parse_spotify_user_profile_json("rafly123", &user, Some(&pls), true);
+        assert_eq!(prof.display_name, "Rafly");
+        assert_eq!(prof.followers_count, 42);
+        assert!(prof.is_following);
+        assert_eq!(prof.playlists.len(), 1);
+        assert_eq!(prof.playlists[0].description, "Chill vibes");
+
+        let buddy = json!({
+            "friends": [{
+                "timestamp": 1735000000000_i64,
+                "user": { "uri": "spotify:user:friend1", "name": "Budi", "imageUrl": "https://i.scdn.co/image/f1" },
+                "track": {
+                    "uri": "spotify:track:7HDdZDjTsBdBCGiM7yZWeI",
+                    "name": "24K Magic",
+                    "artist": { "name": "Bruno Mars" },
+                    "album": { "name": "24K Magic" },
+                    "context": { "name": "Party Mix" }
+                }
+            }]
+        });
+        let feed = parse_spotify_friend_activity_json(&buddy);
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].user_id, "friend1");
+        assert_eq!(feed[0].track_id, "spotify:7HDdZDjTsBdBCGiM7yZWeI");
+        assert_eq!(feed[0].timestamp_secs, 1735000000);
     }
 }

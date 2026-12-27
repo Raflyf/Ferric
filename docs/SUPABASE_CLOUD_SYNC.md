@@ -36,10 +36,10 @@ If a `sb_secret_...` key was ever pasted into chat, logs, or notes:
 1. Open **Project Settings -> API Keys** in the Supabase Dashboard.
 2. Delete/rotate that exposed secret key immediately. Ferric clients only use `sb_publishable_...` and the Edge Function reads Supabase's built-in `SUPABASE_SERVICE_ROLE_KEY` automatically.
 
-### Step 2 — Run the SQL Migration
+### Step 2 — Run the SQL Migrations
 1. Open **SQL Editor -> New query** in the Supabase Dashboard.
-2. Copy the entire contents of [supabase/migrations/20261227_ferric_play_history.sql](../supabase/migrations/20261227_ferric_play_history.sql).
-3. Click **Run** and confirm `Success. No rows returned`.
+2. Copy the entire contents of [supabase/migrations/20261227_ferric_play_history.sql](../supabase/migrations/20261227_ferric_play_history.sql) and click **Run** (`Success. No rows returned`).
+3. Run a second query with the entire contents of [supabase/migrations/20261227_ferric_social.sql](../supabase/migrations/20261227_ferric_social.sql) to enable **Ferric Social** (public profiles, follows, Friend Activity presence, shared playlists, Ferric Blend, and Ferric Jam rooms).
 
 ### Step 3 — Deploy the `ferric-recap-sync` Edge Function
 Either via **Supabase Dashboard -> Edge Functions**:

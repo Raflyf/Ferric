@@ -138,7 +138,7 @@ fn cloud_sync_endpoint() -> (String, String) {
     (format!("{base}{CLOUD_SYNC_FUNCTION_PATH}"), key)
 }
 
-fn post_cloud_json(
+pub(crate) fn post_cloud_json(
     body: &serde_json::Value,
     bearer_token: Option<&str>,
 ) -> ProviderResult<(u16, String)> {
@@ -313,7 +313,7 @@ pub fn pull_cloud_history_page(
     })
 }
 
-fn unix_now_secs() -> i64 {
+pub(crate) fn unix_now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

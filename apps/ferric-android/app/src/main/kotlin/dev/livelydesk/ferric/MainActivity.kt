@@ -125,6 +125,7 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.livelydesk.ferric.ui.screens.ShareStudioMode
+import dev.livelydesk.ferric.ui.screens.SocialSheet
 import dev.livelydesk.ferric.ui.screens.StatsSheet
 import dev.livelydesk.ferric.ui.screens.ThemeStudioSheet
 import dev.livelydesk.ferric.ui.screens.YouScreen
@@ -357,6 +358,7 @@ private fun FerricMainShell(
     val ioScope = rememberCoroutineScope()
     val palette = LocalFerricPalette.current
     val state by store.uiState.collectAsStateWithLifecycle()
+    val socialState by store.socialState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val sheetHost = rememberFerricSheetHostState()
     val sheetBackdrop = rememberFerricBackdropState()
@@ -433,6 +435,7 @@ private fun FerricMainShell(
     var showAboutSheet by rememberSaveable { mutableStateOf(false) }
     var showStatsSheet by rememberSaveable { mutableStateOf(false) }
     var showRecapSheet by rememberSaveable { mutableStateOf(false) }
+    var showSocialSheet by rememberSaveable { mutableStateOf(false) }
     var recapYear by rememberSaveable { mutableIntStateOf(Calendar.getInstance().get(Calendar.YEAR)) }
     var showShareCardSheet by rememberSaveable { mutableStateOf(false) }
     var shareCardInitialPosMs by rememberSaveable { mutableLongStateOf(0L) }
@@ -789,6 +792,7 @@ private fun FerricMainShell(
 
     BackHandler(
         enabled = !showRecapSheet &&
+            !showSocialSheet &&
             !showShareCardSheet &&
             !showFullPlayer &&
             state.activeDetail == null &&
@@ -801,8 +805,9 @@ private fun FerricMainShell(
         (context as? android.app.Activity)?.moveTaskToBack(true)
     }
 
-    BackHandler(enabled = showRecapSheet || showShareCardSheet || showFullPlayer || state.activeDetail != null || hasActiveSearchContent) {
+    BackHandler(enabled = showSocialSheet || showRecapSheet || showShareCardSheet || showFullPlayer || state.activeDetail != null || hasActiveSearchContent) {
         when {
+            showSocialSheet -> showSocialSheet = false
             showRecapSheet -> showRecapSheet = false
             showShareCardSheet -> showShareCardSheet = false
             showFullPlayer -> showFullPlayer = false
@@ -883,6 +888,12 @@ private fun FerricMainShell(
                         { idx -> store.loadHome(forceRefresh = false, moodIdx = idx) }
                     }
                     val openConnectCb: () -> Unit = remember { { showConnectSheet = true } }
+                    val openSocialCb: () -> Unit = remember(store) {
+                        {
+                            store.refreshSocialAll()
+                            showSocialSheet = true
+                        }
+                    }
                     val openStatsCb: () -> Unit = remember { { showStatsSheet = true } }
                     val openPlaylistCb: (String) -> Unit = remember(store) { { id -> store.openPlaylistDetail(id) } }
                     val openLikedCb: () -> Unit = remember(store) { { store.openLikedDetail() } }
@@ -1053,6 +1064,7 @@ private fun FerricMainShell(
                                     onLoadMoreHome = homeLoadMoreCb,
                                     onSelectMood = homeSelectMoodCb,
                                     onOpenConnect = openConnectCb,
+                                    onOpenSocial = openSocialCb,
                                     onOpenStats = openStatsCb,
                                     onOpenPlaylist = openPlaylistCb,
                                     onOpenLikedDetail = openLikedCb,
@@ -1123,6 +1135,7 @@ private fun FerricMainShell(
                                     listState = youListState,
                                     onOpenHistory = openHistoryCb,
                                     onOpenStats = openStatsCb,
+                                    onOpenSocial = openSocialCb,
                                     onOpenConnect = openConnectCb,
                                     onOpenThemeStudio = openThemeStudioCb,
                                     onOpenEqualizer = openEqualizerCb,
@@ -1284,7 +1297,7 @@ private fun FerricMainShell(
 
         // Layer 3a: Non-interactive seasonal ambient particles mounted OUTSIDE all Liquid Glass
         // ferricBackdropSource containers so particle motion never invalidates backdrop FBOs.
-        if (!showShareCardSheet && !showRecapSheet && !showLaunchSplash) {
+        if (!showShareCardSheet && !showRecapSheet && !showSocialSheet && !showLaunchSplash) {
             SeasonalAmbientOverlay(
                 effectSetting = state.themeConfig?.ambientEffect,
                 intensity = state.themeConfig?.ambientIntensity ?: 0.65f,
@@ -1393,6 +1406,52 @@ private fun FerricMainShell(
             )
         }
 
+        // Layer 3d: Full-Screen Ferric Social Hub (Friend Activity, Profiles, Blend, Jam, Song Drops)
+        AnimatedVisibility(
+            visible = showSocialSheet,
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) { it / 5 } +
+                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 220, easing = FerricEaseOut)) { it / 6 } +
+                fadeOut(tween(durationMillis = 220, easing = FerricEaseOut)),
+        ) {
+            SocialSheet(
+                social = socialState,
+                currentTrack = state.currentTrack,
+                myPlaylists = state.playlists,
+                onRefreshAll = { store.refreshSocialAll() },
+                onUpdateProfile = { req -> store.updateSocialProfile(req) },
+                onSearchProfiles = { q -> store.searchSocialProfiles(q) },
+                onLookupSpotifyProfile = { q -> store.lookupSpotifyUserProfile(q) },
+                onOpenProfile = { handle -> store.openSocialProfile(handle) },
+                onClearSelectedProfile = { store.clearSelectedSocialProfile() },
+                onToggleFollow = { handle, follow -> store.toggleSocialFollow(handle, follow) },
+                onToggleSpotifyFollow = { uid, follow -> store.toggleSpotifyFollowUser(uid, follow) },
+                onLoadFollowList = { handle, followers, title ->
+                    store.loadSocialFollowList(handle, followers, title)
+                },
+                onCloseFollowList = { store.closeSocialFollowList() },
+                onPublishPlaylist = { pid -> store.publishPlaylistToSocial(pid) },
+                onSaveSharedPlaylist = { pid -> store.saveSocialSharedPlaylist(pid) },
+                onFollowAndImportSpotifyPlaylist = { pid -> store.followAndImportSpotifyPlaylist(pid) },
+                onCreateBlend = { handle -> store.createSocialBlend(handle) },
+                onClearBlend = { store.clearSocialBlend() },
+                onSaveBlendPlaylist = { blend -> store.saveSocialBlendPlaylist(blend) },
+                onPlaySharedTracks = { tracks, idx, ctx, seekMs ->
+                    store.playSocialSharedTracks(tracks, idx, ctx, seekMs)
+                },
+                onSendMessage = { req -> store.sendSocialMessage(req) },
+                onCreateJam = { name, guestCtrl -> store.createSocialJam(name, guestCtrl) },
+                onJoinJam = { code -> store.joinSocialJam(code) },
+                onRefreshJam = { store.refreshSocialJam() },
+                onSyncJamPush = { guestCtrl -> store.syncSocialJamPush(guestCtrl) },
+                onAddCurrentToJamQueue = { store.addCurrentToSocialJamQueue() },
+                onLeaveJam = { store.leaveSocialJam() },
+                onCopyJamCode = { code -> copyToClipboard("Ferric Jam Code", code, sensitive = false) },
+                onToast = { msg -> store.postToast(msg) },
+                onDismiss = { showSocialSheet = false },
+            )
+        }
+
         // Layer 4: In-Window Optical Liquid Glass Sheet Portal matching Home Pill optics
         FerricSheetPortalOverlay(
             host = sheetHost,
@@ -1405,7 +1464,7 @@ private fun FerricMainShell(
                 (!state.connectState.isLocalActiveSpeaker && state.connectState.peers.any { it.connected })
             )
         val snackBottomPad = when {
-            showRecapSheet || showShareCardSheet || showFullPlayer || hasActiveSheets -> 24.dp
+            showSocialSheet || showRecapSheet || showShareCardSheet || showFullPlayer || hasActiveSheets -> 24.dp
             dockCollapsed && hasActiveTrackForDock -> 84.dp
             dockCollapsed -> 82.dp
             hasActiveTrackForDock -> 158.dp

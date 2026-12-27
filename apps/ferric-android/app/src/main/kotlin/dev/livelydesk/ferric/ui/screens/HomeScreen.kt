@@ -29,6 +29,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -112,6 +113,7 @@ fun HomeScreen(
     onLoadMoreHome: () -> Unit,
     onSelectMood: (Int?) -> Unit,
     onOpenConnect: () -> Unit,
+    onOpenSocial: () -> Unit = {},
     onOpenStats: () -> Unit,
     onOpenPlaylist: (String) -> Unit,
     onOpenLikedDetail: () -> Unit,
@@ -263,17 +265,18 @@ fun HomeScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    val pendingApprovalCount = state.connectState.pendingApprovals.size
-                    if (activePeer != null || pendingApprovalCount > 0) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Box(
                             modifier = Modifier
                                 .ferricGlassSurface(
                                     palette = palette,
                                     cornerRadius = 999.dp,
-                                    accentGlow = palette.accent,
-                                    fallbackColor = palette.accent.copy(alpha = 0.18f),
+                                    fallbackColor = palette.elevated.copy(alpha = 0.72f),
                                 )
-                                .clickable(onClick = onOpenConnect),
+                                .clickable(onClick = onOpenSocial),
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -281,26 +284,58 @@ fun HomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Devices,
-                                    contentDescription = if (pendingApprovalCount > 0) {
-                                        "Approve device"
-                                    } else {
-                                        "Connected device"
-                                    },
+                                    imageVector = Icons.Rounded.Groups,
+                                    contentDescription = "Ferric Social",
                                     tint = palette.accent,
                                     modifier = Modifier.size(15.dp),
                                 )
                                 Text(
-                                    text = if (pendingApprovalCount > 0) {
-                                        "Approve ($pendingApprovalCount)"
-                                    } else {
-                                        activePeer?.deviceName.orEmpty()
-                                    },
+                                    text = "Social",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = palette.accent,
+                                    color = palette.textPrimary,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                        }
+                        val pendingApprovalCount = state.connectState.pendingApprovals.size
+                        if (activePeer != null || pendingApprovalCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .ferricGlassSurface(
+                                        palette = palette,
+                                        cornerRadius = 999.dp,
+                                        accentGlow = palette.accent,
+                                        fallbackColor = palette.accent.copy(alpha = 0.18f),
+                                    )
+                                    .clickable(onClick = onOpenConnect),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Devices,
+                                        contentDescription = if (pendingApprovalCount > 0) {
+                                            "Approve device"
+                                        } else {
+                                            "Connected device"
+                                        },
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = if (pendingApprovalCount > 0) {
+                                            "Approve ($pendingApprovalCount)"
+                                        } else {
+                                            activePeer?.deviceName.orEmpty()
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }

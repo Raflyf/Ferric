@@ -264,6 +264,14 @@ pub struct StationTracksPayload {
     pub right_art: Option<String>,
 }
 
+pub type SocialFeedLoadResult = Result<
+    Box<(
+        Option<ferric_providers::cloud_sync::CloudSyncSession>,
+        Vec<ferric_providers::social::SocialFeedItem>,
+    )>,
+    String,
+>;
+
 pub enum BgMessage {
     ScanCompleted(Vec<Track>),
     LyricsLoaded {
@@ -407,6 +415,113 @@ pub enum BgMessage {
             String,
         >,
     },
+    SocialMeLoaded(
+        Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                ferric_providers::social::SocialMeBundle,
+            )>,
+            String,
+        >,
+    ),
+    SocialProfileUpdated(
+        Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                ferric_providers::social::SocialProfileSummary,
+            )>,
+            String,
+        >,
+    ),
+    SocialSearchLoaded {
+        label: String,
+        result: Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                Vec<ferric_providers::social::SocialProfileSummary>,
+            )>,
+            String,
+        >,
+    },
+    SocialProfileLoaded(
+        Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                ferric_providers::social::SocialProfileDetail,
+            )>,
+            String,
+        >,
+    ),
+    SocialFollowUpdated {
+        handle: String,
+        result: Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                ferric_providers::social::SocialFollowOutcome,
+            )>,
+            String,
+        >,
+    },
+    SocialFeedLoaded(SocialFeedLoadResult),
+    SocialMessagesLoaded(
+        Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                Vec<ferric_providers::social::SocialMessageItem>,
+            )>,
+            String,
+        >,
+    ),
+    SocialMessageSent(Result<ferric_providers::cloud_sync::CloudSyncSession, String>),
+    SocialPlaylistPublished(
+        Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                ferric_providers::social::SocialSharedPlaylistSummary,
+            )>,
+            String,
+        >,
+    ),
+    SocialPlaylistFetched(
+        Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                ferric_providers::social::SocialSharedPlaylistBundle,
+            )>,
+            String,
+        >,
+    ),
+    SocialBlendLoaded(
+        Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                ferric_providers::social::SocialBlendBundle,
+            )>,
+            String,
+        >,
+    ),
+    SocialJamLoaded(
+        Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                ferric_providers::social::SocialJamRoom,
+            )>,
+            String,
+        >,
+    ),
+    SocialJamActionDone {
+        notice: String,
+        refresh_code: Option<String>,
+        result: Result<ferric_providers::cloud_sync::CloudSyncSession, String>,
+    },
+    SocialPresenceUpdated(ferric_providers::cloud_sync::CloudSyncSession),
+    SpotifyProfileLoaded(Result<Box<ferric_providers::spotify_web::SpotifyPublicProfile>, String>),
+    SpotifyFollowUserDone {
+        user_id: String,
+        follow: bool,
+        result: Result<(), String>,
+    },
+    SpotifyPlaylistImported(Result<Box<(Playlist, Vec<Track>)>, String>),
     Connect(Box<ferric_sync::ConnectEvent>),
 }
 

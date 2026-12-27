@@ -6,11 +6,13 @@ pub mod m2_types;
 pub mod m3_types;
 pub mod m4_types;
 pub mod m5_types;
+pub mod social_types;
 
 pub use m2_types::*;
 pub use m3_types::*;
 pub use m4_types::*;
 pub use m5_types::*;
+pub use social_types::*;
 
 use ferric_audio::content::{ContentOpener, register_content_opener};
 use ferric_audio::engine::TelemetrySnapshot;
@@ -1833,6 +1835,185 @@ impl FerricMobileCore {
 
     pub fn cancel_android_update_download(&self) {
         self.controller.cancel_update_download();
+    }
+
+    // --- Ferric Social Native (Supabase) & Spotify-Native Social ---
+
+    pub fn social_me(&self) -> Result<FfiSocialMeBundle, FfiError> {
+        Ok(self.controller.social_me()?.into())
+    }
+
+    pub fn social_update_profile(
+        &self,
+        req: FfiSocialUpdateProfileRequest,
+    ) -> Result<FfiSocialProfileSummary, FfiError> {
+        Ok(self.controller.social_update_profile(req.into())?.into())
+    }
+
+    pub fn social_search_profiles(
+        &self,
+        query: String,
+    ) -> Result<Vec<FfiSocialProfileSummary>, FfiError> {
+        Ok(self
+            .controller
+            .social_search_profiles(query)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn social_get_profile(&self, handle: String) -> Result<FfiSocialProfileDetail, FfiError> {
+        Ok(self.controller.social_get_profile(handle)?.into())
+    }
+
+    pub fn social_follow(
+        &self,
+        handle: String,
+        follow: bool,
+    ) -> Result<FfiSocialFollowOutcome, FfiError> {
+        Ok(self.controller.social_follow(handle, follow)?.into())
+    }
+
+    pub fn social_list_follows(
+        &self,
+        handle: Option<String>,
+        followers: bool,
+    ) -> Result<Vec<FfiSocialProfileSummary>, FfiError> {
+        Ok(self
+            .controller
+            .social_list_follows(handle, followers)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn social_feed(&self) -> Result<Vec<FfiSocialFeedItem>, FfiError> {
+        Ok(self
+            .controller
+            .social_feed()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn social_update_presence(&self, track: FfiTrack, is_playing: bool, position_ms: u64) {
+        self.controller
+            .social_update_presence_async(track.into(), is_playing, position_ms);
+    }
+
+    pub fn social_publish_playlist(
+        &self,
+        playlist_id: String,
+    ) -> Result<FfiSocialSharedPlaylistSummary, FfiError> {
+        Ok(self.controller.social_publish_playlist(playlist_id)?.into())
+    }
+
+    pub fn social_save_shared_playlist(
+        &self,
+        playlist_id: String,
+    ) -> Result<FfiPlaylist, FfiError> {
+        Ok(self
+            .controller
+            .social_save_shared_playlist(playlist_id)?
+            .into())
+    }
+
+    pub fn social_blend(&self, friend_handle: String) -> Result<FfiSocialBlendBundle, FfiError> {
+        Ok(self.controller.social_blend(friend_handle)?.into())
+    }
+
+    pub fn social_save_blend_playlist(
+        &self,
+        blend: FfiSocialBlendBundle,
+    ) -> Result<FfiPlaylist, FfiError> {
+        let native = blend.into();
+        Ok(self.controller.social_save_blend_playlist(&native)?.into())
+    }
+
+    pub fn social_messages_list(
+        &self,
+        peer_handle: Option<String>,
+    ) -> Result<Vec<FfiSocialMessageItem>, FfiError> {
+        Ok(self
+            .controller
+            .social_messages_list(peer_handle)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn social_message_send(&self, req: FfiSocialSendMessageRequest) -> Result<(), FfiError> {
+        self.controller.social_message_send(req.into())?;
+        Ok(())
+    }
+
+    pub fn social_jam_create(
+        &self,
+        room_name: String,
+        allow_guest_control: bool,
+    ) -> Result<FfiSocialJamRoom, FfiError> {
+        Ok(self
+            .controller
+            .social_jam_create(room_name, allow_guest_control)?
+            .into())
+    }
+
+    pub fn social_jam_join(&self, room_code: String) -> Result<FfiSocialJamRoom, FfiError> {
+        Ok(self.controller.social_jam_join(room_code)?.into())
+    }
+
+    pub fn social_jam_state(&self, room_code: String) -> Result<FfiSocialJamRoom, FfiError> {
+        Ok(self.controller.social_jam_state(room_code)?.into())
+    }
+
+    pub fn social_jam_sync(
+        &self,
+        room_code: String,
+        allow_guest_control: Option<bool>,
+    ) -> Result<(), FfiError> {
+        self.controller
+            .social_jam_sync(room_code, allow_guest_control)?;
+        Ok(())
+    }
+
+    pub fn social_jam_queue_add(
+        &self,
+        room_code: String,
+        track: Option<FfiTrack>,
+    ) -> Result<(), FfiError> {
+        self.controller
+            .social_jam_queue_add(room_code, track.map(Into::into))?;
+        Ok(())
+    }
+
+    pub fn social_jam_leave(&self, room_code: String) -> Result<(), FfiError> {
+        self.controller.social_jam_leave(room_code)?;
+        Ok(())
+    }
+
+    pub fn spotify_lookup_user_profile(
+        &self,
+        raw_input: String,
+    ) -> Result<FfiSpotifyPublicProfile, FfiError> {
+        Ok(self
+            .controller
+            .spotify_lookup_user_profile(raw_input)?
+            .into())
+    }
+
+    pub fn spotify_follow_user(&self, raw_user_id: String, follow: bool) -> Result<(), FfiError> {
+        self.controller.spotify_follow_user(raw_user_id, follow)?;
+        Ok(())
+    }
+
+    pub fn spotify_follow_and_import_playlist(
+        &self,
+        playlist_id: String,
+    ) -> Result<FfiPlaylist, FfiError> {
+        Ok(self
+            .controller
+            .spotify_follow_and_import_playlist(playlist_id)?
+            .into())
     }
 
     pub fn shutdown(&self) {

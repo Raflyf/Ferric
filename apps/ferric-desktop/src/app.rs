@@ -1651,6 +1651,12 @@ live_design! {
                                     text: "Recap"
                                     draw_text: { text_style: { font_size: 8.2 } }
                                 }
+                                social_nav_btn = <FerricBtn> {
+                                    height: 24,
+                                    padding: { left: 8, right: 8 }
+                                    text: "Social"
+                                    draw_text: { text_style: { font_size: 8.2 } }
+                                }
                                 top_settings_btn = <FerricIconBtn> {
                                     width: 26, height: 26,
                                     draw_icon: { svg_path: "M19.14 12.94C19.18 12.64 19.2 12.33 19.2 12C19.2 11.68 19.18 11.36 19.13 11.06L21.16 9.48C21.34 9.34 21.39 9.07 21.28 8.87L19.36 5.55C19.24 5.33 18.99 5.26 18.77 5.33L16.38 6.29C15.88 5.91 15.35 5.59 14.76 5.35L14.4 2.81C14.36 2.57 14.16 2.4 13.92 2.4H10.08C9.84 2.4 9.65 2.57 9.61 2.81L9.25 5.35C8.66 5.59 8.12 5.92 7.63 6.29L5.24 5.33C5.02 5.25 4.77 5.33 4.65 5.55L2.74 8.87C2.62 9.08 2.66 9.34 2.86 9.48L4.89 11.06C4.84 11.36 4.8 11.69 4.8 12C4.8 12.31 4.82 12.64 4.87 12.94L2.84 14.52C2.66 14.66 2.61 14.93 2.72 15.13L4.64 18.45C4.76 18.67 5.01 18.74 5.23 18.67L7.62 17.71C8.12 18.09 8.65 18.41 9.24 18.65L9.6 21.19C9.65 21.43 9.84 21.6 10.08 21.6H13.92C14.16 21.6 14.36 21.43 14.39 21.19L14.75 18.65C15.34 18.41 15.88 18.09 16.37 17.71L18.76 18.67C18.98 18.75 19.23 18.67 19.35 18.45L21.27 15.13C21.39 14.91 21.34 14.66 21.15 14.52L19.14 12.94ZM12 15.6C10.02 15.6 8.4 13.98 8.4 12C8.4 10.02 10.02 8.4 12 8.4C13.98 8.4 15.6 10.02 15.6 12C15.6 13.98 13.98 15.6 12 15.6Z" }
@@ -4239,6 +4245,248 @@ live_design! {
                         }
                     }
 
+                    // OVERLAY 1C: FERRIC SOCIAL HUB (FRIEND ACTIVITY, PROFILES, BLEND, JAM, MESSAGES)
+                    social_modal = <View> {
+                        visible: false,
+                        width: Fill,
+                        height: Fill,
+                        align: { x: 0.5, y: 0.5 }
+                        show_bg: true,
+                        draw_bg: { color: #000000C4 }
+
+                        card_social_modal = <FerricCard> {
+                            width: 860,
+                            height: 590,
+                            padding: { left: 20, right: 20, top: 16, bottom: 16 }
+                            flow: Down,
+                            spacing: 10,
+
+                            <View> {
+                                width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 8,
+                                social_hdr_lbl = <Label> { draw_text: { color: #F4F4F7, text_style: <THEME_FONT_DISPLAY> { font_size: 13.0 } }, text: "Ferric Social" }
+                                social_status_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_MEDIUM> { font_size: 8.8 } }, text: "Loading profile..." }
+                                social_refresh_btn = <FerricBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Refresh" }
+                                social_close_btn = <FerricBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Close" }
+                            }
+
+                            <View> {
+                                width: Fill, height: Fit, flow: Right, spacing: 6,
+                                social_tab_feed = <FerricChipBtn> { height: 28, padding: { left: 12, right: 12 }, text: "Activity & Chat" }
+                                social_tab_discover = <FerricChipBtn> { height: 28, padding: { left: 12, right: 12 }, text: "Discover, Profiles & Blend" }
+                                social_tab_jam = <FerricChipBtn> { height: 28, padding: { left: 12, right: 12 }, text: "Jam Room" }
+                                social_tab_profile = <FerricChipBtn> { height: 28, padding: { left: 12, right: 12 }, text: "My Profile & Privacy" }
+                            }
+
+                            // TAB 0: FRIEND ACTIVITY + MUSIC DIRECT MESSAGES
+                            social_panel_feed = <View> {
+                                visible: true,
+                                width: Fill,
+                                height: Fill,
+                                flow: Right,
+                                spacing: 14,
+
+                                <View> {
+                                    width: Fill, height: Fill, flow: Down, spacing: 7,
+                                    social_feed_hdr_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 8.8 } }, text: "FRIEND ACTIVITY · LISTENING NOW (FERRIC + SPOTIFY)" }
+                                    social_feed_empty_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 9.2, line_spacing: 1.35 } }, text: "Follow friends in Discover to see what they are playing right now, then click any row to Play Along." }
+                                    social_feed_0 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 10, right: 10 }, text: "" }
+                                    social_feed_1 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 10, right: 10 }, text: "" }
+                                    social_feed_2 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 10, right: 10 }, text: "" }
+                                    social_feed_3 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 10, right: 10 }, text: "" }
+                                    social_feed_4 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 10, right: 10 }, text: "" }
+                                    social_feed_5 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 10, right: 10 }, text: "" }
+                                }
+
+                                <View> {
+                                    width: 340, height: Fill, flow: Down, spacing: 7,
+                                    social_msg_hdr_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 8.8 } }, text: "SONG DROPS & JAM INVITES" }
+                                    social_msg_to_input = <FerricInput> { width: Fill, height: 28, empty_text: "Recipient @handle" }
+                                    social_msg_body_input = <FerricInput> { width: Fill, height: 28, empty_text: "Write a note (optional when dropping song/Jam)" }
+                                    <View> {
+                                        width: Fill, height: Fit, flow: Right, spacing: 5,
+                                        social_msg_send_btn = <FerricBtn> { height: 26, padding: { left: 9, right: 9 }, text: "Send" }
+                                        social_msg_drop_btn = <FerricPrimaryBtn> { height: 26, padding: { left: 9, right: 9 }, text: "Drop Song" }
+                                        social_msg_jam_btn = <FerricBtn> { height: 26, padding: { left: 9, right: 9 }, text: "Send Jam" }
+                                    }
+                                    <View> {
+                                        width: Fill, height: Fit, flow: Right, spacing: 5,
+                                        social_msg_play_latest_btn = <FerricBtn> { visible: false, height: 25, padding: { left: 9, right: 9 }, text: "Play Latest Drop" }
+                                        social_msg_join_latest_btn = <FerricBtn> { visible: false, height: 25, padding: { left: 9, right: 9 }, text: "Join Latest Jam" }
+                                    }
+                                    social_messages_lbl = <Label> {
+                                        width: Fill,
+                                        height: Fill,
+                                        draw_text: { color: #D8DFF2, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 8.8, line_spacing: 1.42 } },
+                                        text: "No song drops or messages yet."
+                                    }
+                                }
+                            }
+
+                            // TAB 1: DISCOVER, SEARCH PROFILES (FERRIC + SPOTIFY) & BLEND
+                            social_panel_discover = <View> {
+                                visible: false,
+                                width: Fill,
+                                height: Fill,
+                                flow: Down,
+                                spacing: 8,
+
+                                <View> {
+                                    width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 6,
+                                    social_search_input = <FerricInput> { width: Fill, height: 30, empty_text: "Search Ferric @handle/name OR paste open.spotify.com/user/<id>" }
+                                    social_search_btn = <FerricPrimaryBtn> { height: 30, padding: { left: 11, right: 11 }, text: "Search Ferric" }
+                                    social_spotify_lookup_btn = <FerricBtn> { height: 30, padding: { left: 10, right: 10 }, text: "Spotify User" }
+                                    social_my_followers_btn = <FerricBtn> { height: 30, padding: { left: 9, right: 9 }, text: "Followers" }
+                                    social_my_following_btn = <FerricBtn> { height: 30, padding: { left: 9, right: 9 }, text: "Following" }
+                                }
+
+                                <View> {
+                                    width: Fill, height: Fill, flow: Right, spacing: 14,
+
+                                    <View> {
+                                        width: 268, height: Fill, flow: Down, spacing: 6,
+                                        social_results_hdr_lbl = <Label> { draw_text: { color: #9A9CA8, text_style: <THEME_FONT_BOLD> { font_size: 8.5 } }, text: "PEOPLE ON FERRIC" }
+                                        social_res_0 = <FerricBtn> { visible: false, width: Fill, height: 38, padding: { left: 9, right: 9 }, text: "" }
+                                        social_res_1 = <FerricBtn> { visible: false, width: Fill, height: 38, padding: { left: 9, right: 9 }, text: "" }
+                                        social_res_2 = <FerricBtn> { visible: false, width: Fill, height: 38, padding: { left: 9, right: 9 }, text: "" }
+                                        social_res_3 = <FerricBtn> { visible: false, width: Fill, height: 38, padding: { left: 9, right: 9 }, text: "" }
+                                        social_res_4 = <FerricBtn> { visible: false, width: Fill, height: 38, padding: { left: 9, right: 9 }, text: "" }
+                                        social_res_5 = <FerricBtn> { visible: false, width: Fill, height: 38, padding: { left: 9, right: 9 }, text: "" }
+                                    }
+
+                                    <View> {
+                                        width: Fill, height: Fill, flow: Down, spacing: 7,
+                                        social_prof_name_lbl = <Label> { width: Fill, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_DISPLAY> { font_size: 13.5 } }, text: "Select a listener or look up a Spotify profile" }
+                                        social_prof_meta_lbl = <Label> { width: Fill, draw_text: { color: #B4B8C8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 9.0, line_spacing: 1.38 } }, text: "Follow users, save their public playlists straight to your Library, or generate a Ferric Blend with Taste Match %." }
+                                        <View> {
+                                            width: Fill, height: Fit, flow: Right, spacing: 6,
+                                            social_prof_follow_btn = <FerricPrimaryBtn> { visible: false, height: 28, padding: { left: 12, right: 12 }, text: "Follow" }
+                                            social_prof_blend_btn = <FerricBtn> { visible: false, height: 28, padding: { left: 11, right: 11 }, text: "Create Blend" }
+                                            social_prof_drop_btn = <FerricBtn> { visible: false, height: 28, padding: { left: 11, right: 11 }, text: "Drop Current Song" }
+                                            social_prof_play_np_btn = <FerricBtn> { visible: false, height: 28, padding: { left: 11, right: 11 }, text: "Play Their Track" }
+                                        }
+                                        social_prof_pl_hdr_lbl = <Label> { visible: false, draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 8.4 } }, text: "PUBLIC PLAYLISTS (1-CLICK SAVE TO LIBRARY)" }
+                                        social_prof_pl_0 = <FerricBtn> { visible: false, width: Fill, height: 30, padding: { left: 10, right: 10 }, text: "" }
+                                        social_prof_pl_1 = <FerricBtn> { visible: false, width: Fill, height: 30, padding: { left: 10, right: 10 }, text: "" }
+                                        social_prof_pl_2 = <FerricBtn> { visible: false, width: Fill, height: 30, padding: { left: 10, right: 10 }, text: "" }
+
+                                        social_blend_box = <View> {
+                                            visible: false,
+                                            width: Fill,
+                                            height: Fit,
+                                            flow: Down,
+                                            spacing: 5,
+                                            social_blend_hdr_lbl = <Label> { width: Fill, draw_text: { color: #8FF0A4, text_style: <THEME_FONT_BOLD> { font_size: 10.5 } }, text: "" }
+                                            social_blend_body_lbl = <Label> { width: Fill, draw_text: { color: #D8DFF2, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 8.8, line_spacing: 1.38 } }, text: "" }
+                                            <View> {
+                                                width: Fill, height: Fit, flow: Right, spacing: 6,
+                                                social_blend_play_btn = <FerricPrimaryBtn> { height: 27, padding: { left: 11, right: 11 }, text: "Play Blend" }
+                                                social_blend_save_btn = <FerricBtn> { height: 27, padding: { left: 11, right: 11 }, text: "Save Blend Playlist" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // TAB 2: FERRIC JAM SYNCHRONIZED LISTENING ROOM
+                            social_panel_jam = <View> {
+                                visible: false,
+                                width: Fill,
+                                height: Fill,
+                                flow: Down,
+                                spacing: 10,
+
+                                <View> {
+                                    width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 6,
+                                    social_jam_name_input = <FerricInput> { width: 220, height: 30, empty_text: "New Jam room name" }
+                                    social_jam_create_btn = <FerricPrimaryBtn> { height: 30, padding: { left: 12, right: 12 }, text: "Start Jam" }
+                                    <View> { width: 16, height: 1 }
+                                    social_jam_code_input = <FerricInput> { width: 150, height: 30, empty_text: "6-char code" }
+                                    social_jam_join_btn = <FerricBtn> { height: 30, padding: { left: 12, right: 12 }, text: "Join Jam" }
+                                }
+
+                                social_jam_title_lbl = <Label> { width: Fill, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_DISPLAY> { font_size: 13.5 } }, text: "No active Jam room" }
+                                social_jam_now_lbl = <Label> { width: Fill, draw_text: { color: #B4B8C8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 9.4, line_spacing: 1.4 } }, text: "Start a Jam to share a 6-character code with friends across Desktop & Android, or join an existing code to listen together with a collaborative shared queue." }
+
+                                social_jam_controls_row = <View> {
+                                    visible: false,
+                                    width: Fill,
+                                    height: Fit,
+                                    flow: Right,
+                                    spacing: 6,
+                                    social_jam_copy_btn = <FerricBtn> { height: 28, padding: { left: 10, right: 10 }, text: "Copy Code" }
+                                    social_jam_sync_push_btn = <FerricPrimaryBtn> { height: 28, padding: { left: 10, right: 10 }, text: "Push My Track" }
+                                    social_jam_sync_pull_btn = <FerricBtn> { height: 28, padding: { left: 10, right: 10 }, text: "Play Room Track" }
+                                    social_jam_guest_ctrl_btn = <FerricBtn> { height: 28, padding: { left: 10, right: 10 }, text: "Guest Control: OFF" }
+                                    social_jam_refresh_btn = <FerricBtn> { height: 28, padding: { left: 10, right: 10 }, text: "Refresh" }
+                                    social_jam_leave_btn = <FerricBtn> { height: 28, padding: { left: 10, right: 10 }, text: "Leave" }
+                                }
+
+                                social_jam_queue_row = <View> {
+                                    visible: false,
+                                    width: Fill,
+                                    height: Fit,
+                                    flow: Right,
+                                    spacing: 6,
+                                    social_jam_queue_add_btn = <FerricBtn> { height: 27, padding: { left: 10, right: 10 }, text: "+ Add Current Song to Jam Queue" }
+                                    social_jam_queue_play_btn = <FerricBtn> { height: 27, padding: { left: 10, right: 10 }, text: "Play Queued Track" }
+                                }
+
+                                social_jam_queue_lbl = <Label> {
+                                    width: Fill,
+                                    height: Fill,
+                                    draw_text: { color: #D8DFF2, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 9.0, line_spacing: 1.44 } },
+                                    text: ""
+                                }
+                            }
+
+                            // TAB 3: MY PROFILE, PRIVACY CONTROLS & PUBLISH PLAYLIST
+                            social_panel_profile = <View> {
+                                visible: false,
+                                width: Fill,
+                                height: Fill,
+                                flow: Right,
+                                spacing: 18,
+
+                                <View> {
+                                    width: 420, height: Fill, flow: Down, spacing: 8,
+                                    social_prof_edit_hdr = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 8.8 } }, text: "MY PROFILE & PRIVACY" }
+                                    social_edit_handle_input = <FerricInput> { width: Fill, height: 30, empty_text: "Handle (3-24 chars: a-z, 0-9, _)" }
+                                    social_edit_name_input = <FerricInput> { width: Fill, height: 30, empty_text: "Display name" }
+                                    social_edit_bio_input = <FerricInput> { width: Fill, height: 30, empty_text: "Short bio (music taste, favorite genre...)" }
+                                    social_edit_spotify_input = <FerricInput> { width: Fill, height: 30, empty_text: "Linked Spotify User ID (optional)" }
+                                    <View> {
+                                        width: Fill, height: Fit, flow: Right, spacing: 6,
+                                        social_tog_public_btn = <FerricBtn> { height: 28, padding: { left: 10, right: 10 }, text: "Public Profile: ON" }
+                                        social_tog_activity_btn = <FerricBtn> { height: 28, padding: { left: 10, right: 10 }, text: "Share Activity: ON" }
+                                    }
+                                    <View> {
+                                        width: Fill, height: Fit, flow: Right, spacing: 6,
+                                        social_tog_private_btn = <FerricBtn> { height: 28, padding: { left: 10, right: 10 }, text: "6h Private Session: OFF" }
+                                        social_save_profile_btn = <FerricPrimaryBtn> { height: 28, padding: { left: 14, right: 14 }, text: "Save Profile & Privacy" }
+                                    }
+                                }
+
+                                <View> {
+                                    width: Fill, height: Fill, flow: Down, spacing: 8,
+                                    social_pub_hdr = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 8.8 } }, text: "PUBLISH PLAYLIST TO FERRIC SOCIAL" }
+                                    <View> {
+                                        width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 6,
+                                        social_pub_prev_btn = <FerricBtn> { height: 28, padding: { left: 9, right: 9 }, text: "<" }
+                                        social_pub_sel_lbl = <Label> { width: Fill, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 9.2 } }, text: "No playlists yet" }
+                                        social_pub_next_btn = <FerricBtn> { height: 28, padding: { left: 9, right: 9 }, text: ">" }
+                                    }
+                                    social_pub_btn = <FerricPrimaryBtn> { height: 30, padding: { left: 14, right: 14 }, text: "Publish Selected Playlist" }
+                                    social_my_published_lbl = <Label> {
+                                        width: Fill,
+                                        height: Fill,
+                                        draw_text: { color: #B4B8C8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 8.9, line_spacing: 1.44 } },
+                                        text: "Published playlists appear on your public profile so friends can save them in 1 click."
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // ================================================================
                     // OVERLAY 2: POWERBAR COMMAND PALETTE (Ctrl+K)
                     // ================================================================
@@ -4925,6 +5173,40 @@ pub struct App {
     cloud_sync_in_flight: bool,
     #[rust]
     last_cloud_sync_at: Option<Instant>,
+    #[rust]
+    social_open: bool,
+    #[rust]
+    social_tab: usize,
+    #[rust]
+    social_me: Option<ferric_providers::social::SocialMeBundle>,
+    #[rust]
+    social_feed: Vec<ferric_providers::social::SocialFeedItem>,
+    #[rust]
+    social_messages: Vec<ferric_providers::social::SocialMessageItem>,
+    #[rust]
+    social_search_results: Vec<ferric_providers::social::SocialProfileSummary>,
+    #[rust]
+    social_search_label: String,
+    #[rust]
+    social_selected_profile: Option<ferric_providers::social::SocialProfileDetail>,
+    #[rust]
+    social_spotify_profile: Option<ferric_providers::spotify_web::SpotifyPublicProfile>,
+    #[rust]
+    social_blend: Option<ferric_providers::social::SocialBlendBundle>,
+    #[rust]
+    social_jam: Option<ferric_providers::social::SocialJamRoom>,
+    #[rust]
+    social_edit_public: bool,
+    #[rust]
+    social_edit_activity: bool,
+    #[rust]
+    social_edit_private: bool,
+    #[rust]
+    social_pub_playlist_idx: usize,
+    #[rust]
+    last_social_presence_key: String,
+    #[rust]
+    last_social_presence_at: Option<Instant>,
     #[rust]
     play_tracker: Option<DesktopPlayTracker>,
     #[rust]
@@ -5890,6 +6172,7 @@ impl App {
             && self.fs_reveal_t >= 0.96
             && self.fs_video_morph_t >= 0.96
             && !self.cmdk_open
+            && !self.social_open
             && !self.track_menu_open
             && !self.quality_menu_open
             && !self.update_popup_visible
@@ -5919,6 +6202,7 @@ impl App {
             || self.fs_reveal_t < 0.96
             || self.fs_video_morph_t < 0.96
             || self.cmdk_open
+            || self.social_open
             || self.track_menu_open
             || self.quality_menu_open
             || self.update_popup_visible
@@ -6988,6 +7272,7 @@ impl App {
         };
         for modal_card_id in [
             id!(card_cmdk),
+            id!(card_social_modal),
             id!(card_update_popup),
             id!(card_track_menu),
             id!(card_quality_menu),
@@ -7064,6 +7349,47 @@ impl App {
             id!(recap_sync_btn),
             id!(recap_export_btn),
             id!(recap_import_btn),
+            id!(social_refresh_btn),
+            id!(social_close_btn),
+            id!(social_feed_0),
+            id!(social_feed_1),
+            id!(social_feed_2),
+            id!(social_feed_3),
+            id!(social_feed_4),
+            id!(social_feed_5),
+            id!(social_msg_send_btn),
+            id!(social_msg_jam_btn),
+            id!(social_msg_play_latest_btn),
+            id!(social_msg_join_latest_btn),
+            id!(social_spotify_lookup_btn),
+            id!(social_my_followers_btn),
+            id!(social_my_following_btn),
+            id!(social_res_0),
+            id!(social_res_1),
+            id!(social_res_2),
+            id!(social_res_3),
+            id!(social_res_4),
+            id!(social_res_5),
+            id!(social_prof_blend_btn),
+            id!(social_prof_drop_btn),
+            id!(social_prof_play_np_btn),
+            id!(social_prof_pl_0),
+            id!(social_prof_pl_1),
+            id!(social_prof_pl_2),
+            id!(social_blend_save_btn),
+            id!(social_jam_join_btn),
+            id!(social_jam_copy_btn),
+            id!(social_jam_sync_pull_btn),
+            id!(social_jam_guest_ctrl_btn),
+            id!(social_jam_refresh_btn),
+            id!(social_jam_leave_btn),
+            id!(social_jam_queue_add_btn),
+            id!(social_jam_queue_play_btn),
+            id!(social_tog_public_btn),
+            id!(social_tog_activity_btn),
+            id!(social_tog_private_btn),
+            id!(social_pub_prev_btn),
+            id!(social_pub_next_btn),
         ] {
             self.ui.button(btn_id).apply_over(
                 cx,
@@ -7105,6 +7431,10 @@ impl App {
             id!(qm_norm_btn),
             id!(qm_high_btn),
             id!(qm_best_btn),
+            id!(social_tab_feed),
+            id!(social_tab_discover),
+            id!(social_tab_jam),
+            id!(social_tab_profile),
         ] {
             self.ui.button(chip_id).apply_over(
                 cx,
@@ -7127,6 +7457,42 @@ impl App {
             self.ui
                 .label(lid)
                 .apply_over(cx, live! { draw_text: { color: (text_secondary) } });
+        }
+        for lid in [
+            id!(social_hdr_lbl),
+            id!(social_prof_name_lbl),
+            id!(social_jam_title_lbl),
+            id!(social_pub_sel_lbl),
+        ] {
+            self.ui
+                .label(lid)
+                .apply_over(cx, live! { draw_text: { color: (text_primary) } });
+        }
+        for lid in [
+            id!(social_status_lbl),
+            id!(social_feed_empty_lbl),
+            id!(social_messages_lbl),
+            id!(social_results_hdr_lbl),
+            id!(social_prof_meta_lbl),
+            id!(social_blend_body_lbl),
+            id!(social_jam_now_lbl),
+            id!(social_jam_queue_lbl),
+            id!(social_my_published_lbl),
+        ] {
+            self.ui
+                .label(lid)
+                .apply_over(cx, live! { draw_text: { color: (text_secondary) } });
+        }
+        for lid in [
+            id!(social_feed_hdr_lbl),
+            id!(social_msg_hdr_lbl),
+            id!(social_prof_pl_hdr_lbl),
+            id!(social_prof_edit_hdr),
+            id!(social_pub_hdr),
+        ] {
+            self.ui
+                .label(lid)
+                .apply_over(cx, live! { draw_text: { color: (accent) } });
         }
         let recap_btn_surface = vec4(1.0, 1.0, 1.0, 0.12);
         let recap_btn_border = vec4(1.0, 1.0, 1.0, 0.24);
@@ -11279,6 +11645,916 @@ impl App {
         self.ui.view(id!(recap_modal)).set_visible(cx, false);
     }
 
+    fn social_auth_pair(
+        &self,
+    ) -> Option<(
+        ferric_providers::cloud_sync::CloudAuthProof,
+        Option<ferric_providers::cloud_sync::CloudSyncSession>,
+    )> {
+        let guest_secret = self
+            .db
+            .as_ref()
+            .and_then(|db| db.get_or_create_guest_sync_secret().ok());
+        let proof = ferric_providers::cloud_sync::extract_cloud_auth_proof(
+            &self.accounts,
+            guest_secret.as_deref(),
+        )?;
+        let expected_prefix = proof.owner_prefix();
+        let cached = self
+            .cloud_sync_session
+            .clone()
+            .filter(|s| s.owner_account.starts_with(expected_prefix));
+        Some((proof, cached))
+    }
+
+    fn open_social_modal(&mut self, cx: &mut Cx) {
+        self.social_open = true;
+        self.apply_modal_theme_live(cx);
+        self.ui.view(id!(social_modal)).set_visible(cx, true);
+        self.render_social_modal(cx);
+        self.spawn_social_refresh_all();
+    }
+
+    fn close_social_modal(&mut self, cx: &mut Cx) {
+        self.social_open = false;
+        cx.set_key_focus(Area::Empty);
+        self.ui.view(id!(social_modal)).set_visible(cx, false);
+        self.sync_video_bounds(cx);
+    }
+
+    fn spawn_social_refresh_all(&self) {
+        self.spawn_social_me();
+        self.spawn_social_feed();
+        self.spawn_social_messages(None);
+        if self.social_search_results.is_empty() {
+            self.spawn_social_search(String::new(), "PEOPLE ON FERRIC".to_string());
+        }
+        if let Some(jam) = &self.social_jam {
+            self.spawn_social_jam_state(jam.room_code.clone());
+        }
+    }
+
+    fn spawn_social_me(&self) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-social-me".to_string())
+            .spawn(move || {
+                let res = ferric_providers::social::social_me(&proof, cached)
+                    .map(Box::new)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::SocialMeLoaded(res));
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_social_feed(&self) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        let sp_tok = self.active_spotify_write_token();
+        let _ = thread::Builder::new()
+            .name("ferric-social-feed".to_string())
+            .spawn(move || {
+                let res = match ferric_providers::social::social_feed(&proof, cached) {
+                    Ok((sess, mut items)) => {
+                        if let Some(tok) = sp_tok {
+                            let buddies = ferric_providers::spotify_web::fetch_spotify_friend_activity_best_effort(&tok);
+                            let mut seen = std::collections::HashSet::new();
+                            for it in &items {
+                                seen.insert(format!(
+                                    "{}|{}",
+                                    it.display_name.to_ascii_lowercase(),
+                                    it.title.to_ascii_lowercase()
+                                ));
+                            }
+                            for b in buddies {
+                                let k = format!(
+                                    "{}|{}",
+                                    b.display_name.to_ascii_lowercase(),
+                                    b.title.to_ascii_lowercase()
+                                );
+                                if seen.insert(k) {
+                                    items.push(ferric_providers::social::SocialFeedItem {
+                                        owner_account: format!("spotify:{}", b.user_id),
+                                        handle: b.user_id,
+                                        display_name: b.display_name,
+                                        avatar_url: b.avatar_url,
+                                        track_id: b.track_id,
+                                        title: b.title,
+                                        artist: b.artist,
+                                        album: b.album,
+                                        thumbnail_url: None,
+                                        is_playing: false,
+                                        updated_at: b.timestamp_secs,
+                                        source: "spotify".to_string(),
+                                    });
+                                }
+                            }
+                            items.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+                        }
+                        Ok(Box::new((Some(sess), items)))
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send(BgMessage::SocialFeedLoaded(res));
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_social_messages(&self, peer_handle: Option<String>) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-social-msgs".to_string())
+            .spawn(move || {
+                let res = ferric_providers::social::social_messages_list(
+                    &proof,
+                    cached,
+                    peer_handle.as_deref(),
+                )
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::SocialMessagesLoaded(res));
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_social_send_message(&self, req: ferric_providers::social::SocialSendMessageRequest) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-social-send".to_string())
+            .spawn(move || {
+                let res = ferric_providers::social::social_message_send(&proof, cached, &req)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::SocialMessageSent(res));
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_social_search(&self, query: String, label: String) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-social-srch".to_string())
+            .spawn(move || {
+                let res = ferric_providers::social::social_search_profiles(&proof, cached, &query)
+                    .map(Box::new)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::SocialSearchLoaded { label, result: res });
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_social_list_follows(&self, followers: bool) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        let label = if followers {
+            "MY FOLLOWERS".to_string()
+        } else {
+            "FOLLOWING".to_string()
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-social-flw".to_string())
+            .spawn(move || {
+                let res =
+                    ferric_providers::social::social_list_follows(&proof, cached, None, followers)
+                        .map(Box::new)
+                        .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::SocialSearchLoaded { label, result: res });
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_social_get_profile(&self, handle: String) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-social-prof".to_string())
+            .spawn(move || {
+                let res = ferric_providers::social::social_get_profile(&proof, cached, &handle)
+                    .map(Box::new)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::SocialProfileLoaded(res));
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_social_follow(&self, handle: String, follow: bool) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-social-fol".to_string())
+            .spawn(move || {
+                let res = ferric_providers::social::social_follow(&proof, cached, &handle, follow)
+                    .map(Box::new)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::SocialFollowUpdated {
+                    handle,
+                    result: res,
+                });
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_social_blend(&self, handle: String) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-social-blnd".to_string())
+            .spawn(move || {
+                let res = ferric_providers::social::social_blend(&proof, cached, &handle)
+                    .map(Box::new)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::SocialBlendLoaded(res));
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_social_fetch_playlist(&self, playlist_id: String) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-social-getpl".to_string())
+            .spawn(move || {
+                let res = ferric_providers::social::social_get_playlist(
+                    &proof,
+                    cached,
+                    &playlist_id,
+                    true,
+                )
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::SocialPlaylistFetched(res));
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_social_jam_state(&self, room_code: String) {
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-social-jams".to_string())
+            .spawn(move || {
+                let res = ferric_providers::social::social_jam_state(&proof, cached, &room_code)
+                    .map(Box::new)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::SocialJamLoaded(res));
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_spotify_user_lookup(&mut self, cx: &mut Cx, raw_input: String) {
+        let Some(tok) = self.active_spotify_write_token() else {
+            self.show_toast(cx, "Sign in to Spotify first to inspect Spotify profiles");
+            return;
+        };
+        let Some(tx) = self.bg_tx.clone() else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-sp-user".to_string())
+            .spawn(move || {
+                let res =
+                    ferric_providers::spotify_web::fetch_spotify_user_profile(&tok, &raw_input)
+                        .map(Box::new)
+                        .map_err(|e| format!("{e:?}"));
+                let _ = tx.send(BgMessage::SpotifyProfileLoaded(res));
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn spawn_spotify_playlist_save(&self, playlist_id: String) {
+        let Some(tx) = self.bg_tx.clone() else {
+            return;
+        };
+        let tok = self.active_spotify_write_token();
+        let liked_ids: std::collections::HashSet<String> = self
+            .all_tracks
+            .iter()
+            .filter(|t| t.liked)
+            .filter_map(|t| t.spotify_id.clone())
+            .collect();
+        let _ = thread::Builder::new()
+            .name("ferric-sp-savepl".to_string())
+            .spawn(move || {
+                let res = (|| -> Result<(Playlist, Vec<Track>), String> {
+                    if let Some(ref token) = tok {
+                        let _ = ferric_providers::spotify_web::follow_spotify_playlist(
+                            token,
+                            &playlist_id,
+                            true,
+                        );
+                        if let Ok(mut b) =
+                            ferric_providers::spotify_web::fetch_spotify_playlist_by_id(
+                                token,
+                                &playlist_id,
+                                &liked_ids,
+                            )
+                            && !b.tracks.is_empty()
+                        {
+                            b.playlist.id = format!("spotify:playlist:{playlist_id}");
+                            b.playlist.description = if b.playlist.description.trim().is_empty() {
+                                "Imported Spotify playlist".to_string()
+                            } else {
+                                format!(
+                                    "Imported Spotify playlist · {}",
+                                    b.playlist.description.trim()
+                                )
+                            };
+                            b.playlist.track_count = b.tracks.len();
+                            return Ok((b.playlist, b.tracks));
+                        }
+                    }
+                    let url = format!("https://open.spotify.com/playlist/{playlist_id}");
+                    let (mut pl, tracks) =
+                        ferric_providers::public_sync::import_spotify_public_url(&url)
+                            .map_err(|e| e.to_string())?;
+                    if !pl.description.starts_with("Imported ") {
+                        pl.description = format!("Imported {}", pl.description);
+                    }
+                    Ok((pl, tracks))
+                })();
+                let _ = tx.send(BgMessage::SpotifyPlaylistImported(res.map(Box::new)));
+                SignalToUI::set_ui_signal();
+            });
+    }
+
+    fn maybe_send_social_presence(
+        &mut self,
+        cur_track: Option<&Track>,
+        is_playing: bool,
+        position_ms: u64,
+    ) {
+        let Some(track) = cur_track else {
+            return;
+        };
+        let key = format!("{}|{}", track.id, is_playing);
+        let changed = self.last_social_presence_key != key;
+        let cooled = self
+            .last_social_presence_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+        if !changed || (!cooled && self.last_social_presence_key.starts_with(&track.id)) {
+            return;
+        }
+        let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        else {
+            return;
+        };
+        self.last_social_presence_key = key;
+        self.last_social_presence_at = Some(Instant::now());
+        let tid = track.id.clone();
+        let title = track.title.clone();
+        let artist = track.artist.clone();
+        let album = track.album.clone();
+        let thumb = track.thumbnail_url.clone();
+        let _ = thread::Builder::new()
+            .name("ferric-social-pres".to_string())
+            .spawn(move || {
+                if let Ok(sess) = ferric_providers::social::social_update_presence(
+                    &proof,
+                    cached,
+                    &tid,
+                    &title,
+                    &artist,
+                    &album,
+                    thumb.as_deref(),
+                    is_playing,
+                    position_ms,
+                ) {
+                    let _ = tx.send(BgMessage::SocialPresenceUpdated(sess));
+                    SignalToUI::set_ui_signal();
+                }
+            });
+    }
+
+    fn play_social_track_now(
+        &mut self,
+        cx: &mut Cx,
+        shared: &ferric_providers::social::SocialSharedTrack,
+        context_label: String,
+        seek_ms: Option<u64>,
+    ) {
+        let track = self
+            .all_tracks
+            .iter()
+            .find(|t| t.id == shared.track_id)
+            .cloned()
+            .unwrap_or_else(|| shared.into_track());
+        self.queue_context = context_label;
+        self.queue.set_tracks(vec![track.clone()], Some(0));
+        if let Some(ms) = seek_ms.filter(|&m| m > 1500) {
+            self.pending_handoff_seek_ms = Some(ms);
+        }
+        self.play_track(cx, track);
+    }
+
+    fn render_social_modal(&self, cx: &mut Cx) {
+        let tab = self.social_tab.min(3);
+        for (i, (tab_id, panel_id)) in [
+            (id!(social_tab_feed), id!(social_panel_feed)),
+            (id!(social_tab_discover), id!(social_panel_discover)),
+            (id!(social_tab_jam), id!(social_panel_jam)),
+            (id!(social_tab_profile), id!(social_panel_profile)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = if i == tab { 1.0_f64 } else { 0.0_f64 };
+            self.ui
+                .button(tab_id)
+                .apply_over(cx, live! { draw_bg: { active: (active) } });
+            self.ui.view(panel_id).set_visible(cx, i == tab);
+        }
+
+        if let Some(me) = &self.social_me {
+            let priv_tag = if me.profile.private_session_active {
+                "Private Session (6h)"
+            } else if !me.profile.share_activity {
+                "Activity Hidden"
+            } else {
+                "Sharing Live"
+            };
+            self.ui.label(id!(social_status_lbl)).set_text(
+                cx,
+                &format!(
+                    "@{} · {} followers · {} following · {}",
+                    me.profile.handle,
+                    me.profile.followers_count,
+                    me.profile.following_count,
+                    priv_tag
+                ),
+            );
+        } else {
+            self.ui
+                .label(id!(social_status_lbl))
+                .set_text(cx, "Connecting to Ferric Social...");
+        }
+
+        // Tab 0: Friend Activity + Direct Messages
+        let feed_ids = [
+            id!(social_feed_0),
+            id!(social_feed_1),
+            id!(social_feed_2),
+            id!(social_feed_3),
+            id!(social_feed_4),
+            id!(social_feed_5),
+        ];
+        self.ui
+            .label(id!(social_feed_empty_lbl))
+            .set_visible(cx, self.social_feed.is_empty());
+        for (i, btn_id) in feed_ids.into_iter().enumerate() {
+            if let Some(item) = self.social_feed.get(i) {
+                let tag = if item.source == "spotify" {
+                    "[Spotify]"
+                } else if item.is_playing {
+                    "[LIVE]"
+                } else {
+                    "[Recent]"
+                };
+                self.ui.button(btn_id).set_visible(cx, true);
+                self.ui.button(btn_id).set_text(
+                    cx,
+                    &format!(
+                        "{} {} (@{}) · {} — {}",
+                        tag, item.display_name, item.handle, item.title, item.artist
+                    ),
+                );
+            } else {
+                self.ui.button(btn_id).set_visible(cx, false);
+            }
+        }
+        let has_song_drop = self
+            .social_messages
+            .iter()
+            .any(|m| m.track_id.as_deref().is_some_and(|s| !s.is_empty()));
+        let has_jam_invite = self
+            .social_messages
+            .iter()
+            .any(|m| m.jam_room_code.as_deref().is_some_and(|s| s.len() == 6));
+        self.ui
+            .button(id!(social_msg_play_latest_btn))
+            .set_visible(cx, has_song_drop);
+        self.ui
+            .button(id!(social_msg_join_latest_btn))
+            .set_visible(cx, has_jam_invite);
+        if self.social_messages.is_empty() {
+            self.ui.label(id!(social_messages_lbl)).set_text(
+                cx,
+                "No song drops or Jam invites yet.\nEnter a friend's @handle above to send a note, drop the currently playing song, or send your Jam room code.",
+            );
+        } else {
+            let mut lines = Vec::new();
+            for m in self.social_messages.iter().take(7) {
+                let who = if m.is_mine {
+                    format!("To @{}", m.recipient_handle)
+                } else {
+                    format!("From @{}", m.sender_handle)
+                };
+                let mut parts = Vec::new();
+                if !m.body.is_empty() {
+                    parts.push(m.body.clone());
+                }
+                if let Some(t) = m.track_title.as_deref().filter(|s| !s.is_empty()) {
+                    let a = m.track_artist.as_deref().unwrap_or("");
+                    parts.push(format!("[Song: {t} — {a}]"));
+                }
+                if let Some(c) = m.jam_room_code.as_deref().filter(|s| s.len() == 6) {
+                    parts.push(format!("[Jam Invite: {c}]"));
+                }
+                lines.push(format!("{who}: {}", parts.join(" ")));
+            }
+            self.ui
+                .label(id!(social_messages_lbl))
+                .set_text(cx, &lines.join("\n\n"));
+        }
+
+        // Tab 1: Discover + Profile Inspector + Blend
+        self.ui.label(id!(social_results_hdr_lbl)).set_text(
+            cx,
+            if self.social_search_label.is_empty() {
+                "PEOPLE ON FERRIC"
+            } else {
+                &self.social_search_label
+            },
+        );
+        let res_ids = [
+            id!(social_res_0),
+            id!(social_res_1),
+            id!(social_res_2),
+            id!(social_res_3),
+            id!(social_res_4),
+            id!(social_res_5),
+        ];
+        for (i, btn_id) in res_ids.into_iter().enumerate() {
+            if let Some(p) = self.social_search_results.get(i) {
+                self.ui.button(btn_id).set_visible(cx, true);
+                let live = if p.now_playing_active { " · LIVE" } else { "" };
+                self.ui.button(btn_id).set_text(
+                    cx,
+                    &format!(
+                        "{} (@{}) · {} flw{}",
+                        p.display_name, p.handle, p.followers_count, live
+                    ),
+                );
+            } else {
+                self.ui.button(btn_id).set_visible(cx, false);
+            }
+        }
+
+        let pl_ids = [
+            id!(social_prof_pl_0),
+            id!(social_prof_pl_1),
+            id!(social_prof_pl_2),
+        ];
+        if let Some(sp) = &self.social_spotify_profile {
+            self.ui.label(id!(social_prof_name_lbl)).set_text(
+                cx,
+                &format!("{} (Spotify · {})", sp.display_name, sp.user_id),
+            );
+            self.ui.label(id!(social_prof_meta_lbl)).set_text(
+                cx,
+                &format!(
+                    "{} Spotify followers · {} public playlists\nProfile: {}",
+                    sp.followers_count,
+                    sp.playlists.len(),
+                    sp.profile_url
+                ),
+            );
+            self.ui
+                .button(id!(social_prof_follow_btn))
+                .set_visible(cx, true);
+            self.ui.button(id!(social_prof_follow_btn)).set_text(
+                cx,
+                if sp.is_following {
+                    "Following on Spotify"
+                } else {
+                    "Follow on Spotify"
+                },
+            );
+            self.ui
+                .button(id!(social_prof_blend_btn))
+                .set_visible(cx, false);
+            self.ui
+                .button(id!(social_prof_drop_btn))
+                .set_visible(cx, false);
+            self.ui
+                .button(id!(social_prof_play_np_btn))
+                .set_visible(cx, false);
+            self.ui
+                .label(id!(social_prof_pl_hdr_lbl))
+                .set_visible(cx, !sp.playlists.is_empty());
+            for (i, btn_id) in pl_ids.into_iter().enumerate() {
+                if let Some(pl) = sp.playlists.get(i) {
+                    self.ui.button(btn_id).set_visible(cx, true);
+                    self.ui.button(btn_id).set_text(
+                        cx,
+                        &format!("+ Follow & Save: {} ({} songs)", pl.title, pl.track_count),
+                    );
+                } else {
+                    self.ui.button(btn_id).set_visible(cx, false);
+                }
+            }
+        } else if let Some(det) = &self.social_selected_profile {
+            let p = &det.profile;
+            self.ui
+                .label(id!(social_prof_name_lbl))
+                .set_text(cx, &format!("{} (@{})", p.display_name, p.handle));
+            let mut meta = format!(
+                "{} followers · {} following",
+                p.followers_count, p.following_count
+            );
+            if !p.bio.is_empty() {
+                meta.push('\n');
+                meta.push_str(&p.bio);
+            }
+            if !det.top_artists.is_empty() {
+                meta.push_str("\nTop Artists: ");
+                meta.push_str(&det.top_artists.join(", "));
+            }
+            if let Some(np) = &p.now_playing_title {
+                let art = p.now_playing_artist.as_deref().unwrap_or("");
+                meta.push_str("\nListening: ");
+                meta.push_str(np);
+                meta.push_str(" — ");
+                meta.push_str(art);
+            }
+            self.ui.label(id!(social_prof_meta_lbl)).set_text(cx, &meta);
+            self.ui
+                .button(id!(social_prof_follow_btn))
+                .set_visible(cx, !p.is_self);
+            self.ui.button(id!(social_prof_follow_btn)).set_text(
+                cx,
+                if p.is_following {
+                    "Following"
+                } else {
+                    "Follow"
+                },
+            );
+            self.ui
+                .button(id!(social_prof_blend_btn))
+                .set_visible(cx, !p.is_self);
+            self.ui
+                .button(id!(social_prof_drop_btn))
+                .set_visible(cx, !p.is_self);
+            self.ui
+                .button(id!(social_prof_play_np_btn))
+                .set_visible(cx, p.now_playing_track_id.is_some());
+            self.ui
+                .label(id!(social_prof_pl_hdr_lbl))
+                .set_visible(cx, !det.published_playlists.is_empty());
+            for (i, btn_id) in pl_ids.into_iter().enumerate() {
+                if let Some(pl) = det.published_playlists.get(i) {
+                    self.ui.button(btn_id).set_visible(cx, true);
+                    self.ui.button(btn_id).set_text(
+                        cx,
+                        &format!(
+                            "+ Save: {} ({} songs · {} saves)",
+                            pl.title, pl.track_count, pl.saves_count
+                        ),
+                    );
+                } else {
+                    self.ui.button(btn_id).set_visible(cx, false);
+                }
+            }
+        } else {
+            self.ui
+                .button(id!(social_prof_follow_btn))
+                .set_visible(cx, false);
+            self.ui
+                .button(id!(social_prof_blend_btn))
+                .set_visible(cx, false);
+            self.ui
+                .button(id!(social_prof_drop_btn))
+                .set_visible(cx, false);
+            self.ui
+                .button(id!(social_prof_play_np_btn))
+                .set_visible(cx, false);
+            self.ui
+                .label(id!(social_prof_pl_hdr_lbl))
+                .set_visible(cx, false);
+            for btn_id in pl_ids {
+                self.ui.button(btn_id).set_visible(cx, false);
+            }
+        }
+
+        if let Some(blend) = &self.social_blend {
+            self.ui.view(id!(social_blend_box)).set_visible(cx, true);
+            self.ui.label(id!(social_blend_hdr_lbl)).set_text(
+                cx,
+                &format!(
+                    "FERRIC BLEND · {}% {} ({} + {})",
+                    blend.taste_match_pct,
+                    blend.match_level,
+                    blend.my_display_name,
+                    blend.friend_display_name
+                ),
+            );
+            let mut btxt = String::new();
+            if let Some(bt) = &blend.bonded_track {
+                btxt.push_str("Bonded Song: ");
+                btxt.push_str(bt);
+                btxt.push('\n');
+            }
+            if !blend.shared_artists.is_empty() {
+                btxt.push_str("Shared Artists: ");
+                btxt.push_str(&blend.shared_artists.join(", "));
+                btxt.push('\n');
+            }
+            let preview: Vec<String> = blend
+                .tracks
+                .iter()
+                .take(4)
+                .map(|t| {
+                    let pick = t.picked_by.as_deref().unwrap_or("Blend");
+                    format!("• {} — {} [{}]", t.title, t.artist, pick)
+                })
+                .collect();
+            btxt.push_str(&preview.join("\n"));
+            self.ui
+                .label(id!(social_blend_body_lbl))
+                .set_text(cx, &btxt);
+        } else {
+            self.ui.view(id!(social_blend_box)).set_visible(cx, false);
+        }
+
+        // Tab 2: Jam Room
+        if let Some(jam) = &self.social_jam {
+            let role = if jam.is_host { "HOST" } else { "LISTENER" };
+            self.ui.label(id!(social_jam_title_lbl)).set_text(
+                cx,
+                &format!(
+                    "{} · Code: {} · {} online ({})",
+                    jam.room_name, jam.room_code, jam.participant_count, role
+                ),
+            );
+            let now_line = if jam.title.is_empty() {
+                format!("Host @{} has not pushed a track yet.", jam.host_handle)
+            } else {
+                let secs = jam.position_ms / 1000;
+                format!(
+                    "Host @{}: {} — {} ({:02}:{:02} · {})",
+                    jam.host_handle,
+                    jam.title,
+                    jam.artist,
+                    secs / 60,
+                    secs % 60,
+                    if jam.is_playing { "Playing" } else { "Paused" }
+                )
+            };
+            self.ui
+                .label(id!(social_jam_now_lbl))
+                .set_text(cx, &now_line);
+            self.ui
+                .view(id!(social_jam_controls_row))
+                .set_visible(cx, true);
+            self.ui
+                .view(id!(social_jam_queue_row))
+                .set_visible(cx, true);
+            self.ui
+                .button(id!(social_jam_guest_ctrl_btn))
+                .set_visible(cx, jam.is_host);
+            self.ui.button(id!(social_jam_guest_ctrl_btn)).set_text(
+                cx,
+                if jam.allow_guest_control {
+                    "Guest Control: ON"
+                } else {
+                    "Guest Control: OFF"
+                },
+            );
+            self.ui
+                .button(id!(social_jam_sync_push_btn))
+                .set_visible(cx, jam.is_host || jam.allow_guest_control);
+            self.ui
+                .button(id!(social_jam_queue_play_btn))
+                .set_visible(cx, !jam.queue.is_empty());
+            if jam.queue.is_empty() {
+                self.ui.label(id!(social_jam_queue_lbl)).set_text(
+                    cx,
+                    "Collaborative Jam Queue is empty. Click \"+ Add Current Song to Jam Queue\" so everyone in the room sees your pick.",
+                );
+            } else {
+                let q_lines: Vec<String> = jam
+                    .queue
+                    .iter()
+                    .enumerate()
+                    .take(10)
+                    .map(|(idx, t)| {
+                        let by = t.picked_by.as_deref().unwrap_or("guest");
+                        format!("{}. {} — {}  (added by {})", idx + 1, t.title, t.artist, by)
+                    })
+                    .collect();
+                self.ui.label(id!(social_jam_queue_lbl)).set_text(
+                    cx,
+                    &format!(
+                        "SHARED JAM QUEUE ({} tracks):\n{}",
+                        jam.queue.len(),
+                        q_lines.join("\n")
+                    ),
+                );
+            }
+        } else {
+            self.ui
+                .label(id!(social_jam_title_lbl))
+                .set_text(cx, "No active Jam room");
+            self.ui.label(id!(social_jam_now_lbl)).set_text(
+                cx,
+                "Start a Jam to share a 6-character code across Desktop & Android, or join a friend's code for synchronized playback + collaborative queue.",
+            );
+            self.ui
+                .view(id!(social_jam_controls_row))
+                .set_visible(cx, false);
+            self.ui
+                .view(id!(social_jam_queue_row))
+                .set_visible(cx, false);
+            self.ui.label(id!(social_jam_queue_lbl)).set_text(cx, "");
+        }
+
+        // Tab 3: Profile, Privacy & Publish Playlist
+        self.ui.button(id!(social_tog_public_btn)).set_text(
+            cx,
+            if self.social_edit_public {
+                "Public Profile: ON"
+            } else {
+                "Public Profile: OFF"
+            },
+        );
+        self.ui.button(id!(social_tog_activity_btn)).set_text(
+            cx,
+            if self.social_edit_activity {
+                "Share Activity: ON"
+            } else {
+                "Share Activity: OFF"
+            },
+        );
+        self.ui.button(id!(social_tog_private_btn)).set_text(
+            cx,
+            if self.social_edit_private {
+                "6h Private Session: ON"
+            } else {
+                "6h Private Session: OFF"
+            },
+        );
+        if self.playlists.is_empty() {
+            self.ui
+                .label(id!(social_pub_sel_lbl))
+                .set_text(cx, "No playlists in Library");
+        } else {
+            let idx = self.social_pub_playlist_idx % self.playlists.len();
+            let pl = &self.playlists[idx];
+            self.ui
+                .label(id!(social_pub_sel_lbl))
+                .set_text(cx, &format!("{} ({} songs)", pl.name, pl.track_count));
+        }
+        if let Some(me) = &self.social_me {
+            if me.published_playlists.is_empty() {
+                self.ui.label(id!(social_my_published_lbl)).set_text(
+                    cx,
+                    "No published playlists yet. Publish any playlist above so friends can save it from your profile.",
+                );
+            } else {
+                let lines: Vec<String> = me
+                    .published_playlists
+                    .iter()
+                    .take(8)
+                    .map(|p| {
+                        format!(
+                            "• {} ({} songs · {} saves)",
+                            p.title, p.track_count, p.saves_count
+                        )
+                    })
+                    .collect();
+                self.ui.label(id!(social_my_published_lbl)).set_text(
+                    cx,
+                    &format!("PUBLISHED ON YOUR PROFILE:\n{}", lines.join("\n")),
+                );
+            }
+        }
+        self.ui.redraw(cx);
+    }
+
     fn render_recap_slide(&self, cx: &mut Cx) {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -12294,6 +13570,7 @@ impl App {
         for btn_id in [
             id!(top_account_btn),
             id!(recap_nav_btn),
+            id!(social_nav_btn),
             id!(sidebar_create_pl_btn),
             id!(home_retry_btn),
             id!(qp_refresh_btn),
@@ -13452,6 +14729,9 @@ impl App {
             return true;
         }
         if self.track_menu_open && cx.has_key_focus(self.ui.widget(id!(tm_new_pl_input)).area()) {
+            return true;
+        }
+        if self.social_open {
             return true;
         }
         false
@@ -19386,6 +20666,294 @@ impl App {
                         }
                     }
                 }
+                BgMessage::SocialMeLoaded(res) => match res {
+                    Ok(boxed) => {
+                        let (sess, bundle) = *boxed;
+                        self.cloud_sync_session = Some(sess);
+                        self.social_edit_public = bundle.profile.is_public;
+                        self.social_edit_activity = bundle.profile.share_activity;
+                        self.social_edit_private = bundle.profile.private_session_active;
+                        self.ui
+                            .text_input(id!(social_edit_handle_input))
+                            .set_text(cx, &bundle.profile.handle);
+                        self.ui
+                            .text_input(id!(social_edit_name_input))
+                            .set_text(cx, &bundle.profile.display_name);
+                        self.ui
+                            .text_input(id!(social_edit_bio_input))
+                            .set_text(cx, &bundle.profile.bio);
+                        self.ui
+                            .text_input(id!(social_edit_spotify_input))
+                            .set_text(cx, bundle.profile.spotify_user_id.as_deref().unwrap_or(""));
+                        self.social_me = Some(bundle);
+                        if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                    Err(e) => {
+                        if self.social_open {
+                            self.show_toast(cx, &format!("Social profile error: {e}"));
+                        }
+                    }
+                },
+                BgMessage::SocialProfileUpdated(res) => match res {
+                    Ok(boxed) => {
+                        let (sess, prof) = *boxed;
+                        self.cloud_sync_session = Some(sess);
+                        self.social_edit_public = prof.is_public;
+                        self.social_edit_activity = prof.share_activity;
+                        self.social_edit_private = prof.private_session_active;
+                        if let Some(me) = &mut self.social_me {
+                            me.profile = prof;
+                        }
+                        self.show_toast(cx, "Saved Ferric Social profile & privacy settings");
+                        if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Profile update failed: {e}")),
+                },
+                BgMessage::SocialSearchLoaded { label, result } => match result {
+                    Ok(boxed) => {
+                        let (sess, profiles) = *boxed;
+                        self.cloud_sync_session = Some(sess);
+                        self.social_search_label = label;
+                        self.social_search_results = profiles;
+                        if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Profile search failed: {e}")),
+                },
+                BgMessage::SocialProfileLoaded(res) => match res {
+                    Ok(boxed) => {
+                        let (sess, detail) = *boxed;
+                        self.cloud_sync_session = Some(sess);
+                        self.social_spotify_profile = None;
+                        self.social_blend = None;
+                        self.social_selected_profile = Some(detail);
+                        if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Could not open profile: {e}")),
+                },
+                BgMessage::SocialFollowUpdated { handle, result } => match result {
+                    Ok(boxed) => {
+                        let (sess, out) = *boxed;
+                        self.cloud_sync_session = Some(sess);
+                        if let Some(det) = &mut self.social_selected_profile
+                            && det.profile.handle == handle
+                        {
+                            det.profile.is_following = out.following;
+                            det.profile.followers_count = out.followers_count;
+                        }
+                        let msg = if out.following {
+                            format!("Followed @{handle}")
+                        } else {
+                            format!("Unfollowed @{handle}")
+                        };
+                        self.show_toast(cx, &msg);
+                        self.spawn_social_feed();
+                        self.spawn_social_me();
+                        if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Follow failed: {e}")),
+                },
+                BgMessage::SocialFeedLoaded(res) => match res {
+                    Ok(boxed) => {
+                        let (sess, items) = *boxed;
+                        if let Some(s) = sess {
+                            self.cloud_sync_session = Some(s);
+                        }
+                        self.social_feed = items;
+                        if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                    Err(e) => {
+                        if self.social_open {
+                            self.show_toast(cx, &format!("Friend Activity error: {e}"));
+                        }
+                    }
+                },
+                BgMessage::SocialMessagesLoaded(res) => {
+                    if let Ok(boxed) = res {
+                        let (sess, msgs) = *boxed;
+                        self.cloud_sync_session = Some(sess);
+                        self.social_messages = msgs;
+                        if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                }
+                BgMessage::SocialMessageSent(res) => match res {
+                    Ok(sess) => {
+                        self.cloud_sync_session = Some(sess);
+                        self.ui
+                            .text_input(id!(social_msg_body_input))
+                            .set_text(cx, "");
+                        self.show_toast(cx, "Sent!");
+                        self.spawn_social_messages(None);
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Send failed: {e}")),
+                },
+                BgMessage::SocialPlaylistPublished(res) => match res {
+                    Ok(boxed) => {
+                        let (sess, pl) = *boxed;
+                        self.cloud_sync_session = Some(sess);
+                        self.show_toast(
+                            cx,
+                            &format!("Published \"{}\" to Ferric Social", pl.title),
+                        );
+                        self.spawn_social_me();
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Publish failed: {e}")),
+                },
+                BgMessage::SocialPlaylistFetched(res) => match res {
+                    Ok(boxed) => {
+                        let (sess, bundle) = *boxed;
+                        self.cloud_sync_session = Some(sess);
+                        let tracks: Vec<Track> = bundle
+                            .tracks
+                            .iter()
+                            .map(ferric_providers::social::SocialSharedTrack::into_track)
+                            .collect();
+                        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                        let pl = Playlist {
+                            id: format!("social:pl:{}", bundle.playlist.playlist_id),
+                            name: bundle.playlist.title.clone(),
+                            source: TrackSource::Local,
+                            etag: None,
+                            track_count: ids.len(),
+                            description: format!(
+                                "Imported from @{} · {}",
+                                bundle.playlist.owner_handle, bundle.playlist.description
+                            ),
+                            thumbnail_url: bundle
+                                .playlist
+                                .cover_url
+                                .or_else(|| tracks.first().and_then(|t| t.thumbnail_url.clone())),
+                        };
+                        if let Some(db) = &mut self.db
+                            && db.upsert_tracks(&tracks).is_ok()
+                            && db.upsert_playlist(&pl, &ids).is_ok()
+                        {
+                            self.all_tracks = db.list_tracks("").unwrap_or_default();
+                            self.playlists = db.list_playlists().unwrap_or_default();
+                            self.refresh_playlists_grid(cx);
+                            self.show_toast(
+                                cx,
+                                &format!(
+                                    "Saved \"{}\" ({} songs) to Library",
+                                    pl.name, pl.track_count
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Save playlist failed: {e}")),
+                },
+                BgMessage::SocialBlendLoaded(res) => match res {
+                    Ok(boxed) => {
+                        let (sess, blend) = *boxed;
+                        self.cloud_sync_session = Some(sess);
+                        self.social_blend = Some(blend);
+                        if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Blend error: {e}")),
+                },
+                BgMessage::SocialJamLoaded(res) => match res {
+                    Ok(boxed) => {
+                        let (sess, room) = *boxed;
+                        self.cloud_sync_session = Some(sess);
+                        self.social_jam = Some(room);
+                        if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Jam error: {e}")),
+                },
+                BgMessage::SocialJamActionDone {
+                    notice,
+                    refresh_code,
+                    result,
+                } => match result {
+                    Ok(sess) => {
+                        self.cloud_sync_session = Some(sess);
+                        self.show_toast(cx, &notice);
+                        if let Some(code) = refresh_code {
+                            self.spawn_social_jam_state(code);
+                        } else if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Jam action failed: {e}")),
+                },
+                BgMessage::SocialPresenceUpdated(sess) => {
+                    self.cloud_sync_session = Some(sess);
+                }
+                BgMessage::SpotifyProfileLoaded(res) => match res {
+                    Ok(prof) => {
+                        self.social_selected_profile = None;
+                        self.social_blend = None;
+                        self.social_spotify_profile = Some(*prof);
+                        if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Spotify lookup failed: {e}")),
+                },
+                BgMessage::SpotifyFollowUserDone {
+                    user_id,
+                    follow,
+                    result,
+                } => match result {
+                    Ok(()) => {
+                        if let Some(sp) = &mut self.social_spotify_profile
+                            && sp.user_id == user_id
+                        {
+                            sp.is_following = follow;
+                        }
+                        self.show_toast(
+                            cx,
+                            if follow {
+                                "Followed Spotify user"
+                            } else {
+                                "Unfollowed Spotify user"
+                            },
+                        );
+                        if self.social_open {
+                            self.render_social_modal(cx);
+                        }
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Spotify follow failed: {e}")),
+                },
+                BgMessage::SpotifyPlaylistImported(res) => match res {
+                    Ok(boxed) => {
+                        let (pl, tracks) = *boxed;
+                        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                        if let Some(db) = &mut self.db
+                            && db.upsert_tracks(&tracks).is_ok()
+                            && db.upsert_playlist(&pl, &ids).is_ok()
+                        {
+                            self.all_tracks = db.list_tracks("").unwrap_or_default();
+                            self.playlists = db.list_playlists().unwrap_or_default();
+                            self.refresh_playlists_grid(cx);
+                            self.show_toast(
+                                cx,
+                                &format!(
+                                    "Followed & saved \"{}\" ({} songs)",
+                                    pl.name, pl.track_count
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => self.show_toast(cx, &format!("Spotify playlist save failed: {e}")),
+                },
                 BgMessage::StreamReady(payload) => {
                     let StreamReadyPayload {
                         track_id,
@@ -20171,6 +21739,10 @@ impl App {
                 }
             }
 
+            if let Some(cur) = self.queue.current().cloned() {
+                self.maybe_send_social_presence(Some(&cur), snap.is_playing, snap.position_ms);
+            }
+
             let want_spectrum = !window_hidden && snap.is_playing && !self.video_open;
             if self.last_spectrum_enabled != Some(want_spectrum) {
                 self.last_spectrum_enabled = Some(want_spectrum);
@@ -20434,6 +22006,690 @@ impl App {
         }
         if self.ui.button(id!(recap_nav_btn)).clicked(actions) {
             self.open_recap_modal(cx);
+        }
+        if self.ui.button(id!(social_nav_btn)).clicked(actions) {
+            self.open_social_modal(cx);
+        }
+        if self.ui.button(id!(social_close_btn)).clicked(actions) {
+            self.close_social_modal(cx);
+        }
+        if self.ui.button(id!(social_refresh_btn)).clicked(actions) {
+            self.spawn_social_refresh_all();
+        }
+        for (i, tab_id) in [
+            id!(social_tab_feed),
+            id!(social_tab_discover),
+            id!(social_tab_jam),
+            id!(social_tab_profile),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if self.ui.button(tab_id).clicked(actions) {
+                self.social_tab = i;
+                self.render_social_modal(cx);
+            }
+        }
+        for (i, btn_id) in [
+            id!(social_feed_0),
+            id!(social_feed_1),
+            id!(social_feed_2),
+            id!(social_feed_3),
+            id!(social_feed_4),
+            id!(social_feed_5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if self.ui.button(btn_id).clicked(actions)
+                && let Some(item) = self.social_feed.get(i).cloned()
+            {
+                let shared = ferric_providers::social::SocialSharedTrack {
+                    track_id: item.track_id,
+                    title: item.title.clone(),
+                    artist: item.artist,
+                    album: item.album,
+                    duration_ms: 0,
+                    thumbnail_url: item.thumbnail_url,
+                    youtube_video_id: None,
+                    spotify_id: None,
+                    picked_by: None,
+                };
+                self.play_social_track_now(
+                    cx,
+                    &shared,
+                    format!("Friend Activity · @{}", item.handle),
+                    None,
+                );
+                self.show_toast(
+                    cx,
+                    &format!("Playing along with {}: {}", item.display_name, item.title),
+                );
+            }
+        }
+        if self.ui.button(id!(social_msg_send_btn)).clicked(actions) {
+            let to = self.ui.text_input(id!(social_msg_to_input)).text();
+            let body = self.ui.text_input(id!(social_msg_body_input)).text();
+            if to.trim().is_empty() || body.trim().is_empty() {
+                self.show_toast(cx, "Enter recipient @handle and message text");
+            } else {
+                self.spawn_social_send_message(
+                    ferric_providers::social::SocialSendMessageRequest {
+                        recipient_handle: to,
+                        body,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        if self.ui.button(id!(social_msg_drop_btn)).clicked(actions) {
+            let to = self.ui.text_input(id!(social_msg_to_input)).text();
+            let body = self.ui.text_input(id!(social_msg_body_input)).text();
+            if let Some(cur) = self.queue.current().cloned() {
+                if to.trim().is_empty() {
+                    self.show_toast(cx, "Enter recipient @handle first");
+                } else {
+                    self.spawn_social_send_message(
+                        ferric_providers::social::SocialSendMessageRequest {
+                            recipient_handle: to,
+                            body,
+                            track_id: Some(cur.id),
+                            track_title: Some(cur.title),
+                            track_artist: Some(cur.artist),
+                            track_thumbnail_url: cur.thumbnail_url,
+                            jam_room_code: None,
+                        },
+                    );
+                }
+            } else {
+                self.show_toast(cx, "Play a song first to drop it");
+            }
+        }
+        if self.ui.button(id!(social_msg_jam_btn)).clicked(actions) {
+            let to = self.ui.text_input(id!(social_msg_to_input)).text();
+            let body = self.ui.text_input(id!(social_msg_body_input)).text();
+            if let Some(jam) = self.social_jam.clone() {
+                if to.trim().is_empty() {
+                    self.show_toast(cx, "Enter recipient @handle first");
+                } else {
+                    self.spawn_social_send_message(
+                        ferric_providers::social::SocialSendMessageRequest {
+                            recipient_handle: to,
+                            body: if body.trim().is_empty() {
+                                format!("Join my Jam: {}", jam.room_name)
+                            } else {
+                                body
+                            },
+                            jam_room_code: Some(jam.room_code),
+                            ..Default::default()
+                        },
+                    );
+                }
+            } else {
+                self.show_toast(cx, "Start or join a Jam room first");
+            }
+        }
+        if self
+            .ui
+            .button(id!(social_msg_play_latest_btn))
+            .clicked(actions)
+            && let Some(m) = self
+                .social_messages
+                .iter()
+                .find(|m| m.track_id.as_deref().is_some_and(|s| !s.is_empty()))
+                .cloned()
+        {
+            let shared = ferric_providers::social::SocialSharedTrack {
+                track_id: m.track_id.unwrap_or_default(),
+                title: m.track_title.clone().unwrap_or_default(),
+                artist: m.track_artist.unwrap_or_default(),
+                album: String::new(),
+                duration_ms: 0,
+                thumbnail_url: m.track_thumbnail_url,
+                youtube_video_id: None,
+                spotify_id: None,
+                picked_by: None,
+            };
+            self.play_social_track_now(
+                cx,
+                &shared,
+                format!("Song Drop · @{}", m.sender_handle),
+                None,
+            );
+        }
+        if self
+            .ui
+            .button(id!(social_msg_join_latest_btn))
+            .clicked(actions)
+            && let Some(code) = self
+                .social_messages
+                .iter()
+                .find_map(|m| m.jam_room_code.as_deref().filter(|s| s.len() == 6))
+                .map(ToOwned::to_owned)
+        {
+            self.social_tab = 2;
+            self.ui
+                .text_input(id!(social_jam_code_input))
+                .set_text(cx, &code);
+            self.render_social_modal(cx);
+            if let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+            {
+                let _ = thread::Builder::new()
+                    .name("ferric-social-jamj".to_string())
+                    .spawn(move || {
+                        let res = ferric_providers::social::social_jam_join(&proof, cached, &code)
+                            .map(Box::new)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(BgMessage::SocialJamLoaded(res));
+                        SignalToUI::set_ui_signal();
+                    });
+            }
+        }
+        if self.ui.button(id!(social_search_btn)).clicked(actions)
+            || self
+                .ui
+                .text_input(id!(social_search_input))
+                .returned(actions)
+                .is_some()
+        {
+            let q = self.ui.text_input(id!(social_search_input)).text();
+            if q.contains("open.spotify.com/user/") || q.trim().starts_with("spotify:user:") {
+                self.spawn_spotify_user_lookup(cx, q);
+            } else {
+                let lbl = if q.trim().is_empty() {
+                    "PEOPLE ON FERRIC".to_string()
+                } else {
+                    format!("SEARCH: {}", q.trim())
+                };
+                self.spawn_social_search(q, lbl);
+            }
+        }
+        if self
+            .ui
+            .button(id!(social_spotify_lookup_btn))
+            .clicked(actions)
+        {
+            let q = self.ui.text_input(id!(social_search_input)).text();
+            self.spawn_spotify_user_lookup(cx, q);
+        }
+        if self
+            .ui
+            .button(id!(social_my_followers_btn))
+            .clicked(actions)
+        {
+            self.spawn_social_list_follows(true);
+        }
+        if self
+            .ui
+            .button(id!(social_my_following_btn))
+            .clicked(actions)
+        {
+            self.spawn_social_list_follows(false);
+        }
+        for (i, btn_id) in [
+            id!(social_res_0),
+            id!(social_res_1),
+            id!(social_res_2),
+            id!(social_res_3),
+            id!(social_res_4),
+            id!(social_res_5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if self.ui.button(btn_id).clicked(actions)
+                && let Some(p) = self.social_search_results.get(i).cloned()
+            {
+                self.spawn_social_get_profile(p.handle);
+            }
+        }
+        if self.ui.button(id!(social_prof_follow_btn)).clicked(actions) {
+            if let Some(sp) = self.social_spotify_profile.clone() {
+                if let (Some(tok), Some(tx)) =
+                    (self.active_spotify_write_token(), self.bg_tx.clone())
+                {
+                    let uid = sp.user_id;
+                    let next_follow = !sp.is_following;
+                    let _ = thread::Builder::new()
+                        .name("ferric-sp-flw".to_string())
+                        .spawn(move || {
+                            let res = ferric_providers::spotify_web::set_spotify_follow_user(
+                                &tok,
+                                &uid,
+                                next_follow,
+                            )
+                            .map_err(|e| format!("{e:?}"));
+                            let _ = tx.send(BgMessage::SpotifyFollowUserDone {
+                                user_id: uid,
+                                follow: next_follow,
+                                result: res,
+                            });
+                            SignalToUI::set_ui_signal();
+                        });
+                }
+            } else if let Some(det) = self.social_selected_profile.clone() {
+                self.spawn_social_follow(det.profile.handle, !det.profile.is_following);
+            }
+        }
+        if self.ui.button(id!(social_prof_blend_btn)).clicked(actions)
+            && let Some(det) = self.social_selected_profile.clone()
+        {
+            self.spawn_social_blend(det.profile.handle);
+        }
+        if self.ui.button(id!(social_prof_drop_btn)).clicked(actions)
+            && let Some(det) = self.social_selected_profile.clone()
+        {
+            self.ui
+                .text_input(id!(social_msg_to_input))
+                .set_text(cx, &det.profile.handle);
+            self.social_tab = 0;
+            self.render_social_modal(cx);
+        }
+        if self
+            .ui
+            .button(id!(social_prof_play_np_btn))
+            .clicked(actions)
+            && let Some(det) = self.social_selected_profile.clone()
+            && let Some(tid) = det.profile.now_playing_track_id
+        {
+            let shared = ferric_providers::social::SocialSharedTrack {
+                track_id: tid,
+                title: det.profile.now_playing_title.unwrap_or_default(),
+                artist: det.profile.now_playing_artist.unwrap_or_default(),
+                album: String::new(),
+                duration_ms: 0,
+                thumbnail_url: det.profile.now_playing_thumbnail_url,
+                youtube_video_id: None,
+                spotify_id: None,
+                picked_by: None,
+            };
+            self.play_social_track_now(cx, &shared, format!("@{}", det.profile.handle), None);
+        }
+        for (i, btn_id) in [
+            id!(social_prof_pl_0),
+            id!(social_prof_pl_1),
+            id!(social_prof_pl_2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if self.ui.button(btn_id).clicked(actions) {
+                if let Some(sp) = self.social_spotify_profile.clone()
+                    && let Some(pl) = sp.playlists.get(i)
+                {
+                    self.spawn_spotify_playlist_save(pl.id.clone());
+                } else if let Some(det) = self.social_selected_profile.clone()
+                    && let Some(pl) = det.published_playlists.get(i)
+                {
+                    self.spawn_social_fetch_playlist(pl.playlist_id.clone());
+                }
+            }
+        }
+        if self.ui.button(id!(social_blend_play_btn)).clicked(actions)
+            && let Some(blend) = self.social_blend.clone()
+            && !blend.tracks.is_empty()
+        {
+            let tracks: Vec<Track> = blend
+                .tracks
+                .iter()
+                .map(ferric_providers::social::SocialSharedTrack::into_track)
+                .collect();
+            self.queue_context = format!(
+                "Blend · {} + {}",
+                blend.my_display_name, blend.friend_display_name
+            );
+            let first = tracks[0].clone();
+            self.queue.set_tracks(tracks, Some(0));
+            self.play_track(cx, first);
+            self.show_toast(cx, &format!("Playing {}% Blend!", blend.taste_match_pct));
+        }
+        if self.ui.button(id!(social_blend_save_btn)).clicked(actions)
+            && let Some(blend) = self.social_blend.clone()
+            && !blend.tracks.is_empty()
+        {
+            let tracks: Vec<Track> = blend
+                .tracks
+                .iter()
+                .map(ferric_providers::social::SocialSharedTrack::into_track)
+                .collect();
+            let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+            let pl = Playlist {
+                id: format!("social:blend:{}", blend.friend_handle.to_ascii_lowercase()),
+                name: format!(
+                    "Blend: {} + {}",
+                    blend.my_display_name, blend.friend_display_name
+                ),
+                source: TrackSource::Local,
+                etag: None,
+                track_count: ids.len(),
+                description: format!(
+                    "Imported Ferric Blend ({}% {}) with @{}",
+                    blend.taste_match_pct, blend.match_level, blend.friend_handle
+                ),
+                thumbnail_url: tracks.first().and_then(|t| t.thumbnail_url.clone()),
+            };
+            if let Some(db) = &mut self.db
+                && db.upsert_tracks(&tracks).is_ok()
+                && db.upsert_playlist(&pl, &ids).is_ok()
+            {
+                self.all_tracks = db.list_tracks("").unwrap_or_default();
+                self.playlists = db.list_playlists().unwrap_or_default();
+                self.refresh_playlists_grid(cx);
+                self.show_toast(cx, &format!("Saved \"{}\" to Library", pl.name));
+            }
+        }
+        if self.ui.button(id!(social_jam_create_btn)).clicked(actions)
+            && let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        {
+            let room_name = self.ui.text_input(id!(social_jam_name_input)).text();
+            let cur = self
+                .queue
+                .current()
+                .map(ferric_providers::social::SocialSharedTrack::from_track);
+            let snap = self.audio.as_ref().map(|a| a.telemetry());
+            let is_playing = snap.as_ref().is_some_and(|s| s.is_playing);
+            let pos_ms = snap.as_ref().map_or(0, |s| s.position_ms);
+            let _ = thread::Builder::new()
+                .name("ferric-social-jamc".to_string())
+                .spawn(move || {
+                    let res = ferric_providers::social::social_jam_create(
+                        &proof,
+                        cached,
+                        &room_name,
+                        cur.as_ref(),
+                        is_playing,
+                        pos_ms,
+                        false,
+                    )
+                    .map(Box::new)
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(BgMessage::SocialJamLoaded(res));
+                    SignalToUI::set_ui_signal();
+                });
+        }
+        if self.ui.button(id!(social_jam_join_btn)).clicked(actions)
+            && let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        {
+            let code = self.ui.text_input(id!(social_jam_code_input)).text();
+            let _ = thread::Builder::new()
+                .name("ferric-social-jamj".to_string())
+                .spawn(move || {
+                    let res = ferric_providers::social::social_jam_join(&proof, cached, &code)
+                        .map(Box::new)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(BgMessage::SocialJamLoaded(res));
+                    SignalToUI::set_ui_signal();
+                });
+        }
+        if self.ui.button(id!(social_jam_copy_btn)).clicked(actions)
+            && let Some(jam) = &self.social_jam
+        {
+            let _ = copy_text_to_clipboard(&jam.room_code);
+            self.show_toast(cx, &format!("Copied Jam code {}", jam.room_code));
+        }
+        if self
+            .ui
+            .button(id!(social_jam_sync_push_btn))
+            .clicked(actions)
+            && let Some(jam) = self.social_jam.clone()
+            && let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        {
+            let cur = self
+                .queue
+                .current()
+                .map(ferric_providers::social::SocialSharedTrack::from_track);
+            let snap = self.audio.as_ref().map(|a| a.telemetry());
+            let is_playing = snap.as_ref().is_some_and(|s| s.is_playing);
+            let pos_ms = snap.as_ref().map_or(0, |s| s.position_ms);
+            let code = jam.room_code;
+            let _ = thread::Builder::new()
+                .name("ferric-social-jamp".to_string())
+                .spawn(move || {
+                    let res = ferric_providers::social::social_jam_sync(
+                        &proof,
+                        cached,
+                        &code,
+                        cur.as_ref(),
+                        is_playing,
+                        pos_ms,
+                        None,
+                    )
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(BgMessage::SocialJamActionDone {
+                        notice: "Pushed playback to Jam room".to_string(),
+                        refresh_code: Some(code),
+                        result: res,
+                    });
+                    SignalToUI::set_ui_signal();
+                });
+        }
+        if self
+            .ui
+            .button(id!(social_jam_sync_pull_btn))
+            .clicked(actions)
+            && let Some(jam) = self.social_jam.clone()
+            && !jam.track_id.is_empty()
+        {
+            let shared = ferric_providers::social::SocialSharedTrack {
+                track_id: jam.track_id,
+                title: jam.title.clone(),
+                artist: jam.artist,
+                album: jam.album,
+                duration_ms: 0,
+                thumbnail_url: jam.thumbnail_url,
+                youtube_video_id: None,
+                spotify_id: None,
+                picked_by: None,
+            };
+            self.play_social_track_now(
+                cx,
+                &shared,
+                format!("Ferric Jam · {}", jam.room_code),
+                Some(jam.position_ms),
+            );
+            self.show_toast(cx, &format!("Synced to Jam: {}", jam.title));
+        }
+        if self
+            .ui
+            .button(id!(social_jam_guest_ctrl_btn))
+            .clicked(actions)
+            && let Some(jam) = self.social_jam.clone()
+            && jam.is_host
+            && let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        {
+            let cur = self
+                .queue
+                .current()
+                .map(ferric_providers::social::SocialSharedTrack::from_track);
+            let snap = self.audio.as_ref().map(|a| a.telemetry());
+            let is_playing = snap.as_ref().is_some_and(|s| s.is_playing);
+            let pos_ms = snap.as_ref().map_or(0, |s| s.position_ms);
+            let next_ctrl = !jam.allow_guest_control;
+            let code = jam.room_code;
+            let _ = thread::Builder::new()
+                .name("ferric-social-jamg".to_string())
+                .spawn(move || {
+                    let res = ferric_providers::social::social_jam_sync(
+                        &proof,
+                        cached,
+                        &code,
+                        cur.as_ref(),
+                        is_playing,
+                        pos_ms,
+                        Some(next_ctrl),
+                    )
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(BgMessage::SocialJamActionDone {
+                        notice: if next_ctrl {
+                            "Guests can now control playback".to_string()
+                        } else {
+                            "Host-only playback control enabled".to_string()
+                        },
+                        refresh_code: Some(code),
+                        result: res,
+                    });
+                    SignalToUI::set_ui_signal();
+                });
+        }
+        if self.ui.button(id!(social_jam_refresh_btn)).clicked(actions)
+            && let Some(jam) = self.social_jam.clone()
+        {
+            self.spawn_social_jam_state(jam.room_code);
+        }
+        if self.ui.button(id!(social_jam_leave_btn)).clicked(actions)
+            && let Some(jam) = self.social_jam.take()
+        {
+            self.render_social_modal(cx);
+            if let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+            {
+                let code = jam.room_code;
+                let _ = thread::Builder::new()
+                    .name("ferric-social-jaml".to_string())
+                    .spawn(move || {
+                        let res = ferric_providers::social::social_jam_leave(&proof, cached, &code)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(BgMessage::SocialJamActionDone {
+                            notice: "Left Jam room".to_string(),
+                            refresh_code: None,
+                            result: res,
+                        });
+                        SignalToUI::set_ui_signal();
+                    });
+            }
+        }
+        if self
+            .ui
+            .button(id!(social_jam_queue_add_btn))
+            .clicked(actions)
+            && let Some(jam) = self.social_jam.clone()
+            && let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        {
+            if let Some(cur) = self
+                .queue
+                .current()
+                .map(ferric_providers::social::SocialSharedTrack::from_track)
+            {
+                let code = jam.room_code;
+                let title = cur.title.clone();
+                let _ = thread::Builder::new()
+                    .name("ferric-social-jamq".to_string())
+                    .spawn(move || {
+                        let res = ferric_providers::social::social_jam_queue_add(
+                            &proof, cached, &code, &cur,
+                        )
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(BgMessage::SocialJamActionDone {
+                            notice: format!("Added \"{title}\" to Jam queue"),
+                            refresh_code: Some(code),
+                            result: res,
+                        });
+                        SignalToUI::set_ui_signal();
+                    });
+            } else {
+                self.show_toast(cx, "Play a track first to add it to the Jam queue");
+            }
+        }
+        if self
+            .ui
+            .button(id!(social_jam_queue_play_btn))
+            .clicked(actions)
+            && let Some(jam) = self.social_jam.clone()
+            && let Some(first) = jam.queue.first()
+        {
+            self.play_social_track_now(cx, first, format!("Jam Queue · {}", jam.room_code), None);
+        }
+        if self.ui.button(id!(social_tog_public_btn)).clicked(actions) {
+            self.social_edit_public = !self.social_edit_public;
+            self.render_social_modal(cx);
+        }
+        if self
+            .ui
+            .button(id!(social_tog_activity_btn))
+            .clicked(actions)
+        {
+            self.social_edit_activity = !self.social_edit_activity;
+            self.render_social_modal(cx);
+        }
+        if self.ui.button(id!(social_tog_private_btn)).clicked(actions) {
+            self.social_edit_private = !self.social_edit_private;
+            self.render_social_modal(cx);
+        }
+        if self
+            .ui
+            .button(id!(social_save_profile_btn))
+            .clicked(actions)
+            && let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        {
+            let req = ferric_providers::social::SocialUpdateProfileRequest {
+                handle: Some(self.ui.text_input(id!(social_edit_handle_input)).text()),
+                display_name: Some(self.ui.text_input(id!(social_edit_name_input)).text()),
+                bio: Some(self.ui.text_input(id!(social_edit_bio_input)).text()),
+                avatar_url: None,
+                spotify_user_id: Some(self.ui.text_input(id!(social_edit_spotify_input)).text()),
+                is_public: Some(self.social_edit_public),
+                share_activity: Some(self.social_edit_activity),
+                private_session: Some(self.social_edit_private),
+            };
+            let _ = thread::Builder::new()
+                .name("ferric-social-savep".to_string())
+                .spawn(move || {
+                    let res = ferric_providers::social::social_update_profile(&proof, cached, &req)
+                        .map(Box::new)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(BgMessage::SocialProfileUpdated(res));
+                    SignalToUI::set_ui_signal();
+                });
+        }
+        if self.ui.button(id!(social_pub_prev_btn)).clicked(actions) && !self.playlists.is_empty() {
+            self.social_pub_playlist_idx = if self.social_pub_playlist_idx == 0 {
+                self.playlists.len() - 1
+            } else {
+                self.social_pub_playlist_idx - 1
+            };
+            self.render_social_modal(cx);
+        }
+        if self.ui.button(id!(social_pub_next_btn)).clicked(actions) && !self.playlists.is_empty() {
+            self.social_pub_playlist_idx =
+                (self.social_pub_playlist_idx + 1) % self.playlists.len();
+            self.render_social_modal(cx);
+        }
+        if self.ui.button(id!(social_pub_btn)).clicked(actions)
+            && !self.playlists.is_empty()
+            && let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
+        {
+            let idx = self.social_pub_playlist_idx % self.playlists.len();
+            let pl = self.playlists[idx].clone();
+            let tracks = self
+                .db
+                .as_ref()
+                .and_then(|db| db.list_playlist_tracks(&pl.id).ok())
+                .unwrap_or_default();
+            if tracks.is_empty() {
+                self.show_toast(cx, "Selected playlist has no tracks to publish");
+            } else {
+                let shared: Vec<ferric_providers::social::SocialSharedTrack> = tracks
+                    .iter()
+                    .take(250)
+                    .map(ferric_providers::social::SocialSharedTrack::from_track)
+                    .collect();
+                let _ = thread::Builder::new()
+                    .name("ferric-social-pub".to_string())
+                    .spawn(move || {
+                        let res = ferric_providers::social::social_publish_playlist(
+                            &proof,
+                            cached,
+                            &pl.id,
+                            &pl.name,
+                            &pl.description,
+                            pl.thumbnail_url.as_deref(),
+                            &shared,
+                        )
+                        .map(Box::new)
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(BgMessage::SocialPlaylistPublished(res));
+                        SignalToUI::set_ui_signal();
+                    });
+            }
         }
         if self.ui.button(id!(recap_close_btn)).clicked(actions) {
             self.close_recap_modal(cx);
@@ -24074,6 +26330,8 @@ impl AppMain for App {
             Some((id!(quality_menu_modal), id!(card_quality_menu)))
         } else if self.recap_open {
             Some((id!(recap_modal), id!(card_recap_modal)))
+        } else if self.social_open {
+            Some((id!(social_modal), id!(card_social_modal)))
         } else if self.cmdk_open {
             Some((id!(cmdk_modal), id!(card_cmdk)))
         } else if self.update_popup_visible {
@@ -24102,6 +26360,8 @@ impl AppMain for App {
                             self.close_quality_menu(cx);
                         } else if self.recap_open {
                             self.close_recap_modal(cx);
+                        } else if self.social_open {
+                            self.close_social_modal(cx);
                         } else if self.cmdk_open {
                             self.close_cmdk(cx);
                         } else if self.update_popup_visible {
@@ -24224,7 +26484,8 @@ impl AppMain for App {
                 || self.track_menu_open
                 || self.quality_menu_open
                 || self.update_popup_visible
-                || self.recap_open;
+                || self.recap_open
+                || self.social_open;
             if ke.modifiers.control && matches!(ke.key_code, KeyCode::Equals | KeyCode::NumpadAdd) {
                 self.adjust_ui_zoom(cx, 0.10);
                 return;
@@ -24645,6 +26906,9 @@ impl AppMain for App {
                     return;
                 } else if self.recap_open {
                     self.close_recap_modal(cx);
+                    return;
+                } else if self.social_open {
+                    self.close_social_modal(cx);
                     return;
                 } else if self.cmdk_open {
                     self.close_cmdk(cx);

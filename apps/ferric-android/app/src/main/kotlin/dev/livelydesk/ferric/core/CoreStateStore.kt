@@ -57,6 +57,17 @@ import uniffi.ferric_mobile_ffi.FfiPlaylistSourceFilter
 import uniffi.ferric_mobile_ffi.FfiQrCode
 import uniffi.ferric_mobile_ffi.FfiRepeatMode
 import uniffi.ferric_mobile_ffi.FfiSearchResults
+import uniffi.ferric_mobile_ffi.FfiSocialBlendBundle
+import uniffi.ferric_mobile_ffi.FfiSocialFeedItem
+import uniffi.ferric_mobile_ffi.FfiSocialJamRoom
+import uniffi.ferric_mobile_ffi.FfiSocialMeBundle
+import uniffi.ferric_mobile_ffi.FfiSocialMessageItem
+import uniffi.ferric_mobile_ffi.FfiSocialProfileDetail
+import uniffi.ferric_mobile_ffi.FfiSocialProfileSummary
+import uniffi.ferric_mobile_ffi.FfiSocialSendMessageRequest
+import uniffi.ferric_mobile_ffi.FfiSocialSharedTrack
+import uniffi.ferric_mobile_ffi.FfiSocialUpdateProfileRequest
+import uniffi.ferric_mobile_ffi.FfiSpotifyPublicProfile
 import uniffi.ferric_mobile_ffi.FfiStorageStats
 import uniffi.ferric_mobile_ffi.FfiTelemetry
 import uniffi.ferric_mobile_ffi.FfiThemeConfig
@@ -130,6 +141,22 @@ data class PlaybackProgress(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val spectrumBins: List<Int> = EMPTY_SPECTRUM,
+)
+
+@Immutable
+data class SocialUiState(
+    val isLoading: Boolean = false,
+    val myProfile: FfiSocialMeBundle? = null,
+    val feed: List<FfiSocialFeedItem> = emptyList(),
+    val messages: List<FfiSocialMessageItem> = emptyList(),
+    val searchResults: List<FfiSocialProfileSummary> = emptyList(),
+    val searchLabel: String = "People on Ferric",
+    val selectedProfile: FfiSocialProfileDetail? = null,
+    val spotifyProfile: FfiSpotifyPublicProfile? = null,
+    val activeBlend: FfiSocialBlendBundle? = null,
+    val activeJam: FfiSocialJamRoom? = null,
+    val followListTitle: String? = null,
+    val followListProfiles: List<FfiSocialProfileSummary> = emptyList(),
 )
 
 @Immutable
@@ -635,6 +662,9 @@ class CoreStateStore(private val appContext: Context) {
     private val _playbackProgress = MutableStateFlow(PlaybackProgress())
     val playbackProgress: StateFlow<PlaybackProgress> = _playbackProgress.asStateFlow()
 
+    private val _socialState = MutableStateFlow(SocialUiState())
+    val socialState: StateFlow<SocialUiState> = _socialState.asStateFlow()
+
     init {
         PlaybackFocusCoordinator.ensureInitialized(appContext, this)
     }
@@ -777,6 +807,7 @@ class CoreStateStore(private val appContext: Context) {
             FerricWidgetUpdater.updateAll(appContext, _uiState.value)
             if (track != null && track.id != prevId) {
                 extractCoverShadeAsync(track.thumbnailUrl)
+                runCatching { core?.socialUpdatePresence(track, true, 0uL) }
                 _uiState.update {
                     it.copy(
                         lyricsState = FfiLyricsState(
@@ -3001,6 +3032,431 @@ class CoreStateStore(private val appContext: Context) {
         _uiState.update { it.copy(updateInstallState = ApkInstallStatus.Idle) }
     }
 
+    // --- Ferric Social Native (Supabase) & Spotify-Native Social ---
+
+    fun refreshSocialAll() {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            val me = runCatching { handle.socialMe() }.getOrNull()
+            val feed = runCatching { handle.socialFeed() }.getOrNull()
+            val msgs = runCatching { handle.socialMessagesList(null) }.getOrNull()
+            val people = if (_socialState.value.searchResults.isEmpty()) {
+                runCatching { handle.socialSearchProfiles("") }.getOrNull()
+            } else {
+                null
+            }
+            val jamCode = _socialState.value.activeJam?.roomCode
+            val refreshedJam = if (!jamCode.isNullOrBlank()) {
+                runCatching { handle.socialJamState(jamCode) }.getOrNull()
+            } else {
+                null
+            }
+            _socialState.update { prev ->
+                prev.copy(
+                    isLoading = false,
+                    myProfile = me ?: prev.myProfile,
+                    feed = feed ?: prev.feed,
+                    messages = msgs ?: prev.messages,
+                    searchResults = people ?: prev.searchResults,
+                    activeJam = refreshedJam ?: prev.activeJam,
+                )
+            }
+        }
+    }
+
+    fun updateSocialProfile(req: FfiSocialUpdateProfileRequest) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            runCatching { handle.socialUpdateProfile(req) }
+                .onSuccess { updated ->
+                    _socialState.update { prev ->
+                        prev.copy(
+                            isLoading = false,
+                            myProfile = prev.myProfile?.copy(profile = updated)
+                                ?: FfiSocialMeBundle(profile = updated, publishedPlaylists = emptyList()),
+                        )
+                    }
+                    postToast("Saved profile & privacy settings")
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "save profile"))
+                }
+        }
+    }
+
+    fun searchSocialProfiles(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.contains("open.spotify.com/user/", ignoreCase = true) ||
+            trimmed.startsWith("spotify:user:", ignoreCase = true)
+        ) {
+            lookupSpotifyUserProfile(trimmed)
+            return
+        }
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            runCatching { handle.socialSearchProfiles(trimmed) }
+                .onSuccess { list ->
+                    _socialState.update {
+                        it.copy(
+                            isLoading = false,
+                            searchResults = list,
+                            searchLabel = if (trimmed.isEmpty()) "People on Ferric" else "Results for \"$trimmed\"",
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "search profiles"))
+                }
+        }
+    }
+
+    fun lookupSpotifyUserProfile(rawInput: String) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            runCatching { handle.spotifyLookupUserProfile(rawInput) }
+                .onSuccess { prof ->
+                    _socialState.update {
+                        it.copy(
+                            isLoading = false,
+                            selectedProfile = null,
+                            activeBlend = null,
+                            spotifyProfile = prof,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "lookup Spotify profile"))
+                }
+        }
+    }
+
+    fun openSocialProfile(handleName: String) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            runCatching { handle.socialGetProfile(handleName) }
+                .onSuccess { detail ->
+                    _socialState.update {
+                        it.copy(
+                            isLoading = false,
+                            spotifyProfile = null,
+                            activeBlend = null,
+                            followListTitle = null,
+                            followListProfiles = emptyList(),
+                            selectedProfile = detail,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "open profile"))
+                }
+        }
+    }
+
+    fun clearSelectedSocialProfile() {
+        _socialState.update {
+            it.copy(selectedProfile = null, spotifyProfile = null, activeBlend = null)
+        }
+    }
+
+    fun toggleSocialFollow(targetHandle: String, follow: Boolean) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialFollow(targetHandle, follow) }
+                .onSuccess { out ->
+                    _socialState.update { prev ->
+                        val updatedSelected = prev.selectedProfile?.let { det ->
+                            if (det.profile.handle == targetHandle) {
+                                det.copy(
+                                    profile = det.profile.copy(
+                                        isFollowing = out.following,
+                                        followersCount = out.followersCount,
+                                    ),
+                                )
+                            } else {
+                                det
+                            }
+                        }
+                        prev.copy(selectedProfile = updatedSelected)
+                    }
+                    postToast(if (out.following) "Followed @$targetHandle" else "Unfollowed @$targetHandle")
+                    refreshSocialAll()
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "follow user"))
+                }
+        }
+    }
+
+    fun toggleSpotifyFollowUser(userId: String, follow: Boolean) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.spotifyFollowUser(userId, follow) }
+                .onSuccess {
+                    _socialState.update { prev ->
+                        val sp = prev.spotifyProfile
+                        if (sp != null && sp.userId == userId) {
+                            prev.copy(spotifyProfile = sp.copy(isFollowing = follow))
+                        } else {
+                            prev
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "follow Spotify user"))
+                }
+        }
+    }
+
+    fun loadSocialFollowList(targetHandle: String?, followers: Boolean, title: String) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            runCatching { handle.socialListFollows(targetHandle, followers) }
+                .onSuccess { list ->
+                    _socialState.update {
+                        it.copy(
+                            isLoading = false,
+                            followListTitle = title,
+                            followListProfiles = list,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "load follows"))
+                }
+        }
+    }
+
+    fun closeSocialFollowList() {
+        _socialState.update { it.copy(followListTitle = null, followListProfiles = emptyList()) }
+    }
+
+    fun publishPlaylistToSocial(playlistId: String) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            runCatching { handle.socialPublishPlaylist(playlistId) }
+                .onSuccess {
+                    _socialState.update { prev -> prev.copy(isLoading = false) }
+                    refreshSocialAll()
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "publish playlist"))
+                }
+        }
+    }
+
+    fun saveSocialSharedPlaylist(playlistId: String) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialSaveSharedPlaylist(playlistId) }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "save shared playlist"))
+                }
+        }
+    }
+
+    fun followAndImportSpotifyPlaylist(playlistId: String) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.spotifyFollowAndImportPlaylist(playlistId) }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "save Spotify playlist"))
+                }
+        }
+    }
+
+    fun createSocialBlend(friendHandle: String) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            runCatching { handle.socialBlend(friendHandle) }
+                .onSuccess { blend ->
+                    _socialState.update { it.copy(isLoading = false, activeBlend = blend) }
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "create Blend"))
+                }
+        }
+    }
+
+    fun clearSocialBlend() {
+        _socialState.update { it.copy(activeBlend = null) }
+    }
+
+    fun saveSocialBlendPlaylist(blend: FfiSocialBlendBundle) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialSaveBlendPlaylist(blend) }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "save Blend playlist"))
+                }
+        }
+    }
+
+    fun playSocialSharedTracks(
+        shared: List<FfiSocialSharedTrack>,
+        startIndex: Int,
+        contextLabel: String,
+        seekMs: Long? = null,
+    ) {
+        if (shared.isEmpty()) return
+        val existingById = (_uiState.value.tracks + _uiState.value.likedTracks + _uiState.value.recentTracks)
+            .associateBy { it.id }
+        val resolved = shared.map { s ->
+            existingById[s.trackId] ?: run {
+                val isSp = s.trackId.startsWith("spotify:") || s.trackId.startsWith("sp:track:") || s.spotifyId != null
+                val spId = s.spotifyId ?: s.trackId.removePrefix("spotify:")
+                    .takeIf { s.trackId.startsWith("spotify:") }
+                    ?: s.trackId.removePrefix("sp:track:").takeIf { s.trackId.startsWith("sp:track:") }
+                val ytId = s.youtubeVideoId ?: s.trackId.removePrefix("ytm:")
+                    .takeIf { s.trackId.startsWith("ytm:") }
+                    ?: s.trackId.removePrefix("yt:video:").takeIf { s.trackId.startsWith("yt:video:") }
+                FfiTrack(
+                    id = s.trackId,
+                    title = s.title,
+                    artist = s.artist,
+                    album = s.album,
+                    durationMs = s.durationMs,
+                    path = null,
+                    source = if (isSp) FfiTrackSource.SPOTIFY else FfiTrackSource.YOU_TUBE_MUSIC,
+                    codec = "OPUS",
+                    sampleRate = 48_000u,
+                    bitDepth = 16u,
+                    bitrateKbps = 160u,
+                    spotifyId = spId,
+                    youtubeVideoId = ytId,
+                    thumbnailUrl = s.thumbnailUrl,
+                    replayGainDb = 0,
+                    liked = false,
+                )
+            }
+        }
+        val idx = startIndex.coerceIn(0, resolved.lastIndex)
+        playQueue(resolved, idx, contextLabel)
+        if (seekMs != null && seekMs > 1_500L) {
+            scope.launch {
+                delay(1_200L)
+                seekTo(seekMs)
+            }
+        }
+    }
+
+    fun sendSocialMessage(req: FfiSocialSendMessageRequest) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialMessageSend(req) }
+                .onSuccess {
+                    postToast("Sent to @${req.recipientHandle.trim().removePrefix("@")}")
+                    val msgs = runCatching { handle.socialMessagesList(null) }.getOrNull()
+                    if (msgs != null) {
+                        _socialState.update { it.copy(messages = msgs) }
+                    }
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "send message"))
+                }
+        }
+    }
+
+    fun createSocialJam(roomName: String, allowGuestControl: Boolean) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            runCatching { handle.socialJamCreate(roomName, allowGuestControl) }
+                .onSuccess { room ->
+                    _socialState.update { it.copy(isLoading = false, activeJam = room) }
+                    postToast("Jam started · Code ${room.roomCode}")
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "start Jam"))
+                }
+        }
+    }
+
+    fun joinSocialJam(roomCode: String) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            runCatching { handle.socialJamJoin(roomCode.trim().uppercase()) }
+                .onSuccess { room ->
+                    _socialState.update { it.copy(isLoading = false, activeJam = room) }
+                    postToast("Joined Jam ${room.roomCode}")
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "join Jam"))
+                }
+        }
+    }
+
+    fun refreshSocialJam() {
+        val code = _socialState.value.activeJam?.roomCode ?: return
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialJamState(code) }
+                .onSuccess { room -> _socialState.update { it.copy(activeJam = room) } }
+        }
+    }
+
+    fun syncSocialJamPush(allowGuestControl: Boolean? = null) {
+        val code = _socialState.value.activeJam?.roomCode ?: return
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialJamSync(code, allowGuestControl) }
+                .onSuccess {
+                    if (allowGuestControl != null) {
+                        postToast(if (allowGuestControl) "Guests can now control Jam" else "Host-only control enabled")
+                    } else {
+                        postToast("Pushed playback to Jam $code")
+                    }
+                    runCatching { handle.socialJamState(code) }
+                        .onSuccess { room -> _socialState.update { it.copy(activeJam = room) } }
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "sync Jam"))
+                }
+        }
+    }
+
+    fun addCurrentToSocialJamQueue() {
+        val code = _socialState.value.activeJam?.roomCode ?: return
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialJamQueueAdd(code, _uiState.value.currentTrack) }
+                .onSuccess {
+                    runCatching { handle.socialJamState(code) }
+                        .onSuccess { room -> _socialState.update { it.copy(activeJam = room) } }
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "add to Jam queue"))
+                }
+        }
+    }
+
+    fun leaveSocialJam() {
+        val code = _socialState.value.activeJam?.roomCode ?: return
+        _socialState.update { it.copy(activeJam = null) }
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialJamLeave(code) }
+            postToast("Left Jam $code")
+        }
+    }
+
     fun markUpdateNeedsPermission(tag: String, apkPath: String) {
         _uiState.update {
             it.copy(
@@ -3083,6 +3539,7 @@ class CoreStateStore(private val appContext: Context) {
                 spectrumBins = List(8) { 0 },
             )
         }
+        _socialState.value = SocialUiState()
         val oldCore = synchronized(coreLock) {
             val c = core
             core = null

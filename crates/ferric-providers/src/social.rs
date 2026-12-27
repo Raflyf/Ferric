@@ -1,0 +1,885 @@
+//! Ferric Social Native client backed by the verified Supabase `ferric-recap-sync` Edge Function.
+//!
+//! Supports public profiles (`@handle`), Search Profiles, Follow/Unfollow, Followers/Following
+//! lists, granular Privacy & 6h Private Session controls, live Friend Activity, Shared Public
+//! Playlists, Ferric Blend (Taste Match % + `picked_by` attribution), Direct Song Drops / Jam
+//! Invites, and Ferric Jam synchronized listening rooms with collaborative queues.
+
+use crate::cloud_sync::{
+    CloudAuthProof, CloudSyncSession, authenticate_cloud_sync, post_cloud_json, unix_now_secs,
+};
+use crate::{ProviderError, ProviderResult};
+use ferric_core::models::{Track, TrackSource};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialProfileSummary {
+    #[serde(default)]
+    pub owner_account: String,
+    #[serde(default)]
+    pub handle: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub spotify_user_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub is_public: bool,
+    #[serde(default = "default_true")]
+    pub share_activity: bool,
+    #[serde(default)]
+    pub private_session_active: bool,
+    #[serde(default)]
+    pub followers_count: u64,
+    #[serde(default)]
+    pub following_count: u64,
+    #[serde(default)]
+    pub is_following: bool,
+    #[serde(default)]
+    pub is_self: bool,
+    #[serde(default)]
+    pub now_playing_title: Option<String>,
+    #[serde(default)]
+    pub now_playing_artist: Option<String>,
+    #[serde(default)]
+    pub now_playing_track_id: Option<String>,
+    #[serde(default)]
+    pub now_playing_thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub now_playing_active: bool,
+    #[serde(default)]
+    pub presence_updated_at: i64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialSharedPlaylistSummary {
+    #[serde(default)]
+    pub playlist_id: String,
+    #[serde(default)]
+    pub owner_account: String,
+    #[serde(default)]
+    pub owner_handle: String,
+    #[serde(default)]
+    pub owner_display_name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub track_count: u32,
+    #[serde(default)]
+    pub saves_count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialSharedTrack {
+    #[serde(default)]
+    pub track_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub youtube_video_id: Option<String>,
+    #[serde(default)]
+    pub spotify_id: Option<String>,
+    #[serde(default)]
+    pub picked_by: Option<String>,
+}
+
+impl SocialSharedTrack {
+    #[must_use]
+    pub fn from_track(t: &Track) -> Self {
+        Self {
+            track_id: t.id.clone(),
+            title: t.title.clone(),
+            artist: t.artist.clone(),
+            album: t.album.clone(),
+            duration_ms: t.duration_ms,
+            thumbnail_url: t
+                .thumbnail_url
+                .as_deref()
+                .filter(|u| u.starts_with("https://"))
+                .map(ToOwned::to_owned),
+            youtube_video_id: t.youtube_video_id.clone(),
+            spotify_id: t.spotify_id.clone(),
+            picked_by: None,
+        }
+    }
+
+    #[must_use]
+    pub fn into_track(&self) -> Track {
+        let is_spotify = self.track_id.starts_with("spotify:")
+            || self.track_id.starts_with("sp:track:")
+            || self.spotify_id.is_some();
+        let sp_id = self.spotify_id.clone().or_else(|| {
+            self.track_id
+                .strip_prefix("spotify:")
+                .or_else(|| self.track_id.strip_prefix("sp:track:"))
+                .map(ToOwned::to_owned)
+        });
+        let yt_id = self.youtube_video_id.clone().or_else(|| {
+            self.track_id
+                .strip_prefix("ytm:")
+                .or_else(|| self.track_id.strip_prefix("yt:video:"))
+                .or_else(|| self.track_id.strip_prefix("youtube:"))
+                .map(ToOwned::to_owned)
+        });
+        Track {
+            id: self.track_id.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            duration_ms: self.duration_ms,
+            path: None,
+            source: if is_spotify {
+                TrackSource::Spotify
+            } else {
+                TrackSource::YouTubeMusic
+            },
+            codec: "STREAM".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 0,
+            isrc: None,
+            spotify_id: sp_id,
+            youtube_video_id: yt_id,
+            thumbnail_url: self
+                .thumbnail_url
+                .as_deref()
+                .filter(|u| u.starts_with("https://"))
+                .map(ToOwned::to_owned),
+            replay_gain_db: 0,
+            liked: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SocialMeBundle {
+    #[serde(default)]
+    pub profile: SocialProfileSummary,
+    #[serde(default)]
+    pub published_playlists: Vec<SocialSharedPlaylistSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SocialProfileDetail {
+    #[serde(default)]
+    pub profile: SocialProfileSummary,
+    #[serde(default)]
+    pub top_artists: Vec<String>,
+    #[serde(default)]
+    pub published_playlists: Vec<SocialSharedPlaylistSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialFeedItem {
+    #[serde(default)]
+    pub owner_account: String,
+    #[serde(default)]
+    pub handle: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub track_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub is_playing: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SocialSharedPlaylistBundle {
+    #[serde(default)]
+    pub playlist: SocialSharedPlaylistSummary,
+    #[serde(default)]
+    pub tracks: Vec<SocialSharedTrack>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SocialBlendBundle {
+    #[serde(default)]
+    pub my_display_name: String,
+    #[serde(default)]
+    pub friend_handle: String,
+    #[serde(default)]
+    pub friend_display_name: String,
+    #[serde(default)]
+    pub taste_match_pct: u32,
+    #[serde(default)]
+    pub match_level: String,
+    #[serde(default)]
+    pub bonded_track: Option<String>,
+    #[serde(default)]
+    pub shared_artists: Vec<String>,
+    #[serde(default)]
+    pub tracks: Vec<SocialSharedTrack>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialMessageItem {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub sender_handle: String,
+    #[serde(default)]
+    pub sender_display_name: String,
+    #[serde(default)]
+    pub recipient_handle: String,
+    #[serde(default)]
+    pub recipient_display_name: String,
+    #[serde(default)]
+    pub is_mine: bool,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub track_id: Option<String>,
+    #[serde(default)]
+    pub track_title: Option<String>,
+    #[serde(default)]
+    pub track_artist: Option<String>,
+    #[serde(default)]
+    pub track_thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub jam_room_code: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SocialJamRoom {
+    #[serde(default)]
+    pub room_code: String,
+    #[serde(default)]
+    pub room_name: String,
+    #[serde(default)]
+    pub host_handle: String,
+    #[serde(default)]
+    pub host_display_name: String,
+    #[serde(default)]
+    pub is_host: bool,
+    #[serde(default)]
+    pub allow_guest_control: bool,
+    #[serde(default)]
+    pub participant_count: u32,
+    #[serde(default)]
+    pub track_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub is_playing: bool,
+    #[serde(default)]
+    pub position_ms: u64,
+    #[serde(default)]
+    pub queue: Vec<SocialSharedTrack>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SocialUpdateProfileRequest {
+    pub handle: Option<String>,
+    pub display_name: Option<String>,
+    pub bio: Option<String>,
+    pub avatar_url: Option<String>,
+    pub spotify_user_id: Option<String>,
+    pub is_public: Option<bool>,
+    pub share_activity: Option<bool>,
+    pub private_session: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SocialSendMessageRequest {
+    pub recipient_handle: String,
+    pub body: String,
+    pub track_id: Option<String>,
+    pub track_title: Option<String>,
+    pub track_artist: Option<String>,
+    pub track_thumbnail_url: Option<String>,
+    pub jam_room_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct SocialFollowOutcome {
+    #[serde(default)]
+    pub following: bool,
+    #[serde(default)]
+    pub followers_count: u64,
+}
+
+fn extract_error_message(status: u16, body: &str, action: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(msg) = v
+            .get("error")
+            .or_else(|| v.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return msg.to_string();
+    }
+    format!("social {action} HTTP {status}")
+}
+
+fn call_social_authed<T: DeserializeOwned>(
+    proof: &CloudAuthProof,
+    cached_session: Option<CloudSyncSession>,
+    action: &str,
+    payload: &Value,
+) -> ProviderResult<(CloudSyncSession, T)> {
+    let now = unix_now_secs();
+    let expected_prefix = proof.owner_prefix();
+    let mut reused_cached = false;
+    let mut session = match cached_session {
+        Some(s) if s.is_fresh(now) && s.owner_account.starts_with(expected_prefix) => {
+            reused_cached = true;
+            s
+        }
+        _ => authenticate_cloud_sync(proof)?,
+    };
+
+    let (mut status, mut text) = post_cloud_json(payload, Some(&session.token))?;
+    if status == 401 && reused_cached {
+        session = authenticate_cloud_sync(proof)?;
+        let retry = post_cloud_json(payload, Some(&session.token))?;
+        status = retry.0;
+        text = retry.1;
+    }
+    if status != 200 {
+        return Err(ProviderError::Http(extract_error_message(
+            status, &text, action,
+        )));
+    }
+    let parsed: T = serde_json::from_str(&text)
+        .map_err(|e| ProviderError::Metadata(format!("social {action} parse: {e}")))?;
+    Ok((session, parsed))
+}
+
+pub fn social_me(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+) -> ProviderResult<(CloudSyncSession, SocialMeBundle)> {
+    call_social_authed(
+        proof,
+        cached,
+        "social_me",
+        &json!({ "action": "social_me" }),
+    )
+}
+
+#[derive(Deserialize)]
+struct ProfileEnvelope {
+    profile: SocialProfileSummary,
+}
+
+pub fn social_update_profile(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    req: &SocialUpdateProfileRequest,
+) -> ProviderResult<(CloudSyncSession, SocialProfileSummary)> {
+    let mut map = serde_json::Map::new();
+    map.insert("action".to_string(), json!("social_update_profile"));
+    if let Some(h) = &req.handle {
+        map.insert("handle".to_string(), json!(h));
+    }
+    if let Some(d) = &req.display_name {
+        map.insert("display_name".to_string(), json!(d));
+    }
+    if let Some(b) = &req.bio {
+        map.insert("bio".to_string(), json!(b));
+    }
+    if let Some(a) = &req.avatar_url {
+        map.insert("avatar_url".to_string(), json!(a));
+    }
+    if let Some(s) = &req.spotify_user_id {
+        map.insert("spotify_user_id".to_string(), json!(s));
+    }
+    if let Some(v) = req.is_public {
+        map.insert("is_public".to_string(), json!(v));
+    }
+    if let Some(v) = req.share_activity {
+        map.insert("share_activity".to_string(), json!(v));
+    }
+    if let Some(v) = req.private_session {
+        map.insert("private_session".to_string(), json!(v));
+    }
+    let (session, env): (_, ProfileEnvelope) =
+        call_social_authed(proof, cached, "social_update_profile", &Value::Object(map))?;
+    Ok((session, env.profile))
+}
+
+#[derive(Deserialize)]
+struct ProfilesEnvelope {
+    #[serde(default)]
+    profiles: Vec<SocialProfileSummary>,
+}
+
+pub fn social_search_profiles(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    query: &str,
+) -> ProviderResult<(CloudSyncSession, Vec<SocialProfileSummary>)> {
+    let (session, env): (_, ProfilesEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_search_profiles",
+        &json!({ "action": "social_search_profiles", "query": query.trim() }),
+    )?;
+    Ok((session, env.profiles))
+}
+
+pub fn social_get_profile(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    handle: &str,
+) -> ProviderResult<(CloudSyncSession, SocialProfileDetail)> {
+    call_social_authed(
+        proof,
+        cached,
+        "social_get_profile",
+        &json!({ "action": "social_get_profile", "handle": handle.trim() }),
+    )
+}
+
+pub fn social_follow(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    handle: &str,
+    follow: bool,
+) -> ProviderResult<(CloudSyncSession, SocialFollowOutcome)> {
+    call_social_authed(
+        proof,
+        cached,
+        "social_follow",
+        &json!({ "action": "social_follow", "handle": handle.trim(), "follow": follow }),
+    )
+}
+
+pub fn social_list_follows(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    handle: Option<&str>,
+    followers: bool,
+) -> ProviderResult<(CloudSyncSession, Vec<SocialProfileSummary>)> {
+    let kind = if followers { "followers" } else { "following" };
+    let payload = if let Some(h) = handle.filter(|s| !s.trim().is_empty()) {
+        json!({ "action": "social_list_follows", "kind": kind, "handle": h.trim() })
+    } else {
+        json!({ "action": "social_list_follows", "kind": kind })
+    };
+    let (session, env): (_, ProfilesEnvelope) =
+        call_social_authed(proof, cached, "social_list_follows", &payload)?;
+    Ok((session, env.profiles))
+}
+
+#[derive(Deserialize)]
+struct OkEnvelope {
+    #[serde(default)]
+    _ok: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn social_update_presence(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    track_id: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    thumbnail_url: Option<&str>,
+    is_playing: bool,
+    position_ms: u64,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_update_presence",
+        &json!({
+            "action": "social_update_presence",
+            "track_id": track_id,
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "thumbnail_url": thumbnail_url.unwrap_or(""),
+            "is_playing": is_playing,
+            "position_ms": position_ms,
+        }),
+    )?;
+    Ok(session)
+}
+
+#[derive(Deserialize)]
+struct FeedEnvelope {
+    #[serde(default)]
+    items: Vec<SocialFeedItem>,
+}
+
+pub fn social_feed(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+) -> ProviderResult<(CloudSyncSession, Vec<SocialFeedItem>)> {
+    let (session, env): (_, FeedEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_feed",
+        &json!({ "action": "social_feed" }),
+    )?;
+    Ok((session, env.items))
+}
+
+#[derive(Deserialize)]
+struct PublishedPlaylistEnvelope {
+    playlist: SocialSharedPlaylistSummary,
+}
+
+pub fn social_publish_playlist(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    playlist_id: &str,
+    title: &str,
+    description: &str,
+    cover_url: Option<&str>,
+    tracks: &[SocialSharedTrack],
+) -> ProviderResult<(CloudSyncSession, SocialSharedPlaylistSummary)> {
+    let (session, env): (_, PublishedPlaylistEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_publish_playlist",
+        &json!({
+            "action": "social_publish_playlist",
+            "playlist_id": playlist_id,
+            "title": title,
+            "description": description,
+            "cover_url": cover_url.unwrap_or(""),
+            "tracks": tracks,
+        }),
+    )?;
+    Ok((session, env.playlist))
+}
+
+pub fn social_get_playlist(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    playlist_id: &str,
+    increment_save: bool,
+) -> ProviderResult<(CloudSyncSession, SocialSharedPlaylistBundle)> {
+    call_social_authed(
+        proof,
+        cached,
+        "social_get_playlist",
+        &json!({
+            "action": "social_get_playlist",
+            "playlist_id": playlist_id.trim(),
+            "increment_save": increment_save,
+        }),
+    )
+}
+
+pub fn social_blend(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    friend_handle: &str,
+) -> ProviderResult<(CloudSyncSession, SocialBlendBundle)> {
+    call_social_authed(
+        proof,
+        cached,
+        "social_blend",
+        &json!({
+            "action": "social_blend",
+            "handle": friend_handle.trim(),
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct MessagesEnvelope {
+    #[serde(default)]
+    messages: Vec<SocialMessageItem>,
+}
+
+pub fn social_messages_list(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    peer_handle: Option<&str>,
+) -> ProviderResult<(CloudSyncSession, Vec<SocialMessageItem>)> {
+    let payload = if let Some(h) = peer_handle.filter(|s| !s.trim().is_empty()) {
+        json!({ "action": "social_messages_list", "peer_handle": h.trim() })
+    } else {
+        json!({ "action": "social_messages_list" })
+    };
+    let (session, env): (_, MessagesEnvelope) =
+        call_social_authed(proof, cached, "social_messages_list", &payload)?;
+    Ok((session, env.messages))
+}
+
+pub fn social_message_send(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    req: &SocialSendMessageRequest,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_message_send",
+        &json!({
+            "action": "social_message_send",
+            "recipient_handle": req.recipient_handle.trim(),
+            "body": req.body.trim(),
+            "track_id": req.track_id.as_deref().unwrap_or(""),
+            "track_title": req.track_title.as_deref().unwrap_or(""),
+            "track_artist": req.track_artist.as_deref().unwrap_or(""),
+            "track_thumbnail_url": req.track_thumbnail_url.as_deref().unwrap_or(""),
+            "jam_room_code": req.jam_room_code.as_deref().unwrap_or(""),
+        }),
+    )?;
+    Ok(session)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn social_jam_create(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    room_name: &str,
+    track: Option<&SocialSharedTrack>,
+    is_playing: bool,
+    position_ms: u64,
+    allow_guest_control: bool,
+) -> ProviderResult<(CloudSyncSession, SocialJamRoom)> {
+    call_social_authed(
+        proof,
+        cached,
+        "social_jam_create",
+        &json!({
+            "action": "social_jam_create",
+            "room_name": room_name.trim(),
+            "track_id": track.map(|t| t.track_id.as_str()).unwrap_or(""),
+            "title": track.map(|t| t.title.as_str()).unwrap_or(""),
+            "artist": track.map(|t| t.artist.as_str()).unwrap_or(""),
+            "album": track.map(|t| t.album.as_str()).unwrap_or(""),
+            "thumbnail_url": track.and_then(|t| t.thumbnail_url.as_deref()).unwrap_or(""),
+            "is_playing": is_playing,
+            "position_ms": position_ms,
+            "allow_guest_control": allow_guest_control,
+        }),
+    )
+}
+
+pub fn social_jam_join(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    room_code: &str,
+) -> ProviderResult<(CloudSyncSession, SocialJamRoom)> {
+    call_social_authed(
+        proof,
+        cached,
+        "social_jam_join",
+        &json!({ "action": "social_jam_join", "room_code": room_code.trim() }),
+    )
+}
+
+pub fn social_jam_state(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    room_code: &str,
+) -> ProviderResult<(CloudSyncSession, SocialJamRoom)> {
+    call_social_authed(
+        proof,
+        cached,
+        "social_jam_state",
+        &json!({ "action": "social_jam_state", "room_code": room_code.trim() }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn social_jam_sync(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    room_code: &str,
+    track: Option<&SocialSharedTrack>,
+    is_playing: bool,
+    position_ms: u64,
+    allow_guest_control: Option<bool>,
+) -> ProviderResult<CloudSyncSession> {
+    let mut map = serde_json::Map::new();
+    map.insert("action".to_string(), json!("social_jam_sync"));
+    map.insert("room_code".to_string(), json!(room_code.trim()));
+    map.insert(
+        "track_id".to_string(),
+        json!(track.map(|t| t.track_id.as_str()).unwrap_or("")),
+    );
+    map.insert(
+        "title".to_string(),
+        json!(track.map(|t| t.title.as_str()).unwrap_or("")),
+    );
+    map.insert(
+        "artist".to_string(),
+        json!(track.map(|t| t.artist.as_str()).unwrap_or("")),
+    );
+    map.insert(
+        "album".to_string(),
+        json!(track.map(|t| t.album.as_str()).unwrap_or("")),
+    );
+    map.insert(
+        "thumbnail_url".to_string(),
+        json!(track.and_then(|t| t.thumbnail_url.as_deref()).unwrap_or("")),
+    );
+    map.insert("is_playing".to_string(), json!(is_playing));
+    map.insert("position_ms".to_string(), json!(position_ms));
+    if let Some(ctrl) = allow_guest_control {
+        map.insert("allow_guest_control".to_string(), json!(ctrl));
+    }
+    let (session, _): (_, OkEnvelope) =
+        call_social_authed(proof, cached, "social_jam_sync", &Value::Object(map))?;
+    Ok(session)
+}
+
+pub fn social_jam_queue_add(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    room_code: &str,
+    track: &SocialSharedTrack,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_jam_queue_add",
+        &json!({
+            "action": "social_jam_queue_add",
+            "room_code": room_code.trim(),
+            "track_id": track.track_id,
+            "title": track.title,
+            "artist": track.artist,
+            "album": track.album,
+            "duration_ms": track.duration_ms,
+            "thumbnail_url": track.thumbnail_url.as_deref().unwrap_or(""),
+        }),
+    )?;
+    Ok(session)
+}
+
+pub fn social_jam_leave(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    room_code: &str,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_jam_leave",
+        &json!({ "action": "social_jam_leave", "room_code": room_code.trim() }),
+    )?;
+    Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_track_roundtrips_spotify_and_youtube_sources() {
+        let sp = SocialSharedTrack {
+            track_id: "spotify:7HDdZDjTsBdBCGiM7yZWeI".to_string(),
+            title: "24K Magic".to_string(),
+            artist: "Bruno Mars".to_string(),
+            album: "24K Magic".to_string(),
+            duration_ms: 226_000,
+            thumbnail_url: Some("https://i.scdn.co/image/abc".to_string()),
+            youtube_video_id: None,
+            spotify_id: None,
+            picked_by: Some("Both".to_string()),
+        };
+        let track = sp.into_track();
+        assert_eq!(track.source, TrackSource::Spotify);
+        assert_eq!(track.spotify_id.as_deref(), Some("7HDdZDjTsBdBCGiM7yZWeI"));
+        let back = SocialSharedTrack::from_track(&track);
+        assert_eq!(back.title, "24K Magic");
+
+        let yt = SocialSharedTrack {
+            track_id: "ytm:dQw4w9WgXcQ".to_string(),
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            album: "".to_string(),
+            duration_ms: 180_000,
+            thumbnail_url: Some("http://insecure.example/x.jpg".to_string()),
+            youtube_video_id: None,
+            spotify_id: None,
+            picked_by: None,
+        };
+        let yt_track = yt.into_track();
+        assert_eq!(yt_track.source, TrackSource::YouTubeMusic);
+        assert_eq!(yt_track.youtube_video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert!(yt_track.thumbnail_url.is_none());
+    }
+
+    #[test]
+    fn deserializes_blend_and_jam_payloads() {
+        let blend_raw = r#"{
+            "my_display_name":"Rafly",
+            "friend_handle":"budi",
+            "friend_display_name":"Budi",
+            "taste_match_pct":89,
+            "match_level":"Sonic Soulmates",
+            "bonded_track":"24K Magic — Bruno Mars",
+            "shared_artists":["Bruno Mars","Daft Punk"],
+            "tracks":[{"track_id":"spotify:123","title":"24K Magic","artist":"Bruno Mars","picked_by":"Both"}]
+        }"#;
+        let blend: SocialBlendBundle = serde_json::from_str(blend_raw).unwrap();
+        assert_eq!(blend.taste_match_pct, 89);
+        assert_eq!(blend.match_level, "Sonic Soulmates");
+        assert_eq!(blend.tracks[0].picked_by.as_deref(), Some("Both"));
+
+        let jam_raw = r#"{
+            "room_code":"AB23CD",
+            "room_name":"Late Night Jam",
+            "host_handle":"rafly",
+            "host_display_name":"Rafly",
+            "is_host":true,
+            "allow_guest_control":true,
+            "participant_count":3,
+            "track_id":"spotify:123",
+            "title":"24K Magic",
+            "artist":"Bruno Mars",
+            "is_playing":true,
+            "position_ms":45000,
+            "queue":[{"track_id":"ytm:xyz","title":"Next","artist":"A","picked_by":"@budi"}]
+        }"#;
+        let jam: SocialJamRoom = serde_json::from_str(jam_raw).unwrap();
+        assert_eq!(jam.room_code, "AB23CD");
+        assert!(jam.allow_guest_control);
+        assert_eq!(jam.queue[0].picked_by.as_deref(), Some("@budi"));
+    }
+}

@@ -15,6 +15,163 @@ const MAX_PUSH_BATCH = 120;
 const MAX_PULL_LIMIT = 500;
 const MAX_BODY_BYTES = 512 * 1024;
 const YTM_ORIGIN = "https://music.youtube.com";
+const JAM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function sanitizeHttpsUrl(raw: unknown, maxLen = 512): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("https://")) return "";
+  return trimmed.slice(0, maxLen);
+}
+
+function sanitizeHandle(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().toLowerCase().replace(/^@+/, "").replace(/[^a-z0-9_]/g, "").slice(0, 24);
+}
+
+function generateJamCode(): string {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (let i = 0; i < 6; i++) {
+    out += JAM_ALPHABET[bytes[i] % JAM_ALPHABET.length];
+  }
+  return out;
+}
+
+async function defaultHandleFor(ownerAccount: string): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", encoder.encode(`ferric-handle-v1:${ownerAccount}`)),
+  );
+  let hex = "";
+  for (let i = 0; i < 4; i++) {
+    hex += digest[i].toString(16).padStart(2, "0");
+  }
+  const rawBase = ownerAccount.includes(":") ? ownerAccount.split(":").slice(1).join("_") : ownerAccount;
+  const cleaned = rawBase.toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 14);
+  if (cleaned.length >= 3 && !ownerAccount.startsWith("guest:")) {
+    return `${cleaned}_${hex.slice(0, 4)}`.slice(0, 24);
+  }
+  return `ferric_${hex}`;
+}
+
+async function ensureSocialProfile(
+  admin: ReturnType<typeof createClient>,
+  ownerAccount: string,
+): Promise<Record<string, unknown>> {
+  const { data: existing } = await admin
+    .from("ferric_profiles")
+    .select("*")
+    .eq("owner_account", ownerAccount)
+    .maybeSingle();
+  if (existing) return existing as Record<string, unknown>;
+
+  const baseHandle = await defaultHandleFor(ownerAccount);
+  const defaultName = ownerAccount.startsWith("guest:")
+    ? "Ferric Listener"
+    : (ownerAccount.split(":").slice(1).join(":").split("@")[0].slice(0, 32) || "Ferric Listener");
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const suffix = attempt === 0 ? "" : `_${Math.floor(Math.random() * 900 + 100)}`;
+    const candidate = `${baseHandle.slice(0, 24 - suffix.length)}${suffix}`;
+    const { data: inserted, error } = await admin
+      .from("ferric_profiles")
+      .insert({
+        owner_account: ownerAccount,
+        handle: candidate,
+        display_name: defaultName,
+        bio: "",
+        avatar_url: "",
+        spotify_user_id: ownerAccount.startsWith("spotify:") ? ownerAccount.slice(8).slice(0, 64) : "",
+        is_public: true,
+        share_activity: true,
+      })
+      .select("*")
+      .maybeSingle();
+    if (!error && inserted) return inserted as Record<string, unknown>;
+  }
+  const { data: fallback } = await admin
+    .from("ferric_profiles")
+    .select("*")
+    .eq("owner_account", ownerAccount)
+    .single();
+  return (fallback ?? {}) as Record<string, unknown>;
+}
+
+async function hydrateProfileSummary(
+  admin: ReturnType<typeof createClient>,
+  row: Record<string, unknown>,
+  viewerAccount: string,
+) {
+  const target = String(row.owner_account ?? "");
+  const [{ count: followers }, { count: following }, { data: followRow }, { data: pres }] =
+    await Promise.all([
+      admin.from("ferric_follows").select("*", { count: "exact", head: true }).eq("followee_account", target),
+      admin.from("ferric_follows").select("*", { count: "exact", head: true }).eq("follower_account", target),
+      viewerAccount !== target
+        ? admin
+            .from("ferric_follows")
+            .select("follower_account")
+            .eq("follower_account", viewerAccount)
+            .eq("followee_account", target)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      row.share_activity !== false
+        ? admin.from("ferric_presence").select("*").eq("owner_account", target).maybeSingle()
+        : Promise.resolve({ data: null }),
+    ]);
+
+  const presRec = pres as Record<string, unknown> | null;
+  const privUntilMs = row.private_session_until ? new Date(String(row.private_session_until)).getTime() : 0;
+  const inPrivateSession = privUntilMs > Date.now();
+  return {
+    owner_account: target,
+    handle: String(row.handle ?? ""),
+    display_name: String(row.display_name ?? ""),
+    bio: String(row.bio ?? ""),
+    avatar_url: row.avatar_url ? String(row.avatar_url) : null,
+    spotify_user_id: row.spotify_user_id ? String(row.spotify_user_id) : null,
+    is_public: row.is_public !== false,
+    share_activity: row.share_activity !== false,
+    private_session_active: inPrivateSession,
+    followers_count: Number(followers ?? 0),
+    following_count: Number(following ?? 0),
+    is_following: Boolean(followRow),
+    is_self: target === viewerAccount,
+    now_playing_title: !inPrivateSession && presRec?.title ? String(presRec.title) : null,
+    now_playing_artist: !inPrivateSession && presRec?.artist ? String(presRec.artist) : null,
+    now_playing_track_id: !inPrivateSession && presRec?.track_id ? String(presRec.track_id) : null,
+    now_playing_thumbnail_url: !inPrivateSession && presRec?.thumbnail_url ? String(presRec.thumbnail_url) : null,
+    now_playing_active: !inPrivateSession && Boolean(presRec?.is_playing),
+    presence_updated_at: !inPrivateSession && presRec?.updated_at
+      ? Math.floor(new Date(String(presRec.updated_at)).getTime() / 1000)
+      : 0,
+  };
+}
+
+function sanitizePlaylistTracks(raw: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (const item of raw.slice(0, 250)) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const trackId = typeof rec.track_id === "string" ? rec.track_id.trim().slice(0, 256) : "";
+    const title = typeof rec.title === "string" ? rec.title.trim().slice(0, 256) : "";
+    const artist = typeof rec.artist === "string" ? rec.artist.trim().slice(0, 256) : "";
+    if (!trackId || !title) continue;
+    out.push({
+      track_id: trackId,
+      title,
+      artist,
+      album: typeof rec.album === "string" ? rec.album.trim().slice(0, 256) : "",
+      duration_ms: Math.max(0, Math.min(Number(rec.duration_ms ?? 0) || 0, 86_400_000)),
+      thumbnail_url: sanitizeHttpsUrl(rec.thumbnail_url) || null,
+      youtube_video_id: typeof rec.youtube_video_id === "string" ? rec.youtube_video_id.trim().slice(0, 32) : null,
+      spotify_id: typeof rec.spotify_id === "string" ? rec.spotify_id.trim().slice(0, 64) : null,
+    });
+  }
+  return out;
+}
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -415,7 +572,7 @@ Deno.serve(async (req: Request) => {
 
   const { data: allowed, error: rlErr } = await admin.rpc("ferric_check_sync_rate_limit", {
     p_owner_account: ownerAccount,
-    p_max_per_hour: 240,
+    p_max_per_hour: 600,
   });
   if (rlErr) {
     return jsonResp({ error: "Database rate-limit check failed" }, 503);
@@ -501,6 +658,771 @@ Deno.serve(async (req: Request) => {
       next_played_at: last ? Number(last.played_at ?? sincePlayedAt) : sincePlayedAt,
       next_uid: last ? String(last.event_uid ?? sinceUid) : sinceUid,
     });
+  }
+
+  // =========================================================================
+  // FERRIC SOCIAL ACTIONS (Profiles, Follows, Friend Activity, Playlists, Blend, Jam)
+  // =========================================================================
+  if (action === "social_me") {
+    const row = await ensureSocialProfile(admin, ownerAccount);
+    const profile = await hydrateProfileSummary(admin, row, ownerAccount);
+    const { data: pls } = await admin
+      .from("ferric_shared_playlists")
+      .select("playlist_id, owner_account, title, description, cover_url, track_count, saves_count, updated_at")
+      .eq("owner_account", ownerAccount)
+      .order("updated_at", { ascending: false })
+      .limit(30);
+    return jsonResp({
+      profile,
+      published_playlists: (pls ?? []).map((p: Record<string, unknown>) => ({
+        playlist_id: String(p.playlist_id ?? ""),
+        owner_account: String(p.owner_account ?? ""),
+        owner_handle: profile.handle,
+        owner_display_name: profile.display_name,
+        title: String(p.title ?? ""),
+        description: String(p.description ?? ""),
+        cover_url: p.cover_url ? String(p.cover_url) : null,
+        track_count: Number(p.track_count ?? 0),
+        saves_count: Number(p.saves_count ?? 0),
+      })),
+    });
+  }
+
+  if (action === "social_update_profile") {
+    const existing = await ensureSocialProfile(admin, ownerAccount);
+    const nextHandle = body.handle !== undefined ? sanitizeHandle(body.handle) : String(existing.handle ?? "");
+    if (nextHandle.length < 3 || nextHandle.length > 24) {
+      return jsonResp({ error: "Handle must be 3-24 lowercase letters, digits, or underscores" }, 400);
+    }
+    const displayName = typeof body.display_name === "string"
+      ? body.display_name.trim().slice(0, 64)
+      : String(existing.display_name ?? "");
+    const bio = typeof body.bio === "string" ? body.bio.trim().slice(0, 240) : String(existing.bio ?? "");
+    const avatarUrl = body.avatar_url !== undefined ? sanitizeHttpsUrl(body.avatar_url) : String(existing.avatar_url ?? "");
+    const spotifyUid = typeof body.spotify_user_id === "string"
+      ? body.spotify_user_id.trim().slice(0, 64)
+      : String(existing.spotify_user_id ?? "");
+    const isPublic = typeof body.is_public === "boolean" ? body.is_public : existing.is_public !== false;
+    const shareActivity = typeof body.share_activity === "boolean"
+      ? body.share_activity
+      : existing.share_activity !== false;
+    const privUntil = typeof body.private_session === "boolean"
+      ? (body.private_session ? new Date(Date.now() + 6 * 3600_000).toISOString() : null)
+      : (existing.private_session_until ?? null);
+
+    const { data: updated, error } = await admin
+      .from("ferric_profiles")
+      .update({
+        handle: nextHandle,
+        display_name: displayName || nextHandle,
+        bio,
+        avatar_url: avatarUrl,
+        spotify_user_id: spotifyUid,
+        is_public: isPublic,
+        share_activity: shareActivity,
+        private_session_until: privUntil,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("owner_account", ownerAccount)
+      .select("*")
+      .single();
+    if (error) {
+      if (String(error.message ?? "").toLowerCase().includes("unique") || error.code === "23505") {
+        return jsonResp({ error: "That @handle is already taken" }, 409);
+      }
+      return jsonResp({ error: "Profile update failed" }, 502);
+    }
+    const profile = await hydrateProfileSummary(admin, updated as Record<string, unknown>, ownerAccount);
+    return jsonResp({ profile });
+  }
+
+  if (action === "social_search_profiles") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const rawQ = typeof body.query === "string" ? body.query.trim().replace(/^@+/, "").slice(0, 64) : "";
+    const escaped = rawQ.replace(/[%_\\,()"']/g, "");
+    let queryBuilder = admin
+      .from("ferric_profiles")
+      .select("*")
+      .eq("is_public", true)
+      .order("updated_at", { ascending: false })
+      .limit(20);
+    if (escaped.length > 0) {
+      queryBuilder = admin
+        .from("ferric_profiles")
+        .select("*")
+        .eq("is_public", true)
+        .or(`handle.ilike.%${escaped}%,display_name.ilike.%${escaped}%`)
+        .order("updated_at", { ascending: false })
+        .limit(20);
+    }
+    const { data: rows, error } = await queryBuilder;
+    if (error) return jsonResp({ error: "Profile search failed" }, 502);
+    const profiles = await Promise.all(
+      (rows ?? []).map((r: Record<string, unknown>) => hydrateProfileSummary(admin, r, ownerAccount)),
+    );
+    return jsonResp({ profiles });
+  }
+
+  if (action === "social_get_profile") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const targetHandle = sanitizeHandle(body.handle);
+    const targetAccount = typeof body.owner_account === "string" ? body.owner_account.trim().slice(0, 128) : "";
+    let q = admin.from("ferric_profiles").select("*");
+    if (targetHandle.length >= 3) {
+      q = q.eq("handle", targetHandle);
+    } else if (targetAccount) {
+      q = q.eq("owner_account", targetAccount);
+    } else {
+      return jsonResp({ error: "handle or owner_account required" }, 400);
+    }
+    const { data: row } = await q.maybeSingle();
+    if (!row || (row.is_public === false && row.owner_account !== ownerAccount)) {
+      return jsonResp({ error: "Profile not found" }, 404);
+    }
+    const profile = await hydrateProfileSummary(admin, row as Record<string, unknown>, ownerAccount);
+    const { data: pls } = await admin
+      .from("ferric_shared_playlists")
+      .select("playlist_id, owner_account, title, description, cover_url, track_count, saves_count, updated_at")
+      .eq("owner_account", profile.owner_account)
+      .order("updated_at", { ascending: false })
+      .limit(30);
+    const { data: recentPlays } = await admin
+      .from("ferric_play_history")
+      .select("artist")
+      .eq("owner_account", profile.owner_account)
+      .order("played_at", { ascending: false })
+      .limit(250);
+    const artistCounts = new Map<string, number>();
+    for (const r of (recentPlays ?? []) as Array<Record<string, unknown>>) {
+      const a = String(r.artist ?? "").trim();
+      if (a) artistCounts.set(a, (artistCounts.get(a) ?? 0) + 1);
+    }
+    const topArtists = [...artistCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([name]) => name);
+
+    return jsonResp({
+      profile,
+      top_artists: topArtists,
+      published_playlists: (pls ?? []).map((p: Record<string, unknown>) => ({
+        playlist_id: String(p.playlist_id ?? ""),
+        owner_account: String(p.owner_account ?? ""),
+        owner_handle: profile.handle,
+        owner_display_name: profile.display_name,
+        title: String(p.title ?? ""),
+        description: String(p.description ?? ""),
+        cover_url: p.cover_url ? String(p.cover_url) : null,
+        track_count: Number(p.track_count ?? 0),
+        saves_count: Number(p.saves_count ?? 0),
+      })),
+    });
+  }
+
+  if (action === "social_follow") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const targetHandle = sanitizeHandle(body.handle);
+    let targetAccount = typeof body.target_account === "string" ? body.target_account.trim() : "";
+    if (!targetAccount && targetHandle.length >= 3) {
+      const { data: p } = await admin
+        .from("ferric_profiles")
+        .select("owner_account")
+        .eq("handle", targetHandle)
+        .maybeSingle();
+      targetAccount = p?.owner_account ? String(p.owner_account) : "";
+    }
+    if (!targetAccount || targetAccount === ownerAccount) {
+      return jsonResp({ error: "Invalid follow target" }, 400);
+    }
+    const follow = body.follow !== false;
+    if (follow) {
+      await admin.from("ferric_follows").upsert({
+        follower_account: ownerAccount,
+        followee_account: targetAccount,
+      });
+    } else {
+      await admin
+        .from("ferric_follows")
+        .delete()
+        .eq("follower_account", ownerAccount)
+        .eq("followee_account", targetAccount);
+    }
+    const { count: followers } = await admin
+      .from("ferric_follows")
+      .select("*", { count: "exact", head: true })
+      .eq("followee_account", targetAccount);
+    return jsonResp({ following: follow, followers_count: Number(followers ?? 0) });
+  }
+
+  if (action === "social_update_presence") {
+    const prof = await ensureSocialProfile(admin, ownerAccount);
+    const privUntilMs = prof.private_session_until ? new Date(String(prof.private_session_until)).getTime() : 0;
+    if (prof.share_activity === false || privUntilMs > Date.now()) {
+      return jsonResp({ ok: true, shared: false });
+    }
+    const trackId = typeof body.track_id === "string" ? body.track_id.trim().slice(0, 256) : "";
+    const title = typeof body.title === "string" ? body.title.trim().slice(0, 256) : "";
+    const artist = typeof body.artist === "string" ? body.artist.trim().slice(0, 256) : "";
+    const album = typeof body.album === "string" ? body.album.trim().slice(0, 256) : "";
+    const thumb = sanitizeHttpsUrl(body.thumbnail_url);
+    const isPlaying = Boolean(body.is_playing);
+    const posMs = Math.max(0, Math.min(Number(body.position_ms ?? 0) || 0, 86_400_000));
+    if (trackId && title) {
+      await admin.from("ferric_presence").upsert({
+        owner_account: ownerAccount,
+        track_id: trackId,
+        title,
+        artist,
+        album,
+        thumbnail_url: thumb,
+        is_playing: isPlaying,
+        position_ms: posMs,
+        updated_at: new Date().toISOString(),
+      });
+    }
+    return jsonResp({ ok: true, shared: true });
+  }
+
+  if (action === "social_feed") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const { data: followRows } = await admin
+      .from("ferric_follows")
+      .select("followee_account")
+      .eq("follower_account", ownerAccount)
+      .limit(100);
+    const followIds = (followRows ?? []).map((r: Record<string, unknown>) => String(r.followee_account ?? "")).filter(Boolean);
+    if (followIds.length === 0) {
+      return jsonResp({ items: [] });
+    }
+    const [{ data: profs }, { data: presRows }] = await Promise.all([
+      admin.from("ferric_profiles").select("*").in("owner_account", followIds).eq("share_activity", true),
+      admin.from("ferric_presence").select("*").in("owner_account", followIds).order("updated_at", { ascending: false }),
+    ]);
+    const profMap = new Map<string, Record<string, unknown>>();
+    const nowMs = Date.now();
+    for (const p of (profs ?? []) as Array<Record<string, unknown>>) {
+      const privMs = p.private_session_until ? new Date(String(p.private_session_until)).getTime() : 0;
+      if (privMs <= nowMs) {
+        profMap.set(String(p.owner_account ?? ""), p);
+      }
+    }
+    const items = ((presRows ?? []) as Array<Record<string, unknown>>)
+      .filter((pr) => profMap.has(String(pr.owner_account ?? "")) && String(pr.title ?? "").trim().length > 0)
+      .map((pr) => {
+        const p = profMap.get(String(pr.owner_account ?? ""))!;
+        return {
+          owner_account: String(pr.owner_account ?? ""),
+          handle: String(p.handle ?? ""),
+          display_name: String(p.display_name ?? ""),
+          avatar_url: p.avatar_url ? String(p.avatar_url) : null,
+          track_id: String(pr.track_id ?? ""),
+          title: String(pr.title ?? ""),
+          artist: String(pr.artist ?? ""),
+          album: String(pr.album ?? ""),
+          thumbnail_url: pr.thumbnail_url ? String(pr.thumbnail_url) : null,
+          is_playing: Boolean(pr.is_playing),
+          updated_at: pr.updated_at ? Math.floor(new Date(String(pr.updated_at)).getTime() / 1000) : 0,
+          source: "ferric",
+        };
+      });
+    return jsonResp({ items });
+  }
+
+  if (action === "social_publish_playlist") {
+    const prof = await ensureSocialProfile(admin, ownerAccount);
+    const rawPid = typeof body.playlist_id === "string" ? body.playlist_id.trim().slice(0, 64) : "";
+    const title = typeof body.title === "string" ? body.title.trim().slice(0, 120) : "";
+    const description = typeof body.description === "string" ? body.description.trim().slice(0, 320) : "";
+    const coverUrl = sanitizeHttpsUrl(body.cover_url);
+    const tracks = sanitizePlaylistTracks(body.tracks);
+    if (!title || tracks.length === 0) {
+      return jsonResp({ error: "Playlist title and at least 1 track required" }, 400);
+    }
+    const digest = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", encoder.encode(`${ownerAccount}:${rawPid || title}`)),
+    );
+    let pidHex = "";
+    for (let i = 0; i < 8; i++) pidHex += digest[i].toString(16).padStart(2, "0");
+    const playlistId = `fpl_${pidHex}`;
+    const resolvedCover = coverUrl || (typeof tracks[0]?.thumbnail_url === "string" ? String(tracks[0].thumbnail_url) : "");
+
+    const { data: saved, error } = await admin
+      .from("ferric_shared_playlists")
+      .upsert({
+        playlist_id: playlistId,
+        owner_account: ownerAccount,
+        title,
+        description,
+        cover_url: resolvedCover,
+        tracks_json: tracks,
+        track_count: tracks.length,
+        updated_at: new Date().toISOString(),
+      })
+      .select("playlist_id, owner_account, title, description, cover_url, track_count, saves_count")
+      .single();
+    if (error) return jsonResp({ error: "Publish playlist failed" }, 502);
+    return jsonResp({
+      playlist: {
+        playlist_id: String(saved.playlist_id),
+        owner_account: ownerAccount,
+        owner_handle: String(prof.handle ?? ""),
+        owner_display_name: String(prof.display_name ?? ""),
+        title: String(saved.title),
+        description: String(saved.description ?? ""),
+        cover_url: saved.cover_url ? String(saved.cover_url) : null,
+        track_count: Number(saved.track_count ?? tracks.length),
+        saves_count: Number(saved.saves_count ?? 0),
+      },
+    });
+  }
+
+  if (action === "social_get_playlist") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const playlistId = typeof body.playlist_id === "string" ? body.playlist_id.trim().slice(0, 96) : "";
+    if (!playlistId) return jsonResp({ error: "playlist_id required" }, 400);
+    const { data: pl } = await admin
+      .from("ferric_shared_playlists")
+      .select("*")
+      .eq("playlist_id", playlistId)
+      .maybeSingle();
+    if (!pl) return jsonResp({ error: "Playlist not found" }, 404);
+    const { data: ownerProf } = await admin
+      .from("ferric_profiles")
+      .select("handle, display_name")
+      .eq("owner_account", pl.owner_account)
+      .maybeSingle();
+    if (body.increment_save === true && pl.owner_account !== ownerAccount) {
+      await admin
+        .from("ferric_shared_playlists")
+        .update({ saves_count: Number(pl.saves_count ?? 0) + 1 })
+        .eq("playlist_id", playlistId);
+    }
+    return jsonResp({
+      playlist: {
+        playlist_id: String(pl.playlist_id),
+        owner_account: String(pl.owner_account),
+        owner_handle: String(ownerProf?.handle ?? ""),
+        owner_display_name: String(ownerProf?.display_name ?? ""),
+        title: String(pl.title ?? ""),
+        description: String(pl.description ?? ""),
+        cover_url: pl.cover_url ? String(pl.cover_url) : null,
+        track_count: Number(pl.track_count ?? 0),
+        saves_count: Number(pl.saves_count ?? 0) + (body.increment_save === true && pl.owner_account !== ownerAccount ? 1 : 0),
+      },
+      tracks: Array.isArray(pl.tracks_json) ? pl.tracks_json : [],
+    });
+  }
+
+  if (action === "social_blend") {
+    const myProf = await ensureSocialProfile(admin, ownerAccount);
+    const targetHandle = sanitizeHandle(body.handle);
+    let targetAccount = typeof body.target_account === "string" ? body.target_account.trim() : "";
+    let targetProf: Record<string, unknown> | null = null;
+    if (targetHandle.length >= 3) {
+      const { data } = await admin.from("ferric_profiles").select("*").eq("handle", targetHandle).maybeSingle();
+      targetProf = data as Record<string, unknown> | null;
+      targetAccount = targetProf?.owner_account ? String(targetProf.owner_account) : "";
+    } else if (targetAccount) {
+      const { data } = await admin.from("ferric_profiles").select("*").eq("owner_account", targetAccount).maybeSingle();
+      targetProf = data as Record<string, unknown> | null;
+    }
+    if (!targetProf || !targetAccount || targetAccount === ownerAccount) {
+      return jsonResp({ error: "Friend profile not found for Blend" }, 404);
+    }
+    const [{ data: myRows }, { data: friendRows }] = await Promise.all([
+      admin
+        .from("ferric_play_history")
+        .select("track_id, title, artist, album, duration_ms, thumbnail_url")
+        .eq("owner_account", ownerAccount)
+        .order("played_at", { ascending: false })
+        .limit(300),
+      admin
+        .from("ferric_play_history")
+        .select("track_id, title, artist, album, duration_ms, thumbnail_url")
+        .eq("owner_account", targetAccount)
+        .order("played_at", { ascending: false })
+        .limit(300),
+    ]);
+    type RowRec = Record<string, unknown>;
+    const aggregate = (rows: RowRec[]) => {
+      const artists = new Map<string, number>();
+      const tracks = new Map<string, { rec: RowRec; plays: number }>();
+      for (const r of rows) {
+        const a = String(r.artist ?? "").trim();
+        const tid = String(r.track_id ?? "").trim();
+        const title = String(r.title ?? "").trim();
+        if (a) artists.set(a.toLowerCase(), (artists.get(a.toLowerCase()) ?? 0) + 1);
+        if (tid && title) {
+          const prev = tracks.get(tid);
+          if (prev) prev.plays += 1;
+          else tracks.set(tid, { rec: r, plays: 1 });
+        }
+      }
+      return { artists, tracks };
+    };
+    const mine = aggregate((myRows ?? []) as RowRec[]);
+    const theirs = aggregate((friendRows ?? []) as RowRec[]);
+    const sharedArtistKeys = [...mine.artists.keys()].filter((k) => theirs.artists.has(k));
+    const unionCount = new Set([...mine.artists.keys(), ...theirs.artists.keys()]).size;
+    const rawOverlap = unionCount > 0 ? sharedArtistKeys.length / unionCount : 0;
+    const sharedTracks = [...mine.tracks.keys()].filter((k) => theirs.tracks.has(k));
+    const tasteScore = Math.max(
+      18,
+      Math.min(99, Math.round(28 + rawOverlap * 56 + Math.min(sharedTracks.length, 8) * 3)),
+    );
+
+    const myTop = [...mine.tracks.values()].sort((a, b) => b.plays - a.plays);
+    const friendTop = [...theirs.tracks.values()].sort((a, b) => b.plays - a.plays);
+    const seen = new Set<string>();
+    const blended: Array<Record<string, unknown>> = [];
+    const myTag = `@${String(myProf.handle ?? "you")}`;
+    const friendTag = `@${String(targetProf.handle ?? "friend")}`;
+    const pushRow = (r: RowRec, pickedBy: string) => {
+      const tid = String(r.track_id ?? "");
+      if (!tid || seen.has(tid) || blended.length >= 24) return;
+      seen.add(tid);
+      blended.push({
+        track_id: tid,
+        title: String(r.title ?? ""),
+        artist: String(r.artist ?? ""),
+        album: String(r.album ?? ""),
+        duration_ms: Number(r.duration_ms ?? 0),
+        thumbnail_url: r.thumbnail_url ? String(r.thumbnail_url) : null,
+        picked_by: pickedBy,
+      });
+    };
+    let bondedTrack: string | null = null;
+    for (const tid of sharedTracks.slice(0, 6)) {
+      const m = mine.tracks.get(tid);
+      if (m) {
+        if (!bondedTrack) bondedTrack = `${String(m.rec.title ?? "")} — ${String(m.rec.artist ?? "")}`;
+        pushRow(m.rec, "Both");
+      }
+    }
+    for (let i = 0; i < 12; i++) {
+      if (myTop[i]) pushRow(myTop[i].rec, myTag);
+      if (friendTop[i]) pushRow(friendTop[i].rec, friendTag);
+    }
+    const displayShared: string[] = [];
+    for (const r of [...((myRows ?? []) as RowRec[]), ...((friendRows ?? []) as RowRec[])]) {
+      const a = String(r.artist ?? "").trim();
+      if (a && sharedArtistKeys.includes(a.toLowerCase()) && !displayShared.includes(a)) {
+        displayShared.push(a);
+        if (displayShared.length >= 5) break;
+      }
+    }
+    const matchLevel = tasteScore >= 88
+      ? "Sonic Soulmates"
+      : tasteScore >= 72
+      ? "In Perfect Sync"
+      : tasteScore >= 52
+      ? "Same Wavelength"
+      : tasteScore >= 34
+      ? "Opposites Attract"
+      : "Wild Contrast";
+    return jsonResp({
+      my_display_name: String(myProf.display_name ?? myProf.handle ?? "You"),
+      friend_handle: String(targetProf.handle ?? ""),
+      friend_display_name: String(targetProf.display_name ?? targetProf.handle ?? "Friend"),
+      taste_match_pct: tasteScore,
+      match_level: matchLevel,
+      bonded_track: bondedTrack,
+      shared_artists: displayShared,
+      tracks: blended,
+    });
+  }
+
+  if (action === "social_list_follows") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const kind = body.kind === "followers" ? "followers" : "following";
+    const targetHandle = sanitizeHandle(body.handle);
+    let targetAccount = typeof body.owner_account === "string" && body.owner_account.trim()
+      ? body.owner_account.trim()
+      : ownerAccount;
+    if (targetHandle.length >= 3) {
+      const { data: p } = await admin.from("ferric_profiles").select("owner_account").eq("handle", targetHandle).maybeSingle();
+      if (p?.owner_account) targetAccount = String(p.owner_account);
+    }
+    const { data: edges } = kind === "followers"
+      ? await admin.from("ferric_follows").select("follower_account").eq("followee_account", targetAccount).limit(60)
+      : await admin.from("ferric_follows").select("followee_account").eq("follower_account", targetAccount).limit(60);
+    const ids = (edges ?? []).map((e: Record<string, unknown>) =>
+      String(kind === "followers" ? e.follower_account ?? "" : e.followee_account ?? ""),
+    ).filter(Boolean);
+    if (ids.length === 0) return jsonResp({ profiles: [] });
+    const { data: rows } = await admin.from("ferric_profiles").select("*").in("owner_account", ids);
+    const profiles = await Promise.all(
+      ((rows ?? []) as Array<Record<string, unknown>>).map((r) => hydrateProfileSummary(admin, r, ownerAccount)),
+    );
+    return jsonResp({ profiles });
+  }
+
+  if (action === "social_messages_list") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const peerHandle = sanitizeHandle(body.peer_handle);
+    let peerAccount = typeof body.peer_account === "string" ? body.peer_account.trim() : "";
+    if (!peerAccount && peerHandle.length >= 3) {
+      const { data: p } = await admin.from("ferric_profiles").select("owner_account").eq("handle", peerHandle).maybeSingle();
+      peerAccount = p?.owner_account ? String(p.owner_account) : "";
+    }
+    const pgQuote = (v: string) => `"${v.replace(/["\\]/g, "")}"`;
+    const qMe = pgQuote(ownerAccount);
+    let query = admin
+      .from("ferric_messages")
+      .select("*")
+      .or(`sender_account.eq.${qMe},recipient_account.eq.${qMe}`)
+      .order("created_at", { ascending: false })
+      .limit(50);
+    if (peerAccount) {
+      const qPeer = pgQuote(peerAccount);
+      query = admin
+        .from("ferric_messages")
+        .select("*")
+        .or(
+          `and(sender_account.eq.${qMe},recipient_account.eq.${qPeer}),and(sender_account.eq.${qPeer},recipient_account.eq.${qMe})`,
+        )
+        .order("created_at", { ascending: false })
+        .limit(50);
+    }
+    const { data: msgs, error } = await query;
+    if (error) return jsonResp({ error: "Could not load messages" }, 502);
+    const accountIds = new Set<string>();
+    for (const m of (msgs ?? []) as Array<Record<string, unknown>>) {
+      accountIds.add(String(m.sender_account ?? ""));
+      accountIds.add(String(m.recipient_account ?? ""));
+    }
+    const { data: profs } = accountIds.size > 0
+      ? await admin.from("ferric_profiles").select("owner_account, handle, display_name, avatar_url").in("owner_account", [...accountIds])
+      : { data: [] };
+    const pmap = new Map<string, Record<string, unknown>>();
+    for (const p of (profs ?? []) as Array<Record<string, unknown>>) {
+      pmap.set(String(p.owner_account ?? ""), p);
+    }
+    const items = ((msgs ?? []) as Array<Record<string, unknown>>).map((m) => {
+      const sp = pmap.get(String(m.sender_account ?? ""));
+      const rp = pmap.get(String(m.recipient_account ?? ""));
+      return {
+        id: Number(m.id ?? 0),
+        sender_handle: String(sp?.handle ?? ""),
+        sender_display_name: String(sp?.display_name ?? ""),
+        recipient_handle: String(rp?.handle ?? ""),
+        recipient_display_name: String(rp?.display_name ?? ""),
+        is_mine: String(m.sender_account ?? "") === ownerAccount,
+        body: String(m.body ?? ""),
+        track_id: m.track_id ? String(m.track_id) : null,
+        track_title: m.track_title ? String(m.track_title) : null,
+        track_artist: m.track_artist ? String(m.track_artist) : null,
+        track_thumbnail_url: m.track_thumbnail_url ? String(m.track_thumbnail_url) : null,
+        jam_room_code: m.jam_room_code ? String(m.jam_room_code) : null,
+        created_at: m.created_at ? Math.floor(new Date(String(m.created_at)).getTime() / 1000) : 0,
+      };
+    });
+    return jsonResp({ messages: items });
+  }
+
+  if (action === "social_message_send") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const recipientHandle = sanitizeHandle(body.recipient_handle);
+    let recipientAccount = typeof body.recipient_account === "string" ? body.recipient_account.trim() : "";
+    if (!recipientAccount && recipientHandle.length >= 3) {
+      const { data: p } = await admin.from("ferric_profiles").select("owner_account").eq("handle", recipientHandle).maybeSingle();
+      recipientAccount = p?.owner_account ? String(p.owner_account) : "";
+    }
+    if (!recipientAccount || recipientAccount === ownerAccount) {
+      return jsonResp({ error: "Valid recipient handle required" }, 400);
+    }
+    const msgBody = typeof body.body === "string" ? body.body.trim().slice(0, 400) : "";
+    const trackId = typeof body.track_id === "string" ? body.track_id.trim().slice(0, 256) : "";
+    const trackTitle = typeof body.track_title === "string" ? body.track_title.trim().slice(0, 256) : "";
+    const trackArtist = typeof body.track_artist === "string" ? body.track_artist.trim().slice(0, 256) : "";
+    const trackThumb = sanitizeHttpsUrl(body.track_thumbnail_url);
+    const jamCode = typeof body.jam_room_code === "string"
+      ? body.jam_room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
+      : "";
+    if (!msgBody && !trackId && jamCode.length !== 6) {
+      return jsonResp({ error: "Message text, track drop, or Jam invite required" }, 400);
+    }
+    const { error } = await admin.from("ferric_messages").insert({
+      sender_account: ownerAccount,
+      recipient_account: recipientAccount,
+      body: msgBody,
+      track_id: trackId,
+      track_title: trackTitle,
+      track_artist: trackArtist,
+      track_thumbnail_url: trackThumb,
+      jam_room_code: jamCode.length === 6 ? jamCode : "",
+    });
+    if (error) return jsonResp({ error: "Failed to send message" }, 502);
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "social_jam_create") {
+    const prof = await ensureSocialProfile(admin, ownerAccount);
+    const roomName = typeof body.room_name === "string" && body.room_name.trim()
+      ? body.room_name.trim().slice(0, 80)
+      : `${String(prof.display_name || prof.handle)}'s Jam`;
+    let roomCode = "";
+    for (let i = 0; i < 5; i++) {
+      const candidate = generateJamCode();
+      const { error } = await admin.from("ferric_jam_rooms").insert({
+        room_code: candidate,
+        host_account: ownerAccount,
+        room_name: roomName,
+        track_id: typeof body.track_id === "string" ? body.track_id.trim().slice(0, 256) : "",
+        title: typeof body.title === "string" ? body.title.trim().slice(0, 256) : "",
+        artist: typeof body.artist === "string" ? body.artist.trim().slice(0, 256) : "",
+        album: typeof body.album === "string" ? body.album.trim().slice(0, 256) : "",
+        thumbnail_url: sanitizeHttpsUrl(body.thumbnail_url),
+        is_playing: Boolean(body.is_playing),
+        position_ms: Math.max(0, Math.min(Number(body.position_ms ?? 0) || 0, 86_400_000)),
+        allow_guest_control: Boolean(body.allow_guest_control),
+        position_updated_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+      if (!error) {
+        roomCode = candidate;
+        break;
+      }
+    }
+    if (!roomCode) return jsonResp({ error: "Could not allocate Jam room code" }, 502);
+    await admin.from("ferric_jam_members").upsert({
+      room_code: roomCode,
+      member_account: ownerAccount,
+      last_seen_at: new Date().toISOString(),
+    });
+    return jsonResp({
+      room_code: roomCode,
+      room_name: roomName,
+      host_handle: String(prof.handle ?? ""),
+      host_display_name: String(prof.display_name ?? ""),
+      is_host: true,
+      allow_guest_control: Boolean(body.allow_guest_control),
+      participant_count: 1,
+      track_id: typeof body.track_id === "string" ? body.track_id.trim() : "",
+      title: typeof body.title === "string" ? body.title.trim() : "",
+      artist: typeof body.artist === "string" ? body.artist.trim() : "",
+      album: typeof body.album === "string" ? body.album.trim() : "",
+      thumbnail_url: sanitizeHttpsUrl(body.thumbnail_url) || null,
+      is_playing: Boolean(body.is_playing),
+      position_ms: Math.max(0, Number(body.position_ms ?? 0) || 0),
+      queue: [],
+    });
+  }
+
+  if (action === "social_jam_join" || action === "social_jam_state") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const roomCode = typeof body.room_code === "string"
+      ? body.room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
+      : "";
+    if (roomCode.length !== 6) return jsonResp({ error: "6-character Jam room code required" }, 400);
+    const { data: room } = await admin.from("ferric_jam_rooms").select("*").eq("room_code", roomCode).maybeSingle();
+    if (!room) return jsonResp({ error: "Jam room not found" }, 404);
+    await admin.from("ferric_jam_members").upsert({
+      room_code: roomCode,
+      member_account: ownerAccount,
+      last_seen_at: new Date().toISOString(),
+    });
+    const [{ data: hostProf }, { count: members }] = await Promise.all([
+      admin.from("ferric_profiles").select("handle, display_name").eq("owner_account", room.host_account).maybeSingle(),
+      admin
+        .from("ferric_jam_members")
+        .select("*", { count: "exact", head: true })
+        .eq("room_code", roomCode)
+        .gte("last_seen_at", new Date(Date.now() - 5 * 60_000).toISOString()),
+    ]);
+    const basePos = Number(room.position_ms ?? 0);
+    const updatedMs = room.position_updated_at ? new Date(String(room.position_updated_at)).getTime() : Date.now();
+    const elapsed = room.is_playing ? Math.max(0, Date.now() - updatedMs) : 0;
+    return jsonResp({
+      room_code: roomCode,
+      room_name: String(room.room_name ?? "Ferric Jam"),
+      host_handle: String(hostProf?.handle ?? ""),
+      host_display_name: String(hostProf?.display_name ?? ""),
+      is_host: room.host_account === ownerAccount,
+      allow_guest_control: Boolean(room.allow_guest_control),
+      participant_count: Math.max(1, Number(members ?? 1)),
+      track_id: String(room.track_id ?? ""),
+      title: String(room.title ?? ""),
+      artist: String(room.artist ?? ""),
+      album: String(room.album ?? ""),
+      thumbnail_url: room.thumbnail_url ? String(room.thumbnail_url) : null,
+      is_playing: Boolean(room.is_playing),
+      position_ms: Math.min(basePos + elapsed, 86_400_000),
+      queue: Array.isArray(room.queue_json) ? room.queue_json : [],
+    });
+  }
+
+  if (action === "social_jam_sync") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const roomCode = typeof body.room_code === "string"
+      ? body.room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
+      : "";
+    if (roomCode.length !== 6) return jsonResp({ error: "6-character Jam room code required" }, 400);
+    const { data: room } = await admin.from("ferric_jam_rooms").select("host_account, allow_guest_control").eq("room_code", roomCode).maybeSingle();
+    if (!room) return jsonResp({ error: "Jam room not found" }, 404);
+    if (room.host_account !== ownerAccount && !room.allow_guest_control) {
+      return jsonResp({ error: "Only the Jam host can change playback right now" }, 403);
+    }
+    const patch: Record<string, unknown> = {
+      track_id: typeof body.track_id === "string" ? body.track_id.trim().slice(0, 256) : "",
+      title: typeof body.title === "string" ? body.title.trim().slice(0, 256) : "",
+      artist: typeof body.artist === "string" ? body.artist.trim().slice(0, 256) : "",
+      album: typeof body.album === "string" ? body.album.trim().slice(0, 256) : "",
+      thumbnail_url: sanitizeHttpsUrl(body.thumbnail_url),
+      is_playing: Boolean(body.is_playing),
+      position_ms: Math.max(0, Math.min(Number(body.position_ms ?? 0) || 0, 86_400_000)),
+      position_updated_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    if (room.host_account === ownerAccount && typeof body.allow_guest_control === "boolean") {
+      patch.allow_guest_control = body.allow_guest_control;
+    }
+    await admin.from("ferric_jam_rooms").update(patch).eq("room_code", roomCode);
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "social_jam_queue_add") {
+    const prof = await ensureSocialProfile(admin, ownerAccount);
+    const roomCode = typeof body.room_code === "string"
+      ? body.room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
+      : "";
+    if (roomCode.length !== 6) return jsonResp({ error: "6-character Jam room code required" }, 400);
+    const trackId = typeof body.track_id === "string" ? body.track_id.trim().slice(0, 256) : "";
+    const title = typeof body.title === "string" ? body.title.trim().slice(0, 256) : "";
+    const artist = typeof body.artist === "string" ? body.artist.trim().slice(0, 256) : "";
+    if (!trackId || !title) return jsonResp({ error: "track_id and title required" }, 400);
+    const { data: room } = await admin.from("ferric_jam_rooms").select("queue_json").eq("room_code", roomCode).maybeSingle();
+    if (!room) return jsonResp({ error: "Jam room not found" }, 404);
+    const existingQ = Array.isArray(room.queue_json) ? [...room.queue_json] : [];
+    existingQ.push({
+      track_id: trackId,
+      title,
+      artist,
+      album: typeof body.album === "string" ? body.album.trim().slice(0, 256) : "",
+      duration_ms: Math.max(0, Math.min(Number(body.duration_ms ?? 0) || 0, 86_400_000)),
+      thumbnail_url: sanitizeHttpsUrl(body.thumbnail_url) || null,
+      picked_by: `@${String(prof.handle ?? "guest")}`,
+    });
+    const trimmed = existingQ.slice(-40);
+    await admin
+      .from("ferric_jam_rooms")
+      .update({ queue_json: trimmed, updated_at: new Date().toISOString() })
+      .eq("room_code", roomCode);
+    return jsonResp({ ok: true, queue_len: trimmed.length });
+  }
+
+  if (action === "social_jam_leave") {
+    const roomCode = typeof body.room_code === "string"
+      ? body.room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
+      : "";
+    if (roomCode.length === 6) {
+      await admin
+        .from("ferric_jam_members")
+        .delete()
+        .eq("room_code", roomCode)
+        .eq("member_account", ownerAccount);
+    }
+    return jsonResp({ ok: true });
   }
 
   return jsonResp({ error: "Unknown action" }, 400);

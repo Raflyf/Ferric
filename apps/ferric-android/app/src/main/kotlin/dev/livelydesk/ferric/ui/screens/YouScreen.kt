@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Equalizer
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.MusicNote
@@ -70,6 +71,7 @@ fun YouScreen(
     listState: LazyListState = rememberLazyListState(),
     onOpenHistory: () -> Unit,
     onOpenStats: () -> Unit,
+    onOpenSocial: () -> Unit = {},
     onOpenConnect: () -> Unit,
     onOpenThemeStudio: () -> Unit,
     onOpenEqualizer: () -> Unit,
@@ -192,9 +194,18 @@ fun YouScreen(
             }
         }
 
-        // Section 2: Connect, Audio Engine & Visual Appearance
+        // Section 2: Social, Connect, Audio Engine & Visual Appearance
         item(key = "you_playback_studio_group") {
             GroupedHubCard(background = cardBg, border = dividerColor) {
+                HubActionRow(
+                    icon = Icons.Rounded.Groups,
+                    title = "Ferric Social",
+                    subtitle = "Friends, Profiles, Blend, Jam Rooms & Song Drops",
+                    badgeText = "LIVE",
+                    badgeColor = palette.accent,
+                    onClick = onOpenSocial,
+                )
+                HorizontalDivider(color = dividerColor, modifier = Modifier.padding(horizontal = 16.dp))
                 HubActionRow(
                     icon = Icons.Rounded.Devices,
                     title = "Ferric Connect",

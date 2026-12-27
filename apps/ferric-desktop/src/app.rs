@@ -3566,11 +3566,15 @@ live_design! {
                                     rs_conn_peer_2 = <FerricBtn> { visible: false, width: Fill, height: 30, text: "Device 3" }
                                     rs_conn_peer_3 = <FerricBtn> { visible: false, width: Fill, height: 30, text: "Device 4" }
 
-                                    lbl_m_rs_trusted = <Label> {
+                                    lbl_m_rs_trusted_wrap = <View> {
                                         visible: false,
-                                        margin: { left: 4, top: 4 }
-                                        draw_text: { color: #8A8EA2, text_style: <THEME_FONT_MEDIUM> { font_size: 7.8 } }
-                                        text: "TRUSTED DEVICES (CLICK TO REVOKE)"
+                                        width: Fill,
+                                        height: Fit,
+                                        lbl_m_rs_trusted = <Label> {
+                                            margin: { left: 4, top: 4 }
+                                            draw_text: { color: #8A8EA2, text_style: <THEME_FONT_MEDIUM> { font_size: 7.8 } }
+                                            text: "TRUSTED DEVICES (CLICK TO REVOKE)"
+                                        }
                                     }
                                     rs_conn_trusted_0 = <FerricBtn> { visible: false, width: Fill, height: 28, text: "Trusted 1" }
                                     rs_conn_trusted_1 = <FerricBtn> { visible: false, width: Fill, height: 28, text: "Trusted 2" }
@@ -4296,7 +4300,10 @@ live_design! {
                                 <View> {
                                     width: Fill, height: Fill, flow: Down, spacing: 7,
                                     social_feed_hdr_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 8.8 } }, text: "FRIEND ACTIVITY · LISTENING NOW (FERRIC + SPOTIFY)" }
-                                    social_feed_empty_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 9.2, line_spacing: 1.35 } }, text: "Follow friends in Friends & Discover to see what they are playing right now, then click any row to Play Along." }
+                                    social_feed_empty_wrap = <View> {
+                                        width: Fill, height: Fit,
+                                        social_feed_empty_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 9.2, line_spacing: 1.35 } }, text: "Follow friends in Friends & Discover to see what they are playing right now, then click any row to Play Along." }
+                                    }
                                     <View> { width: Fill, height: Fit, flow: Right, spacing: 5, social_feed_0 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 10, right: 10 }, text: "" } social_feed_chat_0 = <FerricBtn> { visible: false, width: 58, height: 42, text: "Chat" } }
                                     <View> { width: Fill, height: Fit, flow: Right, spacing: 5, social_feed_1 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 10, right: 10 }, text: "" } social_feed_chat_1 = <FerricBtn> { visible: false, width: 58, height: 42, text: "Chat" } }
                                     <View> { width: Fill, height: Fit, flow: Right, spacing: 5, social_feed_2 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 10, right: 10 }, text: "" } social_feed_chat_2 = <FerricBtn> { visible: false, width: 58, height: 42, text: "Chat" } }
@@ -4348,7 +4355,10 @@ live_design! {
                                         }
                                         social_chat_grp_members_input = <FerricInput> { width: Fill, height: 25, empty_text: "Member @handles (comma-separated)" }
                                     }
-                                    social_chat_empty_lbl = <Label> { visible: false, width: Fill, draw_text: { color: #9A9CA8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 8.6, line_spacing: 1.35 } }, text: "No threads here yet." }
+                                    social_chat_empty_wrap = <View> {
+                                        visible: false, width: Fill, height: Fit,
+                                        social_chat_empty_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 8.6, line_spacing: 1.35 } }, text: "No threads here yet." }
+                                    }
                                     social_chat_row_0 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 8, right: 8 }, text: "" }
                                     social_chat_row_1 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 8, right: 8 }, text: "" }
                                     social_chat_row_2 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 8, right: 8 }, text: "" }
@@ -4390,7 +4400,10 @@ live_design! {
                                         social_grp_leave_btn = <FerricBtn> { height: 25, padding: { left: 8, right: 8 }, text: "Leave" }
                                     }
 
-                                    social_msg_empty_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 8.8, line_spacing: 1.35 } }, text: "Choose a chat or start a new DM/group on the left. Click any message bubble to react or open attached Song/Playlist/Blend/Jam." }
+                                    social_msg_empty_wrap = <View> {
+                                        width: Fill, height: Fit,
+                                        social_msg_empty_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 8.8, line_spacing: 1.35 } }, text: "Choose a chat or start a new DM/group on the left. Click any message bubble to react or open attached Song/Playlist/Blend/Jam." }
+                                    }
                                     social_msg_row_0 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 9, right: 9 }, text: "" }
                                     social_msg_row_1 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 9, right: 9 }, text: "" }
                                     social_msg_row_2 = <FerricBtn> { visible: false, width: Fill, height: 42, padding: { left: 9, right: 9 }, text: "" }
@@ -4495,7 +4508,10 @@ live_design! {
                                             social_prof_invite_jam_btn = <FerricBtn> { visible: false, height: 28, padding: { left: 9, right: 9 }, text: "Invite Jam" }
                                             social_prof_play_np_btn = <FerricBtn> { visible: false, height: 28, padding: { left: 9, right: 9 }, text: "Play Live" }
                                         }
-                                        social_prof_pl_hdr_lbl = <Label> { visible: false, draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 8.4 } }, text: "PUBLIC PLAYLISTS (1-CLICK SAVE TO LIBRARY)" }
+                                        social_prof_pl_hdr_wrap = <View> {
+                                            visible: false, width: Fill, height: Fit,
+                                            social_prof_pl_hdr_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 8.4 } }, text: "PUBLIC PLAYLISTS (1-CLICK SAVE TO LIBRARY)" }
+                                        }
                                         social_prof_pl_pager_row = <View> {
                                             visible: false, width: Fill, height: Fit, flow: Right, spacing: 5, align: { y: 0.5 },
                                             social_prof_pl_prev_btn = <FerricBtn> { height: 22, padding: { left: 8, right: 8 }, text: "<" }
@@ -12989,7 +13005,7 @@ impl App {
             (id!(social_feed_5), id!(social_feed_chat_5)),
         ];
         self.ui
-            .label(id!(social_feed_empty_lbl))
+            .view(id!(social_feed_empty_wrap))
             .set_visible(cx, self.social_feed.is_empty());
         for (i, (btn_id, chat_id)) in feed_ids.into_iter().enumerate() {
             if let Some(item) = self.social_feed.get(i) {
@@ -13113,7 +13129,7 @@ impl App {
         let chat_pages = inbox_labels.len().max(1).div_ceil(6);
         let chat_page = self.social_chat_page.min(chat_pages - 1);
         self.ui
-            .label(id!(social_chat_empty_lbl))
+            .view(id!(social_chat_empty_wrap))
             .set_visible(cx, inbox_labels.is_empty());
         self.ui
             .label(id!(social_chat_page_lbl))
@@ -13194,7 +13210,7 @@ impl App {
         let (page_msgs, msg_page, msg_total_pages) = self.filtered_chat_messages_page();
         let selected_id = self.active_chat_selected_message().map(|m| m.id);
         self.ui
-            .label(id!(social_msg_empty_lbl))
+            .view(id!(social_msg_empty_wrap))
             .set_visible(cx, page_msgs.is_empty());
         self.ui
             .button(id!(social_msg_prev_btn))
@@ -13451,7 +13467,7 @@ impl App {
                 .button(id!(social_prof_play_np_btn))
                 .set_visible(cx, false);
             self.ui
-                .label(id!(social_prof_pl_hdr_lbl))
+                .view(id!(social_prof_pl_hdr_wrap))
                 .set_visible(cx, !sp.playlists.is_empty());
             let sp_total = sp.playlists.len();
             let sp_pages = sp_total.div_ceil(3).max(1);
@@ -13535,7 +13551,7 @@ impl App {
                 .button(id!(social_prof_play_np_btn))
                 .set_visible(cx, p.now_playing_track_id.is_some());
             self.ui
-                .label(id!(social_prof_pl_hdr_lbl))
+                .view(id!(social_prof_pl_hdr_wrap))
                 .set_visible(cx, !det.published_playlists.is_empty());
             let det_total = det.published_playlists.len();
             let det_pages = det_total.div_ceil(3).max(1);
@@ -13581,7 +13597,7 @@ impl App {
                 .button(id!(social_prof_play_np_btn))
                 .set_visible(cx, false);
             self.ui
-                .label(id!(social_prof_pl_hdr_lbl))
+                .view(id!(social_prof_pl_hdr_wrap))
                 .set_visible(cx, false);
             self.ui
                 .view(id!(social_prof_pl_pager_row))
@@ -19548,7 +19564,9 @@ impl App {
             self.ui
                 .view(id!(card_rs_conn_pending))
                 .set_visible(cx, false);
-            self.ui.label(id!(lbl_m_rs_trusted)).set_visible(cx, false);
+            self.ui
+                .view(id!(lbl_m_rs_trusted_wrap))
+                .set_visible(cx, false);
             for tbid in [
                 id!(rs_conn_trusted_0),
                 id!(rs_conn_trusted_1),
@@ -19745,7 +19763,7 @@ impl App {
         ];
         self.connect_trusted_ids = Default::default();
         self.ui
-            .label(id!(lbl_m_rs_trusted))
+            .view(id!(lbl_m_rs_trusted_wrap))
             .set_visible(cx, !snap.trusted_devices.is_empty());
         for (idx, btn_id) in trusted_btn_ids.iter().enumerate() {
             if let Some(tr) = snap.trusted_devices.get(idx) {

@@ -746,12 +746,11 @@ live_design! {
                 // Follow the rounded top corner arc so accumulated snow/petals sit flush on curved rims
                 let r = min(ledge.w, width * 0.45);
                 let dx_corner = max(max(r - x_in, x_in - (width - r)), 0.0);
-                let corner_drop = if r > 0.5 {
+                let mut corner_drop = 0.0;
+                if (r > 0.5) {
                     let cd = min(dx_corner, r);
-                    r - sqrt(max(r * r - cd * cd, 0.0))
-                } else {
-                    0.0
-                };
+                    corner_drop = r - sqrt(max(r * r - cd * cd, 0.0));
+                }
                 // Distance above the true curved top rim (dy > 0 is above the rim)
                 let dy = (ledge.z + corner_drop) - px.y;
                 if (dy < -5.0 || dy > 22.0) {

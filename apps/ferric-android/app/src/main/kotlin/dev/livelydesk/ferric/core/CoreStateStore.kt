@@ -906,8 +906,12 @@ class CoreStateStore(private val appContext: Context) {
         }
 
         override fun onSearchResults(results: FfiSearchResults) {
-            val recent = runCatching { core?.recentSearches().orEmpty() }.getOrDefault(emptyList())
-            _uiState.update { it.copy(searchResults = results, recentSearches = recent) }
+            _uiState.update { it.copy(searchResults = results) }
+            val handle = core ?: return
+            scope.launch(Dispatchers.IO) {
+                val recent = runCatching { handle.recentSearches() }.getOrDefault(emptyList())
+                _uiState.update { it.copy(recentSearches = recent) }
+            }
         }
 
         override fun onDetailLoaded(detail: FfiCollectionDetail) {

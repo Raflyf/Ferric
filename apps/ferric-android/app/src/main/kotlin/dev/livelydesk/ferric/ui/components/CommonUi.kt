@@ -618,7 +618,7 @@ fun FloatingLiquidGlassDock(
                             )
                         }
                         .width(miniW)
-                        .reportSeasonalLedge("mini_player", cornerRadius = 28.dp),
+                        .reportSeasonalLedge("mini_player", cornerRadius = 30.dp),
                 )
             }
 

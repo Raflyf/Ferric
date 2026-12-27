@@ -3477,7 +3477,7 @@ live_design! {
 
                                     <View> {
                                         width: Fill, height: Fit, flow: Right, spacing: 5,
-                                        rs_lyr_copy = <FerricBtn> { height: 24, text: "Copy Lyrics" }
+                                        rs_lyr_copy = <FerricBtn> { height: 24, text: "Full Lyrics" }
                                         rs_watch_video = <FerricBtn> { height: 24, text: "Video Clip" }
                                     }
                                 }
@@ -4380,6 +4380,48 @@ live_design! {
                             }
                         }
                     }
+
+                    // ================================================================
+                    // OVERLAY 6: AUDIO QUALITY PICKER POPUP (Bottom Bar Codec Pill)
+                    // ================================================================
+                    quality_menu_modal = <View> {
+                        visible: false,
+                        width: Fill,
+                        height: Fill,
+                        align: { x: 0.5, y: 0.48 }
+                        show_bg: true,
+                        draw_bg: { color: #000000A4 }
+
+                        card_quality_menu = <FerricCard> {
+                            width: 372,
+                            padding: 16,
+                            flow: Down,
+                            spacing: 9,
+
+                            <View> {
+                                width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 8,
+                                <View> {
+                                    width: Fill, height: Fit, flow: Down, spacing: 2,
+                                    qm_title_lbl = <Label> { width: Fill, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_BOLD> { font_size: 11.2 } }, text: "Audio Quality" }
+                                    qm_sub_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_REGULAR> { font_size: 8.4 } }, text: "Current stream: HI-FI" }
+                                }
+                                qm_close_btn = <FerricBtn> { height: 24, text: "Esc" }
+                            }
+
+                            qm_div_1 = <FerricDividerH> {}
+
+                            qm_low_btn = <FerricChipBtn> { width: Fill, height: 32, text: "Low · 64 kbps (Data Saver)" }
+                            qm_norm_btn = <FerricChipBtn> { width: Fill, height: 32, text: "Normal · 128 kbps (Balanced)" }
+                            qm_high_btn = <FerricChipBtn> { width: Fill, height: 32, text: "High · 160 kbps (Opus Studio)" }
+                            qm_best_btn = <FerricChipBtn> { width: Fill, height: 32, text: "Best · 256 kbps (YTM Premium / Lossless)" }
+
+                            qm_hint_lbl = <Label> {
+                                width: Fill,
+                                draw_text: { color: #9A9CA8, text_style: <THEME_FONT_REGULAR> { font_size: 8.0 } }
+                                text: "Local FLAC & Subsonic always play native lossless."
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4692,6 +4734,8 @@ pub struct App {
     cmdk_open: bool,
     #[rust]
     track_menu_open: bool,
+    #[rust]
+    quality_menu_open: bool,
     #[rust]
     modal_dismissed_swallow_up: bool,
     #[rust]
@@ -5774,6 +5818,7 @@ impl App {
             && self.fs_video_morph_t >= 0.96
             && !self.cmdk_open
             && !self.track_menu_open
+            && !self.quality_menu_open
             && !self.update_popup_visible
             && !win32_is_window_hidden_or_minimized();
         let owner = win32_main_hwnd_raw();
@@ -5802,6 +5847,7 @@ impl App {
             || self.fs_video_morph_t < 0.96
             || self.cmdk_open
             || self.track_menu_open
+            || self.quality_menu_open
             || self.update_popup_visible
             || win32_is_window_hidden_or_minimized();
         if obstructed {
@@ -6871,6 +6917,7 @@ impl App {
             id!(card_cmdk),
             id!(card_update_popup),
             id!(card_track_menu),
+            id!(card_quality_menu),
             id!(card_recap_modal),
         ] {
             self.ui.view(modal_card_id).apply_over(
@@ -6923,6 +6970,7 @@ impl App {
             id!(cmdk_save_q_btn),
             id!(cmdk_about_btn),
             id!(tm_close_btn),
+            id!(qm_close_btn),
             id!(tm_play_next_btn),
             id!(tm_add_queue_btn),
             id!(tm_radio_btn),
@@ -6981,6 +7029,10 @@ impl App {
             id!(tm_pl_3),
             id!(tm_pl_4),
             id!(tm_pl_5),
+            id!(qm_low_btn),
+            id!(qm_norm_btn),
+            id!(qm_high_btn),
+            id!(qm_best_btn),
         ] {
             self.ui.button(chip_id).apply_over(
                 cx,
@@ -6996,7 +7048,11 @@ impl App {
                 },
             );
         }
-        for lid in [id!(recap_year_lbl), id!(recap_slide_title)] {
+        for lid in [
+            id!(recap_year_lbl),
+            id!(recap_slide_title),
+            id!(qm_title_lbl),
+        ] {
             self.ui
                 .label(lid)
                 .apply_over(cx, live! { draw_text: { color: (text_primary) } });
@@ -7005,6 +7061,8 @@ impl App {
             id!(recap_slide_body),
             id!(recap_slide_kicker),
             id!(recap_slide_extra),
+            id!(qm_sub_lbl),
+            id!(qm_hint_lbl),
         ] {
             self.ui
                 .label(lid)
@@ -10736,6 +10794,10 @@ impl App {
             (id!(aq_norm_btn), AudioQuality::Normal),
             (id!(aq_high_btn), AudioQuality::High),
             (id!(aq_best_btn), AudioQuality::Best),
+            (id!(qm_low_btn), AudioQuality::Low),
+            (id!(qm_norm_btn), AudioQuality::Normal),
+            (id!(qm_high_btn), AudioQuality::High),
+            (id!(qm_best_btn), AudioQuality::Best),
         ] {
             self.style_chip_btn(cx, btn, self.dsp.audio_quality == q);
         }
@@ -11040,33 +11102,37 @@ impl App {
     fn sync_seasonal_ledges(&self, cx: &mut Cx) {
         let ov_ref = self.ui.ferric_seasonal_overlay(id!(seasonal_overlay));
         let ov = ov_ref.overlay_rect(cx);
-        if ov.size.x < 40.0 || ov.size.y < 40.0 || self.fullscreen_open {
-            ov_ref.set_ledges(cx, vec4(0.0, 0.0, 0.0, 0.0), vec4(0.0, 0.0, 0.0, 0.0));
+        let zero = vec4(0.0, 0.0, 0.0, 0.0);
+        if ov.size.x < 40.0 || ov.size.y < 40.0 || (self.fullscreen_open && self.video_open) {
+            ov_ref.set_ledges(cx, [zero, zero, zero, zero]);
             return;
         }
-        let bot = self.ui.view(id!(bottom_bar)).area().rect(cx);
-        let l0 = if bot.size.x > 40.0 && bot.size.y > 10.0 {
-            vec4(
-                (bot.pos.x - ov.pos.x) as f32,
-                (bot.pos.x + bot.size.x - ov.pos.x) as f32,
-                (bot.pos.y - ov.pos.y) as f32,
-                4.0,
-            )
-        } else {
-            vec4(0.0, 0.0, 0.0, 0.0)
+        let rect_to_ledge = |r: Rect, corner: f32| -> Vec4 {
+            if r.size.x > 40.0 && r.size.y > 10.0 {
+                vec4(
+                    (r.pos.x - ov.pos.x) as f32,
+                    (r.pos.x + r.size.x - ov.pos.x) as f32,
+                    (r.pos.y - ov.pos.y) as f32,
+                    corner,
+                )
+            } else {
+                zero
+            }
         };
-        let srch = self.ui.view(id!(top_search_box)).area().rect(cx);
-        let l1 = if srch.size.x > 40.0 && srch.size.y > 10.0 {
-            vec4(
-                (srch.pos.x - ov.pos.x) as f32,
-                (srch.pos.x + srch.size.x - ov.pos.x) as f32,
-                (srch.pos.y - ov.pos.y) as f32,
-                9.0,
-            )
+        if self.fullscreen_open {
+            let art = self.ui.ferric_cover_art(id!(fs_art)).area().rect(cx);
+            ov_ref.set_ledges(cx, [rect_to_ledge(art, 22.0), zero, zero, zero]);
+            return;
+        }
+        let l0 = rect_to_ledge(self.ui.view(id!(bottom_bar)).area().rect(cx), 6.0);
+        let l1 = rect_to_ledge(self.ui.view(id!(top_search_box)).area().rect(cx), 10.0);
+        let l2 = rect_to_ledge(self.ui.view(id!(left_sidebar)).area().rect(cx), 8.0);
+        let l3 = if self.right_sidebar_open {
+            rect_to_ledge(self.ui.view(id!(right_sidebar)).area().rect(cx), 8.0)
         } else {
-            vec4(0.0, 0.0, 0.0, 0.0)
+            zero
         };
-        ov_ref.set_ledges(cx, l0, l1);
+        ov_ref.set_ledges(cx, [l0, l1, l2, l3]);
     }
 
     fn open_recap_modal(&mut self, cx: &mut Cx) {
@@ -13188,6 +13254,80 @@ impl App {
         }
         self.sync_video_bounds(cx);
         self.ui.redraw(cx);
+    }
+
+    fn open_quality_menu(&mut self, cx: &mut Cx) {
+        self.apply_modal_theme_live(cx);
+        let active_badge = self
+            .effective_display_track()
+            .map(|t| t.quality_badge())
+            .unwrap_or_else(|| self.dsp.audio_quality.label().to_string());
+        self.ui.label(id!(qm_sub_lbl)).set_text(
+            cx,
+            &format!(
+                "Current stream: {} · Setting: {}",
+                active_badge,
+                self.dsp.audio_quality.label()
+            ),
+        );
+        for (btn, q) in [
+            (id!(qm_low_btn), AudioQuality::Low),
+            (id!(qm_norm_btn), AudioQuality::Normal),
+            (id!(qm_high_btn), AudioQuality::High),
+            (id!(qm_best_btn), AudioQuality::Best),
+        ] {
+            self.style_chip_btn(cx, btn, self.dsp.audio_quality == q);
+        }
+        self.quality_menu_open = true;
+        self.ui.view(id!(quality_menu_modal)).set_visible(cx, true);
+        self.sync_video_bounds(cx);
+        self.ui.redraw(cx);
+    }
+
+    fn close_quality_menu(&mut self, cx: &mut Cx) {
+        self.quality_menu_open = false;
+        self.ui.view(id!(quality_menu_modal)).set_visible(cx, false);
+        self.sync_video_bounds(cx);
+        self.ui.redraw(cx);
+    }
+
+    fn apply_audio_quality(&mut self, cx: &mut Cx, aq: AudioQuality) {
+        let changed = self.dsp.audio_quality != aq;
+        self.dsp.audio_quality = aq;
+        self.queue
+            .clear_cached_stream_paths(Self::is_ephemeral_stream_cache_path);
+        for t in &mut self.all_tracks {
+            if t.path
+                .as_deref()
+                .is_some_and(Self::is_ephemeral_stream_cache_path)
+            {
+                t.path = None;
+            }
+        }
+        self.sync_next_deck_to_engine();
+        self.sync_controls_from_state(cx);
+        self.apply_dsp_live(cx);
+        if changed
+            && !self.is_controlling_remote()
+            && let Some(mut cur) = self.queue.current().cloned()
+            && matches!(cur.source, TrackSource::YouTubeMusic | TrackSource::Spotify)
+            && cur
+                .path
+                .as_deref()
+                .is_none_or(Self::is_ephemeral_stream_cache_path)
+        {
+            cur.path = None;
+            let (was_playing, pos_ms) = self
+                .audio
+                .as_ref()
+                .map(|a| {
+                    let s = a.telemetry();
+                    (s.is_playing, s.position_ms)
+                })
+                .unwrap_or((false, 0));
+            let _ = self.play_track_inner_with_handoff(cx, cur, true, !was_playing, Some(pos_ms));
+        }
+        self.show_toast(cx, &format!("Audio quality: {}", aq.label()));
     }
 
     fn add_track_to_saved_playlist(
@@ -21596,10 +21736,25 @@ impl App {
         // 7. BOTTOM PLAYER BAR & FULLSCREEN OVERLAY
         if self.ui.ferric_cover_art(id!(np_art)).clicked(actions)
             || self.ui.button(id!(bar_fullscreen_btn)).clicked(actions)
-            || self.ui.button(id!(codec_pill_btn)).clicked(actions)
             || self.ui.button(id!(rs_lyr_expand)).clicked(actions)
         {
             self.set_fullscreen(cx, !self.fullscreen_open);
+        }
+        if self.ui.button(id!(rs_lyr_copy)).clicked(actions) {
+            if self.video_open {
+                self.close_native_video_stage(cx);
+            }
+            self.set_fullscreen(cx, true);
+        }
+        if self.ui.button(id!(codec_pill_btn)).clicked(actions) {
+            if self.quality_menu_open {
+                self.close_quality_menu(cx);
+            } else {
+                self.open_quality_menu(cx);
+            }
+        }
+        if self.ui.button(id!(qm_close_btn)).clicked(actions) {
+            self.close_quality_menu(cx);
         }
         if self.ui.button(id!(fs_close_btn)).clicked(actions) {
             self.set_fullscreen(cx, false);
@@ -22002,9 +22157,7 @@ impl App {
             self.lyrics_offset_ms += 500;
             self.show_toast(cx, &format!("Lyrics offset: {} ms", self.lyrics_offset_ms));
         }
-        if (self.ui.button(id!(rs_lyr_copy)).clicked(actions)
-            || self.ui.button(id!(fs_lyr_copy)).clicked(actions))
-            && !self.synced_lyrics.lines.is_empty()
+        if self.ui.button(id!(fs_lyr_copy)).clicked(actions) && !self.synced_lyrics.lines.is_empty()
         {
             let full = self
                 .synced_lyrics
@@ -22512,21 +22665,18 @@ impl App {
             (id!(aq_best_btn), AudioQuality::Best),
         ] {
             if self.ui.button(btn).clicked(actions) {
-                self.dsp.audio_quality = aq;
-                self.queue
-                    .clear_cached_stream_paths(Self::is_ephemeral_stream_cache_path);
-                for t in &mut self.all_tracks {
-                    if t.path
-                        .as_deref()
-                        .is_some_and(Self::is_ephemeral_stream_cache_path)
-                    {
-                        t.path = None;
-                    }
-                }
-                self.sync_next_deck_to_engine();
-                self.sync_controls_from_state(cx);
-                self.apply_dsp_live(cx);
-                self.show_toast(cx, &format!("Audio quality: {}", aq.label()));
+                self.apply_audio_quality(cx, aq);
+            }
+        }
+        for (btn, aq) in [
+            (id!(qm_low_btn), AudioQuality::Low),
+            (id!(qm_norm_btn), AudioQuality::Normal),
+            (id!(qm_high_btn), AudioQuality::High),
+            (id!(qm_best_btn), AudioQuality::Best),
+        ] {
+            if self.ui.button(btn).clicked(actions) {
+                self.close_quality_menu(cx);
+                self.apply_audio_quality(cx, aq);
             }
         }
         if let Some(on) = self
@@ -23539,6 +23689,8 @@ impl AppMain for App {
         // and dismiss the popup cleanly whenever the user clicks outside the modal card.
         let active_modal: Option<(&'static [LiveId], &'static [LiveId])> = if self.track_menu_open {
             Some((id!(track_menu_modal), id!(card_track_menu)))
+        } else if self.quality_menu_open {
+            Some((id!(quality_menu_modal), id!(card_quality_menu)))
         } else if self.recap_open {
             Some((id!(recap_modal), id!(card_recap_modal)))
         } else if self.cmdk_open {
@@ -23565,6 +23717,8 @@ impl AppMain for App {
                     if card_r.size.x > 0.0 && !card_r.contains(md.abs) {
                         if self.track_menu_open {
                             self.close_track_menu(cx);
+                        } else if self.quality_menu_open {
+                            self.close_quality_menu(cx);
                         } else if self.recap_open {
                             self.close_recap_modal(cx);
                         } else if self.cmdk_open {
@@ -23687,6 +23841,7 @@ impl AppMain for App {
         if let Event::KeyDown(ke) = event {
             let modal_open = self.cmdk_open
                 || self.track_menu_open
+                || self.quality_menu_open
                 || self.update_popup_visible
                 || self.recap_open;
             if ke.modifiers.control && matches!(ke.key_code, KeyCode::Equals | KeyCode::NumpadAdd) {
@@ -24103,6 +24258,9 @@ impl AppMain for App {
             if ke.key_code == KeyCode::Escape {
                 if self.track_menu_open {
                     self.close_track_menu(cx);
+                    return;
+                } else if self.quality_menu_open {
+                    self.close_quality_menu(cx);
                     return;
                 } else if self.recap_open {
                     self.close_recap_modal(cx);

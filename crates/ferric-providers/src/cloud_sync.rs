@@ -195,6 +195,12 @@ pub fn authenticate_cloud_sync(proof: &CloudAuthProof) -> ProviderResult<CloudSy
     };
     let (status, text) = post_cloud_json(&body, None)?;
     if status != 200 {
+        if status == 404 {
+            return Err(ProviderError::Http(
+                "cloud sync auth HTTP 404 (Edge Function ferric-recap-sync belum dideploy di Supabase)"
+                    .to_string(),
+            ));
+        }
         return Err(ProviderError::Http(format!(
             "cloud sync auth HTTP {status}"
         )));

@@ -267,7 +267,7 @@ fun ThemeStudioSheet(
                         )
                     }
                 }
-                val previewLedges = remember { SeasonalLedgeRegistry() }
+                val previewLedges = remember { SeasonalLedgeRegistry(initialFill = 1.05f) }
                 androidx.compose.runtime.CompositionLocalProvider(LocalSeasonalLedges provides previewLedges) {
                     Box(
                         modifier = Modifier
@@ -293,7 +293,7 @@ fun ThemeStudioSheet(
                         ) {
                             Column {
                                 Text(
-                                    "Live Seasonal Preview · Tap pill to brush",
+                                    "Live Seasonal Preview · Tap or rub pill",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = palette.textPrimary,
                                 )

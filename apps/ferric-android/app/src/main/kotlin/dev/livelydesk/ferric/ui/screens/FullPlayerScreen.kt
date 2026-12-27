@@ -144,6 +144,7 @@ import dev.livelydesk.ferric.formatDurationMs
 import dev.livelydesk.ferric.playback.ChunkedVideoDataSource
 import dev.livelydesk.ferric.ui.components.ArtworkThumb
 import dev.livelydesk.ferric.ui.components.AuroraBackdrop
+import dev.livelydesk.ferric.ui.components.reportSeasonalLedge
 import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
@@ -429,6 +430,7 @@ fun FullPlayerScreen(
                     Row(
                         modifier = Modifier
                             .height(38.dp)
+                            .reportSeasonalLedge("fp_mode_pill", cornerRadius = 19.dp)
                             .ferricLiquidGlass(
                                 cornerRadius = 19.dp,
                                 blurRadius = 9.5.dp,
@@ -587,6 +589,7 @@ fun FullPlayerScreen(
                                     isActive = displayPlaying,
                                     modifier = Modifier
                                         .size(if (isStandardLayout) 288.dp else 278.dp)
+                                        .reportSeasonalLedge("fp_artwork", cornerRadius = artCorner)
                                         .shadow(22.dp, RoundedCornerShape(artCorner), clip = false)
                                         .clip(RoundedCornerShape(artCorner)),
                                 )

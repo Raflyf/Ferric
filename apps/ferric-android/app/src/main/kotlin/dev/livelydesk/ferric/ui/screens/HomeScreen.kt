@@ -63,6 +63,7 @@ import coil3.size.Precision
 import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.ui.components.ArtworkThumb
 import dev.livelydesk.ferric.ui.components.TrackRow
+import dev.livelydesk.ferric.ui.components.reportSeasonalLedge
 import dev.livelydesk.ferric.ui.theme.GlassTier
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
@@ -316,6 +317,7 @@ fun HomeScreen(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
+                                    .reportSeasonalLedge("home_recent_pill", cornerRadius = 24.dp, minTopDp = 36.dp)
                                     .ferricGlassSurface(
                                         palette = palette,
                                         cornerRadius = 999.dp,

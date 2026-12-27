@@ -393,10 +393,14 @@ fun TrackRow(
                 expanded = menuExpanded,
                 onDismissRequest = { menuExpanded = false },
                 containerColor = ferricDialogContainerColor(palette),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(18.dp),
                 border = BorderStroke(
                     1.dp,
-                    palette.border.copy(alpha = if (palette.isLiquidGlass) 0.55f else 0.85f),
+                    if (palette.isLiquidGlass) {
+                        Color.White.copy(alpha = if (palette.isLight) 0.78f else 0.34f)
+                    } else {
+                        palette.border.copy(alpha = 0.85f)
+                    },
                 ),
                 shadowElevation = 14.dp,
                 tonalElevation = 0.dp,
@@ -1716,8 +1720,11 @@ fun AddToPlaylistDialog(
     val palette = LocalFerricPalette.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = dev.livelydesk.ferric.ui.theme.ferricDialogGlassModifier(palette),
         containerColor = ferricDialogContainerColor(palette),
+        tonalElevation = 0.dp,
         title = {
+            dev.livelydesk.ferric.ui.theme.FerricLiquidDialogWindow()
             Text(
                 text = "Add \"${track.title}\"",
                 color = palette.textPrimary,
@@ -1822,9 +1829,9 @@ fun FerricSnackbar(
                     blurRadius = 7.5.dp,
                     refractionHeight = 18.dp,
                     refractionAmount = 20.dp,
-                    chromaticDispersion = 0.82f,
-                    saturation = 1.56f,
-                    veilScale = 0.38f,
+                    chromaticDispersion = 0.84f,
+                    saturation = 1.64f,
+                    veilScale = 0.28f,
                     alwaysGlass = true,
                     tier = GlassTier.HERO_LENS,
                 )
@@ -1939,9 +1946,9 @@ fun FerricUpdateDialogOverlay(
     }
     val scrimColor = Color.Black.copy(
         alpha = when {
-            palette.isLight -> 0.28f
-            palette.isLiquidGlass -> 0.36f
-            else -> 0.62f
+            palette.isLight -> 0.14f
+            palette.isLiquidGlass -> 0.12f
+            else -> 0.54f
         },
     )
     val glassTextShadow = if (palette.isLiquidGlass && !palette.isLight) {
@@ -2008,12 +2015,12 @@ fun FerricUpdateDialogOverlay(
                             .matchParentSize()
                             .ferricLiquidGlass(
                                 cornerRadius = cardCorner,
-                                blurRadius = 12.dp,
-                                refractionHeight = 20.dp,
-                                refractionAmount = 20.dp,
-                                chromaticDispersion = 0.82f,
-                                saturation = 1.55f,
-                                veilScale = 0.56f,
+                                blurRadius = 8.5.dp,
+                                refractionHeight = 22.dp,
+                                refractionAmount = 22.dp,
+                                chromaticDispersion = 0.86f,
+                                saturation = 1.68f,
+                                veilScale = 0.24f,
                                 alwaysGlass = true,
                                 tier = GlassTier.HERO_LENS,
                                 accentGlow = palette.accent,

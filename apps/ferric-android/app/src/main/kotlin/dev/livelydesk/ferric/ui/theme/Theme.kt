@@ -23,8 +23,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -109,7 +111,7 @@ fun Modifier.ferricPressableScale(pressedScale: Float = 0.96f): Modifier = compo
 val LocalFerricPalette = compositionLocalOf { FerricVisualPalette() }
 
 @OptIn(ExperimentalTextApi::class)
-private fun variableFontFamily(resId: Int): FontFamily = FontFamily(
+private fun variableFontFamily(resId: Int, maxWeight: Int = 900): FontFamily = FontFamily(
     Font(
         resId = resId,
         weight = FontWeight.Light,
@@ -135,12 +137,22 @@ private fun variableFontFamily(resId: Int): FontFamily = FontFamily(
         weight = FontWeight.Bold,
         variationSettings = FontVariation.Settings(FontVariation.weight(700)),
     ),
+    Font(
+        resId = resId,
+        weight = FontWeight.ExtraBold,
+        variationSettings = FontVariation.Settings(FontVariation.weight(maxWeight.coerceAtMost(800))),
+    ),
+    Font(
+        resId = resId,
+        weight = FontWeight.Black,
+        variationSettings = FontVariation.Settings(FontVariation.weight(maxWeight)),
+    ),
 )
 
-private val DmSansFamily: FontFamily by lazy { variableFontFamily(R.font.dm_sans) }
-private val FigtreeFamily: FontFamily by lazy { variableFontFamily(R.font.figtree) }
-private val SpaceGroteskFamily: FontFamily by lazy { variableFontFamily(R.font.space_grotesk) }
-private val JetBrainsMonoFamily: FontFamily by lazy { variableFontFamily(R.font.jetbrains_mono) }
+private val DmSansFamily: FontFamily by lazy { variableFontFamily(R.font.dm_sans, maxWeight = 900) }
+private val FigtreeFamily: FontFamily by lazy { variableFontFamily(R.font.figtree, maxWeight = 900) }
+private val SpaceGroteskFamily: FontFamily by lazy { variableFontFamily(R.font.space_grotesk, maxWeight = 700) }
+private val JetBrainsMonoFamily: FontFamily by lazy { variableFontFamily(R.font.jetbrains_mono, maxWeight = 800) }
 
 fun parseHexColor(hex: String, fallback: Color): Color {
     val clean = hex.trim().removePrefix("#")
@@ -360,7 +372,41 @@ fun buildFerricTypography(fontName: String, editorialMode: Boolean): Typography 
 }
 
 fun ferricDialogContainerColor(palette: FerricVisualPalette): Color =
-    if (palette.isLiquidGlass && !palette.isLight) Color(0xEB131824) else palette.elevated
+    if (palette.isLiquidGlass) {
+        if (palette.isLight) {
+            Color(0xE2FBF8F2)
+        } else {
+            lerp(Color(0xFF1D263A), palette.glassTint, 0.30f).copy(alpha = 0.78f)
+        }
+    } else {
+        palette.elevated
+    }
+
+fun ferricDialogGlassModifier(palette: FerricVisualPalette): Modifier =
+    if (palette.isLiquidGlass) {
+        val shape = RoundedCornerShape(28.dp)
+        Modifier.border(
+            width = 1.dp,
+            brush = Brush.verticalGradient(
+                colors = if (palette.isLight) {
+                    listOf(
+                        Color.White.copy(alpha = 0.90f),
+                        Color.White.copy(alpha = 0.38f),
+                        Color(0xFF1F222A).copy(alpha = 0.14f),
+                    )
+                } else {
+                    listOf(
+                        Color.White.copy(alpha = 0.44f),
+                        Color.White.copy(alpha = 0.14f),
+                        Color.White.copy(alpha = 0.24f),
+                    )
+                },
+            ),
+            shape = shape,
+        )
+    } else {
+        Modifier
+    }
 
 /**
  * Applies Liquid Glass optical blur + luminous frosted finish when Liquid Glass mode is active,

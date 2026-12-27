@@ -599,6 +599,8 @@ pub struct FfiRecapArtistStat {
     pub listened_ms: u64,
     pub longest_streak_days: u32,
     pub monthly_plays: Vec<u64>,
+    pub thumbnail_url: Option<String>,
+    pub top_track_title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -618,6 +620,8 @@ pub struct FfiRecapEra {
     pub top_track_title: String,
     pub plays: u64,
     pub vibe_tagline: String,
+    pub top_track_id: String,
+    pub thumbnail_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -714,6 +718,8 @@ impl From<ferric_core::recap::AnnualRecap> for FfiAnnualRecap {
                     listened_ms: a.listened_ms,
                     longest_streak_days: a.longest_streak_days,
                     monthly_plays: a.monthly_plays.to_vec(),
+                    thumbnail_url: a.thumbnail_url,
+                    top_track_title: a.top_track_title,
                 })
                 .collect(),
             top_albums: r
@@ -737,6 +743,8 @@ impl From<ferric_core::recap::AnnualRecap> for FfiAnnualRecap {
                     top_track_title: e.top_track_title,
                     plays: e.plays,
                     vibe_tagline: e.vibe_tagline,
+                    top_track_id: e.top_track_id,
+                    thumbnail_url: e.thumbnail_url,
                 })
                 .collect(),
             persona_name: r.persona_name,

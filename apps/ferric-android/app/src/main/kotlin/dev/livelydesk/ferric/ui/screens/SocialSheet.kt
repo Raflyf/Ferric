@@ -1846,8 +1846,13 @@ private fun ChatThreadView(
     if (confirmLeaveGroup && !groupId.isNullOrBlank()) {
         AlertDialog(
             onDismissRequest = { confirmLeaveGroup = false },
+            modifier = dev.livelydesk.ferric.ui.theme.ferricDialogGlassModifier(palette),
             containerColor = ferricDialogContainerColor(palette),
-            title = { Text("Leave group?", color = palette.textPrimary) },
+            tonalElevation = 0.dp,
+            title = {
+                dev.livelydesk.ferric.ui.theme.FerricLiquidDialogWindow()
+                Text("Leave group?", color = palette.textPrimary)
+            },
             text = {
                 Text(
                     "You will leave \"${thread?.title ?: "this group"}\" and stop receiving messages here.",
@@ -1875,8 +1880,13 @@ private fun ChatThreadView(
     if (confirmDeleteGroup && !groupId.isNullOrBlank()) {
         AlertDialog(
             onDismissRequest = { confirmDeleteGroup = false },
+            modifier = dev.livelydesk.ferric.ui.theme.ferricDialogGlassModifier(palette),
             containerColor = ferricDialogContainerColor(palette),
-            title = { Text("Delete group?", color = palette.textPrimary) },
+            tonalElevation = 0.dp,
+            title = {
+                dev.livelydesk.ferric.ui.theme.FerricLiquidDialogWindow()
+                Text("Delete group?", color = palette.textPrimary)
+            },
             text = {
                 Text(
                     "This permanently deletes \"${thread?.title ?: "this group"}\" and its message history for everyone.",

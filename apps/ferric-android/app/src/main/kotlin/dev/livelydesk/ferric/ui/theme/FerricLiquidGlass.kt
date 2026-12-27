@@ -614,12 +614,18 @@ private object GlassApi31Bridge {
         context.getSystemService(android.view.WindowManager::class.java)?.isCrossWindowBlurEnabled == true
     }.getOrDefault(false)
 
-    fun applyWindowBlur(window: android.view.Window, radiusPx: Int) {
+    fun applyWindowBlur(window: android.view.Window, radiusPx: Int, dimAmount: Float? = null) {
         runCatching {
             if (radiusPx > 0) {
                 window.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                window.attributes = window.attributes.apply {
+                    blurBehindRadius = radiusPx
+                }
             }
             window.setBackgroundBlurRadius(radiusPx)
+            if (dimAmount != null) {
+                window.setDimAmount(dimAmount.coerceIn(0f, 0.8f))
+            }
         }
     }
 }
@@ -810,8 +816,13 @@ fun Modifier.ferricLiquidGlass(
     }
     val legacyHeroAcrylicBase = if (palette.isLight) {
         lerp(Color(0xFFF6F1E6), palette.glassTint, 0.08f).copy(alpha = legacyHeroOpaqueAlpha)
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        // Luminous translucent crystal frost when an overlay pill/dialog has no direct backdrop FBO
+        lerp(Color(0xFF202A3E), palette.glassTint, 0.32f).copy(
+            alpha = (0.54f + (opacityNorm - 0.15f) * 0.12f).coerceIn(0.52f, 0.66f),
+        )
     } else {
-        lerp(Color(0xFF121622), palette.glassTint, 0.36f).copy(alpha = legacyHeroOpaqueAlpha)
+        lerp(Color(0xFF141926), palette.glassTint, 0.36f).copy(alpha = legacyHeroOpaqueAlpha)
     }
     val legacyBlurredSheetVeil = if (palette.isLight) {
         Color(0xFFFBF8F2).copy(alpha = (0.62f + opacityNorm * 0.22f).coerceIn(0.64f, 0.86f))
@@ -820,7 +831,7 @@ fun Modifier.ferricLiquidGlass(
             alpha = if (veilScale >= 0.45f) {
                 (0.48f + opacityNorm * 0.24f).coerceIn(0.50f, 0.74f)
             } else {
-                (0.26f + opacityNorm * 0.20f).coerceIn(0.28f, 0.50f)
+                (0.24f + opacityNorm * 0.18f).coerceIn(0.26f, 0.46f)
             },
         )
     }
@@ -828,17 +839,17 @@ fun Modifier.ferricLiquidGlass(
     val sheenBrush = remember(palette.isLight, isHero, accentGlow) {
         if (accentGlow != Color.Unspecified) {
             Brush.verticalGradient(
-                0.0f to Color.White.copy(alpha = if (isHero) 0.16f else 0.12f),
-                0.35f to accentGlow.copy(alpha = 0.08f),
-                0.72f to Color.Transparent,
-                1.0f to Color.White.copy(alpha = if (palette.isLight) 0.10f else 0.05f),
+                0.0f to Color.White.copy(alpha = if (palette.isLight) 0.40f else if (isHero) 0.22f else 0.13f),
+                0.28f to lerp(Color.White, accentGlow, 0.52f).copy(alpha = if (isHero) 0.09f else 0.06f),
+                0.66f to Color.White.copy(alpha = if (palette.isLight) 0.04f else if (isHero) 0.04f else 0.0f),
+                1.0f to Color.White.copy(alpha = if (palette.isLight) 0.14f else if (isHero) 0.10f else 0.05f),
             )
         } else {
             Brush.verticalGradient(
-                0.0f to Color.White.copy(alpha = if (palette.isLight) 0.34f else if (isHero) 0.15f else 0.10f),
-                0.38f to Color.Transparent,
-                0.75f to Color.Transparent,
-                1.0f to Color.White.copy(alpha = if (palette.isLight) 0.14f else if (isHero) 0.06f else 0.04f),
+                0.0f to Color.White.copy(alpha = if (palette.isLight) 0.36f else if (isHero) 0.20f else 0.11f),
+                0.26f to Color.White.copy(alpha = if (palette.isLight) 0.08f else if (isHero) 0.07f else 0.02f),
+                0.66f to Color.White.copy(alpha = if (palette.isLight) 0.02f else if (isHero) 0.04f else 0.0f),
+                1.0f to Color.White.copy(alpha = if (palette.isLight) 0.16f else if (isHero) 0.09f else 0.04f),
             )
         }
     }
@@ -1391,8 +1402,8 @@ private fun FerricSheetWindowItem(
     val liquidShape = RoundedCornerShape(sheetCorner)
     val dismissInteraction = remember { MutableInteractionSource() }
     var sheetRestOffset by remember(entry) { mutableStateOf(Offset.Zero) }
-    val legacySheetScrim = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) 0.42f else 0.26f
-    val scrimMaxAlpha = if (palette.isLiquidGlass) legacySheetScrim else 0.48f
+    val legacySheetScrim = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) 0.28f else 0.10f
+    val scrimMaxAlpha = if (palette.isLiquidGlass) legacySheetScrim else 0.44f
     val handleWidth by animateDpAsState(
         targetValue = if (isDraggingSheet) 58.dp else 42.dp,
         animationSpec = tween(durationMillis = 260, easing = FerricEaseOut),
@@ -1474,14 +1485,15 @@ private fun FerricSheetWindowItem(
                                 .matchParentSize()
                                 .ferricLiquidGlass(
                                     cornerRadius = sheetCorner,
-                                    blurRadius = 13.dp,
-                                    refractionHeight = 22.dp,
-                                    refractionAmount = 22.dp,
-                                    chromaticDispersion = 0.82f,
-                                    saturation = 1.55f,
-                                    veilScale = 0.56f,
+                                    blurRadius = 8.5.dp,
+                                    refractionHeight = 24.dp,
+                                    refractionAmount = 24.dp,
+                                    chromaticDispersion = 0.88f,
+                                    saturation = 1.68f,
+                                    veilScale = 0.24f,
                                     alwaysGlass = true,
                                     tier = GlassTier.HERO_LENS,
+                                    accentGlow = palette.accent,
                                     screenOffsetProvider = {
                                         Offset(
                                             x = sheetRestOffset.x,
@@ -1621,7 +1633,7 @@ fun FerricModalBottomSheet(
             if (windowBlurActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val window = (view.parent as? DialogWindowProvider)?.window
                 if (window != null) {
-                    GlassApi31Bridge.applyWindowBlur(window, 76)
+                    GlassApi31Bridge.applyWindowBlur(window, 76, dimAmount = 0.16f)
                 }
             }
         }
@@ -1893,6 +1905,23 @@ fun FerricSlimSlider(
 fun prewarmGlassShaders() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
     GlassApi33Bridge.prewarm()
+}
+
+/**
+ * Applies native API 31+ cross-window blur and softened scrim dim to Material3 AlertDialogs
+ * when Liquid Glass theme is active so dialogs never appear as dark opaque bricks.
+ */
+@Composable
+fun FerricLiquidDialogWindow() {
+    val palette = LocalFerricPalette.current
+    if (!palette.isLiquidGlass || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.parent as? DialogWindowProvider)?.window
+        if (window != null) {
+            GlassApi31Bridge.applyWindowBlur(window, 56, dimAmount = if (palette.isLight) 0.12f else 0.18f)
+        }
+    }
 }
 
 /**

@@ -408,8 +408,13 @@ fun DetailScreen(
     if (showRenameDialog) {
         AlertDialog(
             onDismissRequest = { showRenameDialog = false },
+            modifier = dev.livelydesk.ferric.ui.theme.ferricDialogGlassModifier(palette),
             containerColor = ferricDialogContainerColor(palette),
-            title = { Text("Rename Playlist", color = palette.textPrimary) },
+            tonalElevation = 0.dp,
+            title = {
+                dev.livelydesk.ferric.ui.theme.FerricLiquidDialogWindow()
+                Text("Rename Playlist", color = palette.textPrimary)
+            },
             text = {
                 OutlinedTextField(
                     value = renameText,
@@ -439,8 +444,13 @@ fun DetailScreen(
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
+            modifier = dev.livelydesk.ferric.ui.theme.ferricDialogGlassModifier(palette),
             containerColor = ferricDialogContainerColor(palette),
-            title = { Text("Delete Playlist?", color = palette.textPrimary) },
+            tonalElevation = 0.dp,
+            title = {
+                dev.livelydesk.ferric.ui.theme.FerricLiquidDialogWindow()
+                Text("Delete Playlist?", color = palette.textPrimary)
+            },
             text = {
                 Text(
                     "Delete \"${detail.title}\" from Ferric (and synced cloud if linked)?",

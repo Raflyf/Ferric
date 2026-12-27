@@ -25,14 +25,18 @@ live_design! {
         width: Fill,
         height: Fill,
         draw_bg: {
-            bg_top: #070B2A
-            bg_bot: #101D5C
-            pop_col: #C8FF2E
-            sec_col: #FF4D5A
+            bg_top: #07080F
+            bg_bot: #1E3A8A
+            pop_col: #4F46E5
+            sec_col: #D97706
+            ink_col: #FBBF24
+            light_mode: 0.0
             slide_id: 0.0
             phase: 0.0
+            audio_level: 0.2
             story_prog: 0.0
             confetti_t: 0.0
+            wipe_t: 0.0
 
             fn h21(self, p: vec2) -> float {
                 let q = fract(p * vec2(123.34, 456.21));
@@ -41,140 +45,86 @@ live_design! {
             }
 
             fn pixel(self) -> vec4 {
-                let p = self.pos * self.rect_size;
+                let p_px = self.pos * self.rect_size;
                 let uv = self.pos;
                 let w = max(self.rect_size.x, 1.0);
                 let h = max(self.rect_size.y, 1.0);
                 let aspect = w / h;
-                let t = self.phase;
-                let sdf = Sdf2d::viewport(p);
+                let t = self.phase * 0.28;
+                let beat = clamp(self.audio_level, 0.0, 1.0);
+                let s = self.slide_id * 0.85;
+                let sdf = Sdf2d::viewport(p_px);
                 sdf.box(0.5, 0.5, w - 1.0, h - 1.0, 22.0);
 
-                // Bold diagonal editorial gradient + drifting spotlight
-                let grad_t = clamp(uv.y * 0.78 + uv.x * 0.22, 0.0, 1.0);
-                let mut col = mix(self.bg_top.xyz, self.bg_bot.xyz, grad_t);
-                let spot_c = vec2(0.80 + 0.06 * sin(t * 0.42), 0.20 + 0.05 * cos(t * 0.34));
-                let sd = length((uv - spot_c) * vec2(aspect, 1.0));
-                col += self.pop_col.xyz * (exp(-sd * sd * 2.2) * 0.22);
-                let spot2 = vec2(0.16 + 0.05 * cos(t * 0.31), 0.84 + 0.04 * sin(t * 0.37));
-                let sd2 = length((uv - spot2) * vec2(aspect, 1.0));
-                col += self.sec_col.xyz * (exp(-sd2 * sd2 * 2.8) * 0.14);
+                // Two-stage smooth liquid silk domain warp (zero cheap geometric clip-art!)
+                let p = (uv - 0.5) * vec2(aspect, 1.0);
+                let q = vec2(
+                    sin(p.y * 2.6 + t * 1.15 + s) * 0.24 + cos(p.x * 2.1 - t * 0.85) * 0.16,
+                    cos(p.x * 2.5 - t * 0.95 + s) * 0.24 + sin(p.y * 2.2 + t * 0.78) * 0.16
+                );
+                let r = vec2(
+                    sin((p.y + q.y) * 3.1 - t * 0.72) * 0.14,
+                    cos((p.x + q.x) * 2.9 + t * 0.64) * 0.14
+                );
+                let wp = p + q + r;
 
-                let sid = self.slide_id;
-                if (sid < 0.5) {
-                    // 0: Opening Overture — rotating concentric vinyl grooves + pulse rings
-                    let d = length((uv - vec2(0.86, 0.26)) * vec2(aspect, 1.0));
-                    let ring = smoothstep(0.012, 0.002, abs(fract(d * 8.5 - t * 0.14) - 0.5) * 0.12);
-                    let fade = smoothstep(1.15, 0.12, d);
-                    col += mix(self.pop_col.xyz, self.sec_col.xyz, 0.35) * (ring * fade * 0.20);
-                } else if (sid < 1.5) {
-                    // 1: Top Song Quiz — rotating 16-ray festival sunburst
-                    let rel = (uv - vec2(0.5, 0.48)) * vec2(aspect, 1.0);
-                    let ang = atan(rel.y, rel.x + 0.0001) + t * 0.16;
-                    let rays = smoothstep(0.35, 0.85, 0.5 + 0.5 * sin(ang * 16.0));
-                    let rfade = smoothstep(0.05, 0.55, length(rel));
-                    col += mix(self.pop_col.xyz, self.sec_col.xyz, 0.4) * (rays * rfade * 0.11);
-                } else if (sid < 2.5) {
-                    // 2: Top 5 Songs — animated equalizer spectrum bars across lower third
-                    let cell = floor(uv.x * 18.0);
-                    let fx = fract(uv.x * 18.0);
-                    let bar_h = 0.08 + 0.18 * (0.5 + 0.5 * sin(t * (2.2 + self.h21(vec2(cell, 3.1)) * 1.6) + cell * 0.9));
-                    let in_x = smoothstep(0.08, 0.18, fx) * smoothstep(0.92, 0.82, fx);
-                    let in_y = smoothstep(1.0 - bar_h - 0.01, 1.0 - bar_h + 0.01, uv.y);
-                    col += mix(self.pop_col.xyz, self.sec_col.xyz, fract(cell * 0.5)) * (in_x * in_y * 0.16);
-                } else if (sid < 3.5) {
-                    // 3: Top Artists & Sprint — racetrack horizon lines + sweeping light beam
-                    let line_y = smoothstep(0.025, 0.004, abs(fract(uv.y * 8.0) - 0.5) * 0.125);
-                    col += vec3(1.0, 1.0, 1.0) * (line_y * 0.05);
-                    let beam_x = fract(t * 0.22) * 1.4 - 0.2;
-                    let beam = exp(-abs(uv.x - beam_x) * 9.0) * exp(-abs(uv.y - 0.34) * 28.0);
-                    col += self.pop_col.xyz * (beam * 0.30);
-                } else if (sid < 4.5) {
-                    // 4: Top Albums — vinyl silhouette resting in bottom right
-                    let d = length((uv - vec2(0.90, 0.82)) * vec2(aspect, 1.0));
-                    let disc = smoothstep(0.54, 0.52, d);
-                    let grooves = smoothstep(0.014, 0.003, abs(fract(d * 24.0) - 0.5) * 0.06) * smoothstep(0.18, 0.22, d) * disc;
-                    let label = smoothstep(0.17, 0.15, d);
-                    col = mix(col, col * 0.45, disc * 0.65);
-                    col += self.pop_col.xyz * (grooves * 0.18);
-                    col = mix(col, self.sec_col.xyz * 0.62, label * 0.72);
-                } else if (sid < 5.5) {
-                    // 5: Persona & Pulse — 24h orbital clock arc
-                    let rel = (uv - vec2(0.76, 0.44)) * vec2(aspect, 1.0);
-                    let d = length(rel);
-                    let ring = smoothstep(0.016, 0.003, abs(d - 0.34));
-                    let ang = atan(rel.y, rel.x + 0.0001) - t * 0.45;
-                    let arc = smoothstep(0.2, 0.9, 0.5 + 0.5 * sin(ang));
-                    col += self.pop_col.xyz * (ring * (0.14 + 0.32 * arc));
-                } else if (sid < 6.5) {
-                    // 6: Sound Eras — flowing topographic soundwaves
-                    for b in 0..3 {
-                        let fb = float(b);
-                        let wy = 0.28 + fb * 0.24 + sin(uv.x * 7.5 + t * (1.1 + fb * 0.25) + fb * 2.1) * 0.045;
-                        let band = exp(-abs(uv.y - wy) * 85.0);
-                        col += mix(self.pop_col.xyz, self.sec_col.xyz, fb * 0.45) * (band * 0.22);
-                    }
-                } else {
-                    // 7: Club, Streaks & Finale — rising golden embers
-                    for e in 0..2 {
-                        let fe = float(e);
-                        let gp = vec2(uv.x * aspect, uv.y + t * (0.14 + fe * 0.05)) * (5.0 + fe * 3.0);
-                        let id = floor(gp) + vec2(fe * 17.0, fe * 29.0);
-                        let f = fract(gp) - 0.5;
-                        let r1 = self.h21(id);
-                        if (r1 > 0.74) {
-                            let d = length(f - vec2(sin(t + r1 * 6.28) * 0.18, 0.0));
-                            let glow = exp(-d * d * 95.0) * 0.42;
-                            col += mix(self.pop_col.xyz, self.sec_col.xyz, r1) * glow;
-                        }
-                    }
-                }
+                // Three atmospheric velvet silk light fields
+                let c0 = vec2(0.32 * aspect + sin(t * 0.70 + s) * 0.18, -0.24 + cos(t * 0.55) * 0.14);
+                let c1 = vec2(-0.30 * aspect + cos(t * 0.62 - s) * 0.18, 0.24 + sin(t * 0.68) * 0.15);
+                let c2 = vec2(0.06 + sin(t * 0.48 + 1.4) * 0.22, 0.04 + cos(t * 0.52) * 0.18);
 
-                // GPU Confetti burst (triggered on Quiz reveal & Finale!)
-                if (self.confetti_t > 0.005) {
-                    let cf = clamp(self.confetti_t, 0.0, 1.0);
-                    let fall = (1.0 - cf) * 2.2;
-                    let c_gp = vec2(uv.x * aspect * 14.0, (uv.y - fall * 0.55) * 14.0);
-                    let cid = floor(c_gp);
-                    let cfx = fract(c_gp) - 0.5;
-                    let cr1 = self.h21(cid + vec2(3.7, 9.1));
-                    let cr2 = self.h21(cid + vec2(17.3, 2.9));
-                    if (cr1 > 0.62) {
-                        let ang = t * (4.0 + cr2 * 5.0) + cr1 * 6.28;
-                        let ca = cos(ang);
-                        let sa = sin(ang);
-                        let lp = vec2(cfx.x * ca - cfx.y * sa, cfx.x * sa + cfx.y * ca);
-                        let piece = smoothstep(0.24, 0.16, abs(lp.x)) * smoothstep(0.12, 0.07, abs(lp.y));
-                        let pcol = mix(self.pop_col.xyz, mix(self.sec_col.xyz, vec3(1.0, 1.0, 1.0), step(0.66, cr2)), step(0.33, cr2));
-                        col = mix(col, pcol, piece * cf * 0.92);
-                    }
-                }
+                let d0 = length(wp - c0);
+                let d1 = length(wp - c1);
+                let d2 = length(wp - c2);
 
-                // Top 8-segment Story Progress Bar (10px inset, 3.5px tall)
-                if (p.y >= 11.0 && p.y <= 15.0 && p.x >= 22.0 && p.x <= w - 22.0) {
-                    let bar_span = max(w - 44.0, 1.0);
-                    let seg_f = ((p.x - 22.0) / bar_span) * 8.0;
+                let w0 = exp(-d0 * d0 * (2.2 - beat * 0.35));
+                let w1 = exp(-d1 * d1 * 2.4);
+                let w2 = exp(-d2 * d2 * 3.0);
+
+                // Sculpted satin caustic fold sheen
+                let fold = clamp(0.5 + 0.5 * sin(wp.x * 4.2 + wp.y * 3.1 - t * 1.35), 0.0, 1.0);
+                let f2 = fold * fold;
+                let caustic = f2 * f2 * fold * (0.10 + beat * 0.07) * smoothstep(1.25, 0.15, length(p));
+
+                let mut col = self.bg_top.xyz;
+                col += self.pop_col.xyz * (w0 * (0.44 + beat * 0.16));
+                col += self.bg_bot.xyz * (w1 * 0.40);
+                col += self.sec_col.xyz * (w2 * (0.26 + beat * 0.10));
+                col += mix(self.pop_col.xyz, self.sec_col.xyz, uv.y) * caustic;
+
+                // Gentle cinema vignette for effortless foreground typography legibility
+                let vig = clamp(1.0 - dot(p, p) * 0.36, 0.54, 1.0);
+                col *= vig;
+
+                // Fine organic film grain (eliminates 8-bit banding)
+                let grain = (self.h21(floor(p_px) + vec2(fract(self.phase * 0.07), 1.3)) - 0.5) * 0.020;
+                col = clamp(col + vec3(grain, grain, grain), 0.0, 1.0);
+
+                // Top 10-segment sleek story progress track
+                if (p_px.y >= 11.0 && p_px.y <= 14.5 && p_px.x >= 26.0 && p_px.x <= w - 26.0) {
+                    let bar_span = max(w - 52.0, 1.0);
+                    let seg_f = ((p_px.x - 26.0) / bar_span) * 10.0;
                     let seg_i = floor(seg_f);
                     let seg_u = fract(seg_f);
                     if (seg_u > 0.06 && seg_u < 0.94) {
                         let fill_u = (seg_u - 0.06) / 0.88;
-                        if (seg_i < sid - 0.1) {
-                            col = mix(col, vec3(1.0, 1.0, 1.0), 0.92);
-                        } else if (abs(seg_i - sid) < 0.5) {
+                        if (seg_i < self.slide_id - 0.1) {
+                            col = mix(col, vec3(0.97, 0.98, 0.99), 0.86);
+                        } else if (abs(seg_i - self.slide_id) < 0.5) {
                             let cur_fill = clamp(self.story_prog, 0.12, 1.0);
                             if (fill_u <= cur_fill) {
-                                col = mix(col, self.pop_col.xyz, 0.96);
+                                col = mix(col, self.ink_col.xyz, 0.95);
                             } else {
-                                col = mix(col, vec3(1.0, 1.0, 1.0), 0.24);
+                                col = mix(col, vec3(1.0, 1.0, 1.0), 0.18);
                             }
                         } else {
-                            col = mix(col, vec3(1.0, 1.0, 1.0), 0.22);
+                            col = mix(col, vec3(1.0, 1.0, 1.0), 0.16);
                         }
                     }
                 }
 
-                sdf.fill_keep(vec4(clamp(col, 0.0, 1.0), 0.985));
-                sdf.stroke(vec4(mix(vec3(1.0, 1.0, 1.0), self.pop_col.xyz, 0.45), 0.34), 1.2);
+                sdf.fill_keep(vec4(clamp(col, 0.0, 1.0), 0.99));
+                sdf.stroke(vec4(1.0, 1.0, 1.0, 0.16), 1.0);
                 return sdf.result;
             }
         }
@@ -182,16 +132,21 @@ live_design! {
 
     pub FerricRecapChart = {{FerricRecapChart}} {
         width: Fill,
-        height: 92,
+        height: 152,
         draw_bg: {
             mode: 0.0
             reveal: 1.0
             peak_idx: -1.0
-            pop_col: #C8FF2E
-            sec_col: #FF4D5A
+            light_mode: 0.0
+            pop_col: #FBBF24
+            sec_col: #818CF8
+            ink_col: #F8FAFC
             v0: vec4(0.0, 0.0, 0.0, 0.0)
             v1: vec4(0.0, 0.0, 0.0, 0.0)
             v2: vec4(0.0, 0.0, 0.0, 0.0)
+            v3: vec4(0.0, 0.0, 0.0, 0.0)
+            v4: vec4(0.0, 0.0, 0.0, 0.0)
+            v5: vec4(0.0, 0.0, 0.0, 0.0)
 
             fn sample_v(self, idx: float) -> float {
                 if (idx < 0.5) { return self.v0.x; }
@@ -205,7 +160,27 @@ live_design! {
                 if (idx < 8.5) { return self.v2.x; }
                 if (idx < 9.5) { return self.v2.y; }
                 if (idx < 10.5) { return self.v2.z; }
-                return self.v2.w;
+                if (idx < 11.5) { return self.v2.w; }
+                if (idx < 12.5) { return self.v3.x; }
+                if (idx < 13.5) { return self.v3.y; }
+                if (idx < 14.5) { return self.v3.z; }
+                if (idx < 15.5) { return self.v3.w; }
+                if (idx < 16.5) { return self.v4.x; }
+                if (idx < 17.5) { return self.v4.y; }
+                if (idx < 18.5) { return self.v4.z; }
+                if (idx < 19.5) { return self.v4.w; }
+                if (idx < 20.5) { return self.v5.x; }
+                if (idx < 21.5) { return self.v5.y; }
+                if (idx < 22.5) { return self.v5.z; }
+                return self.v5.w;
+            }
+
+            fn lane_color(self, idx: float) -> vec3 {
+                if (idx < 0.5) { return vec3(0.973, 0.980, 0.988); }
+                if (idx < 1.5) { return vec3(0.220, 0.741, 0.973); }
+                if (idx < 2.5) { return vec3(0.506, 0.549, 0.973); }
+                if (idx < 3.5) { return vec3(0.984, 0.443, 0.522); }
+                return vec3(0.984, 0.749, 0.141);
             }
 
             fn pixel(self) -> vec4 {
@@ -217,13 +192,13 @@ live_design! {
                 let h = max(self.rect_size.y, 1.0);
                 let rev = clamp(self.reveal, 0.02, 1.0);
                 let sdf = Sdf2d::viewport(p);
-                sdf.box(0.5, 0.5, w - 1.0, h - 1.0, 14.0);
-                sdf.fill_keep(vec4(1.0, 1.0, 1.0, 0.075));
-                sdf.stroke(vec4(1.0, 1.0, 1.0, 0.14), 1.0);
+                sdf.box(0.5, 0.5, w - 1.0, h - 1.0, 18.0);
+                sdf.fill_keep(vec4(1.0, 1.0, 1.0, 0.065));
+                sdf.stroke(vec4(1.0, 1.0, 1.0, 0.14), 0.9);
                 let mut res = sdf.result;
 
-                let pad_x = 14.0;
-                let pad_y = 12.0;
+                let pad_x = 16.0;
+                let pad_y = 14.0;
                 let iw = max(w - pad_x * 2.0, 1.0);
                 let ih = max(h - pad_y * 2.0, 1.0);
                 let lx = (p.x - pad_x) / iw;
@@ -233,40 +208,77 @@ live_design! {
                 }
 
                 if (self.mode < 1.5) {
-                    // Mode 1: 12-month animated vertical bar chart
+                    // Mode 1: 12-month sleek studio pulse bars
                     let idx = floor(lx * 12.0);
                     let u = fract(lx * 12.0);
-                    if (u > 0.18 && u < 0.82) {
-                        let val = clamp(self.sample_v(idx), 0.05, 1.0) * rev;
+                    if (u > 0.20 && u < 0.80) {
+                        let val = clamp(self.sample_v(idx), 0.06, 1.0) * rev;
                         let top_y = 1.0 - val;
                         if (ly >= top_y) {
                             let is_peak = step(abs(idx - self.peak_idx), 0.4);
-                            let c = mix(self.pop_col.xyz, self.sec_col.xyz, is_peak);
-                            let shine = 0.85 + 0.15 * smoothstep(1.0, top_y, ly);
-                            let bcol = c * shine;
-                            res = vec4(bcol * 0.95 + res.xyz * 0.05, 0.96);
+                            let c = mix(vec3(0.85, 0.89, 0.96), self.pop_col.xyz, is_peak);
+                            let alpha = mix(0.42, 0.96, is_peak);
+                            res = vec4(mix(res.xyz, c, alpha), max(res.w, alpha));
                         }
                     }
                 } else if (self.mode < 2.5) {
-                    // Mode 2: 5-row horizontal leaderboard bars
+                    // Mode 2: 5-lane harmonious artist evolution bars
                     let idx = floor(ly * 5.0);
                     let u = fract(ly * 5.0);
                     if (u > 0.24 && u < 0.76) {
-                        let val = clamp(self.sample_v(idx), 0.06, 1.0) * rev;
+                        let val = clamp(self.sample_v(idx), 0.05, 1.0) * rev;
                         if (lx <= val) {
-                            let is_first = step(idx, 0.4);
-                            let c = mix(self.pop_col.xyz, self.sec_col.xyz, is_first);
-                            res = vec4(c * 0.94 + res.xyz * 0.06, 0.96);
+                            let c = self.lane_color(idx);
+                            res = vec4(c, 0.92);
                         } else {
-                            res = vec4(res.xyz + vec3(0.08, 0.08, 0.10), clamp(res.w + 0.10, 0.0, 1.0));
+                            res = vec4(mix(res.xyz, vec3(1.0, 1.0, 1.0), 0.07), max(res.w, 0.22));
                         }
                     }
+                } else if (self.mode < 3.5) {
+                    // Mode 3: Smooth continuous 24-Hour Polar Sound Wave Ring
+                    let center = vec2(w * 0.5, h * 0.5);
+                    let rad_max = min(w, h) * 0.44;
+                    let inner_r = rad_max * 0.42;
+                    let rel = p - center;
+                    let dist = length(rel);
+                    let ring_in = smoothstep(1.5, 0.4, abs(dist - inner_r));
+                    let ring_out = smoothstep(1.5, 0.4, abs(dist - rad_max));
+                    res = vec4(mix(res.xyz, vec3(1.0, 1.0, 1.0), ring_in * 0.20 + ring_out * 0.10), max(res.w, 0.24));
+
+                    let mut deg = atan(rel.y, rel.x + 0.0001) * 57.29578 + 90.0;
+                    if (deg < 0.0) { deg += 360.0; }
+                    let hf = deg / 15.0;
+                    let h0_raw = floor(hf);
+                    let h0 = h0_raw - floor(h0_raw / 24.0) * 24.0;
+                    let h1_raw = h0 + 1.0;
+                    let h1 = h1_raw - floor(h1_raw / 24.0) * 24.0;
+                    let ft = fract(hf);
+                    let sm = ft * ft * (3.0 - 2.0 * ft);
+                    let val = mix(self.sample_v(h0), self.sample_v(h1), sm) * rev;
+                    let wave_r = inner_r + 3.0 + (rad_max - inner_r - 5.0) * clamp(val, 0.06, 1.0);
+
+                    if (dist >= inner_r && dist <= wave_r) {
+                        let fill_t = clamp((dist - inner_r) / max(wave_r - inner_r, 1.0), 0.0, 1.0);
+                        let fc = mix(self.sec_col.xyz, self.pop_col.xyz, fill_t * 0.55);
+                        res = vec4(mix(res.xyz, fc, 0.32), max(res.w, 0.45));
+                    }
+                    let stroke = smoothstep(2.4, 0.6, abs(dist - wave_r));
+                    res = vec4(mix(res.xyz, self.sec_col.xyz, stroke * 0.92), max(res.w, stroke * 0.92));
+
+                    // Luminous peak hour indicator beacon
+                    let pk_ang = (self.peak_idx * 15.0 - 90.0) * 0.01745329;
+                    let pk_r = inner_r + 3.0 + (rad_max - inner_r - 5.0) * clamp(self.sample_v(self.peak_idx) * rev, 0.06, 1.0);
+                    let pk_pt = center + vec2(cos(pk_ang) * pk_r, sin(pk_ang) * pk_r);
+                    let pk_d = length(p - pk_pt);
+                    let pk_dot = smoothstep(5.0, 2.2, pk_d);
+                    let pk_halo = exp(-pk_d * pk_d * 0.025) * 0.42;
+                    res = vec4(mix(res.xyz, self.pop_col.xyz, clamp(pk_dot + pk_halo, 0.0, 1.0)), max(res.w, pk_dot));
                 } else {
-                    // Mode 3: Replay vs Discovery animated split gauge
+                    // Mode 4: Smooth Taste Balance Gauge (Replay vs Discovery)
                     if (ly > 0.30 && ly < 0.70) {
                         let split = mix(0.5, clamp(self.v0.x, 0.08, 0.92), rev);
                         let c = mix(self.pop_col.xyz, self.sec_col.xyz, step(split, lx));
-                        res = vec4(c * 0.95 + res.xyz * 0.05, 0.96);
+                        res = vec4(c, 0.94);
                     }
                 }
                 return res;
@@ -3913,14 +3925,35 @@ pub struct DrawRecapStage {
     pop_col: Vec4,
     #[live]
     sec_col: Vec4,
+    #[live]
+    ink_col: Vec4,
+    #[live(0.0_f32)]
+    light_mode: f32,
     #[live(0.0_f32)]
     slide_id: f32,
     #[live(0.0_f32)]
     phase: f32,
+    #[live(0.2_f32)]
+    audio_level: f32,
     #[live(0.0_f32)]
     story_prog: f32,
     #[live(0.0_f32)]
     confetti_t: f32,
+    #[live(0.0_f32)]
+    wipe_t: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecapChapterPalette {
+    pub bg_top: Vec4,
+    pub bg_bot: Vec4,
+    pub silk_a: Vec4,
+    pub silk_c: Vec4,
+    pub pop: Vec4,
+    pub sec: Vec4,
+    pub ink: Vec4,
+    pub muted: Vec4,
+    pub is_light: bool,
 }
 
 #[derive(Live, LiveHook, Widget)]
@@ -3946,59 +3979,139 @@ pub struct FerricRecapStage {
     target_pop: Vec4,
     #[rust]
     target_sec: Vec4,
+    #[rust]
+    target_ink: Vec4,
+    #[rust]
+    target_light: f32,
+    #[rust]
+    target_audio: f32,
 }
 
 impl FerricRecapStage {
-    fn palette_for_slide(slide: usize) -> (Vec4, Vec4, Vec4, Vec4) {
+    pub fn palette_for_slide(slide: usize) -> RecapChapterPalette {
+        let ink = vec4(0.973, 0.980, 0.988, 1.0);
+        let muted = vec4(0.722, 0.753, 0.831, 1.0);
         match slide {
-            0 => (
-                vec4(0.027, 0.043, 0.165, 1.0),
-                vec4(0.063, 0.114, 0.361, 1.0),
-                vec4(0.784, 1.0, 0.180, 1.0),
-                vec4(1.0, 0.302, 0.353, 1.0),
-            ),
-            1 => (
-                vec4(0.086, 0.031, 0.043, 1.0),
-                vec4(0.243, 0.071, 0.047, 1.0),
-                vec4(1.0, 0.420, 0.169, 1.0),
-                vec4(1.0, 0.878, 0.510, 1.0),
-            ),
-            2 => (
-                vec4(0.106, 0.016, 0.141, 1.0),
-                vec4(0.278, 0.043, 0.306, 1.0),
-                vec4(1.0, 0.243, 0.541, 1.0),
-                vec4(1.0, 0.824, 0.247, 1.0),
-            ),
-            3 => (
-                vec4(0.016, 0.102, 0.082, 1.0),
-                vec4(0.039, 0.239, 0.192, 1.0),
-                vec4(0.169, 0.949, 0.612, 1.0),
-                vec4(0.608, 1.0, 0.808, 1.0),
-            ),
-            4 => (
-                vec4(0.102, 0.051, 0.027, 1.0),
-                vec4(0.278, 0.137, 0.063, 1.0),
-                vec4(1.0, 0.608, 0.259, 1.0),
-                vec4(1.0, 0.898, 0.722, 1.0),
-            ),
-            5 => (
-                vec4(0.078, 0.027, 0.169, 1.0),
-                vec4(0.200, 0.071, 0.420, 1.0),
-                vec4(0.835, 0.482, 1.0, 1.0),
-                vec4(0.435, 1.0, 0.914, 1.0),
-            ),
-            6 => (
-                vec4(0.133, 0.031, 0.063, 1.0),
-                vec4(0.337, 0.094, 0.161, 1.0),
-                vec4(1.0, 0.478, 0.361, 1.0),
-                vec4(1.0, 0.769, 0.816, 1.0),
-            ),
-            _ => (
-                vec4(0.047, 0.039, 0.059, 1.0),
-                vec4(0.176, 0.118, 0.063, 1.0),
-                vec4(1.0, 0.820, 0.400, 1.0),
-                vec4(1.0, 0.353, 0.173, 1.0),
-            ),
+            0 => RecapChapterPalette {
+                // Overture: Obsidian Indigo + Warm Amber
+                bg_top: vec4(0.027, 0.031, 0.059, 1.0),
+                bg_bot: vec4(0.118, 0.227, 0.541, 1.0),
+                silk_a: vec4(0.310, 0.275, 0.898, 1.0),
+                silk_c: vec4(0.851, 0.467, 0.024, 1.0),
+                pop: vec4(0.984, 0.749, 0.141, 1.0),
+                sec: vec4(0.506, 0.549, 0.973, 1.0),
+                ink,
+                muted,
+                is_light: false,
+            },
+            1 => RecapChapterPalette {
+                // #1 Track: Smoked Burgundy + Champagne Rose
+                bg_top: vec4(0.063, 0.027, 0.043, 1.0),
+                bg_bot: vec4(0.298, 0.020, 0.098, 1.0),
+                silk_a: vec4(0.745, 0.071, 0.235, 1.0),
+                silk_c: vec4(0.851, 0.467, 0.024, 1.0),
+                pop: vec4(0.984, 0.443, 0.522, 1.0),
+                sec: vec4(0.992, 0.902, 0.541, 1.0),
+                ink,
+                muted,
+                is_light: false,
+            },
+            2 => RecapChapterPalette {
+                // Top 5 Songs: Deep Sapphire + Ice Cyan
+                bg_top: vec4(0.024, 0.047, 0.102, 1.0),
+                bg_bot: vec4(0.118, 0.106, 0.294, 1.0),
+                silk_a: vec4(0.008, 0.518, 0.780, 1.0),
+                silk_c: vec4(0.388, 0.400, 0.945, 1.0),
+                pop: vec4(0.220, 0.741, 0.973, 1.0),
+                sec: vec4(0.647, 0.706, 0.988, 1.0),
+                ink,
+                muted,
+                is_light: false,
+            },
+            3 => RecapChapterPalette {
+                // Top Artists: Abyssal Emerald + Luminous Mint
+                bg_top: vec4(0.020, 0.059, 0.051, 1.0),
+                bg_bot: vec4(0.024, 0.306, 0.231, 1.0),
+                silk_a: vec4(0.020, 0.588, 0.412, 1.0),
+                silk_c: vec4(0.051, 0.580, 0.533, 1.0),
+                pop: vec4(0.204, 0.827, 0.600, 1.0),
+                sec: vec4(0.655, 0.953, 0.816, 1.0),
+                ink,
+                muted,
+                is_light: false,
+            },
+            4 => RecapChapterPalette {
+                // 12-Month Artist Evolution: Deep Slate Carbon + Sky Blue
+                bg_top: vec4(0.031, 0.039, 0.067, 1.0),
+                bg_bot: vec4(0.118, 0.161, 0.231, 1.0),
+                silk_a: vec4(0.145, 0.388, 0.922, 1.0),
+                silk_c: vec4(0.486, 0.227, 0.929, 1.0),
+                pop: vec4(0.220, 0.741, 0.973, 1.0),
+                sec: vec4(0.769, 0.710, 0.992, 1.0),
+                ink,
+                muted,
+                is_light: false,
+            },
+            5 => RecapChapterPalette {
+                // Top Albums: Velvet Espresso + Warm Copper
+                bg_top: vec4(0.067, 0.039, 0.027, 1.0),
+                bg_bot: vec4(0.271, 0.102, 0.012, 1.0),
+                silk_a: vec4(0.761, 0.255, 0.047, 1.0),
+                silk_c: vec4(0.851, 0.467, 0.024, 1.0),
+                pop: vec4(0.984, 0.573, 0.235, 1.0),
+                sec: vec4(0.992, 0.902, 0.541, 1.0),
+                ink,
+                muted,
+                is_light: false,
+            },
+            6 => RecapChapterPalette {
+                // 24-Hour Rhythm: Midnight Ultramarine + Dawn Gold
+                bg_top: vec4(0.024, 0.035, 0.094, 1.0),
+                bg_bot: vec4(0.059, 0.090, 0.165, 1.0),
+                silk_a: vec4(0.114, 0.306, 0.847, 1.0),
+                silk_c: vec4(0.051, 0.580, 0.533, 1.0),
+                pop: vec4(0.984, 0.749, 0.141, 1.0),
+                sec: vec4(0.176, 0.831, 0.749, 1.0),
+                ink,
+                muted,
+                is_light: false,
+            },
+            7 => RecapChapterPalette {
+                // Sound Chapters: Smoked Plum + Soft Coral
+                bg_top: vec4(0.059, 0.027, 0.078, 1.0),
+                bg_bot: vec4(0.231, 0.027, 0.392, 1.0),
+                silk_a: vec4(0.576, 0.200, 0.918, 1.0),
+                silk_c: vec4(0.882, 0.114, 0.282, 1.0),
+                pop: vec4(0.984, 0.443, 0.522, 1.0),
+                sec: vec4(0.847, 0.706, 0.996, 1.0),
+                ink,
+                muted,
+                is_light: false,
+            },
+            8 => RecapChapterPalette {
+                // Taste Profile: Deep Petrol + Aqua
+                bg_top: vec4(0.020, 0.055, 0.078, 1.0),
+                bg_bot: vec4(0.047, 0.290, 0.431, 1.0),
+                silk_a: vec4(0.031, 0.569, 0.698, 1.0),
+                silk_c: vec4(0.851, 0.467, 0.024, 1.0),
+                pop: vec4(0.133, 0.827, 0.933, 1.0),
+                sec: vec4(0.984, 0.749, 0.141, 1.0),
+                ink,
+                muted,
+                is_light: false,
+            },
+            _ => RecapChapterPalette {
+                // Finale: Obsidian Gold + Warm Ember
+                bg_top: vec4(0.035, 0.031, 0.055, 1.0),
+                bg_bot: vec4(0.118, 0.106, 0.294, 1.0),
+                silk_a: vec4(0.706, 0.325, 0.035, 1.0),
+                silk_c: vec4(0.918, 0.345, 0.047, 1.0),
+                pop: vec4(0.984, 0.749, 0.141, 1.0),
+                sec: vec4(0.984, 0.573, 0.235, 1.0),
+                ink,
+                muted,
+                is_light: false,
+            },
         }
     }
 
@@ -4040,15 +4153,28 @@ impl Widget for FerricRecapStage {
             };
             self.last_anim_t = nf.time;
             self.draw_bg.phase = (self.draw_bg.phase + dt) % 6283.18;
-            self.draw_bg.story_prog = (self.draw_bg.story_prog + dt * 0.14).min(1.0);
+            self.draw_bg.story_prog = (self.draw_bg.story_prog + dt * 0.12).min(1.0);
             if self.draw_bg.confetti_t > 0.0 {
-                self.draw_bg.confetti_t = (self.draw_bg.confetti_t - dt * 0.38).max(0.0);
+                self.draw_bg.confetti_t = (self.draw_bg.confetti_t - dt * 0.36).max(0.0);
             }
-            let k = (dt * 7.5).min(1.0);
+            if self.draw_bg.wipe_t > 0.0 {
+                self.draw_bg.wipe_t = (self.draw_bg.wipe_t - dt * 2.1).max(0.0);
+            }
+            let synth_beat = (0.5 + 0.5 * (self.draw_bg.phase * 3.7).sin()).powi(2) * 0.26;
+            let eff_audio = if self.target_audio > 0.04 {
+                self.target_audio
+            } else {
+                synth_beat
+            };
+            self.draw_bg.audio_level +=
+                (eff_audio - self.draw_bg.audio_level) * (dt * 9.0).min(1.0);
+            let k = (dt * 8.5).min(1.0);
             self.draw_bg.bg_top = Self::lerp_v4(self.draw_bg.bg_top, self.target_bg_top, k);
             self.draw_bg.bg_bot = Self::lerp_v4(self.draw_bg.bg_bot, self.target_bg_bot, k);
             self.draw_bg.pop_col = Self::lerp_v4(self.draw_bg.pop_col, self.target_pop, k);
             self.draw_bg.sec_col = Self::lerp_v4(self.draw_bg.sec_col, self.target_sec, k);
+            self.draw_bg.ink_col = Self::lerp_v4(self.draw_bg.ink_col, self.target_ink, k);
+            self.draw_bg.light_mode += (self.target_light - self.draw_bg.light_mode) * k;
             self.anim_frame = cx.new_next_frame();
             self.draw_bg.redraw(cx);
         }
@@ -4063,34 +4189,43 @@ impl Widget for FerricRecapStage {
 impl FerricRecapStageRef {
     pub fn set_state(&self, cx: &mut Cx, active: bool, slide: usize, trigger_confetti: bool) {
         if let Some(mut inner) = self.borrow_mut() {
-            let (bt, bb, pop, sec) = FerricRecapStage::palette_for_slide(slide);
+            let pal = FerricRecapStage::palette_for_slide(slide);
             let was_active = inner.active;
             inner.active = active;
-            inner.target_bg_top = bt;
-            inner.target_bg_bot = bb;
-            inner.target_pop = pop;
-            inner.target_sec = sec;
+            inner.target_bg_top = pal.bg_top;
+            inner.target_bg_bot = pal.bg_bot;
+            inner.target_pop = pal.silk_a;
+            inner.target_sec = pal.silk_c;
+            inner.target_ink = pal.pop;
+            inner.target_light = if pal.is_light { 1.0 } else { 0.0 };
             if !was_active && active {
-                inner.draw_bg.bg_top = bt;
-                inner.draw_bg.bg_bot = bb;
-                inner.draw_bg.pop_col = pop;
-                inner.draw_bg.sec_col = sec;
+                inner.draw_bg.bg_top = pal.bg_top;
+                inner.draw_bg.bg_bot = pal.bg_bot;
+                inner.draw_bg.pop_col = pal.silk_a;
+                inner.draw_bg.sec_col = pal.silk_c;
+                inner.draw_bg.ink_col = pal.pop;
+                inner.draw_bg.light_mode = inner.target_light;
             }
             if (inner.draw_bg.slide_id - slide as f32).abs() > 0.1 || !was_active {
                 inner.draw_bg.story_prog = 0.08;
             }
             inner.draw_bg.slide_id = slide as f32;
-            if trigger_confetti {
-                inner.draw_bg.confetti_t = 1.0;
-            }
+            let _ = trigger_confetti;
+            inner.draw_bg.confetti_t = 0.0;
+            inner.draw_bg.wipe_t = 0.0;
             inner.sync_frame(cx);
             inner.draw_bg.redraw(cx);
         }
     }
 
-    pub fn chapter_colors(slide: usize) -> (Vec4, Vec4) {
-        let (_, _, pop, sec) = FerricRecapStage::palette_for_slide(slide);
-        (pop, sec)
+    pub fn set_audio_level(&self, level: f32) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.target_audio = level.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn chapter_palette(slide: usize) -> RecapChapterPalette {
+        FerricRecapStage::palette_for_slide(slide)
     }
 }
 
@@ -4105,16 +4240,26 @@ pub struct DrawRecapChart {
     reveal: f32,
     #[live(-1.0_f32)]
     peak_idx: f32,
+    #[live(0.0_f32)]
+    light_mode: f32,
     #[live]
     pop_col: Vec4,
     #[live]
     sec_col: Vec4,
+    #[live]
+    ink_col: Vec4,
     #[live]
     v0: Vec4,
     #[live]
     v1: Vec4,
     #[live]
     v2: Vec4,
+    #[live]
+    v3: Vec4,
+    #[live]
+    v4: Vec4,
+    #[live]
+    v5: Vec4,
 }
 
 #[derive(Live, LiveHook, Widget)]
@@ -4144,7 +4289,7 @@ impl Widget for FerricRecapChart {
                 0.016
             };
             self.last_t = nf.time;
-            self.draw_bg.reveal = (self.draw_bg.reveal + dt * 1.9).min(1.0);
+            self.draw_bg.reveal = (self.draw_bg.reveal + dt * 2.1).min(1.0);
             if self.draw_bg.reveal >= 0.999 {
                 self.draw_bg.reveal = 1.0;
                 self.animating = false;
@@ -4166,29 +4311,35 @@ impl Widget for FerricRecapChart {
 }
 
 impl FerricRecapChartRef {
-    pub fn set_chart(
+    pub fn set_chart_24(
         &self,
         cx: &mut Cx,
         mode: u8,
-        values: &[f32; 12],
+        values: &[f32; 24],
         peak_idx: i32,
-        pop_col: Vec4,
-        sec_col: Vec4,
+        pal: RecapChapterPalette,
+        animate: bool,
     ) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.draw_bg.mode = f32::from(mode);
             inner.draw_bg.peak_idx = peak_idx as f32;
-            inner.draw_bg.pop_col = pop_col;
-            inner.draw_bg.sec_col = sec_col;
+            inner.draw_bg.light_mode = if pal.is_light { 1.0 } else { 0.0 };
+            inner.draw_bg.pop_col = pal.pop;
+            inner.draw_bg.sec_col = pal.sec;
+            inner.draw_bg.ink_col = pal.ink;
             inner.draw_bg.v0 = vec4(values[0], values[1], values[2], values[3]);
             inner.draw_bg.v1 = vec4(values[4], values[5], values[6], values[7]);
             inner.draw_bg.v2 = vec4(values[8], values[9], values[10], values[11]);
-            if mode > 0 {
-                inner.draw_bg.reveal = 0.05;
+            inner.draw_bg.v3 = vec4(values[12], values[13], values[14], values[15]);
+            inner.draw_bg.v4 = vec4(values[16], values[17], values[18], values[19]);
+            inner.draw_bg.v5 = vec4(values[20], values[21], values[22], values[23]);
+            if mode > 0 && animate {
+                inner.draw_bg.reveal = 0.06;
                 inner.animating = true;
                 inner.last_t = 0.0;
                 inner.anim_frame = cx.new_next_frame();
             } else {
+                inner.draw_bg.reveal = 1.0;
                 inner.animating = false;
                 inner.anim_frame = NextFrame::default();
             }

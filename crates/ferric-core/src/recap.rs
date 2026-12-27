@@ -22,6 +22,10 @@ pub struct RecapArtistStat {
     pub longest_streak_days: u32,
     /// Plays per calendar month (`[0]` = Jan .. `[11]` = Dec) for Top Artist Sprint chart.
     pub monthly_plays: [u64; 12],
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub top_track_title: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +45,10 @@ pub struct RecapEra {
     pub top_track_title: String,
     pub plays: u64,
     pub vibe_tagline: String,
+    #[serde(default)]
+    pub top_track_id: String,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +265,8 @@ pub fn build_annual_recap(
         listened_ms: u64,
         monthly: [u64; 12],
         days: Vec<i64>,
+        thumbnail_url: Option<String>,
+        track_counts: HashMap<String, (u64, Option<String>)>,
     }
     let mut track_map: HashMap<String, RecapTrackStat> = HashMap::new();
     let mut artist_map: HashMap<String, ArtistAccum> = HashMap::new();
@@ -330,11 +340,26 @@ pub fn build_annual_recap(
                 listened_ms: 0,
                 monthly: [0; 12],
                 days: Vec::new(),
+                thumbnail_url: row.thumbnail_url.clone(),
+                track_counts: HashMap::new(),
             });
             entry.plays = entry.plays.saturating_add(1);
             entry.listened_ms = entry.listened_ms.saturating_add(row.listened_ms);
             entry.monthly[m_idx] = entry.monthly[m_idx].saturating_add(1);
             entry.days.push(rday);
+            if entry.thumbnail_url.is_none() && row.thumbnail_url.is_some() {
+                entry.thumbnail_url = row.thumbnail_url.clone();
+            }
+            if clean_title != "Unknown Track" {
+                let tc = entry
+                    .track_counts
+                    .entry(clean_title.to_string())
+                    .or_insert_with(|| (0, row.thumbnail_url.clone()));
+                tc.0 = tc.0.saturating_add(1);
+                if tc.1.is_none() && row.thumbnail_url.is_some() {
+                    tc.1 = row.thumbnail_url.clone();
+                }
+            }
         }
 
         if !clean_album.is_empty() && !clean_album.eq_ignore_ascii_case("single") {
@@ -444,12 +469,22 @@ pub fn build_annual_recap(
         .map(|mut acc| {
             acc.days.sort_unstable();
             let streak = compute_longest_streak(&acc.days);
+            let best_track = acc
+                .track_counts
+                .into_iter()
+                .max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.0.cmp(&a.0)));
+            let (top_track_title, best_thumb) = match best_track {
+                Some((t, (_, thumb))) => (t, thumb),
+                None => (String::new(), None),
+            };
             RecapArtistStat {
                 artist: acc.display,
                 plays: acc.plays,
                 listened_ms: acc.listened_ms,
                 longest_streak_days: streak,
                 monthly_plays: acc.monthly,
+                thumbnail_url: best_thumb.or(acc.thumbnail_url),
+                top_track_title,
             }
         })
         .collect();
@@ -497,10 +532,14 @@ pub fn build_annual_recap(
         let mut min_m = 11usize;
         let mut max_m = 0usize;
         let mut a_cnt: HashMap<String, (String, u64)> = HashMap::new();
-        let mut t_cnt: HashMap<&str, u64> = HashMap::new();
+        let mut t_cnt: HashMap<&str, (u64, &str, Option<&str>)> = HashMap::new();
+        let mut fallback_thumb: Option<&str> = None;
         for &(row, m_idx) in bucket {
             min_m = min_m.min(m_idx);
             max_m = max_m.max(m_idx);
+            if fallback_thumb.is_none() && row.thumbnail_url.is_some() {
+                fallback_thumb = row.thumbnail_url.as_deref();
+            }
             let artist = row.artist.trim();
             if !artist.is_empty() {
                 let entry = a_cnt
@@ -510,7 +549,13 @@ pub fn build_annual_recap(
             }
             let title = row.title.trim();
             if !title.is_empty() {
-                *t_cnt.entry(title).or_insert(0) += 1;
+                let te = t_cnt
+                    .entry(title)
+                    .or_insert_with(|| (0, row.track_id.as_str(), row.thumbnail_url.as_deref()));
+                te.0 = te.0.saturating_add(1);
+                if te.2.is_none() && row.thumbnail_url.is_some() {
+                    te.2 = row.thumbnail_url.as_deref();
+                }
             }
         }
         let top_artist = a_cnt
@@ -518,11 +563,23 @@ pub fn build_annual_recap(
             .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
             .map(|(k, _)| k)
             .unwrap_or_else(|| "Various Artists".to_string());
-        let top_track_title = t_cnt
+        let (top_track_title, top_track_id, era_thumb) = t_cnt
             .into_iter()
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
-            .map(|(k, _)| k.to_string())
-            .unwrap_or_default();
+            .max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.0.cmp(a.0)))
+            .map(|(title, (_, tid, thumb))| {
+                (
+                    title.to_string(),
+                    tid.to_string(),
+                    thumb.or(fallback_thumb).map(ToOwned::to_owned),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    String::new(),
+                    String::new(),
+                    fallback_thumb.map(ToOwned::to_owned),
+                )
+            });
         let plays = bucket.len() as u64;
         let vibe_tagline = if plays >= 60 {
             format!("Heavy rotation era led by {top_artist}")
@@ -536,6 +593,8 @@ pub fn build_annual_recap(
             top_track_title,
             plays,
             vibe_tagline,
+            top_track_id,
+            thumbnail_url: era_thumb,
         });
     }
 
@@ -740,9 +799,11 @@ mod tests {
         assert_eq!(recap.top_tracks[0].track_id, "t1");
         assert_eq!(recap.top_tracks[0].plays, 3);
         assert_eq!(recap.top_artists[0].artist, "Artist A");
+        assert_eq!(recap.top_artists[0].top_track_title, "Night");
         assert_eq!(recap.top_artists[0].monthly_plays[0], 2);
         assert_eq!(recap.top_artists[0].monthly_plays[10], 1);
         assert_eq!(recap.eras.len(), 3);
+        assert_eq!(recap.eras[0].top_track_id, "t1");
         assert_eq!(recap.device_mix.len(), 2);
         assert_eq!(recap.persona_name, "Night Owl");
         assert_eq!(recap.available_years, vec![2026, 2025]);

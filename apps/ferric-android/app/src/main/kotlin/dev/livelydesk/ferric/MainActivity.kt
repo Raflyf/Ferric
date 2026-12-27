@@ -481,6 +481,14 @@ private fun FerricMainShell(
         }
     }
 
+    LaunchedEffect(hasActiveSheets, showFullPlayer, activeTab, state.activeDetail?.id, palette.isLiquidGlass) {
+        if (palette.isLiquidGlass && hasActiveSheets) {
+            sheetBackdrop.requestRefresh()
+            withFrameNanos { }
+            sheetBackdrop.requestRefresh()
+        }
+    }
+
     val hasFullScreenOverlay = showFullPlayer || showSocialSheet || showShareCardSheet || showRecapSheet
 
     LaunchedEffect(activeTab, outgoingTab, state.activeDetail?.id, hasFullScreenOverlay, state.currentTrack?.id, palette.isLiquidGlass) {
@@ -1439,6 +1447,17 @@ private fun FerricMainShell(
             RecapSheet(
                 recap = state.annualRecap,
                 selectedYear = recapYear,
+                isAudioPlaying = state.activeDisplayIsPlaying(),
+                audioEnergyProvider = {
+                    val bins = store.playbackProgress.value.spectrumBins
+                    if (bins.size >= 3) {
+                        ((bins[0] + bins[1] + bins[2]) / 3000f).coerceIn(0f, 1f)
+                    } else if (state.activeDisplayIsPlaying()) {
+                        0.32f
+                    } else {
+                        0f
+                    }
+                },
                 onSelectYear = { yr ->
                     recapYear = yr
                     store.loadAnnualRecap(yr)
@@ -1454,8 +1473,11 @@ private fun FerricMainShell(
                     } else {
                         val ytVid = stat.trackId.removePrefix("yt:video:")
                             .takeIf { stat.trackId.startsWith("yt:video:") && it.isNotBlank() }
-                        val spId = stat.trackId.removePrefix("sp:track:")
-                            .takeIf { stat.trackId.startsWith("sp:track:") && it.isNotBlank() }
+                        val spId = when {
+                            stat.trackId.startsWith("spotify:") -> stat.trackId.removePrefix("spotify:")
+                            stat.trackId.startsWith("sp:track:") -> stat.trackId.removePrefix("sp:track:")
+                            else -> null
+                        }?.takeIf { it.isNotBlank() }
                         val synth = uniffi.ferric_mobile_ffi.FfiTrack(
                             id = stat.trackId,
                             title = stat.title,
@@ -1479,6 +1501,51 @@ private fun FerricMainShell(
                             liked = false,
                         )
                         store.playQueue(listOf(synth), 0, "Year in Sound")
+                    }
+                },
+                onPlayEra = { era ->
+                    val targetId = era.topTrackId
+                    val existing = if (targetId.isNotBlank()) {
+                        state.tracks.firstOrNull { it.id == targetId }
+                            ?: state.likedTracks.firstOrNull { it.id == targetId }
+                            ?: state.recentTracks.firstOrNull { it.id == targetId }
+                            ?: state.localTracks.firstOrNull { it.id == targetId }
+                    } else {
+                        null
+                    }
+                    if (existing != null) {
+                        store.playQueue(listOf(existing), 0, "Year in Sound · ${era.label}")
+                    } else if (targetId.isNotBlank()) {
+                        val ytVid = targetId.removePrefix("yt:video:")
+                            .takeIf { targetId.startsWith("yt:video:") && it.isNotBlank() }
+                        val spId = when {
+                            targetId.startsWith("spotify:") -> targetId.removePrefix("spotify:")
+                            targetId.startsWith("sp:track:") -> targetId.removePrefix("sp:track:")
+                            else -> null
+                        }?.takeIf { it.isNotBlank() }
+                        val synth = uniffi.ferric_mobile_ffi.FfiTrack(
+                            id = targetId,
+                            title = era.topTrackTitle.ifBlank { era.topArtist },
+                            artist = era.topArtist,
+                            album = "",
+                            durationMs = 0uL,
+                            path = null,
+                            source = if (spId != null) {
+                                uniffi.ferric_mobile_ffi.FfiTrackSource.SPOTIFY
+                            } else {
+                                uniffi.ferric_mobile_ffi.FfiTrackSource.YOU_TUBE_MUSIC
+                            },
+                            codec = "OPUS",
+                            sampleRate = 48_000u,
+                            bitDepth = 16u,
+                            bitrateKbps = 160u,
+                            spotifyId = spId,
+                            youtubeVideoId = ytVid,
+                            thumbnailUrl = era.thumbnailUrl,
+                            replayGainDb = 0,
+                            liked = false,
+                        )
+                        store.playQueue(listOf(synth), 0, "Year in Sound · ${era.label}")
                     }
                 },
                 onSyncHistory = {
@@ -1584,9 +1651,15 @@ private fun FerricMainShell(
         }
 
         // Layer 4: In-Window Optical Liquid Glass Sheet Portal matching Home Pill optics
+        val activeSheetBackdrop = when {
+            showFullPlayer && fullPlayerBackdrop.hasRecorded -> fullPlayerBackdrop
+            sheetBackdrop.hasRecorded -> sheetBackdrop
+            !showFullPlayer && backdropState.hasRecorded -> backdropState
+            else -> sheetBackdrop
+        }
         FerricSheetPortalOverlay(
             host = sheetHost,
-            sheetBackdrop = if (showFullPlayer && fullPlayerBackdrop.hasRecorded) fullPlayerBackdrop else sheetBackdrop,
+            sheetBackdrop = activeSheetBackdrop,
         )
 
         // Layer 4b: Non-interactive seasonal ambient particles mounted ABOVE sheets and OUTSIDE all
@@ -1895,8 +1968,13 @@ private fun FerricMainShell(
                 showCreatePlaylistDialog = false
                 pendingTrackForNewPlaylist = null
             },
+            modifier = dev.livelydesk.ferric.ui.theme.ferricDialogGlassModifier(palette),
             containerColor = ferricDialogContainerColor(palette),
-            title = { Text("New Playlist", color = palette.textPrimary) },
+            tonalElevation = 0.dp,
+            title = {
+                dev.livelydesk.ferric.ui.theme.FerricLiquidDialogWindow()
+                Text("New Playlist", color = palette.textPrimary)
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(

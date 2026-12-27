@@ -50,17 +50,32 @@ object RecapPosterRenderer {
             val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = LinearGradient(
                     0f, 0f, w.toFloat(), h.toFloat(),
-                    intArrayOf(0xFF06070B.toInt(), 0xFF10131D.toInt(), blendDark(accentArgb, 0.24f)),
-                    floatArrayOf(0f, 0.56f, 1f),
+                    intArrayOf(0xFF070B2A.toInt(), 0xFF131D58.toInt(), blendDark(accentArgb, 0.34f)),
+                    floatArrayOf(0f, 0.54f, 1f),
                     Shader.TileMode.CLAMP,
                 )
             }
             canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), bgPaint)
 
+            // Concentric editorial vinyl rings in upper-right corner
+            val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 3f
+                color = (accentArgb and 0x00FFFFFF) or (0x36 shl 24)
+            }
+            for (r in 1..6) {
+                canvas.drawCircle(w * 0.90f, h * 0.14f, 110f + r * 72f, ringPaint)
+            }
             val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = (accentArgb and 0x00FFFFFF) or (0x2E shl 24)
+                color = (accentArgb and 0x00FFFFFF) or (0x34 shl 24)
             }
             canvas.drawCircle(w * 0.85f, h * 0.14f, 340f, glowPaint)
+            val borderFrame = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 4f
+                color = (accentArgb and 0x00FFFFFF) or (0x44 shl 24)
+            }
+            canvas.drawRoundRect(RectF(28f, 28f, w - 28f, h - 28f), 44f, 44f, borderFrame)
 
             val kicker = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = accentArgb

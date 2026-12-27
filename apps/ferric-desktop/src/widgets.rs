@@ -17,7 +17,262 @@ live_design! {
     pub DrawLyricsText = {{DrawLyricsText}} {}
     pub DrawAmbientStage = {{DrawAmbientStage}} {}
     pub DrawSeasonalOverlay = {{DrawSeasonalOverlay}} {}
+    pub DrawRecapStage = {{DrawRecapStage}} {}
+    pub DrawRecapChart = {{DrawRecapChart}} {}
     pub DrawColorPicker = {{DrawColorPicker}} {}
+
+    pub FerricRecapStage = {{FerricRecapStage}} {
+        width: Fill,
+        height: Fill,
+        draw_bg: {
+            bg_top: #070B2A
+            bg_bot: #101D5C
+            pop_col: #C8FF2E
+            sec_col: #FF4D5A
+            slide_id: 0.0
+            phase: 0.0
+            story_prog: 0.0
+            confetti_t: 0.0
+
+            fn h21(self, p: vec2) -> float {
+                let q = fract(p * vec2(123.34, 456.21));
+                let r = q + dot(q, q + 45.32);
+                return fract(r.x * r.y);
+            }
+
+            fn pixel(self) -> vec4 {
+                let p = self.pos * self.rect_size;
+                let uv = self.pos;
+                let w = max(self.rect_size.x, 1.0);
+                let h = max(self.rect_size.y, 1.0);
+                let aspect = w / h;
+                let t = self.phase;
+                let sdf = Sdf2d::viewport(p);
+                sdf.box(0.5, 0.5, w - 1.0, h - 1.0, 22.0);
+
+                // Bold diagonal editorial gradient + drifting spotlight
+                let grad_t = clamp(uv.y * 0.78 + uv.x * 0.22, 0.0, 1.0);
+                let mut col = mix(self.bg_top.xyz, self.bg_bot.xyz, grad_t);
+                let spot_c = vec2(0.80 + 0.06 * sin(t * 0.42), 0.20 + 0.05 * cos(t * 0.34));
+                let sd = length((uv - spot_c) * vec2(aspect, 1.0));
+                col += self.pop_col.xyz * (exp(-sd * sd * 2.2) * 0.22);
+                let spot2 = vec2(0.16 + 0.05 * cos(t * 0.31), 0.84 + 0.04 * sin(t * 0.37));
+                let sd2 = length((uv - spot2) * vec2(aspect, 1.0));
+                col += self.sec_col.xyz * (exp(-sd2 * sd2 * 2.8) * 0.14);
+
+                let sid = self.slide_id;
+                if (sid < 0.5) {
+                    // 0: Opening Overture — rotating concentric vinyl grooves + pulse rings
+                    let d = length((uv - vec2(0.86, 0.26)) * vec2(aspect, 1.0));
+                    let ring = smoothstep(0.012, 0.002, abs(fract(d * 8.5 - t * 0.14) - 0.5) * 0.12);
+                    let fade = smoothstep(1.15, 0.12, d);
+                    col += mix(self.pop_col.xyz, self.sec_col.xyz, 0.35) * (ring * fade * 0.20);
+                } else if (sid < 1.5) {
+                    // 1: Top Song Quiz — rotating 16-ray festival sunburst
+                    let rel = (uv - vec2(0.5, 0.48)) * vec2(aspect, 1.0);
+                    let ang = atan(rel.y, rel.x + 0.0001) + t * 0.16;
+                    let rays = smoothstep(0.35, 0.85, 0.5 + 0.5 * sin(ang * 16.0));
+                    let rfade = smoothstep(0.05, 0.55, length(rel));
+                    col += mix(self.pop_col.xyz, self.sec_col.xyz, 0.4) * (rays * rfade * 0.11);
+                } else if (sid < 2.5) {
+                    // 2: Top 5 Songs — animated equalizer spectrum bars across lower third
+                    let cell = floor(uv.x * 18.0);
+                    let fx = fract(uv.x * 18.0);
+                    let bar_h = 0.08 + 0.18 * (0.5 + 0.5 * sin(t * (2.2 + self.h21(vec2(cell, 3.1)) * 1.6) + cell * 0.9));
+                    let in_x = smoothstep(0.08, 0.18, fx) * smoothstep(0.92, 0.82, fx);
+                    let in_y = smoothstep(1.0 - bar_h - 0.01, 1.0 - bar_h + 0.01, uv.y);
+                    col += mix(self.pop_col.xyz, self.sec_col.xyz, fract(cell * 0.5)) * (in_x * in_y * 0.16);
+                } else if (sid < 3.5) {
+                    // 3: Top Artists & Sprint — racetrack horizon lines + sweeping light beam
+                    let line_y = smoothstep(0.025, 0.004, abs(fract(uv.y * 8.0) - 0.5) * 0.125);
+                    col += vec3(1.0, 1.0, 1.0) * (line_y * 0.05);
+                    let beam_x = fract(t * 0.22) * 1.4 - 0.2;
+                    let beam = exp(-abs(uv.x - beam_x) * 9.0) * exp(-abs(uv.y - 0.34) * 28.0);
+                    col += self.pop_col.xyz * (beam * 0.30);
+                } else if (sid < 4.5) {
+                    // 4: Top Albums — vinyl silhouette resting in bottom right
+                    let d = length((uv - vec2(0.90, 0.82)) * vec2(aspect, 1.0));
+                    let disc = smoothstep(0.54, 0.52, d);
+                    let grooves = smoothstep(0.014, 0.003, abs(fract(d * 24.0) - 0.5) * 0.06) * smoothstep(0.18, 0.22, d) * disc;
+                    let label = smoothstep(0.17, 0.15, d);
+                    col = mix(col, col * 0.45, disc * 0.65);
+                    col += self.pop_col.xyz * (grooves * 0.18);
+                    col = mix(col, self.sec_col.xyz * 0.62, label * 0.72);
+                } else if (sid < 5.5) {
+                    // 5: Persona & Pulse — 24h orbital clock arc
+                    let rel = (uv - vec2(0.76, 0.44)) * vec2(aspect, 1.0);
+                    let d = length(rel);
+                    let ring = smoothstep(0.016, 0.003, abs(d - 0.34));
+                    let ang = atan(rel.y, rel.x + 0.0001) - t * 0.45;
+                    let arc = smoothstep(0.2, 0.9, 0.5 + 0.5 * sin(ang));
+                    col += self.pop_col.xyz * (ring * (0.14 + 0.32 * arc));
+                } else if (sid < 6.5) {
+                    // 6: Sound Eras — flowing topographic soundwaves
+                    for b in 0..3 {
+                        let fb = float(b);
+                        let wy = 0.28 + fb * 0.24 + sin(uv.x * 7.5 + t * (1.1 + fb * 0.25) + fb * 2.1) * 0.045;
+                        let band = exp(-abs(uv.y - wy) * 85.0);
+                        col += mix(self.pop_col.xyz, self.sec_col.xyz, fb * 0.45) * (band * 0.22);
+                    }
+                } else {
+                    // 7: Club, Streaks & Finale — rising golden embers
+                    for e in 0..2 {
+                        let fe = float(e);
+                        let gp = vec2(uv.x * aspect, uv.y + t * (0.14 + fe * 0.05)) * (5.0 + fe * 3.0);
+                        let id = floor(gp) + vec2(fe * 17.0, fe * 29.0);
+                        let f = fract(gp) - 0.5;
+                        let r1 = self.h21(id);
+                        if (r1 > 0.74) {
+                            let d = length(f - vec2(sin(t + r1 * 6.28) * 0.18, 0.0));
+                            let glow = exp(-d * d * 95.0) * 0.42;
+                            col += mix(self.pop_col.xyz, self.sec_col.xyz, r1) * glow;
+                        }
+                    }
+                }
+
+                // GPU Confetti burst (triggered on Quiz reveal & Finale!)
+                if (self.confetti_t > 0.005) {
+                    let cf = clamp(self.confetti_t, 0.0, 1.0);
+                    let fall = (1.0 - cf) * 2.2;
+                    let c_gp = vec2(uv.x * aspect * 14.0, (uv.y - fall * 0.55) * 14.0);
+                    let cid = floor(c_gp);
+                    let cfx = fract(c_gp) - 0.5;
+                    let cr1 = self.h21(cid + vec2(3.7, 9.1));
+                    let cr2 = self.h21(cid + vec2(17.3, 2.9));
+                    if (cr1 > 0.62) {
+                        let ang = t * (4.0 + cr2 * 5.0) + cr1 * 6.28;
+                        let ca = cos(ang);
+                        let sa = sin(ang);
+                        let lp = vec2(cfx.x * ca - cfx.y * sa, cfx.x * sa + cfx.y * ca);
+                        let piece = smoothstep(0.24, 0.16, abs(lp.x)) * smoothstep(0.12, 0.07, abs(lp.y));
+                        let pcol = mix(self.pop_col.xyz, mix(self.sec_col.xyz, vec3(1.0, 1.0, 1.0), step(0.66, cr2)), step(0.33, cr2));
+                        col = mix(col, pcol, piece * cf * 0.92);
+                    }
+                }
+
+                // Top 8-segment Story Progress Bar (10px inset, 3.5px tall)
+                if (p.y >= 11.0 && p.y <= 15.0 && p.x >= 22.0 && p.x <= w - 22.0) {
+                    let bar_span = max(w - 44.0, 1.0);
+                    let seg_f = ((p.x - 22.0) / bar_span) * 8.0;
+                    let seg_i = floor(seg_f);
+                    let seg_u = fract(seg_f);
+                    if (seg_u > 0.06 && seg_u < 0.94) {
+                        let fill_u = (seg_u - 0.06) / 0.88;
+                        if (seg_i < sid - 0.1) {
+                            col = mix(col, vec3(1.0, 1.0, 1.0), 0.92);
+                        } else if (abs(seg_i - sid) < 0.5) {
+                            let cur_fill = clamp(self.story_prog, 0.12, 1.0);
+                            if (fill_u <= cur_fill) {
+                                col = mix(col, self.pop_col.xyz, 0.96);
+                            } else {
+                                col = mix(col, vec3(1.0, 1.0, 1.0), 0.24);
+                            }
+                        } else {
+                            col = mix(col, vec3(1.0, 1.0, 1.0), 0.22);
+                        }
+                    }
+                }
+
+                sdf.fill_keep(vec4(clamp(col, 0.0, 1.0), 0.985));
+                sdf.stroke(vec4(mix(vec3(1.0, 1.0, 1.0), self.pop_col.xyz, 0.45), 0.34), 1.2);
+                return sdf.result;
+            }
+        }
+    }
+
+    pub FerricRecapChart = {{FerricRecapChart}} {
+        width: Fill,
+        height: 92,
+        draw_bg: {
+            mode: 0.0
+            reveal: 1.0
+            peak_idx: -1.0
+            pop_col: #C8FF2E
+            sec_col: #FF4D5A
+            v0: vec4(0.0, 0.0, 0.0, 0.0)
+            v1: vec4(0.0, 0.0, 0.0, 0.0)
+            v2: vec4(0.0, 0.0, 0.0, 0.0)
+
+            fn sample_v(self, idx: float) -> float {
+                if (idx < 0.5) { return self.v0.x; }
+                if (idx < 1.5) { return self.v0.y; }
+                if (idx < 2.5) { return self.v0.z; }
+                if (idx < 3.5) { return self.v0.w; }
+                if (idx < 4.5) { return self.v1.x; }
+                if (idx < 5.5) { return self.v1.y; }
+                if (idx < 6.5) { return self.v1.z; }
+                if (idx < 7.5) { return self.v1.w; }
+                if (idx < 8.5) { return self.v2.x; }
+                if (idx < 9.5) { return self.v2.y; }
+                if (idx < 10.5) { return self.v2.z; }
+                return self.v2.w;
+            }
+
+            fn pixel(self) -> vec4 {
+                if (self.mode < 0.5) {
+                    return vec4(0.0, 0.0, 0.0, 0.0);
+                }
+                let p = self.pos * self.rect_size;
+                let w = max(self.rect_size.x, 1.0);
+                let h = max(self.rect_size.y, 1.0);
+                let rev = clamp(self.reveal, 0.02, 1.0);
+                let sdf = Sdf2d::viewport(p);
+                sdf.box(0.5, 0.5, w - 1.0, h - 1.0, 14.0);
+                sdf.fill_keep(vec4(1.0, 1.0, 1.0, 0.075));
+                sdf.stroke(vec4(1.0, 1.0, 1.0, 0.14), 1.0);
+                let mut res = sdf.result;
+
+                let pad_x = 14.0;
+                let pad_y = 12.0;
+                let iw = max(w - pad_x * 2.0, 1.0);
+                let ih = max(h - pad_y * 2.0, 1.0);
+                let lx = (p.x - pad_x) / iw;
+                let ly = (p.y - pad_y) / ih;
+                if (lx < 0.0 || lx > 1.0 || ly < 0.0 || ly > 1.0) {
+                    return res;
+                }
+
+                if (self.mode < 1.5) {
+                    // Mode 1: 12-month animated vertical bar chart
+                    let idx = floor(lx * 12.0);
+                    let u = fract(lx * 12.0);
+                    if (u > 0.18 && u < 0.82) {
+                        let val = clamp(self.sample_v(idx), 0.05, 1.0) * rev;
+                        let top_y = 1.0 - val;
+                        if (ly >= top_y) {
+                            let is_peak = step(abs(idx - self.peak_idx), 0.4);
+                            let c = mix(self.pop_col.xyz, self.sec_col.xyz, is_peak);
+                            let shine = 0.85 + 0.15 * smoothstep(1.0, top_y, ly);
+                            let bcol = c * shine;
+                            res = vec4(bcol * 0.95 + res.xyz * 0.05, 0.96);
+                        }
+                    }
+                } else if (self.mode < 2.5) {
+                    // Mode 2: 5-row horizontal leaderboard bars
+                    let idx = floor(ly * 5.0);
+                    let u = fract(ly * 5.0);
+                    if (u > 0.24 && u < 0.76) {
+                        let val = clamp(self.sample_v(idx), 0.06, 1.0) * rev;
+                        if (lx <= val) {
+                            let is_first = step(idx, 0.4);
+                            let c = mix(self.pop_col.xyz, self.sec_col.xyz, is_first);
+                            res = vec4(c * 0.94 + res.xyz * 0.06, 0.96);
+                        } else {
+                            res = vec4(res.xyz + vec3(0.08, 0.08, 0.10), clamp(res.w + 0.10, 0.0, 1.0));
+                        }
+                    }
+                } else {
+                    // Mode 3: Replay vs Discovery animated split gauge
+                    if (ly > 0.30 && ly < 0.70) {
+                        let split = mix(0.5, clamp(self.v0.x, 0.08, 0.92), rev);
+                        let c = mix(self.pop_col.xyz, self.sec_col.xyz, step(split, lx));
+                        res = vec4(c * 0.95 + res.xyz * 0.05, 0.96);
+                    }
+                }
+                return res;
+            }
+        }
+    }
 
     pub FerricSeasonalOverlay = {{FerricSeasonalOverlay}} {
         width: Fill,
@@ -3420,6 +3675,303 @@ impl FerricSeasonalOverlayRef {
             return inner.draw_bg.area().rect(cx);
         }
         Rect::default()
+    }
+}
+
+#[derive(Live, LiveHook, LiveRegister)]
+#[repr(C)]
+pub struct DrawRecapStage {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    bg_top: Vec4,
+    #[live]
+    bg_bot: Vec4,
+    #[live]
+    pop_col: Vec4,
+    #[live]
+    sec_col: Vec4,
+    #[live(0.0_f32)]
+    slide_id: f32,
+    #[live(0.0_f32)]
+    phase: f32,
+    #[live(0.0_f32)]
+    story_prog: f32,
+    #[live(0.0_f32)]
+    confetti_t: f32,
+}
+
+#[derive(Live, LiveHook, Widget)]
+pub struct FerricRecapStage {
+    #[walk]
+    walk: Walk,
+    #[redraw]
+    #[live]
+    draw_bg: DrawRecapStage,
+    #[rust]
+    active: bool,
+    #[rust]
+    anim_frame: NextFrame,
+    #[rust]
+    frame_scheduled: bool,
+    #[rust]
+    last_anim_t: f64,
+    #[rust]
+    target_bg_top: Vec4,
+    #[rust]
+    target_bg_bot: Vec4,
+    #[rust]
+    target_pop: Vec4,
+    #[rust]
+    target_sec: Vec4,
+}
+
+impl FerricRecapStage {
+    fn palette_for_slide(slide: usize) -> (Vec4, Vec4, Vec4, Vec4) {
+        match slide {
+            0 => (
+                vec4(0.027, 0.043, 0.165, 1.0),
+                vec4(0.063, 0.114, 0.361, 1.0),
+                vec4(0.784, 1.0, 0.180, 1.0),
+                vec4(1.0, 0.302, 0.353, 1.0),
+            ),
+            1 => (
+                vec4(0.086, 0.031, 0.043, 1.0),
+                vec4(0.243, 0.071, 0.047, 1.0),
+                vec4(1.0, 0.420, 0.169, 1.0),
+                vec4(1.0, 0.878, 0.510, 1.0),
+            ),
+            2 => (
+                vec4(0.106, 0.016, 0.141, 1.0),
+                vec4(0.278, 0.043, 0.306, 1.0),
+                vec4(1.0, 0.243, 0.541, 1.0),
+                vec4(1.0, 0.824, 0.247, 1.0),
+            ),
+            3 => (
+                vec4(0.016, 0.102, 0.082, 1.0),
+                vec4(0.039, 0.239, 0.192, 1.0),
+                vec4(0.169, 0.949, 0.612, 1.0),
+                vec4(0.608, 1.0, 0.808, 1.0),
+            ),
+            4 => (
+                vec4(0.102, 0.051, 0.027, 1.0),
+                vec4(0.278, 0.137, 0.063, 1.0),
+                vec4(1.0, 0.608, 0.259, 1.0),
+                vec4(1.0, 0.898, 0.722, 1.0),
+            ),
+            5 => (
+                vec4(0.078, 0.027, 0.169, 1.0),
+                vec4(0.200, 0.071, 0.420, 1.0),
+                vec4(0.835, 0.482, 1.0, 1.0),
+                vec4(0.435, 1.0, 0.914, 1.0),
+            ),
+            6 => (
+                vec4(0.133, 0.031, 0.063, 1.0),
+                vec4(0.337, 0.094, 0.161, 1.0),
+                vec4(1.0, 0.478, 0.361, 1.0),
+                vec4(1.0, 0.769, 0.816, 1.0),
+            ),
+            _ => (
+                vec4(0.047, 0.039, 0.059, 1.0),
+                vec4(0.176, 0.118, 0.063, 1.0),
+                vec4(1.0, 0.820, 0.400, 1.0),
+                vec4(1.0, 0.353, 0.173, 1.0),
+            ),
+        }
+    }
+
+    fn lerp_v4(a: Vec4, b: Vec4, t: f32) -> Vec4 {
+        vec4(
+            a.x + (b.x - a.x) * t,
+            a.y + (b.y - a.y) * t,
+            a.z + (b.z - a.z) * t,
+            a.w + (b.w - a.w) * t,
+        )
+    }
+
+    fn sync_frame(&mut self, cx: &mut Cx) {
+        if self.active && !self.frame_scheduled {
+            self.frame_scheduled = true;
+            self.last_anim_t = 0.0;
+            self.anim_frame = cx.new_next_frame();
+        } else if !self.active && self.frame_scheduled {
+            self.frame_scheduled = false;
+            self.last_anim_t = 0.0;
+            self.anim_frame = NextFrame::default();
+        }
+    }
+}
+
+impl Widget for FerricRecapStage {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        if let Some(nf) = self.anim_frame.is_event(event) {
+            if !self.active {
+                self.frame_scheduled = false;
+                self.last_anim_t = 0.0;
+                self.anim_frame = NextFrame::default();
+                return;
+            }
+            let dt = if self.last_anim_t > 0.0 {
+                (nf.time - self.last_anim_t).clamp(0.001, 0.05) as f32
+            } else {
+                0.016
+            };
+            self.last_anim_t = nf.time;
+            self.draw_bg.phase = (self.draw_bg.phase + dt) % 6283.18;
+            self.draw_bg.story_prog = (self.draw_bg.story_prog + dt * 0.14).min(1.0);
+            if self.draw_bg.confetti_t > 0.0 {
+                self.draw_bg.confetti_t = (self.draw_bg.confetti_t - dt * 0.38).max(0.0);
+            }
+            let k = (dt * 7.5).min(1.0);
+            self.draw_bg.bg_top = Self::lerp_v4(self.draw_bg.bg_top, self.target_bg_top, k);
+            self.draw_bg.bg_bot = Self::lerp_v4(self.draw_bg.bg_bot, self.target_bg_bot, k);
+            self.draw_bg.pop_col = Self::lerp_v4(self.draw_bg.pop_col, self.target_pop, k);
+            self.draw_bg.sec_col = Self::lerp_v4(self.draw_bg.sec_col, self.target_sec, k);
+            self.anim_frame = cx.new_next_frame();
+            self.draw_bg.redraw(cx);
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        let _ = self.draw_bg.draw_walk(cx, walk);
+        DrawStep::done()
+    }
+}
+
+impl FerricRecapStageRef {
+    pub fn set_state(&self, cx: &mut Cx, active: bool, slide: usize, trigger_confetti: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            let (bt, bb, pop, sec) = FerricRecapStage::palette_for_slide(slide);
+            let was_active = inner.active;
+            inner.active = active;
+            inner.target_bg_top = bt;
+            inner.target_bg_bot = bb;
+            inner.target_pop = pop;
+            inner.target_sec = sec;
+            if !was_active && active {
+                inner.draw_bg.bg_top = bt;
+                inner.draw_bg.bg_bot = bb;
+                inner.draw_bg.pop_col = pop;
+                inner.draw_bg.sec_col = sec;
+            }
+            if (inner.draw_bg.slide_id - slide as f32).abs() > 0.1 || !was_active {
+                inner.draw_bg.story_prog = 0.08;
+            }
+            inner.draw_bg.slide_id = slide as f32;
+            if trigger_confetti {
+                inner.draw_bg.confetti_t = 1.0;
+            }
+            inner.sync_frame(cx);
+            inner.draw_bg.redraw(cx);
+        }
+    }
+
+    pub fn chapter_colors(slide: usize) -> (Vec4, Vec4) {
+        let (_, _, pop, sec) = FerricRecapStage::palette_for_slide(slide);
+        (pop, sec)
+    }
+}
+
+#[derive(Live, LiveHook, LiveRegister)]
+#[repr(C)]
+pub struct DrawRecapChart {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live(0.0_f32)]
+    mode: f32,
+    #[live(1.0_f32)]
+    reveal: f32,
+    #[live(-1.0_f32)]
+    peak_idx: f32,
+    #[live]
+    pop_col: Vec4,
+    #[live]
+    sec_col: Vec4,
+    #[live]
+    v0: Vec4,
+    #[live]
+    v1: Vec4,
+    #[live]
+    v2: Vec4,
+}
+
+#[derive(Live, LiveHook, Widget)]
+pub struct FerricRecapChart {
+    #[walk]
+    walk: Walk,
+    #[redraw]
+    #[live]
+    draw_bg: DrawRecapChart,
+    #[rust]
+    anim_frame: NextFrame,
+    #[rust]
+    animating: bool,
+    #[rust]
+    last_t: f64,
+}
+
+impl Widget for FerricRecapChart {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        if let Some(nf) = self.anim_frame.is_event(event) {
+            if !self.animating {
+                return;
+            }
+            let dt = if self.last_t > 0.0 {
+                (nf.time - self.last_t).clamp(0.001, 0.05) as f32
+            } else {
+                0.016
+            };
+            self.last_t = nf.time;
+            self.draw_bg.reveal = (self.draw_bg.reveal + dt * 1.9).min(1.0);
+            if self.draw_bg.reveal >= 0.999 {
+                self.draw_bg.reveal = 1.0;
+                self.animating = false;
+                self.anim_frame = NextFrame::default();
+            } else {
+                self.anim_frame = cx.new_next_frame();
+            }
+            self.draw_bg.redraw(cx);
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.draw_bg.mode < 0.5 {
+            return DrawStep::done();
+        }
+        let _ = self.draw_bg.draw_walk(cx, walk);
+        DrawStep::done()
+    }
+}
+
+impl FerricRecapChartRef {
+    pub fn set_chart(
+        &self,
+        cx: &mut Cx,
+        mode: u8,
+        values: &[f32; 12],
+        peak_idx: i32,
+        pop_col: Vec4,
+        sec_col: Vec4,
+    ) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.draw_bg.mode = f32::from(mode);
+            inner.draw_bg.peak_idx = peak_idx as f32;
+            inner.draw_bg.pop_col = pop_col;
+            inner.draw_bg.sec_col = sec_col;
+            inner.draw_bg.v0 = vec4(values[0], values[1], values[2], values[3]);
+            inner.draw_bg.v1 = vec4(values[4], values[5], values[6], values[7]);
+            inner.draw_bg.v2 = vec4(values[8], values[9], values[10], values[11]);
+            if mode > 0 {
+                inner.draw_bg.reveal = 0.05;
+                inner.animating = true;
+                inner.last_t = 0.0;
+                inner.anim_frame = cx.new_next_frame();
+            } else {
+                inner.animating = false;
+                inner.anim_frame = NextFrame::default();
+            }
+            inner.draw_bg.redraw(cx);
+        }
     }
 }
 

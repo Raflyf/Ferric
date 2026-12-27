@@ -4109,61 +4109,132 @@ live_design! {
                     // NON-INTERACTIVE GPU SEASONAL AMBIENT PARTICLES (0% GPU when Off/Minimized)
                     seasonal_overlay = <FerricSeasonalOverlay> {}
 
-                    // OVERLAY 1B: YEAR IN SOUND (SPOTIFY WRAPPED-STYLE RECAP)
+                    // OVERLAY 1B: YEAR IN SOUND (CINEMATIC SPOTIFY WRAPPED-STYLE RECAP)
                     recap_modal = <View> {
                         visible: false,
                         width: Fill,
                         height: Fill,
                         align: { x: 0.5, y: 0.5 }
                         show_bg: true,
-                        draw_bg: { color: #000000C8 }
+                        draw_bg: { color: #000000D4 }
 
-                        card_recap_modal = <FerricCard> {
-                            width: 620,
-                            height: Fit,
-                            padding: 22,
-                            flow: Down,
-                            spacing: 12,
+                        card_recap_modal = <View> {
+                            width: 780,
+                            height: 516,
+                            flow: Overlay,
 
-                            <View> {
-                                width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 8,
-                                recap_hdr_lbl = <Label> { width: Fill, draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 9.0 } }, text: "FERRIC YEAR IN SOUND" }
-                                recap_year_prev_btn = <FerricBtn> { height: 24, padding: { left: 8, right: 8 }, text: "<" }
-                                recap_year_lbl = <Label> { draw_text: { color: #F4F4F7, text_style: <THEME_FONT_BOLD> { font_size: 9.6 } }, text: "2026" }
-                                recap_year_next_btn = <FerricBtn> { height: 24, padding: { left: 8, right: 8 }, text: ">" }
-                                recap_close_btn = <FerricBtn> { height: 24, padding: { left: 10, right: 10 }, text: "Close" }
-                            }
-
-                            recap_slide_kicker = <Label> { width: Fill, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_BOLD> { font_size: 8.2 } }, text: "SLIDE 1 OF 8" }
-                            recap_slide_title = <Label> { width: Fill, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_DISPLAY> { font_size: 20.0 } }, text: "Your Year in Sound" }
-                            recap_slide_body = <Label> {
+                            recap_stage = <FerricRecapStage> {
                                 width: Fill,
-                                draw_text: {
-                                    color: #D2D5E2,
-                                    wrap: Word,
-                                    text_style: <THEME_FONT_REGULAR> { font_size: 10.2, line_spacing: 1.45 }
-                                }
-                                text: "Listen to tracks across Desktop and Android to unlock your annual recap."
-                            }
-                            recap_slide_extra = <Label> {
-                                width: Fill,
-                                draw_text: {
-                                    color: #9A9CA8,
-                                    wrap: Word,
-                                    text_style: <THEME_FONT_MEDIUM> { font_size: 8.8, line_spacing: 1.35 }
-                                }
-                                text: ""
+                                height: Fill,
                             }
 
                             <View> {
-                                width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 6,
-                                recap_prev_btn = <FerricBtn> { height: 28, padding: { left: 12, right: 12 }, text: "Prev" }
-                                recap_next_btn = <FerricPrimaryBtn> { height: 28, padding: { left: 14, right: 14 }, text: "Next" }
-                                recap_action_btn = <FerricBtn> { visible: false, height: 28, padding: { left: 12, right: 12 }, text: "Save Top Songs" }
-                                <View> { width: Fill, height: 1 }
-                                recap_sync_btn = <FerricBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Sync" }
-                                recap_export_btn = <FerricBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Export" }
-                                recap_import_btn = <FerricBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Import" }
+                                width: Fill,
+                                height: Fill,
+                                padding: { left: 26, right: 26, top: 24, bottom: 20 }
+                                flow: Down,
+                                spacing: 12,
+
+                                <View> {
+                                    width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 8,
+                                    recap_hdr_lbl = <Label> { width: Fill, draw_text: { color: #C8FF2E, text_style: <THEME_FONT_BOLD> { font_size: 9.2 } }, text: "FERRIC WRAPPED · YEAR IN SOUND" }
+                                    recap_year_prev_btn = <FerricBtn> { height: 26, padding: { left: 9, right: 9 }, text: "<" }
+                                    recap_year_lbl = <Label> { draw_text: { color: #FFFFFF, text_style: <THEME_FONT_BOLD> { font_size: 10.2 } }, text: "2026" }
+                                    recap_year_next_btn = <FerricBtn> { height: 26, padding: { left: 9, right: 9 }, text: ">" }
+                                    recap_close_btn = <FerricBtn> { height: 26, padding: { left: 11, right: 11 }, text: "Close" }
+                                }
+
+                                <View> {
+                                    width: Fill,
+                                    height: Fill,
+                                    flow: Right,
+                                    align: { y: 0.5 },
+                                    spacing: 22,
+
+                                    <View> {
+                                        width: Fill,
+                                        height: Fill,
+                                        flow: Down,
+                                        align: { y: 0.5 },
+                                        spacing: 10,
+
+                                        recap_slide_kicker = <Label> { width: Fill, draw_text: { color: #C8FF2E, text_style: <THEME_FONT_BOLD> { font_size: 8.6 } }, text: "CHAPTER 01 · YOUR YEAR IN SOUND" }
+                                        recap_slide_title = <Label> { width: Fill, draw_text: { color: #FFFFFF, wrap: Word, text_style: <THEME_FONT_DISPLAY> { font_size: 25.0, line_spacing: 1.12 } }, text: "Your Year in Sound" }
+                                        recap_slide_body = <Label> {
+                                            width: Fill,
+                                            draw_text: {
+                                                color: #F2F4FA,
+                                                wrap: Word,
+                                                text_style: <THEME_FONT_REGULAR> { font_size: 10.5, line_spacing: 1.48 }
+                                            }
+                                            text: "Listen to tracks across Desktop and Android to unlock your annual recap."
+                                        }
+
+                                        recap_quiz_col = <View> {
+                                            visible: false,
+                                            width: Fill,
+                                            height: Fit,
+                                            flow: Down,
+                                            spacing: 7,
+                                            recap_quiz_0 = <FerricChipBtn> { width: Fill, height: 32, text: "A · Option 1" }
+                                            recap_quiz_1 = <FerricChipBtn> { width: Fill, height: 32, text: "B · Option 2" }
+                                            recap_quiz_2 = <FerricChipBtn> { width: Fill, height: 32, text: "C · Option 3" }
+                                        }
+
+                                        recap_chart_wrap = <View> {
+                                            visible: false,
+                                            width: Fill,
+                                            height: 92,
+                                            recap_chart = <FerricRecapChart> {
+                                                width: Fill,
+                                                height: 92,
+                                            }
+                                        }
+
+                                        recap_slide_extra = <Label> {
+                                            width: Fill,
+                                            draw_text: {
+                                                color: #D8DFF2,
+                                                wrap: Word,
+                                                text_style: <THEME_FONT_MEDIUM> { font_size: 9.0, line_spacing: 1.38 }
+                                            }
+                                            text: ""
+                                        }
+                                    }
+
+                                    recap_art_col = <View> {
+                                        visible: false,
+                                        width: 196,
+                                        height: Fit,
+                                        flow: Down,
+                                        align: { x: 0.5, y: 0.5 },
+                                        spacing: 10,
+
+                                        recap_hero_art = <FerricCoverArt> {
+                                            width: 186,
+                                            height: 186,
+                                            draw_bg: { radius: 22.0, hero: 1.0 }
+                                        }
+
+                                        recap_play_top_btn = <FerricPrimaryBtn> {
+                                            visible: false,
+                                            width: Fill,
+                                            height: 30,
+                                            text: "Play #1 Song"
+                                        }
+                                    }
+                                }
+
+                                <View> {
+                                    width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 6,
+                                    recap_prev_btn = <FerricBtn> { height: 30, padding: { left: 14, right: 14 }, text: "Back" }
+                                    recap_next_btn = <FerricPrimaryBtn> { height: 30, padding: { left: 16, right: 16 }, text: "Next" }
+                                    recap_action_btn = <FerricBtn> { visible: false, height: 30, padding: { left: 14, right: 14 }, text: "Save Top Songs" }
+                                    <View> { width: Fill, height: 1 }
+                                    recap_sync_btn = <FerricBtn> { height: 28, padding: { left: 11, right: 11 }, text: "Sync" }
+                                    recap_export_btn = <FerricBtn> { height: 28, padding: { left: 11, right: 11 }, text: "Export" }
+                                    recap_import_btn = <FerricBtn> { height: 28, padding: { left: 11, right: 11 }, text: "Import" }
+                                }
                             }
                         }
                     }
@@ -4838,6 +4909,8 @@ pub struct App {
     recap_slide: usize,
     #[rust]
     recap_quiz_revealed: bool,
+    #[rust]
+    recap_quiz_correct: Option<bool>,
     #[rust]
     recap_cache: Option<AnnualRecap>,
     #[rust]
@@ -6918,7 +6991,6 @@ impl App {
             id!(card_update_popup),
             id!(card_track_menu),
             id!(card_quality_menu),
-            id!(card_recap_modal),
         ] {
             self.ui.view(modal_card_id).apply_over(
                 cx,
@@ -7048,29 +7120,57 @@ impl App {
                 },
             );
         }
-        for lid in [
-            id!(recap_year_lbl),
-            id!(recap_slide_title),
-            id!(qm_title_lbl),
-        ] {
-            self.ui
-                .label(lid)
-                .apply_over(cx, live! { draw_text: { color: (text_primary) } });
-        }
-        for lid in [
-            id!(recap_slide_body),
-            id!(recap_slide_kicker),
-            id!(recap_slide_extra),
-            id!(qm_sub_lbl),
-            id!(qm_hint_lbl),
-        ] {
+        self.ui
+            .label(id!(qm_title_lbl))
+            .apply_over(cx, live! { draw_text: { color: (text_primary) } });
+        for lid in [id!(qm_sub_lbl), id!(qm_hint_lbl)] {
             self.ui
                 .label(lid)
                 .apply_over(cx, live! { draw_text: { color: (text_secondary) } });
         }
-        self.ui
-            .label(id!(recap_hdr_lbl))
-            .apply_over(cx, live! { draw_text: { color: (accent) } });
+        let recap_btn_surface = vec4(1.0, 1.0, 1.0, 0.12);
+        let recap_btn_border = vec4(1.0, 1.0, 1.0, 0.24);
+        let recap_ink = vec4(1.0, 1.0, 1.0, 1.0);
+        for btn_id in [
+            id!(recap_year_prev_btn),
+            id!(recap_year_next_btn),
+            id!(recap_close_btn),
+            id!(recap_prev_btn),
+            id!(recap_action_btn),
+            id!(recap_sync_btn),
+            id!(recap_export_btn),
+            id!(recap_import_btn),
+        ] {
+            self.ui.button(btn_id).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        acrylic_on: 0.0,
+                        accent_col: (accent),
+                        surface_col: (recap_btn_surface),
+                        border_col: (recap_btn_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: 0.0
+                    }
+                    draw_text: { color: (recap_ink), color_hover: (recap_ink), color_focus: (recap_ink), color_down: (recap_ink) }
+                },
+            );
+        }
+        for qbtn in [id!(recap_quiz_0), id!(recap_quiz_1), id!(recap_quiz_2)] {
+            self.ui.button(qbtn).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        acrylic_on: 0.0,
+                        surface_col: (recap_btn_surface),
+                        border_col: (recap_btn_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: 0.0
+                    }
+                    draw_text: { color: (recap_ink), light_mode: 0.0 }
+                },
+            );
+        }
     }
 
     fn finish_fullscreen_close(&mut self, cx: &mut Cx) {
@@ -11135,6 +11235,20 @@ impl App {
         ov_ref.set_ledges(cx, [l0, l1, l2, l3]);
     }
 
+    fn recap_quiz_order(recap: &AnnualRecap) -> Vec<usize> {
+        let n = recap.top_tracks.len().min(3);
+        if n == 0 {
+            return Vec::new();
+        }
+        let seed = recap
+            .top_tracks
+            .first()
+            .map_or(0usize, |t| t.title.len().wrapping_mul(7))
+            .wrapping_add(recap.year.unsigned_abs() as usize);
+        let shift = seed % n;
+        (0..n).map(|i| (i + shift) % n).collect()
+    }
+
     fn open_recap_modal(&mut self, cx: &mut Cx) {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -11150,6 +11264,7 @@ impl App {
             .and_then(|db| db.get_annual_recap(self.recap_year, now_unix, tz).ok());
         self.recap_slide = 0;
         self.recap_quiz_revealed = false;
+        self.recap_quiz_correct = None;
         self.recap_open = true;
         self.apply_modal_theme_live(cx);
         self.ui.view(id!(recap_modal)).set_visible(cx, true);
@@ -11158,6 +11273,9 @@ impl App {
 
     fn close_recap_modal(&mut self, cx: &mut Cx) {
         self.recap_open = false;
+        self.ui
+            .ferric_recap_stage(id!(recap_stage))
+            .set_state(cx, false, self.recap_slide, false);
         self.ui.view(id!(recap_modal)).set_visible(cx, false);
     }
 
@@ -11171,44 +11289,115 @@ impl App {
         } else {
             current_local_year(now_unix, local_tz_offset_secs())
         };
+        let slide = self.recap_slide.min(7);
+        let (pop_col, sec_col) = FerricRecapStageRef::chapter_colors(slide);
+        let confetti = (slide == 1 && self.recap_quiz_revealed) || slide == 7;
+        self.ui.ferric_recap_stage(id!(recap_stage)).set_state(
+            cx,
+            self.recap_open,
+            slide,
+            confetti,
+        );
+        self.ui
+            .label(id!(recap_hdr_lbl))
+            .apply_over(cx, live! { draw_text: { color: (pop_col) } });
+        self.ui
+            .label(id!(recap_slide_kicker))
+            .apply_over(cx, live! { draw_text: { color: (pop_col) } });
+        self.ui
+            .label(id!(recap_slide_extra))
+            .apply_over(cx, live! { draw_text: { color: (sec_col) } });
         self.ui
             .label(id!(recap_year_lbl))
             .set_text(cx, &year.to_string());
+        self.ui
+            .button(id!(recap_next_btn))
+            .set_text(cx, if slide >= 7 { "Finish" } else { "Next" });
+
+        self.ui.view(id!(recap_quiz_col)).set_visible(cx, false);
+        self.ui.view(id!(recap_chart_wrap)).set_visible(cx, false);
+        self.ui.view(id!(recap_art_col)).set_visible(cx, false);
+        self.ui
+            .button(id!(recap_play_top_btn))
+            .set_visible(cx, false);
+        self.ui.button(id!(recap_action_btn)).set_visible(cx, false);
+
         let Some(recap) = &self.recap_cache else {
             self.ui
                 .label(id!(recap_slide_kicker))
-                .set_text(cx, "YEAR IN SOUND");
+                .set_text(cx, &format!("WRAPPED · {year}"));
             self.ui
                 .label(id!(recap_slide_title))
-                .set_text(cx, "No History Yet");
+                .set_text(cx, "Your Story Is Warming Up");
             self.ui.label(id!(recap_slide_body)).set_text(
                 cx,
-                "Play music across Desktop and Android to build your annual recap.",
+                "Play songs for 30s+ across Desktop and Android to unlock your interactive Year in Sound.",
             );
             self.ui.label(id!(recap_slide_extra)).set_text(cx, "");
-            self.ui.button(id!(recap_action_btn)).set_visible(cx, false);
             return;
         };
+        if recap.total_plays == 0 {
+            self.ui
+                .label(id!(recap_slide_kicker))
+                .set_text(cx, &format!("WRAPPED · {year}"));
+            self.ui
+                .label(id!(recap_slide_title))
+                .set_text(cx, &format!("Your {year} Story Is Waiting"));
+            self.ui.label(id!(recap_slide_body)).set_text(
+                cx,
+                "Play tracks across Desktop and Android (or click Sync / Import) to generate your full Wrapped recap.",
+            );
+            self.ui.label(id!(recap_slide_extra)).set_text(cx, "");
+            return;
+        }
+
         const MONTH_NAMES: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        let slide = self.recap_slide.min(7);
+        const CHAPTERS: [&str; 8] = [
+            "CHAPTER 01 · YOUR YEAR IN SOUND",
+            "CHAPTER 02 · TOP SONG QUIZ",
+            "CHAPTER 03 · YOUR TOP 5 SONGS",
+            "CHAPTER 04 · TOP ARTISTS & SPRINT",
+            "CHAPTER 05 · TOP ALBUMS SHELF",
+            "CHAPTER 06 · PERSONA & MONTHLY PULSE",
+            "CHAPTER 07 · YOUR SOUND ERAS",
+            "CHAPTER 08 · WRAPPED CLUB & FINALE",
+        ];
         self.ui
             .label(id!(recap_slide_kicker))
-            .set_text(cx, &format!("SLIDE {} OF 8 · {year}", slide + 1));
-        self.ui.button(id!(recap_action_btn)).set_visible(cx, false);
+            .set_text(cx, &format!("{} · {year}", CHAPTERS[slide]));
+
+        let mut chart_mode: u8 = 0;
+        let mut chart_vals = [0.0_f32; 12];
+        let mut chart_peak: i32 = -1;
+        let mut hero_thumb: Option<&str> = None;
+        let mut show_play_top = false;
 
         let (title, body, extra) = match slide {
             0 => {
                 let days = recap.total_days_tenths as f32 / 10.0;
                 let yoy = match recap.prev_year_minutes {
-                    Some(prev) => format!("Previous year: {prev} min."),
-                    None => "First recorded year on this device.".to_string(),
+                    Some(prev) if prev > 0 => {
+                        let diff = recap.total_minutes as i64 - prev as i64;
+                        let pct = (diff.unsigned_abs() * 100) / prev;
+                        if diff >= 0 {
+                            format!("+{pct}% more listening time than {} ({prev} min)", year - 1)
+                        } else {
+                            format!("-{pct}% compared to {} ({prev} min)", year - 1)
+                        }
+                    }
+                    Some(prev) => format!("Previous year: {prev} min"),
+                    None => format!("First recorded Wrapped chapter on Ferric ({year})."),
                 };
+                hero_thumb = recap
+                    .top_tracks
+                    .first()
+                    .and_then(|t| t.thumbnail_url.as_deref());
                 (
-                    format!("{} minutes listened", recap.total_minutes),
+                    format!("{} minutes", recap.total_minutes),
                     format!(
-                        "{days:.1} full days of music across {} plays.\n{} unique songs · {} artists · {} albums.",
+                        "That's {days:.1} nonstop days of sound across {} plays.\n{} unique songs  ·  {} artists  ·  {} albums.",
                         recap.total_plays,
                         recap.unique_tracks,
                         recap.unique_artists,
@@ -11220,28 +11409,54 @@ impl App {
             1 => {
                 if let Some(top) = recap.top_tracks.first() {
                     if self.recap_quiz_revealed {
+                        hero_thumb = top.thumbnail_url.as_deref();
+                        show_play_top = true;
+                        let verdict = match self.recap_quiz_correct {
+                            Some(true) => "SPOT ON! You know your obsession.",
+                            Some(false) => "PLOT TWIST — Your #1 anthem of the year was:",
+                            None => "Your #1 song of the year.",
+                        };
                         (
-                            top.title.clone(),
+                            clip_text(&top.title, 34),
                             format!(
-                                "By {} — played {} times ({} min).",
+                                "By {} — played {} times ({} minutes listened).",
                                 top.artist,
                                 top.plays,
                                 top.listened_ms / 60_000
                             ),
-                            "Your #1 song of the year.".to_string(),
+                            verdict.to_string(),
                         )
                     } else {
-                        self.ui.button(id!(recap_action_btn)).set_visible(cx, true);
-                        self.ui
-                            .button(id!(recap_action_btn))
-                            .set_text(cx, "Reveal #1 Song");
+                        self.ui.view(id!(recap_quiz_col)).set_visible(cx, true);
+                        let order = Self::recap_quiz_order(recap);
+                        let qbtns = [id!(recap_quiz_0), id!(recap_quiz_1), id!(recap_quiz_2)];
+                        let tags = ["A", "B", "C"];
+                        for (slot, btn_id) in qbtns.iter().enumerate() {
+                            if let Some(&t_idx) = order.get(slot)
+                                && let Some(cand) = recap.top_tracks.get(t_idx)
+                            {
+                                self.ui.button(*btn_id).set_visible(cx, true);
+                                self.ui.button(*btn_id).set_text(
+                                    cx,
+                                    &format!(
+                                        "{} · {} — {}",
+                                        tags[slot],
+                                        clip_text(&cand.title, 30),
+                                        clip_text(&cand.artist, 22)
+                                    ),
+                                );
+                            } else {
+                                self.ui.button(*btn_id).set_visible(cx, false);
+                            }
+                        }
                         (
-                            "Top Song Quiz".to_string(),
+                            format!("Which track ruled your {year}?"),
                             format!(
-                                "One track by {} defined your {year}. Ready to reveal it?",
-                                top.artist
+                                "Hint: Your #1 song racked up {} plays ({} min). Pick your guess below!",
+                                top.plays,
+                                top.listened_ms / 60_000
                             ),
-                            "Click \"Reveal #1 Song\" below.".to_string(),
+                            "Click A, B, or C to reveal with confetti.".to_string(),
                         )
                     }
                 } else {
@@ -11257,7 +11472,24 @@ impl App {
                     self.ui.button(id!(recap_action_btn)).set_visible(cx, true);
                     self.ui
                         .button(id!(recap_action_btn))
-                        .set_text(cx, "Save Top Songs");
+                        .set_text(cx, &format!("Save {year} Top Songs"));
+                    hero_thumb = recap
+                        .top_tracks
+                        .first()
+                        .and_then(|t| t.thumbnail_url.as_deref());
+                    show_play_top = true;
+                }
+                let max_p = recap
+                    .top_tracks
+                    .iter()
+                    .take(5)
+                    .map(|t| t.plays)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1) as f32;
+                chart_mode = 2;
+                for (i, t) in recap.top_tracks.iter().take(5).enumerate() {
+                    chart_vals[i] = (t.plays as f32 / max_p).clamp(0.08, 1.0);
                 }
                 let lines: Vec<String> = recap
                     .top_tracks
@@ -11265,17 +11497,19 @@ impl App {
                     .take(5)
                     .enumerate()
                     .map(|(i, t)| {
-                        format!("{}. {} — {} ({} plays)", i + 1, t.title, t.artist, t.plays)
+                        format!(
+                            "#{}  {} — {}  ({}x)",
+                            i + 1,
+                            clip_text(&t.title, 28),
+                            clip_text(&t.artist, 20),
+                            t.plays
+                        )
                     })
                     .collect();
                 (
-                    "Your Top Songs".to_string(),
-                    if lines.is_empty() {
-                        "No plays recorded yet.".to_string()
-                    } else {
-                        lines.join("\n")
-                    },
-                    "Save them as a playlist with one click.".to_string(),
+                    "Your Top 5 Anthems".to_string(),
+                    lines.join("\n"),
+                    "Save them into a permanent Ferric playlist with one click.".to_string(),
                 )
             }
             3 => {
@@ -11286,79 +11520,117 @@ impl App {
                     .enumerate()
                     .map(|(i, a)| {
                         format!(
-                            "{}. {} ({} plays · {} min · {}-day streak)",
+                            "#{}  {}  ·  {} plays · {} min · {}d streak",
                             i + 1,
-                            a.artist,
+                            clip_text(&a.artist, 24),
                             a.plays,
                             a.listened_ms / 60_000,
                             a.longest_streak_days
                         )
                     })
                     .collect();
-                let sprint = recap
-                    .top_artists
-                    .first()
-                    .map(|a| {
-                        let pts: Vec<String> = MONTH_NAMES
-                            .iter()
-                            .enumerate()
-                            .filter(|(idx, _)| a.monthly_plays[*idx] > 0)
-                            .map(|(idx, m)| format!("{m}:{}", a.monthly_plays[idx]))
-                            .collect();
-                        format!("{} sprint: {}", a.artist, pts.join(" · "))
-                    })
-                    .unwrap_or_default();
+                let sprint_lbl = if let Some(first_a) = recap.top_artists.first() {
+                    let max_m = first_a
+                        .monthly_plays
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(1)
+                        .max(1) as f32;
+                    chart_mode = 1;
+                    let mut pk = 0i32;
+                    let mut pk_v = 0u64;
+                    for (m_idx, &cnt) in first_a.monthly_plays.iter().enumerate() {
+                        chart_vals[m_idx] = (cnt as f32 / max_m).clamp(0.05, 1.0);
+                        if cnt >= pk_v {
+                            pk_v = cnt;
+                            pk = m_idx as i32;
+                        }
+                    }
+                    chart_peak = pk;
+                    format!(
+                        "12-Month Sprint ({}) · Peak month: {} ({} plays)",
+                        first_a.artist,
+                        MONTH_NAMES[pk.clamp(0, 11) as usize],
+                        pk_v
+                    )
+                } else {
+                    String::new()
+                };
                 (
-                    "Top Artists".to_string(),
-                    if lines.is_empty() {
-                        "No artists recorded yet.".to_string()
-                    } else {
-                        lines.join("\n")
-                    },
-                    sprint,
+                    recap.top_artists.first().map_or_else(
+                        || "Top Artists".to_string(),
+                        |a| format!("#1 · {}", a.artist),
+                    ),
+                    lines.join("\n"),
+                    sprint_lbl,
                 )
             }
             4 => {
+                hero_thumb = recap
+                    .top_albums
+                    .first()
+                    .and_then(|a| a.thumbnail_url.as_deref());
                 let lines: Vec<String> = recap
                     .top_albums
                     .iter()
                     .take(5)
                     .enumerate()
                     .map(|(i, a)| {
-                        format!("{}. {} — {} ({} plays)", i + 1, a.album, a.artist, a.plays)
+                        format!(
+                            "#{}  {} — {}  ({} plays · {} min)",
+                            i + 1,
+                            clip_text(&a.album, 26),
+                            clip_text(&a.artist, 20),
+                            a.plays,
+                            a.listened_ms / 60_000
+                        )
                     })
                     .collect();
                 (
-                    "Top Albums".to_string(),
+                    recap
+                        .top_albums
+                        .first()
+                        .map_or_else(|| "Top Albums".to_string(), |a| clip_text(&a.album, 30)),
                     if lines.is_empty() {
-                        "Album metadata appears as you play tracks.".to_string()
+                        "Album breakdowns appear as metadata is recorded.".to_string()
                     } else {
                         lines.join("\n")
                     },
-                    String::new(),
+                    "Your most-spun vinyl shelf of the year.".to_string(),
                 )
             }
             5 => {
-                let peak_m = if (1..=12).contains(&recap.peak_month) {
-                    MONTH_NAMES[usize::from(recap.peak_month - 1)]
+                let peak_m_idx = if (1..=12).contains(&recap.peak_month) {
+                    usize::from(recap.peak_month - 1)
                 } else {
-                    "—"
+                    0
                 };
-                let pulse: Vec<String> = MONTH_NAMES
+                let max_m = recap
+                    .monthly_minutes
                     .iter()
-                    .enumerate()
-                    .map(|(i, m)| format!("{m}:{}m", recap.monthly_minutes[i]))
-                    .collect();
+                    .copied()
+                    .max()
+                    .unwrap_or(1)
+                    .max(1) as f32;
+                chart_mode = 1;
+                chart_peak = peak_m_idx as i32;
+                for (i, &mins) in recap.monthly_minutes.iter().enumerate() {
+                    chart_vals[i] = (mins as f32 / max_m).clamp(0.05, 1.0);
+                }
                 (
                     recap.persona_name.clone(),
                     format!(
-                        "{}\nPeak month: {peak_m} · Peak hour: {:02}:00 · Weekdays {} vs Weekends {}.",
+                        "{}\nPeak month: {} ({} min)  ·  Peak hour: {:02}:00",
                         recap.persona_tagline,
-                        recap.peak_hour,
-                        recap.weekday_plays,
-                        recap.weekend_plays
+                        MONTH_NAMES[peak_m_idx],
+                        recap.monthly_minutes[peak_m_idx],
+                        recap.peak_hour
                     ),
-                    pulse.join(" · "),
+                    format!(
+                        "Jan–Dec Listening Pulse  ·  Weekdays {} vs Weekends {}",
+                        recap.weekday_plays, recap.weekend_plays
+                    ),
                 )
             }
             6 => {
@@ -11366,14 +11638,18 @@ impl App {
                     .eras
                     .iter()
                     .map(|e| {
+                        let anthem = if e.top_track_title.is_empty() {
+                            e.top_artist.clone()
+                        } else {
+                            format!("{} — {}", e.top_artist, e.top_track_title)
+                        };
                         format!(
-                            "{} ({}): {} — {} ({} plays)\n  {}",
-                            e.label,
+                            "[{}] {} · {}\n   {} ({} plays)",
+                            e.label.to_uppercase(),
                             e.month_range,
-                            e.top_artist,
-                            e.top_track_title,
-                            e.plays,
-                            e.vibe_tagline
+                            clip_text(&anthem, 44),
+                            e.vibe_tagline,
+                            e.plays
                         )
                     })
                     .collect();
@@ -11382,38 +11658,45 @@ impl App {
                     if lines.is_empty() {
                         "Listen across more months to unlock your musical eras.".to_string()
                     } else {
-                        lines.join("\n")
+                        lines.join("\n\n")
                     },
-                    String::new(),
+                    "How your soundtrack evolved across the calendar.".to_string(),
                 )
             }
             _ => {
+                chart_mode = 3;
+                chart_vals[0] = (recap.replay_pct as f32 / 100.0).clamp(0.08, 0.92);
+                hero_thumb = recap
+                    .top_tracks
+                    .first()
+                    .and_then(|t| t.thumbnail_url.as_deref());
+                show_play_top = !recap.top_tracks.is_empty();
                 let devices: Vec<String> = recap
                     .device_mix
                     .iter()
-                    .map(|d| format!("{} ({} plays)", d.device_label, d.plays))
+                    .map(|d| format!("{} ({}x)", d.device_label, d.plays))
                     .collect();
                 (
                     recap.club_name.clone(),
                     format!(
-                        "{}\nReplay {}% vs Discovery {}% · Active days: {} · Longest streak: {} days (current: {} days).",
+                        "{}\nLongest streak: {} days (current: {}d · {} active days)\nBiggest day: {} ({} min)",
                         recap.club_tagline,
-                        recap.replay_pct,
-                        recap.discovery_pct,
-                        recap.active_days,
                         recap.longest_streak_days,
-                        recap.current_streak_days
-                    ),
-                    format!(
-                        "Biggest day: {} ({} min) · Devices: {}",
+                        recap.current_streak_days,
+                        recap.active_days,
                         if recap.biggest_day_date.is_empty() {
                             "—"
                         } else {
                             &recap.biggest_day_date
                         },
-                        recap.biggest_day_minutes,
+                        recap.biggest_day_minutes
+                    ),
+                    format!(
+                        "Replay {}% vs Discovery {}%  ·  Devices: {}",
+                        recap.replay_pct,
+                        recap.discovery_pct,
                         if devices.is_empty() {
-                            "This Device".to_string()
+                            "Desktop".to_string()
                         } else {
                             devices.join(" · ")
                         }
@@ -11421,6 +11704,34 @@ impl App {
                 )
             }
         };
+
+        if chart_mode > 0 {
+            self.ui.view(id!(recap_chart_wrap)).set_visible(cx, true);
+            self.ui.ferric_recap_chart(id!(recap_chart)).set_chart(
+                cx,
+                chart_mode,
+                &chart_vals,
+                chart_peak,
+                pop_col,
+                sec_col,
+            );
+        }
+        if hero_thumb.is_some() || show_play_top {
+            self.ui.view(id!(recap_art_col)).set_visible(cx, true);
+            self.bind_cover_art_url(
+                cx,
+                self.ui.ferric_cover_art(id!(recap_hero_art)),
+                hero_thumb,
+                None,
+                false,
+                0.5,
+                false,
+            );
+            self.ui
+                .button(id!(recap_play_top_btn))
+                .set_visible(cx, show_play_top);
+        }
+
         self.ui.label(id!(recap_slide_title)).set_text(cx, &title);
         self.ui.label(id!(recap_slide_body)).set_text(cx, &body);
         self.ui.label(id!(recap_slide_extra)).set_text(cx, &extra);
@@ -20132,12 +20443,81 @@ impl App {
             self.render_recap_slide(cx);
         }
         if self.ui.button(id!(recap_next_btn)).clicked(actions) {
-            self.recap_slide = (self.recap_slide + 1).min(7);
-            self.render_recap_slide(cx);
+            if self.recap_slide >= 7 {
+                self.close_recap_modal(cx);
+            } else {
+                self.recap_slide = (self.recap_slide + 1).min(7);
+                self.render_recap_slide(cx);
+            }
+        }
+        for (slot, btn_id) in [id!(recap_quiz_0), id!(recap_quiz_1), id!(recap_quiz_2)]
+            .into_iter()
+            .enumerate()
+        {
+            if self.ui.button(btn_id).clicked(actions) {
+                let picked_idx = self
+                    .recap_cache
+                    .as_ref()
+                    .and_then(|r| Self::recap_quiz_order(r).get(slot).copied());
+                self.recap_quiz_correct = Some(picked_idx == Some(0));
+                self.recap_quiz_revealed = true;
+                self.render_recap_slide(cx);
+            }
+        }
+        if self.ui.button(id!(recap_play_top_btn)).clicked(actions)
+            && let Some(top) = self
+                .recap_cache
+                .as_ref()
+                .and_then(|r| r.top_tracks.first())
+                .cloned()
+        {
+            let track = self
+                .all_tracks
+                .iter()
+                .find(|t| t.id == top.track_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let yt_vid = top
+                        .track_id
+                        .strip_prefix("yt:video:")
+                        .map(ToOwned::to_owned);
+                    let sp_id = top
+                        .track_id
+                        .strip_prefix("sp:track:")
+                        .map(ToOwned::to_owned);
+                    Track {
+                        id: top.track_id.clone(),
+                        title: top.title.clone(),
+                        artist: top.artist.clone(),
+                        album: top.album.clone(),
+                        duration_ms: 0,
+                        path: None,
+                        source: if sp_id.is_some() {
+                            TrackSource::Spotify
+                        } else {
+                            TrackSource::YouTubeMusic
+                        },
+                        codec: "OPUS".to_string(),
+                        sample_rate: 48_000,
+                        bit_depth: 16,
+                        bitrate_kbps: 160,
+                        spotify_id: sp_id,
+                        youtube_video_id: yt_vid,
+                        isrc: None,
+                        thumbnail_url: top.thumbnail_url.clone(),
+                        replay_gain_db: 0,
+                        liked: false,
+                    }
+                });
+            self.queue_context = format!("{} Year in Sound", self.recap_year);
+            self.queue.set_tracks(vec![track.clone()], Some(0));
+            self.play_track(cx, track);
+            self.show_toast(cx, &format!("Playing #1: {}", top.title));
         }
         if self.ui.button(id!(recap_year_prev_btn)).clicked(actions) {
             self.recap_year = self.recap_year.saturating_sub(1).max(2020);
             self.recap_quiz_revealed = false;
+            self.recap_quiz_correct = None;
             let now_unix = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -20158,6 +20538,7 @@ impl App {
             let cur_y = current_local_year(now_unix, tz);
             self.recap_year = (self.recap_year + 1).min(cur_y);
             self.recap_quiz_revealed = false;
+            self.recap_quiz_correct = None;
             self.recap_cache = self
                 .db
                 .as_ref()

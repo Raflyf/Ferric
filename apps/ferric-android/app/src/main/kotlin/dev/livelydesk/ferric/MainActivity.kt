@@ -1347,6 +1347,43 @@ private fun FerricMainShell(
                     store.loadAnnualRecap(yr)
                 },
                 onSaveTopPlaylist = { yr -> store.createRecapTopPlaylist(yr) },
+                onPlayTrack = { stat ->
+                    val existing = state.tracks.firstOrNull { it.id == stat.trackId }
+                        ?: state.likedTracks.firstOrNull { it.id == stat.trackId }
+                        ?: state.recentTracks.firstOrNull { it.id == stat.trackId }
+                        ?: state.localTracks.firstOrNull { it.id == stat.trackId }
+                    if (existing != null) {
+                        store.playQueue(listOf(existing), 0, "Year in Sound")
+                    } else {
+                        val ytVid = stat.trackId.removePrefix("yt:video:")
+                            .takeIf { stat.trackId.startsWith("yt:video:") && it.isNotBlank() }
+                        val spId = stat.trackId.removePrefix("sp:track:")
+                            .takeIf { stat.trackId.startsWith("sp:track:") && it.isNotBlank() }
+                        val synth = uniffi.ferric_mobile_ffi.FfiTrack(
+                            id = stat.trackId,
+                            title = stat.title,
+                            artist = stat.artist,
+                            album = stat.album,
+                            durationMs = 0uL,
+                            path = null,
+                            source = if (spId != null) {
+                                uniffi.ferric_mobile_ffi.FfiTrackSource.SPOTIFY
+                            } else {
+                                uniffi.ferric_mobile_ffi.FfiTrackSource.YOU_TUBE_MUSIC
+                            },
+                            codec = "OPUS",
+                            sampleRate = 48_000u,
+                            bitDepth = 16u,
+                            bitrateKbps = 160u,
+                            spotifyId = spId,
+                            youtubeVideoId = ytVid,
+                            thumbnailUrl = stat.thumbnailUrl,
+                            replayGainDb = 0,
+                            liked = false,
+                        )
+                        store.playQueue(listOf(synth), 0, "Year in Sound")
+                    }
+                },
                 onSyncHistory = {
                     store.requestHistorySync()
                     store.loadAnnualRecap(recapYear)

@@ -114,6 +114,7 @@ fun HomeScreen(
     onSelectMood: (Int?) -> Unit,
     onOpenConnect: () -> Unit,
     onOpenSocial: () -> Unit = {},
+    socialUnreadCount: Int = 0,
     onOpenStats: () -> Unit,
     onOpenPlaylist: (String) -> Unit,
     onOpenLikedDetail: () -> Unit,
@@ -290,9 +291,10 @@ fun HomeScreen(
                                     modifier = Modifier.size(15.dp),
                                 )
                                 Text(
-                                    text = "Social",
+                                    text = if (socialUnreadCount > 0) "Social ($socialUnreadCount)" else "Social",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = palette.textPrimary,
+                                    color = if (socialUnreadCount > 0) palette.accent else palette.textPrimary,
+                                    fontWeight = if (socialUnreadCount > 0) FontWeight.Bold else FontWeight.Normal,
                                     maxLines = 1,
                                 )
                             }

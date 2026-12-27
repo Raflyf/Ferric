@@ -463,15 +463,52 @@ pub enum BgMessage {
         >,
     },
     SocialFeedLoaded(SocialFeedLoadResult),
-    SocialMessagesLoaded(
+    SocialInboxLoaded(
         Result<
             Box<(
                 ferric_providers::cloud_sync::CloudSyncSession,
-                Vec<ferric_providers::social::SocialMessageItem>,
+                ferric_providers::social::SocialInboxBundle,
             )>,
             String,
         >,
     ),
+    SocialThreadLoaded(
+        Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                ferric_providers::social::SocialThreadBundle,
+            )>,
+            String,
+        >,
+    ),
+    SocialThreadActionDone {
+        peer_handle: String,
+        result: Result<Box<(ferric_providers::cloud_sync::CloudSyncSession, String)>, String>,
+    },
+    SocialReactDone {
+        message_id: i64,
+        result: Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                Vec<ferric_providers::social::SocialReactionCount>,
+            )>,
+            String,
+        >,
+    },
+    SocialGroupCreated(
+        Result<
+            Box<(
+                ferric_providers::cloud_sync::CloudSyncSession,
+                ferric_providers::social::SocialGroupSummary,
+            )>,
+            String,
+        >,
+    ),
+    SocialGroupActionDone {
+        notice: String,
+        left_group_id: Option<String>,
+        result: Result<ferric_providers::cloud_sync::CloudSyncSession, String>,
+    },
     SocialMessageSent(Result<ferric_providers::cloud_sync::CloudSyncSession, String>),
     SocialPlaylistPublished(
         Result<

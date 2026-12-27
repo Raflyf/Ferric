@@ -1887,6 +1887,84 @@ impl FerricMobileCore {
             .collect())
     }
 
+    pub fn social_list_friends(
+        &self,
+        handle: Option<String>,
+    ) -> Result<Vec<FfiSocialProfileSummary>, FfiError> {
+        Ok(self
+            .controller
+            .social_list_friends(handle)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn social_inbox(&self) -> Result<FfiSocialInboxBundle, FfiError> {
+        Ok(self.controller.social_inbox()?.into())
+    }
+
+    pub fn social_thread_messages(
+        &self,
+        peer_handle: Option<String>,
+        group_id: Option<String>,
+        mark_read: bool,
+    ) -> Result<FfiSocialThreadBundle, FfiError> {
+        Ok(self
+            .controller
+            .social_thread_messages(peer_handle, group_id, mark_read)?
+            .into())
+    }
+
+    pub fn social_thread_action(
+        &self,
+        peer_handle: String,
+        decision: String,
+    ) -> Result<String, FfiError> {
+        Ok(self
+            .controller
+            .social_thread_action(peer_handle, decision)?)
+    }
+
+    pub fn social_message_react(
+        &self,
+        message_id: i64,
+        is_group: bool,
+        reaction_key: String,
+    ) -> Result<Vec<FfiSocialReactionCount>, FfiError> {
+        Ok(self
+            .controller
+            .social_message_react(message_id, is_group, reaction_key)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn social_group_create(
+        &self,
+        name: String,
+        member_handles: Vec<String>,
+    ) -> Result<FfiSocialGroupSummary, FfiError> {
+        Ok(self
+            .controller
+            .social_group_create(name, member_handles)?
+            .into())
+    }
+
+    pub fn social_group_add_member(
+        &self,
+        group_id: String,
+        member_handle: String,
+    ) -> Result<(), FfiError> {
+        self.controller
+            .social_group_add_member(group_id, member_handle)?;
+        Ok(())
+    }
+
+    pub fn social_group_leave(&self, group_id: String) -> Result<(), FfiError> {
+        self.controller.social_group_leave(group_id)?;
+        Ok(())
+    }
+
     pub fn social_feed(&self) -> Result<Vec<FfiSocialFeedItem>, FfiError> {
         Ok(self
             .controller

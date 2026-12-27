@@ -72,6 +72,7 @@ fun YouScreen(
     onOpenHistory: () -> Unit,
     onOpenStats: () -> Unit,
     onOpenSocial: () -> Unit = {},
+    socialUnreadCount: Int = 0,
     onOpenConnect: () -> Unit,
     onOpenThemeStudio: () -> Unit,
     onOpenEqualizer: () -> Unit,
@@ -200,8 +201,8 @@ fun YouScreen(
                 HubActionRow(
                     icon = Icons.Rounded.Groups,
                     title = "Ferric Social",
-                    subtitle = "Friends, Profiles, Blend, Jam Rooms & Song Drops",
-                    badgeText = "LIVE",
+                    subtitle = "Friends, Messages, Groups, Blend, Jam Rooms & Song Drops",
+                    badgeText = if (socialUnreadCount > 0) "$socialUnreadCount NEW" else "LIVE",
                     badgeColor = palette.accent,
                     onClick = onOpenSocial,
                 )

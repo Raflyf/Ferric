@@ -39,7 +39,7 @@ If a `sb_secret_...` key was ever pasted into chat, logs, or notes:
 ### Step 2 — Run the SQL Migrations
 1. Open **SQL Editor -> New query** in the Supabase Dashboard.
 2. Copy the entire contents of [supabase/migrations/20261227_ferric_play_history.sql](../supabase/migrations/20261227_ferric_play_history.sql) and click **Run** (`Success. No rows returned`).
-3. Run a second query with the entire contents of [supabase/migrations/20261227_ferric_social.sql](../supabase/migrations/20261227_ferric_social.sql) to enable **Ferric Social** (public profiles, follows, Friend Activity presence, shared playlists, Ferric Blend, and Ferric Jam rooms).
+3. Run a second query with the entire contents of [supabase/migrations/20261227_ferric_social.sql](../supabase/migrations/20261227_ferric_social.sql) and a third query with [supabase/migrations/20261227_ferric_social_chat_v2.sql](../supabase/migrations/20261227_ferric_social_chat_v2.sql) to enable **Ferric Social** (public profiles, mutual friends & follows, Friend Activity presence, shared playlists, Ferric Blend, Ferric Jam rooms, and full Spotify-grade Messages with Group Chats, Message Requests, and Reactions).
 
 ### Step 3 — Deploy the `ferric-recap-sync` Edge Function
 Either via **Supabase Dashboard -> Edge Functions**:

@@ -1,9 +1,10 @@
 //! UniFFI record types for Ferric Social Native (Supabase) and Spotify-Native Social APIs.
 
 use ferric_controller::social::{
-    SocialBlendBundle, SocialFeedItem, SocialFollowOutcome, SocialJamRoom, SocialMeBundle,
-    SocialMessageItem, SocialProfileDetail, SocialProfileSummary, SocialSendMessageRequest,
-    SocialSharedPlaylistSummary, SocialSharedTrack, SocialUpdateProfileRequest,
+    SocialBlendBundle, SocialDmThreadSummary, SocialFeedItem, SocialFollowOutcome,
+    SocialGroupSummary, SocialInboxBundle, SocialJamRoom, SocialMeBundle, SocialMessageItem,
+    SocialProfileDetail, SocialProfileSummary, SocialReactionCount, SocialSendMessageRequest,
+    SocialSharedPlaylistSummary, SocialSharedTrack, SocialThreadBundle, SocialUpdateProfileRequest,
     SpotifyPublicPlaylistSummary, SpotifyPublicProfile,
 };
 
@@ -21,6 +22,8 @@ pub struct FfiSocialProfileSummary {
     pub followers_count: u64,
     pub following_count: u64,
     pub is_following: bool,
+    pub follows_you: bool,
+    pub is_friend: bool,
     pub is_self: bool,
     pub now_playing_title: Option<String>,
     pub now_playing_artist: Option<String>,
@@ -45,6 +48,8 @@ impl From<SocialProfileSummary> for FfiSocialProfileSummary {
             followers_count: p.followers_count,
             following_count: p.following_count,
             is_following: p.is_following,
+            follows_you: p.follows_you,
+            is_friend: p.is_friend,
             is_self: p.is_self,
             now_playing_title: p.now_playing_title,
             now_playing_artist: p.now_playing_artist,
@@ -240,8 +245,27 @@ impl From<FfiSocialBlendBundle> for SocialBlendBundle {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSocialReactionCount {
+    pub key: String,
+    pub count: u32,
+    pub reacted_by_me: bool,
+}
+
+impl From<SocialReactionCount> for FfiSocialReactionCount {
+    fn from(r: SocialReactionCount) -> Self {
+        Self {
+            key: r.key,
+            count: r.count,
+            reacted_by_me: r.reacted_by_me,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSocialMessageItem {
     pub id: i64,
+    pub is_group: bool,
+    pub group_id: Option<String>,
     pub sender_handle: String,
     pub sender_display_name: String,
     pub recipient_handle: String,
@@ -253,6 +277,12 @@ pub struct FfiSocialMessageItem {
     pub track_artist: Option<String>,
     pub track_thumbnail_url: Option<String>,
     pub jam_room_code: Option<String>,
+    pub playlist_id: Option<String>,
+    pub playlist_title: Option<String>,
+    pub playlist_cover_url: Option<String>,
+    pub blend_friend_handle: Option<String>,
+    pub blend_score: u32,
+    pub reactions: Vec<FfiSocialReactionCount>,
     pub created_at: i64,
 }
 
@@ -260,6 +290,8 @@ impl From<SocialMessageItem> for FfiSocialMessageItem {
     fn from(m: SocialMessageItem) -> Self {
         Self {
             id: m.id,
+            is_group: m.is_group,
+            group_id: m.group_id,
             sender_handle: m.sender_handle,
             sender_display_name: m.sender_display_name,
             recipient_handle: m.recipient_handle,
@@ -271,7 +303,117 @@ impl From<SocialMessageItem> for FfiSocialMessageItem {
             track_artist: m.track_artist,
             track_thumbnail_url: m.track_thumbnail_url,
             jam_room_code: m.jam_room_code,
+            playlist_id: m.playlist_id,
+            playlist_title: m.playlist_title,
+            playlist_cover_url: m.playlist_cover_url,
+            blend_friend_handle: m.blend_friend_handle,
+            blend_score: m.blend_score,
+            reactions: m.reactions.into_iter().map(Into::into).collect(),
             created_at: m.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSocialDmThreadSummary {
+    pub peer_handle: String,
+    pub peer_display_name: String,
+    pub peer_avatar_url: Option<String>,
+    pub is_friend: bool,
+    pub is_following: bool,
+    pub follows_you: bool,
+    pub now_playing_title: Option<String>,
+    pub now_playing_active: bool,
+    pub status: String,
+    pub unread_count: u32,
+    pub last_message_preview: String,
+    pub last_message_at: i64,
+    pub last_sender_is_mine: bool,
+}
+
+impl From<SocialDmThreadSummary> for FfiSocialDmThreadSummary {
+    fn from(t: SocialDmThreadSummary) -> Self {
+        Self {
+            peer_handle: t.peer_handle,
+            peer_display_name: t.peer_display_name,
+            peer_avatar_url: t.peer_avatar_url,
+            is_friend: t.is_friend,
+            is_following: t.is_following,
+            follows_you: t.follows_you,
+            now_playing_title: t.now_playing_title,
+            now_playing_active: t.now_playing_active,
+            status: t.status,
+            unread_count: t.unread_count,
+            last_message_preview: t.last_message_preview,
+            last_message_at: t.last_message_at,
+            last_sender_is_mine: t.last_sender_is_mine,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSocialGroupSummary {
+    pub group_id: String,
+    pub name: String,
+    pub member_handles: Vec<String>,
+    pub member_count: u32,
+    pub unread_count: u32,
+    pub last_message_preview: String,
+    pub last_message_at: i64,
+}
+
+impl From<SocialGroupSummary> for FfiSocialGroupSummary {
+    fn from(g: SocialGroupSummary) -> Self {
+        Self {
+            group_id: g.group_id,
+            name: g.name,
+            member_handles: g.member_handles,
+            member_count: g.member_count,
+            unread_count: g.unread_count,
+            last_message_preview: g.last_message_preview,
+            last_message_at: g.last_message_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSocialInboxBundle {
+    pub dm_threads: Vec<FfiSocialDmThreadSummary>,
+    pub groups: Vec<FfiSocialGroupSummary>,
+    pub total_unread: u32,
+    pub pending_requests_count: u32,
+}
+
+impl From<SocialInboxBundle> for FfiSocialInboxBundle {
+    fn from(b: SocialInboxBundle) -> Self {
+        Self {
+            dm_threads: b.dm_threads.into_iter().map(Into::into).collect(),
+            groups: b.groups.into_iter().map(Into::into).collect(),
+            total_unread: b.total_unread,
+            pending_requests_count: b.pending_requests_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSocialThreadBundle {
+    pub status: String,
+    pub is_group: bool,
+    pub title: String,
+    pub subtitle: String,
+    pub is_friend: bool,
+    pub messages: Vec<FfiSocialMessageItem>,
+}
+
+impl From<SocialThreadBundle> for FfiSocialThreadBundle {
+    fn from(b: SocialThreadBundle) -> Self {
+        Self {
+            status: b.status,
+            is_group: b.is_group,
+            title: b.title,
+            subtitle: b.subtitle,
+            is_friend: b.is_friend,
+            messages: b.messages.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -362,24 +504,36 @@ impl From<FfiSocialUpdateProfileRequest> for SocialUpdateProfileRequest {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSocialSendMessageRequest {
     pub recipient_handle: String,
+    pub group_id: Option<String>,
     pub body: String,
     pub track_id: Option<String>,
     pub track_title: Option<String>,
     pub track_artist: Option<String>,
     pub track_thumbnail_url: Option<String>,
     pub jam_room_code: Option<String>,
+    pub playlist_id: Option<String>,
+    pub playlist_title: Option<String>,
+    pub playlist_cover_url: Option<String>,
+    pub blend_friend_handle: Option<String>,
+    pub blend_score: Option<u32>,
 }
 
 impl From<FfiSocialSendMessageRequest> for SocialSendMessageRequest {
     fn from(r: FfiSocialSendMessageRequest) -> Self {
         Self {
             recipient_handle: r.recipient_handle,
+            group_id: r.group_id,
             body: r.body,
             track_id: r.track_id,
             track_title: r.track_title,
             track_artist: r.track_artist,
             track_thumbnail_url: r.track_thumbnail_url,
             jam_room_code: r.jam_room_code,
+            playlist_id: r.playlist_id,
+            playlist_title: r.playlist_title,
+            playlist_cover_url: r.playlist_cover_url,
+            blend_friend_handle: r.blend_friend_handle,
+            blend_score: r.blend_score,
         }
     }
 }

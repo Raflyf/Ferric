@@ -41,6 +41,10 @@ pub struct SocialProfileSummary {
     #[serde(default)]
     pub is_following: bool,
     #[serde(default)]
+    pub follows_you: bool,
+    #[serde(default)]
+    pub is_friend: bool,
+    #[serde(default)]
     pub is_self: bool,
     #[serde(default)]
     pub now_playing_title: Option<String>,
@@ -247,9 +251,23 @@ pub struct SocialBlendBundle {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialReactionCount {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub reacted_by_me: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocialMessageItem {
     #[serde(default)]
     pub id: i64,
+    #[serde(default)]
+    pub is_group: bool,
+    #[serde(default)]
+    pub group_id: Option<String>,
     #[serde(default)]
     pub sender_handle: String,
     #[serde(default)]
@@ -273,7 +291,95 @@ pub struct SocialMessageItem {
     #[serde(default)]
     pub jam_room_code: Option<String>,
     #[serde(default)]
+    pub playlist_id: Option<String>,
+    #[serde(default)]
+    pub playlist_title: Option<String>,
+    #[serde(default)]
+    pub playlist_cover_url: Option<String>,
+    #[serde(default)]
+    pub blend_friend_handle: Option<String>,
+    #[serde(default)]
+    pub blend_score: u32,
+    #[serde(default)]
+    pub reactions: Vec<SocialReactionCount>,
+    #[serde(default)]
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialDmThreadSummary {
+    #[serde(default)]
+    pub peer_handle: String,
+    #[serde(default)]
+    pub peer_display_name: String,
+    #[serde(default)]
+    pub peer_avatar_url: Option<String>,
+    #[serde(default)]
+    pub is_friend: bool,
+    #[serde(default)]
+    pub is_following: bool,
+    #[serde(default)]
+    pub follows_you: bool,
+    #[serde(default)]
+    pub now_playing_title: Option<String>,
+    #[serde(default)]
+    pub now_playing_active: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub unread_count: u32,
+    #[serde(default)]
+    pub last_message_preview: String,
+    #[serde(default)]
+    pub last_message_at: i64,
+    #[serde(default)]
+    pub last_sender_is_mine: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocialGroupSummary {
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub member_handles: Vec<String>,
+    #[serde(default)]
+    pub member_count: u32,
+    #[serde(default)]
+    pub unread_count: u32,
+    #[serde(default)]
+    pub last_message_preview: String,
+    #[serde(default)]
+    pub last_message_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SocialInboxBundle {
+    #[serde(default)]
+    pub dm_threads: Vec<SocialDmThreadSummary>,
+    #[serde(default)]
+    pub groups: Vec<SocialGroupSummary>,
+    #[serde(default)]
+    pub total_unread: u32,
+    #[serde(default)]
+    pub pending_requests_count: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SocialThreadBundle {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub is_group: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub is_friend: bool,
+    #[serde(default)]
+    pub messages: Vec<SocialMessageItem>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -325,12 +431,18 @@ pub struct SocialUpdateProfileRequest {
 #[derive(Debug, Clone, Default)]
 pub struct SocialSendMessageRequest {
     pub recipient_handle: String,
+    pub group_id: Option<String>,
     pub body: String,
     pub track_id: Option<String>,
     pub track_title: Option<String>,
     pub track_artist: Option<String>,
     pub track_thumbnail_url: Option<String>,
     pub jam_room_code: Option<String>,
+    pub playlist_id: Option<String>,
+    pub playlist_title: Option<String>,
+    pub playlist_cover_url: Option<String>,
+    pub blend_friend_handle: Option<String>,
+    pub blend_score: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -489,13 +601,12 @@ pub fn social_follow(
     )
 }
 
-pub fn social_list_follows(
+pub fn social_list_relation(
     proof: &CloudAuthProof,
     cached: Option<CloudSyncSession>,
     handle: Option<&str>,
-    followers: bool,
+    kind: &str,
 ) -> ProviderResult<(CloudSyncSession, Vec<SocialProfileSummary>)> {
-    let kind = if followers { "followers" } else { "following" };
     let payload = if let Some(h) = handle.filter(|s| !s.trim().is_empty()) {
         json!({ "action": "social_list_follows", "kind": kind, "handle": h.trim() })
     } else {
@@ -504,6 +615,166 @@ pub fn social_list_follows(
     let (session, env): (_, ProfilesEnvelope) =
         call_social_authed(proof, cached, "social_list_follows", &payload)?;
     Ok((session, env.profiles))
+}
+
+pub fn social_list_follows(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    handle: Option<&str>,
+    followers: bool,
+) -> ProviderResult<(CloudSyncSession, Vec<SocialProfileSummary>)> {
+    let kind = if followers { "followers" } else { "following" };
+    social_list_relation(proof, cached, handle, kind)
+}
+
+pub fn social_list_friends(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    handle: Option<&str>,
+) -> ProviderResult<(CloudSyncSession, Vec<SocialProfileSummary>)> {
+    social_list_relation(proof, cached, handle, "friends")
+}
+
+pub fn social_inbox(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+) -> ProviderResult<(CloudSyncSession, SocialInboxBundle)> {
+    call_social_authed(
+        proof,
+        cached,
+        "social_inbox",
+        &json!({ "action": "social_inbox" }),
+    )
+}
+
+pub fn social_thread_messages(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    peer_handle: Option<&str>,
+    group_id: Option<&str>,
+    mark_read: bool,
+) -> ProviderResult<(CloudSyncSession, SocialThreadBundle)> {
+    let mut map = serde_json::Map::new();
+    map.insert("action".to_string(), json!("social_thread_messages"));
+    map.insert("mark_read".to_string(), json!(mark_read));
+    if let Some(g) = group_id.filter(|s| !s.trim().is_empty()) {
+        map.insert("group_id".to_string(), json!(g.trim()));
+    } else if let Some(p) = peer_handle.filter(|s| !s.trim().is_empty()) {
+        map.insert("peer_handle".to_string(), json!(p.trim()));
+    }
+    call_social_authed(proof, cached, "social_thread_messages", &Value::Object(map))
+}
+
+#[derive(Deserialize)]
+struct ThreadActionEnvelope {
+    #[serde(default)]
+    status: String,
+}
+
+pub fn social_thread_action(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    peer_handle: &str,
+    decision: &str,
+) -> ProviderResult<(CloudSyncSession, String)> {
+    let (session, env): (_, ThreadActionEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_thread_action",
+        &json!({
+            "action": "social_thread_action",
+            "peer_handle": peer_handle.trim(),
+            "decision": decision.trim(),
+        }),
+    )?;
+    Ok((session, env.status))
+}
+
+#[derive(Deserialize)]
+struct ReactionsEnvelope {
+    #[serde(default)]
+    reactions: Vec<SocialReactionCount>,
+}
+
+pub fn social_message_react(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    message_id: i64,
+    is_group: bool,
+    reaction_key: &str,
+) -> ProviderResult<(CloudSyncSession, Vec<SocialReactionCount>)> {
+    let (session, env): (_, ReactionsEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_message_react",
+        &json!({
+            "action": "social_message_react",
+            "message_id": message_id,
+            "is_group": is_group,
+            "reaction_key": reaction_key.trim(),
+        }),
+    )?;
+    Ok((session, env.reactions))
+}
+
+#[derive(Deserialize)]
+struct GroupEnvelope {
+    group: SocialGroupSummary,
+}
+
+pub fn social_group_create(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    name: &str,
+    member_handles: &[String],
+) -> ProviderResult<(CloudSyncSession, SocialGroupSummary)> {
+    let (session, env): (_, GroupEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_group_create",
+        &json!({
+            "action": "social_group_create",
+            "name": name.trim(),
+            "member_handles": member_handles,
+        }),
+    )?;
+    Ok((session, env.group))
+}
+
+pub fn social_group_add_member(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    group_id: &str,
+    member_handle: &str,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_group_add_member",
+        &json!({
+            "action": "social_group_add_member",
+            "group_id": group_id.trim(),
+            "member_handle": member_handle.trim(),
+        }),
+    )?;
+    Ok(session)
+}
+
+pub fn social_group_leave(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    group_id: &str,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_group_leave",
+        &json!({
+            "action": "social_group_leave",
+            "group_id": group_id.trim(),
+        }),
+    )?;
+    Ok(session)
 }
 
 #[derive(Deserialize)]
@@ -658,12 +929,18 @@ pub fn social_message_send(
         &json!({
             "action": "social_message_send",
             "recipient_handle": req.recipient_handle.trim(),
+            "group_id": req.group_id.as_deref().unwrap_or(""),
             "body": req.body.trim(),
             "track_id": req.track_id.as_deref().unwrap_or(""),
             "track_title": req.track_title.as_deref().unwrap_or(""),
             "track_artist": req.track_artist.as_deref().unwrap_or(""),
             "track_thumbnail_url": req.track_thumbnail_url.as_deref().unwrap_or(""),
             "jam_room_code": req.jam_room_code.as_deref().unwrap_or(""),
+            "playlist_id": req.playlist_id.as_deref().unwrap_or(""),
+            "playlist_title": req.playlist_title.as_deref().unwrap_or(""),
+            "playlist_cover_url": req.playlist_cover_url.as_deref().unwrap_or(""),
+            "blend_friend_handle": req.blend_friend_handle.as_deref().unwrap_or(""),
+            "blend_score": req.blend_score.unwrap_or(0),
         }),
     )?;
     Ok(session)
@@ -881,5 +1158,28 @@ mod tests {
         assert_eq!(jam.room_code, "AB23CD");
         assert!(jam.allow_guest_control);
         assert_eq!(jam.queue[0].picked_by.as_deref(), Some("@budi"));
+
+        let inbox_raw = r#"{
+            "dm_threads":[{"peer_handle":"budi","peer_display_name":"Budi","is_friend":true,"status":"accepted","unread_count":2,"last_message_preview":"Song: 24K Magic","last_message_at":1735000000}],
+            "groups":[{"group_id":"grp_abc","name":"Night Squad","member_handles":["rafly","budi"],"member_count":2,"unread_count":1,"last_message_preview":"Join Jam","last_message_at":1735000100}],
+            "total_unread":3,
+            "pending_requests_count":0
+        }"#;
+        let inbox: SocialInboxBundle = serde_json::from_str(inbox_raw).unwrap();
+        assert_eq!(inbox.total_unread, 3);
+        assert!(inbox.dm_threads[0].is_friend);
+        assert_eq!(inbox.groups[0].group_id, "grp_abc");
+
+        let thread_raw = r#"{
+            "status":"accepted",
+            "is_group":true,
+            "title":"Night Squad",
+            "subtitle":"@rafly, @budi",
+            "is_friend":true,
+            "messages":[{"id":7,"is_group":true,"group_id":"grp_abc","sender_handle":"budi","body":"Listen!","playlist_id":"fpl_123","playlist_title":"Late Night","blend_friend_handle":"rafly","blend_score":91,"reactions":[{"key":"fire","count":2,"reacted_by_me":true}],"created_at":1735000100}]
+        }"#;
+        let thread: SocialThreadBundle = serde_json::from_str(thread_raw).unwrap();
+        assert_eq!(thread.messages[0].reactions[0].key, "fire");
+        assert_eq!(thread.messages[0].blend_score, 91);
     }
 }

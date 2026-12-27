@@ -16,6 +16,49 @@ const MAX_PULL_LIMIT = 500;
 const MAX_BODY_BYTES = 512 * 1024;
 const YTM_ORIGIN = "https://music.youtube.com";
 const JAM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const ALLOWED_REACTIONS = new Set(["love", "fire", "vibe", "wow", "cry", "replay"]);
+
+function generateGroupId(): string {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
+  return `grp_${hex}`;
+}
+
+function formatReactions(
+  raw: unknown,
+  viewerHandle: string,
+): Array<{ key: string; count: number; reacted_by_me: boolean }> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const obj = raw as Record<string, unknown>;
+  const out: Array<{ key: string; count: number; reacted_by_me: boolean }> = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (!ALLOWED_REACTIONS.has(k) || !Array.isArray(v)) continue;
+    const handles = v.filter((x): x is string => typeof x === "string" && x.length > 0);
+    if (handles.length === 0) continue;
+    out.push({
+      key: k,
+      count: handles.length,
+      reacted_by_me: viewerHandle.length > 0 && handles.includes(viewerHandle),
+    });
+  }
+  return out;
+}
+
+function formatMessagePreview(m: Record<string, unknown>): string {
+  const body = String(m.body ?? "").trim();
+  if (body) return body.slice(0, 96);
+  const track = String(m.track_title ?? "").trim();
+  if (track) return `Song: ${track}`.slice(0, 96);
+  const pl = String(m.playlist_title ?? "").trim();
+  if (pl) return `Playlist: ${pl}`.slice(0, 96);
+  const jam = String(m.jam_room_code ?? "").trim();
+  if (jam.length === 6) return `Jam Invite: ${jam}`;
+  const blendH = String(m.blend_friend_handle ?? "").trim();
+  if (blendH) return `Blend (${Number(m.blend_score ?? 0)}%) with @${blendH}`.slice(0, 96);
+  return "New message";
+}
 
 function sanitizeHttpsUrl(raw: unknown, maxLen = 512): string {
   if (typeof raw !== "string") return "";
@@ -104,26 +147,41 @@ async function hydrateProfileSummary(
   viewerAccount: string,
 ) {
   const target = String(row.owner_account ?? "");
-  const [{ count: followers }, { count: following }, { data: followRow }, { data: pres }] =
-    await Promise.all([
-      admin.from("ferric_follows").select("*", { count: "exact", head: true }).eq("followee_account", target),
-      admin.from("ferric_follows").select("*", { count: "exact", head: true }).eq("follower_account", target),
-      viewerAccount !== target
-        ? admin
-            .from("ferric_follows")
-            .select("follower_account")
-            .eq("follower_account", viewerAccount)
-            .eq("followee_account", target)
-            .maybeSingle()
-        : Promise.resolve({ data: null }),
-      row.share_activity !== false
-        ? admin.from("ferric_presence").select("*").eq("owner_account", target).maybeSingle()
-        : Promise.resolve({ data: null }),
-    ]);
+  const [
+    { count: followers },
+    { count: following },
+    { data: followRow },
+    { data: reverseFollowRow },
+    { data: pres },
+  ] = await Promise.all([
+    admin.from("ferric_follows").select("*", { count: "exact", head: true }).eq("followee_account", target),
+    admin.from("ferric_follows").select("*", { count: "exact", head: true }).eq("follower_account", target),
+    viewerAccount !== target
+      ? admin
+          .from("ferric_follows")
+          .select("follower_account")
+          .eq("follower_account", viewerAccount)
+          .eq("followee_account", target)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+    viewerAccount !== target
+      ? admin
+          .from("ferric_follows")
+          .select("follower_account")
+          .eq("follower_account", target)
+          .eq("followee_account", viewerAccount)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+    row.share_activity !== false
+      ? admin.from("ferric_presence").select("*").eq("owner_account", target).maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
 
   const presRec = pres as Record<string, unknown> | null;
   const privUntilMs = row.private_session_until ? new Date(String(row.private_session_until)).getTime() : 0;
   const inPrivateSession = privUntilMs > Date.now();
+  const isFollowing = Boolean(followRow);
+  const followsYou = Boolean(reverseFollowRow);
   return {
     owner_account: target,
     handle: String(row.handle ?? ""),
@@ -136,7 +194,9 @@ async function hydrateProfileSummary(
     private_session_active: inPrivateSession,
     followers_count: Number(followers ?? 0),
     following_count: Number(following ?? 0),
-    is_following: Boolean(followRow),
+    is_following: isFollowing,
+    follows_you: followsYou,
+    is_friend: isFollowing && followsYou,
     is_self: target === viewerAccount,
     now_playing_title: !inPrivateSession && presRec?.title ? String(presRec.title) : null,
     now_playing_artist: !inPrivateSession && presRec?.artist ? String(presRec.artist) : null,
@@ -1134,7 +1194,8 @@ Deno.serve(async (req: Request) => {
 
   if (action === "social_list_follows") {
     await ensureSocialProfile(admin, ownerAccount);
-    const kind = body.kind === "followers" ? "followers" : "following";
+    const rawKind = typeof body.kind === "string" ? body.kind.trim().toLowerCase() : "following";
+    const kind = rawKind === "followers" ? "followers" : rawKind === "friends" ? "friends" : "following";
     const targetHandle = sanitizeHandle(body.handle);
     let targetAccount = typeof body.owner_account === "string" && body.owner_account.trim()
       ? body.owner_account.trim()
@@ -1143,22 +1204,532 @@ Deno.serve(async (req: Request) => {
       const { data: p } = await admin.from("ferric_profiles").select("owner_account").eq("handle", targetHandle).maybeSingle();
       if (p?.owner_account) targetAccount = String(p.owner_account);
     }
-    const { data: edges } = kind === "followers"
-      ? await admin.from("ferric_follows").select("follower_account").eq("followee_account", targetAccount).limit(60)
-      : await admin.from("ferric_follows").select("followee_account").eq("follower_account", targetAccount).limit(60);
-    const ids = (edges ?? []).map((e: Record<string, unknown>) =>
-      String(kind === "followers" ? e.follower_account ?? "" : e.followee_account ?? ""),
-    ).filter(Boolean);
+    let ids: string[] = [];
+    if (kind === "friends") {
+      const [{ data: outEdges }, { data: inEdges }] = await Promise.all([
+        admin.from("ferric_follows").select("followee_account").eq("follower_account", targetAccount).limit(120),
+        admin.from("ferric_follows").select("follower_account").eq("followee_account", targetAccount).limit(120),
+      ]);
+      const inSet = new Set(
+        (inEdges ?? []).map((e: Record<string, unknown>) => String(e.follower_account ?? "")).filter(Boolean),
+      );
+      ids = (outEdges ?? [])
+        .map((e: Record<string, unknown>) => String(e.followee_account ?? ""))
+        .filter((id) => id && inSet.has(id));
+    } else {
+      const { data: edges } = kind === "followers"
+        ? await admin.from("ferric_follows").select("follower_account").eq("followee_account", targetAccount).limit(120)
+        : await admin.from("ferric_follows").select("followee_account").eq("follower_account", targetAccount).limit(120);
+      ids = (edges ?? []).map((e: Record<string, unknown>) =>
+        String(kind === "followers" ? e.follower_account ?? "" : e.followee_account ?? ""),
+      ).filter(Boolean);
+    }
     if (ids.length === 0) return jsonResp({ profiles: [] });
     const { data: rows } = await admin.from("ferric_profiles").select("*").in("owner_account", ids);
     const profiles = await Promise.all(
       ((rows ?? []) as Array<Record<string, unknown>>).map((r) => hydrateProfileSummary(admin, r, ownerAccount)),
     );
+    profiles.sort((a, b) => Number(b.now_playing_active) - Number(a.now_playing_active) || b.presence_updated_at - a.presence_updated_at);
     return jsonResp({ profiles });
   }
 
-  if (action === "social_messages_list") {
+  if (action === "social_inbox") {
     await ensureSocialProfile(admin, ownerAccount);
+    const pgQuote = (v: string) => `"${v.replace(/["\\]/g, "")}"`;
+    const qMe = pgQuote(ownerAccount);
+    const [{ data: msgs }, { data: threadRows }, { data: myGroups }] = await Promise.all([
+      admin
+        .from("ferric_messages")
+        .select("*")
+        .or(`sender_account.eq.${qMe},recipient_account.eq.${qMe}`)
+        .order("created_at", { ascending: false })
+        .limit(250),
+      admin.from("ferric_dm_threads").select("*").eq("owner_account", ownerAccount),
+      admin.from("ferric_chat_group_members").select("group_id, last_read_at").eq("member_account", ownerAccount).limit(30),
+    ]);
+
+    const threadMap = new Map<string, Record<string, unknown>>();
+    for (const tr of (threadRows ?? []) as Array<Record<string, unknown>>) {
+      threadMap.set(String(tr.peer_account ?? ""), tr);
+    }
+    const peerLastMsg = new Map<string, Record<string, unknown>>();
+    const peerUnread = new Map<string, number>();
+    for (const m of (msgs ?? []) as Array<Record<string, unknown>>) {
+      const sender = String(m.sender_account ?? "");
+      const recipient = String(m.recipient_account ?? "");
+      const peer = sender === ownerAccount ? recipient : sender;
+      if (!peer) continue;
+      if (!peerLastMsg.has(peer)) {
+        peerLastMsg.set(peer, m);
+      }
+      if (recipient === ownerAccount) {
+        const tr = threadMap.get(peer);
+        const lastReadMs = tr?.last_read_at ? new Date(String(tr.last_read_at)).getTime() : 0;
+        const createdMs = m.created_at ? new Date(String(m.created_at)).getTime() : 0;
+        if (createdMs > lastReadMs) {
+          peerUnread.set(peer, (peerUnread.get(peer) ?? 0) + 1);
+        }
+      }
+    }
+    for (const [peer, tr] of threadMap.entries()) {
+      if (String(tr.status ?? "") === "accepted" && !peerLastMsg.has(peer)) {
+        peerLastMsg.set(peer, { body: "", created_at: tr.updated_at, sender_account: ownerAccount });
+      }
+    }
+
+    const peerIds = [...peerLastMsg.keys()].filter((peer) => {
+      const st = String(threadMap.get(peer)?.status ?? "accepted");
+      return st !== "declined";
+    });
+    const { data: peerProfs } = peerIds.length > 0
+      ? await admin.from("ferric_profiles").select("*").in("owner_account", peerIds)
+      : { data: [] };
+    const hydratedPeers = new Map<string, Awaited<ReturnType<typeof hydrateProfileSummary>>>();
+    await Promise.all(
+      ((peerProfs ?? []) as Array<Record<string, unknown>>).map(async (row) => {
+        const h = await hydrateProfileSummary(admin, row, ownerAccount);
+        hydratedPeers.set(h.owner_account, h);
+      }),
+    );
+
+    const dmThreads = peerIds
+      .map((peer) => {
+        const p = hydratedPeers.get(peer);
+        const m = peerLastMsg.get(peer);
+        if (!p || !m) return null;
+        const tr = threadMap.get(peer);
+        const status = tr?.status
+          ? String(tr.status)
+          : (p.is_following || String(m.sender_account ?? "") === ownerAccount ? "accepted" : "pending");
+        const unread = status === "blocked" ? 0 : (peerUnread.get(peer) ?? 0);
+        return {
+          peer_handle: p.handle,
+          peer_display_name: p.display_name,
+          peer_avatar_url: p.avatar_url,
+          is_friend: p.is_friend,
+          is_following: p.is_following,
+          follows_you: p.follows_you,
+          now_playing_title: p.now_playing_title,
+          now_playing_active: p.now_playing_active,
+          status,
+          unread_count: unread,
+          last_message_preview: formatMessagePreview(m),
+          last_message_at: m.created_at ? Math.floor(new Date(String(m.created_at)).getTime() / 1000) : 0,
+          last_sender_is_mine: String(m.sender_account ?? "") === ownerAccount,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => b.last_message_at - a.last_message_at);
+
+    // Hydrate Group Chats
+    const groupReadMap = new Map<string, number>();
+    const groupIds = ((myGroups ?? []) as Array<Record<string, unknown>>)
+      .map((g) => {
+        const gid = String(g.group_id ?? "");
+        const ms = g.last_read_at ? new Date(String(g.last_read_at)).getTime() : 0;
+        if (gid) groupReadMap.set(gid, ms);
+        return gid;
+      })
+      .filter(Boolean);
+
+    const groups: Array<Record<string, unknown>> = [];
+    if (groupIds.length > 0) {
+      const [{ data: grpRows }, { data: grpMembers }, { data: grpMsgs }] = await Promise.all([
+        admin.from("ferric_chat_groups").select("*").in("group_id", groupIds),
+        admin.from("ferric_chat_group_members").select("group_id, member_account").in("group_id", groupIds),
+        admin.from("ferric_group_messages").select("*").in("group_id", groupIds).order("created_at", { ascending: false }).limit(200),
+      ]);
+      const memIds = new Set<string>();
+      const grpMemAccounts = new Map<string, string[]>();
+      for (const gm of (grpMembers ?? []) as Array<Record<string, unknown>>) {
+        const gid = String(gm.group_id ?? "");
+        const ma = String(gm.member_account ?? "");
+        if (!gid || !ma) continue;
+        memIds.add(ma);
+        const list = grpMemAccounts.get(gid) ?? [];
+        list.push(ma);
+        grpMemAccounts.set(gid, list);
+      }
+      const { data: memProfs } = memIds.size > 0
+        ? await admin.from("ferric_profiles").select("owner_account, handle").in("owner_account", [...memIds])
+        : { data: [] };
+      const handleByAcc = new Map<string, string>();
+      for (const mp of (memProfs ?? []) as Array<Record<string, unknown>>) {
+        handleByAcc.set(String(mp.owner_account ?? ""), String(mp.handle ?? ""));
+      }
+      const latestGrpMsg = new Map<string, Record<string, unknown>>();
+      const grpUnread = new Map<string, number>();
+      for (const gm of (grpMsgs ?? []) as Array<Record<string, unknown>>) {
+        const gid = String(gm.group_id ?? "");
+        if (!gid) continue;
+        if (!latestGrpMsg.has(gid)) latestGrpMsg.set(gid, gm);
+        const createdMs = gm.created_at ? new Date(String(gm.created_at)).getTime() : 0;
+        const lastReadMs = groupReadMap.get(gid) ?? 0;
+        if (String(gm.sender_account ?? "") !== ownerAccount && createdMs > lastReadMs) {
+          grpUnread.set(gid, (grpUnread.get(gid) ?? 0) + 1);
+        }
+      }
+      for (const g of (grpRows ?? []) as Array<Record<string, unknown>>) {
+        const gid = String(g.group_id ?? "");
+        const mems = (grpMemAccounts.get(gid) ?? []).map((a) => handleByAcc.get(a) ?? "").filter(Boolean);
+        const lm = latestGrpMsg.get(gid);
+        const ts = lm?.created_at
+          ? Math.floor(new Date(String(lm.created_at)).getTime() / 1000)
+          : (g.updated_at ? Math.floor(new Date(String(g.updated_at)).getTime() / 1000) : 0);
+        groups.push({
+          group_id: gid,
+          name: String(g.name ?? "Group Chat"),
+          member_handles: mems,
+          member_count: mems.length,
+          unread_count: grpUnread.get(gid) ?? 0,
+          last_message_preview: lm ? formatMessagePreview(lm) : "Group created",
+          last_message_at: ts,
+        });
+      }
+      groups.sort((a, b) => Number(b.last_message_at) - Number(a.last_message_at));
+    }
+
+    const pendingRequestsCount = dmThreads.filter((t) => t.status === "pending").length;
+    const totalUnread =
+      dmThreads.filter((t) => t.status === "accepted").reduce((acc, t) => acc + t.unread_count, 0) +
+      groups.reduce((acc, g) => acc + Number(g.unread_count ?? 0), 0) +
+      pendingRequestsCount;
+
+    return jsonResp({
+      dm_threads: dmThreads,
+      groups,
+      total_unread: totalUnread,
+      pending_requests_count: pendingRequestsCount,
+    });
+  }
+
+  if (action === "social_thread_messages") {
+    const myProf = await ensureSocialProfile(admin, ownerAccount);
+    const myHandle = String(myProf.handle ?? "");
+    const groupId = typeof body.group_id === "string" ? body.group_id.trim().slice(0, 64) : "";
+    const markRead = body.mark_read !== false;
+
+    if (groupId) {
+      const { data: mem } = await admin
+        .from("ferric_chat_group_members")
+        .select("group_id")
+        .eq("group_id", groupId)
+        .eq("member_account", ownerAccount)
+        .maybeSingle();
+      if (!mem) return jsonResp({ error: "Not a member of this group" }, 403);
+      if (markRead) {
+        await admin
+          .from("ferric_chat_group_members")
+          .update({ last_read_at: new Date().toISOString() })
+          .eq("group_id", groupId)
+          .eq("member_account", ownerAccount);
+      }
+      const [{ data: grp }, { data: mems }, { data: msgs }] = await Promise.all([
+        admin.from("ferric_chat_groups").select("name").eq("group_id", groupId).single(),
+        admin.from("ferric_chat_group_members").select("member_account").eq("group_id", groupId),
+        admin.from("ferric_group_messages").select("*").eq("group_id", groupId).order("created_at", { ascending: false }).limit(80),
+      ]);
+      const accIds = new Set<string>();
+      for (const m of (mems ?? []) as Array<Record<string, unknown>>) accIds.add(String(m.member_account ?? ""));
+      for (const m of (msgs ?? []) as Array<Record<string, unknown>>) accIds.add(String(m.sender_account ?? ""));
+      const { data: profs } = accIds.size > 0
+        ? await admin.from("ferric_profiles").select("owner_account, handle, display_name").in("owner_account", [...accIds])
+        : { data: [] };
+      const pmap = new Map<string, Record<string, unknown>>();
+      for (const p of (profs ?? []) as Array<Record<string, unknown>>) pmap.set(String(p.owner_account ?? ""), p);
+      const memHandles = ((mems ?? []) as Array<Record<string, unknown>>)
+        .map((m) => `@${String(pmap.get(String(m.member_account ?? ""))?.handle ?? "")}`)
+        .filter((s) => s.length > 1);
+      const items = ((msgs ?? []) as Array<Record<string, unknown>>).reverse().map((m) => {
+        const sp = pmap.get(String(m.sender_account ?? ""));
+        return {
+          id: Number(m.id ?? 0),
+          is_group: true,
+          group_id: groupId,
+          sender_handle: String(sp?.handle ?? ""),
+          sender_display_name: String(sp?.display_name ?? ""),
+          recipient_handle: "",
+          recipient_display_name: "",
+          is_mine: String(m.sender_account ?? "") === ownerAccount,
+          body: String(m.body ?? ""),
+          track_id: m.track_id ? String(m.track_id) : null,
+          track_title: m.track_title ? String(m.track_title) : null,
+          track_artist: m.track_artist ? String(m.track_artist) : null,
+          track_thumbnail_url: m.track_thumbnail_url ? String(m.track_thumbnail_url) : null,
+          jam_room_code: m.jam_room_code ? String(m.jam_room_code) : null,
+          playlist_id: m.playlist_id ? String(m.playlist_id) : null,
+          playlist_title: m.playlist_title ? String(m.playlist_title) : null,
+          playlist_cover_url: m.playlist_cover_url ? String(m.playlist_cover_url) : null,
+          blend_friend_handle: m.blend_friend_handle ? String(m.blend_friend_handle) : null,
+          blend_score: Number(m.blend_score ?? 0),
+          reactions: formatReactions(m.reactions_json, myHandle),
+          created_at: m.created_at ? Math.floor(new Date(String(m.created_at)).getTime() / 1000) : 0,
+        };
+      });
+      return jsonResp({
+        status: "accepted",
+        is_group: true,
+        title: String(grp?.name ?? "Group Chat"),
+        subtitle: memHandles.join(", "),
+        is_friend: true,
+        messages: items,
+      });
+    }
+
+    const peerHandle = sanitizeHandle(body.peer_handle);
+    if (peerHandle.length < 3) return jsonResp({ error: "peer_handle or group_id required" }, 400);
+    const { data: peerRow } = await admin.from("ferric_profiles").select("*").eq("handle", peerHandle).maybeSingle();
+    if (!peerRow) return jsonResp({ error: "User not found" }, 404);
+    const peerAccount = String(peerRow.owner_account ?? "");
+    const peerSummary = await hydrateProfileSummary(admin, peerRow as Record<string, unknown>, ownerAccount);
+    const { data: tr } = await admin
+      .from("ferric_dm_threads")
+      .select("status")
+      .eq("owner_account", ownerAccount)
+      .eq("peer_account", peerAccount)
+      .maybeSingle();
+    const status = tr?.status ? String(tr.status) : (peerSummary.is_following ? "accepted" : "pending");
+    if (markRead && status !== "blocked") {
+      await admin.from("ferric_dm_threads").upsert({
+        owner_account: ownerAccount,
+        peer_account: peerAccount,
+        status,
+        last_read_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+    }
+    const pgQuote = (v: string) => `"${v.replace(/["\\]/g, "")}"`;
+    const qMe = pgQuote(ownerAccount);
+    const qPeer = pgQuote(peerAccount);
+    const { data: msgs, error } = await admin
+      .from("ferric_messages")
+      .select("*")
+      .or(
+        `and(sender_account.eq.${qMe},recipient_account.eq.${qPeer}),and(sender_account.eq.${qPeer},recipient_account.eq.${qMe})`,
+      )
+      .order("created_at", { ascending: false })
+      .limit(80);
+    if (error) return jsonResp({ error: "Could not load conversation" }, 502);
+    const items = ((msgs ?? []) as Array<Record<string, unknown>>).reverse().map((m) => {
+      const isMine = String(m.sender_account ?? "") === ownerAccount;
+      return {
+        id: Number(m.id ?? 0),
+        is_group: false,
+        group_id: null,
+        sender_handle: isMine ? myHandle : peerSummary.handle,
+        sender_display_name: isMine ? String(myProf.display_name ?? myHandle) : peerSummary.display_name,
+        recipient_handle: isMine ? peerSummary.handle : myHandle,
+        recipient_display_name: isMine ? peerSummary.display_name : String(myProf.display_name ?? myHandle),
+        is_mine: isMine,
+        body: String(m.body ?? ""),
+        track_id: m.track_id ? String(m.track_id) : null,
+        track_title: m.track_title ? String(m.track_title) : null,
+        track_artist: m.track_artist ? String(m.track_artist) : null,
+        track_thumbnail_url: m.track_thumbnail_url ? String(m.track_thumbnail_url) : null,
+        jam_room_code: m.jam_room_code ? String(m.jam_room_code) : null,
+        playlist_id: m.playlist_id ? String(m.playlist_id) : null,
+        playlist_title: m.playlist_title ? String(m.playlist_title) : null,
+        playlist_cover_url: m.playlist_cover_url ? String(m.playlist_cover_url) : null,
+        blend_friend_handle: m.blend_friend_handle ? String(m.blend_friend_handle) : null,
+        blend_score: Number(m.blend_score ?? 0),
+        reactions: formatReactions(m.reactions_json, myHandle),
+        created_at: m.created_at ? Math.floor(new Date(String(m.created_at)).getTime() / 1000) : 0,
+      };
+    });
+    const npLine = peerSummary.now_playing_active && peerSummary.now_playing_title
+      ? `Listening: ${peerSummary.now_playing_title}`
+      : (peerSummary.is_friend ? `@${peerSummary.handle} · Mutual Friend` : `@${peerSummary.handle}`);
+    return jsonResp({
+      status,
+      is_group: false,
+      title: peerSummary.display_name || peerSummary.handle,
+      subtitle: npLine,
+      is_friend: peerSummary.is_friend,
+      messages: items,
+    });
+  }
+
+  if (action === "social_thread_action") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const peerHandle = sanitizeHandle(body.peer_handle);
+    const decision = typeof body.decision === "string" ? body.decision.trim().toLowerCase() : "";
+    if (peerHandle.length < 3 || !["accept", "decline", "block", "unblock"].includes(decision)) {
+      return jsonResp({ error: "Valid peer_handle and decision (accept/decline/block/unblock) required" }, 400);
+    }
+    const { data: peerRow } = await admin.from("ferric_profiles").select("owner_account").eq("handle", peerHandle).maybeSingle();
+    if (!peerRow?.owner_account) return jsonResp({ error: "User not found" }, 404);
+    const peerAccount = String(peerRow.owner_account);
+    const nextStatus = decision === "accept" || decision === "unblock"
+      ? "accepted"
+      : decision === "decline"
+      ? "declined"
+      : "blocked";
+    await admin.from("ferric_dm_threads").upsert({
+      owner_account: ownerAccount,
+      peer_account: peerAccount,
+      status: nextStatus,
+      last_read_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    return jsonResp({ ok: true, status: nextStatus });
+  }
+
+  if (action === "social_message_react") {
+    const myProf = await ensureSocialProfile(admin, ownerAccount);
+    const myHandle = String(myProf.handle ?? "");
+    const messageId = Math.floor(Number(body.message_id ?? 0));
+    const isGroup = Boolean(body.is_group);
+    const key = typeof body.reaction_key === "string" ? body.reaction_key.trim().toLowerCase() : "";
+    if (messageId <= 0 || !ALLOWED_REACTIONS.has(key)) {
+      return jsonResp({ error: "Valid message_id and reaction_key required" }, 400);
+    }
+    if (isGroup) {
+      const { data: row } = await admin.from("ferric_group_messages").select("group_id, reactions_json").eq("id", messageId).maybeSingle();
+      if (!row) return jsonResp({ error: "Message not found" }, 404);
+      const { data: mem } = await admin
+        .from("ferric_chat_group_members")
+        .select("group_id")
+        .eq("group_id", row.group_id)
+        .eq("member_account", ownerAccount)
+        .maybeSingle();
+      if (!mem) return jsonResp({ error: "Not a member of this group" }, 403);
+      const nextMap: Record<string, string[]> = {};
+      if (row.reactions_json && typeof row.reactions_json === "object" && !Array.isArray(row.reactions_json)) {
+        for (const [k, v] of Object.entries(row.reactions_json as Record<string, unknown>)) {
+          if (ALLOWED_REACTIONS.has(k) && Array.isArray(v)) {
+            nextMap[k] = v.filter((x): x is string => typeof x === "string");
+          }
+        }
+      }
+      const list = nextMap[key] ?? [];
+      if (list.includes(myHandle)) {
+        nextMap[key] = list.filter((h) => h !== myHandle);
+        if (nextMap[key].length === 0) delete nextMap[key];
+      } else {
+        nextMap[key] = [...list.slice(-30), myHandle];
+      }
+      await admin.from("ferric_group_messages").update({ reactions_json: nextMap }).eq("id", messageId);
+      return jsonResp({ ok: true, reactions: formatReactions(nextMap, myHandle) });
+    } else {
+      const { data: row } = await admin
+        .from("ferric_messages")
+        .select("sender_account, recipient_account, reactions_json")
+        .eq("id", messageId)
+        .maybeSingle();
+      if (!row) return jsonResp({ error: "Message not found" }, 404);
+      if (row.sender_account !== ownerAccount && row.recipient_account !== ownerAccount) {
+        return jsonResp({ error: "Not authorized to react to this message" }, 403);
+      }
+      const nextMap: Record<string, string[]> = {};
+      if (row.reactions_json && typeof row.reactions_json === "object" && !Array.isArray(row.reactions_json)) {
+        for (const [k, v] of Object.entries(row.reactions_json as Record<string, unknown>)) {
+          if (ALLOWED_REACTIONS.has(k) && Array.isArray(v)) {
+            nextMap[k] = v.filter((x): x is string => typeof x === "string");
+          }
+        }
+      }
+      const list = nextMap[key] ?? [];
+      if (list.includes(myHandle)) {
+        nextMap[key] = list.filter((h) => h !== myHandle);
+        if (nextMap[key].length === 0) delete nextMap[key];
+      } else {
+        nextMap[key] = [...list.slice(-30), myHandle];
+      }
+      await admin.from("ferric_messages").update({ reactions_json: nextMap }).eq("id", messageId);
+      return jsonResp({ ok: true, reactions: formatReactions(nextMap, myHandle) });
+    }
+  }
+
+  if (action === "social_group_create") {
+    const myProf = await ensureSocialProfile(admin, ownerAccount);
+    const name = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
+    if (!name) return jsonResp({ error: "Group name required" }, 400);
+    const rawHandles = Array.isArray(body.member_handles) ? body.member_handles : [];
+    const cleanHandles = [...new Set(rawHandles.map((h) => sanitizeHandle(h)).filter((h) => h.length >= 3))].slice(0, 11);
+    const { data: memberRows } = cleanHandles.length > 0
+      ? await admin.from("ferric_profiles").select("owner_account, handle").in("handle", cleanHandles)
+      : { data: [] };
+    const memberAccounts = new Set<string>([ownerAccount]);
+    const memberHandles: string[] = [String(myProf.handle ?? "")];
+    for (const r of (memberRows ?? []) as Array<Record<string, unknown>>) {
+      const acc = String(r.owner_account ?? "");
+      const h = String(r.handle ?? "");
+      if (acc && !memberAccounts.has(acc)) {
+        memberAccounts.add(acc);
+        if (h) memberHandles.push(h);
+      }
+    }
+    const groupId = generateGroupId();
+    const nowIso = new Date().toISOString();
+    const { error } = await admin.from("ferric_chat_groups").insert({
+      group_id: groupId,
+      name,
+      creator_account: ownerAccount,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+    if (error) return jsonResp({ error: "Could not create group chat" }, 502);
+    await admin.from("ferric_chat_group_members").insert(
+      [...memberAccounts].map((acc) => ({
+        group_id: groupId,
+        member_account: acc,
+        last_read_at: acc === ownerAccount ? nowIso : "1970-01-01T00:00:00Z",
+      })),
+    );
+    return jsonResp({
+      group: {
+        group_id: groupId,
+        name,
+        member_handles: memberHandles,
+        member_count: memberAccounts.size,
+        unread_count: 0,
+        last_message_preview: "Group created",
+        last_message_at: Math.floor(Date.now() / 1000),
+      },
+    });
+  }
+
+  if (action === "social_group_add_member") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const groupId = typeof body.group_id === "string" ? body.group_id.trim().slice(0, 64) : "";
+    const handle = sanitizeHandle(body.member_handle);
+    if (!groupId || handle.length < 3) return jsonResp({ error: "group_id and member_handle required" }, 400);
+    const { data: isMem } = await admin
+      .from("ferric_chat_group_members")
+      .select("group_id")
+      .eq("group_id", groupId)
+      .eq("member_account", ownerAccount)
+      .maybeSingle();
+    if (!isMem) return jsonResp({ error: "Not a member of this group" }, 403);
+    const { count: currentCount } = await admin
+      .from("ferric_chat_group_members")
+      .select("*", { count: "exact", head: true })
+      .eq("group_id", groupId);
+    if (Number(currentCount ?? 0) >= 12) return jsonResp({ error: "Group limit (12 members) reached" }, 400);
+    const { data: target } = await admin.from("ferric_profiles").select("owner_account").eq("handle", handle).maybeSingle();
+    if (!target?.owner_account) return jsonResp({ error: "User handle not found" }, 404);
+    await admin.from("ferric_chat_group_members").upsert({
+      group_id: groupId,
+      member_account: String(target.owner_account),
+    });
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "social_group_leave") {
+    const groupId = typeof body.group_id === "string" ? body.group_id.trim().slice(0, 64) : "";
+    if (groupId) {
+      await admin
+        .from("ferric_chat_group_members")
+        .delete()
+        .eq("group_id", groupId)
+        .eq("member_account", ownerAccount);
+    }
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "social_messages_list") {
+    const myProf = await ensureSocialProfile(admin, ownerAccount);
+    const myHandle = String(myProf.handle ?? "");
     const peerHandle = sanitizeHandle(body.peer_handle);
     let peerAccount = typeof body.peer_account === "string" ? body.peer_account.trim() : "";
     if (!peerAccount && peerHandle.length >= 3) {
@@ -1203,6 +1774,8 @@ Deno.serve(async (req: Request) => {
       const rp = pmap.get(String(m.recipient_account ?? ""));
       return {
         id: Number(m.id ?? 0),
+        is_group: false,
+        group_id: null,
         sender_handle: String(sp?.handle ?? ""),
         sender_display_name: String(sp?.display_name ?? ""),
         recipient_handle: String(rp?.handle ?? ""),
@@ -1214,6 +1787,12 @@ Deno.serve(async (req: Request) => {
         track_artist: m.track_artist ? String(m.track_artist) : null,
         track_thumbnail_url: m.track_thumbnail_url ? String(m.track_thumbnail_url) : null,
         jam_room_code: m.jam_room_code ? String(m.jam_room_code) : null,
+        playlist_id: m.playlist_id ? String(m.playlist_id) : null,
+        playlist_title: m.playlist_title ? String(m.playlist_title) : null,
+        playlist_cover_url: m.playlist_cover_url ? String(m.playlist_cover_url) : null,
+        blend_friend_handle: m.blend_friend_handle ? String(m.blend_friend_handle) : null,
+        blend_score: Number(m.blend_score ?? 0),
+        reactions: formatReactions(m.reactions_json, myHandle),
         created_at: m.created_at ? Math.floor(new Date(String(m.created_at)).getTime() / 1000) : 0,
       };
     });
@@ -1222,6 +1801,61 @@ Deno.serve(async (req: Request) => {
 
   if (action === "social_message_send") {
     await ensureSocialProfile(admin, ownerAccount);
+    const groupId = typeof body.group_id === "string" ? body.group_id.trim().slice(0, 64) : "";
+    const msgBody = typeof body.body === "string" ? body.body.trim().slice(0, 400) : "";
+    const trackId = typeof body.track_id === "string" ? body.track_id.trim().slice(0, 256) : "";
+    const trackTitle = typeof body.track_title === "string" ? body.track_title.trim().slice(0, 256) : "";
+    const trackArtist = typeof body.track_artist === "string" ? body.track_artist.trim().slice(0, 256) : "";
+    const trackThumb = sanitizeHttpsUrl(body.track_thumbnail_url);
+    const jamCode = typeof body.jam_room_code === "string"
+      ? body.jam_room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
+      : "";
+    const playlistId = typeof body.playlist_id === "string" ? body.playlist_id.trim().slice(0, 96) : "";
+    const playlistTitle = typeof body.playlist_title === "string" ? body.playlist_title.trim().slice(0, 120) : "";
+    const playlistCover = sanitizeHttpsUrl(body.playlist_cover_url);
+    const blendHandle = sanitizeHandle(body.blend_friend_handle);
+    const blendScore = Math.max(0, Math.min(100, Math.floor(Number(body.blend_score ?? 0) || 0)));
+
+    if (!msgBody && !trackId && jamCode.length !== 6 && !playlistId && !blendHandle) {
+      return jsonResp({ error: "Message text, track drop, playlist, Blend, or Jam invite required" }, 400);
+    }
+
+    const nowIso = new Date().toISOString();
+    if (groupId) {
+      const { data: mem } = await admin
+        .from("ferric_chat_group_members")
+        .select("group_id")
+        .eq("group_id", groupId)
+        .eq("member_account", ownerAccount)
+        .maybeSingle();
+      if (!mem) return jsonResp({ error: "Not a member of this group" }, 403);
+      const { error } = await admin.from("ferric_group_messages").insert({
+        group_id: groupId,
+        sender_account: ownerAccount,
+        body: msgBody,
+        track_id: trackId,
+        track_title: trackTitle,
+        track_artist: trackArtist,
+        track_thumbnail_url: trackThumb,
+        jam_room_code: jamCode.length === 6 ? jamCode : "",
+        playlist_id: playlistId,
+        playlist_title: playlistTitle,
+        playlist_cover_url: playlistCover,
+        blend_friend_handle: blendHandle,
+        blend_score: blendScore,
+      });
+      if (error) return jsonResp({ error: "Failed to send group message" }, 502);
+      await Promise.all([
+        admin.from("ferric_chat_groups").update({ updated_at: nowIso }).eq("group_id", groupId),
+        admin
+          .from("ferric_chat_group_members")
+          .update({ last_read_at: nowIso })
+          .eq("group_id", groupId)
+          .eq("member_account", ownerAccount),
+      ]);
+      return jsonResp({ ok: true });
+    }
+
     const recipientHandle = sanitizeHandle(body.recipient_handle);
     let recipientAccount = typeof body.recipient_account === "string" ? body.recipient_account.trim() : "";
     if (!recipientAccount && recipientHandle.length >= 3) {
@@ -1231,16 +1865,23 @@ Deno.serve(async (req: Request) => {
     if (!recipientAccount || recipientAccount === ownerAccount) {
       return jsonResp({ error: "Valid recipient handle required" }, 400);
     }
-    const msgBody = typeof body.body === "string" ? body.body.trim().slice(0, 400) : "";
-    const trackId = typeof body.track_id === "string" ? body.track_id.trim().slice(0, 256) : "";
-    const trackTitle = typeof body.track_title === "string" ? body.track_title.trim().slice(0, 256) : "";
-    const trackArtist = typeof body.track_artist === "string" ? body.track_artist.trim().slice(0, 256) : "";
-    const trackThumb = sanitizeHttpsUrl(body.track_thumbnail_url);
-    const jamCode = typeof body.jam_room_code === "string"
-      ? body.jam_room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
-      : "";
-    if (!msgBody && !trackId && jamCode.length !== 6) {
-      return jsonResp({ error: "Message text, track drop, or Jam invite required" }, 400);
+
+    const [{ data: recThread }, { data: recFollowsSender }] = await Promise.all([
+      admin
+        .from("ferric_dm_threads")
+        .select("status")
+        .eq("owner_account", recipientAccount)
+        .eq("peer_account", ownerAccount)
+        .maybeSingle(),
+      admin
+        .from("ferric_follows")
+        .select("follower_account")
+        .eq("follower_account", recipientAccount)
+        .eq("followee_account", ownerAccount)
+        .maybeSingle(),
+    ]);
+    if (recThread?.status === "blocked") {
+      return jsonResp({ error: "You cannot message this user" }, 403);
     }
     const { error } = await admin.from("ferric_messages").insert({
       sender_account: ownerAccount,
@@ -1251,8 +1892,35 @@ Deno.serve(async (req: Request) => {
       track_artist: trackArtist,
       track_thumbnail_url: trackThumb,
       jam_room_code: jamCode.length === 6 ? jamCode : "",
+      playlist_id: playlistId,
+      playlist_title: playlistTitle,
+      playlist_cover_url: playlistCover,
+      blend_friend_handle: blendHandle,
+      blend_score: blendScore,
     });
     if (error) return jsonResp({ error: "Failed to send message" }, 502);
+
+    const recipientStatus = recThread?.status === "accepted" || Boolean(recFollowsSender)
+      ? "accepted"
+      : "pending";
+    await Promise.all([
+      admin.from("ferric_dm_threads").upsert({
+        owner_account: ownerAccount,
+        peer_account: recipientAccount,
+        status: "accepted",
+        last_read_at: nowIso,
+        updated_at: nowIso,
+      }),
+      admin.from("ferric_dm_threads").upsert(
+        {
+          owner_account: recipientAccount,
+          peer_account: ownerAccount,
+          status: recipientStatus,
+          updated_at: nowIso,
+        },
+        { onConflict: "owner_account,peer_account" },
+      ),
+    ]);
     return jsonResp({ ok: true });
   }
 

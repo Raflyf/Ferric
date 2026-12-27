@@ -8,9 +8,10 @@ use crate::{ControllerError, ControllerResult, FerricController};
 use ferric_core::models::{Playlist, Track, TrackSource};
 use ferric_providers::cloud_sync::{CloudAuthProof, CloudSyncSession, extract_cloud_auth_proof};
 pub use ferric_providers::social::{
-    SocialBlendBundle, SocialFeedItem, SocialFollowOutcome, SocialJamRoom, SocialMeBundle,
-    SocialMessageItem, SocialProfileDetail, SocialProfileSummary, SocialSendMessageRequest,
-    SocialSharedPlaylistSummary, SocialSharedTrack, SocialUpdateProfileRequest,
+    SocialBlendBundle, SocialDmThreadSummary, SocialFeedItem, SocialFollowOutcome,
+    SocialGroupSummary, SocialInboxBundle, SocialJamRoom, SocialMeBundle, SocialMessageItem,
+    SocialProfileDetail, SocialProfileSummary, SocialReactionCount, SocialSendMessageRequest,
+    SocialSharedPlaylistSummary, SocialSharedTrack, SocialThreadBundle, SocialUpdateProfileRequest,
 };
 pub use ferric_providers::spotify_web::{SpotifyPublicPlaylistSummary, SpotifyPublicProfile};
 use ferric_providers::spotify_web::{
@@ -108,6 +109,111 @@ impl FerricController {
         )?;
         self.store_social_session(session);
         Ok(profiles)
+    }
+
+    pub fn social_list_friends(
+        &self,
+        handle: Option<String>,
+    ) -> ControllerResult<Vec<SocialProfileSummary>> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let (session, profiles) =
+            ferric_providers::social::social_list_friends(&proof, cached, handle.as_deref())?;
+        self.store_social_session(session);
+        Ok(profiles)
+    }
+
+    pub fn social_inbox(&self) -> ControllerResult<SocialInboxBundle> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let (session, inbox) = ferric_providers::social::social_inbox(&proof, cached)?;
+        self.store_social_session(session);
+        Ok(inbox)
+    }
+
+    pub fn social_thread_messages(
+        &self,
+        peer_handle: Option<String>,
+        group_id: Option<String>,
+        mark_read: bool,
+    ) -> ControllerResult<SocialThreadBundle> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let (session, bundle) = ferric_providers::social::social_thread_messages(
+            &proof,
+            cached,
+            peer_handle.as_deref(),
+            group_id.as_deref(),
+            mark_read,
+        )?;
+        self.store_social_session(session);
+        Ok(bundle)
+    }
+
+    pub fn social_thread_action(
+        &self,
+        peer_handle: String,
+        decision: String,
+    ) -> ControllerResult<String> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let (session, status) = ferric_providers::social::social_thread_action(
+            &proof,
+            cached,
+            &peer_handle,
+            &decision,
+        )?;
+        self.store_social_session(session);
+        Ok(status)
+    }
+
+    pub fn social_message_react(
+        &self,
+        message_id: i64,
+        is_group: bool,
+        reaction_key: String,
+    ) -> ControllerResult<Vec<SocialReactionCount>> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let (session, reactions) = ferric_providers::social::social_message_react(
+            &proof,
+            cached,
+            message_id,
+            is_group,
+            &reaction_key,
+        )?;
+        self.store_social_session(session);
+        Ok(reactions)
+    }
+
+    pub fn social_group_create(
+        &self,
+        name: String,
+        member_handles: Vec<String>,
+    ) -> ControllerResult<SocialGroupSummary> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let (session, grp) =
+            ferric_providers::social::social_group_create(&proof, cached, &name, &member_handles)?;
+        self.store_social_session(session);
+        Ok(grp)
+    }
+
+    pub fn social_group_add_member(
+        &self,
+        group_id: String,
+        member_handle: String,
+    ) -> ControllerResult<()> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let session = ferric_providers::social::social_group_add_member(
+            &proof,
+            cached,
+            &group_id,
+            &member_handle,
+        )?;
+        self.store_social_session(session);
+        Ok(())
+    }
+
+    pub fn social_group_leave(&self, group_id: String) -> ControllerResult<()> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let session = ferric_providers::social::social_group_leave(&proof, cached, &group_id)?;
+        self.store_social_session(session);
+        Ok(())
     }
 
     /// Friend Activity feed merging native Ferric followed users + best-effort Spotify buddies.

@@ -1192,7 +1192,13 @@ impl FerricMobileCore {
     }
 
     pub fn set_theme(&self, theme: FfiThemeConfig) -> Result<(), FfiError> {
-        self.controller.set_theme(theme.into())?;
+        let prev = self.controller.get_theme();
+        let mut merged: ThemeConfig = theme.into();
+        merged.track_row_height_px = prev.track_row_height_px;
+        merged.zero_gpu_minimize_saver = prev.zero_gpu_minimize_saver;
+        merged.sync_theme_to_android = prev.sync_theme_to_android;
+        merged.ui_zoom = prev.ui_zoom;
+        self.controller.set_theme(merged)?;
         Ok(())
     }
 

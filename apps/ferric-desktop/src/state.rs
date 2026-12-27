@@ -472,15 +472,16 @@ pub enum BgMessage {
             String,
         >,
     ),
-    SocialThreadLoaded(
-        Result<
+    SocialThreadLoaded {
+        seq: u64,
+        result: Result<
             Box<(
                 ferric_providers::cloud_sync::CloudSyncSession,
                 ferric_providers::social::SocialThreadBundle,
             )>,
             String,
         >,
-    ),
+    },
     SocialThreadActionDone {
         peer_handle: String,
         result: Result<Box<(ferric_providers::cloud_sync::CloudSyncSession, String)>, String>,

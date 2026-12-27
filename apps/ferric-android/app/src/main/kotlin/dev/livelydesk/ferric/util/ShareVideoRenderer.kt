@@ -280,68 +280,74 @@ object ShareVideoRenderer {
         // Pre-render the entire static stage once per export (eliminates per-frame Gaussian & shader math).
         val staticStage = createBitmap(w, h, Bitmap.Config.ARGB_8888)
         try {
-            val staticCanvas = Canvas(staticStage)
-            val backdropBmp = if (isLiquid) createBitmap(w, h, Bitmap.Config.ARGB_8888) else null
             try {
-                ShareCardRenderer.drawShareBackdrop(
-                    canvas = backdropBmp?.let { Canvas(it) } ?: staticCanvas,
-                    w = w,
-                    h = h,
-                    style = style,
-                    shade = coverShade,
-                    backdropBitmap = customBgBitmap ?: artBitmap,
-                    hasCustomBackground = customBgBitmap != null,
-                    bgOffsetX = if (customBgBitmap != null) bgOffsetX else 0f,
-                    bgOffsetY = if (customBgBitmap != null) bgOffsetY else 0f,
-                    bgScale = if (customBgBitmap != null) bgScale else 1f,
-                )
-                if (backdropBmp != null) {
-                    staticCanvas.drawBitmap(backdropBmp, 0f, 0f, null)
+                val staticCanvas = Canvas(staticStage)
+                val backdropBmp = if (isLiquid) createBitmap(w, h, Bitmap.Config.ARGB_8888) else null
+                try {
+                    ShareCardRenderer.drawShareBackdrop(
+                        canvas = backdropBmp?.let { Canvas(it) } ?: staticCanvas,
+                        w = w,
+                        h = h,
+                        style = style,
+                        shade = coverShade,
+                        backdropBitmap = customBgBitmap ?: artBitmap,
+                        hasCustomBackground = customBgBitmap != null,
+                        bgOffsetX = if (customBgBitmap != null) bgOffsetX else 0f,
+                        bgOffsetY = if (customBgBitmap != null) bgOffsetY else 0f,
+                        bgScale = if (customBgBitmap != null) bgScale else 1f,
+                    )
+                    if (backdropBmp != null) {
+                        staticCanvas.drawBitmap(backdropBmp, 0f, 0f, null)
+                    }
+                    ShareCardRenderer.drawShareCardShell(
+                        canvas = staticCanvas,
+                        cardRect = scaledCardRect,
+                        corner = corner,
+                        style = style,
+                        backdropBmp = backdropBmp,
+                        shade = coverShade,
+                        sharpDiagonals = false,
+                    )
+                } finally {
+                    backdropBmp?.recycle()
                 }
-                ShareCardRenderer.drawShareCardShell(
-                    canvas = staticCanvas,
-                    cardRect = scaledCardRect,
-                    corner = corner,
-                    style = style,
-                    backdropBmp = backdropBmp,
-                    shade = coverShade,
-                    sharpDiagonals = false,
-                )
-            } finally {
-                backdropBmp?.recycle()
-            }
 
-            staticCanvas.save()
-            if (effCardScale != 1f) {
-                staticCanvas.scale(effCardScale, effCardScale, rawCenterX, rawCenterY)
+                staticCanvas.save()
+                if (effCardScale != 1f) {
+                    staticCanvas.scale(effCardScale, effCardScale, rawCenterX, rawCenterY)
+                }
+                val headerY = cardTop + 38f
+                ShareCardRenderer.drawRoundedArtwork(
+                    canvas = staticCanvas,
+                    rect = RectF(innerX, headerY, innerX + artSize, headerY + artSize),
+                    corner = 16f,
+                    artBitmap = artBitmap,
+                    fallbackColorArgb = accent,
+                )
+                staticCanvas.withTranslation(textStartX, headerY + 6f) { titleLayout.draw(this) }
+                staticCanvas.withTranslation(textStartX, headerY + 10f + titleLayout.height) { artistLayout.draw(this) }
+                staticCanvas.restore()
+
+                if (showWatermark) {
+                    val scaledBottom = scaledCardRect.bottom
+                    val wmCenterY = if (isStory) {
+                        (h - 54f).coerceAtLeast(scaledBottom + 32f)
+                    } else {
+                        ((scaledBottom + h) * 0.5f).coerceIn(scaledBottom + 24f, h - 28f)
+                    }
+                    ShareCardRenderer.drawOutsideWatermark(
+                        context = context,
+                        canvas = staticCanvas,
+                        w = w,
+                        wmCenterY = wmCenterY,
+                        scale = 0.72f,
+                    )
+                }
+            } finally {
+                runCatching { artBitmap?.recycle() }
+                runCatching { customBgBitmap?.recycle() }
             }
             val headerY = cardTop + 38f
-            ShareCardRenderer.drawRoundedArtwork(
-                canvas = staticCanvas,
-                rect = RectF(innerX, headerY, innerX + artSize, headerY + artSize),
-                corner = 16f,
-                artBitmap = artBitmap,
-                fallbackColorArgb = accent,
-            )
-            staticCanvas.withTranslation(textStartX, headerY + 6f) { titleLayout.draw(this) }
-            staticCanvas.withTranslation(textStartX, headerY + 10f + titleLayout.height) { artistLayout.draw(this) }
-            staticCanvas.restore()
-
-            if (showWatermark) {
-                val scaledBottom = scaledCardRect.bottom
-                val wmCenterY = if (isStory) {
-                    (h - 54f).coerceAtLeast(scaledBottom + 32f)
-                } else {
-                    ((scaledBottom + h) * 0.5f).coerceIn(scaledBottom + 24f, h - 28f)
-                }
-                ShareCardRenderer.drawOutsideWatermark(
-                    context = context,
-                    canvas = staticCanvas,
-                    w = w,
-                    wmCenterY = wmCenterY,
-                    scale = 0.72f,
-                )
-            }
 
             val outDir = File(context.cacheDir, "shared_cards").apply { mkdirs() }
             val staleCutoff = System.currentTimeMillis() - 120_000L

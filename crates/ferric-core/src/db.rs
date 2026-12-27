@@ -56,6 +56,7 @@ pub struct CloudSyncCursor {
 /// Persistent SQLite WAL database for tracks, playlists, settings, theme, EQ, and cached lyrics.
 pub struct LibraryDb {
     conn: Connection,
+    checkpoint_on_drop: bool,
 }
 
 impl LibraryDb {
@@ -74,7 +75,10 @@ impl LibraryDb {
         conn.pragma_update(None, "cache_size", -512_i64)?;
         conn.pragma_update(None, "mmap_size", 0_i64)?;
         conn.pragma_update(None, "temp_store", "FILE")?;
-        let mut db = Self { conn };
+        let mut db = Self {
+            conn,
+            checkpoint_on_drop: true,
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -90,13 +94,19 @@ impl LibraryDb {
         conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "cache_size", -256_i64)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            checkpoint_on_drop: false,
+        })
     }
 
     pub fn open_in_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let mut db = Self { conn };
+        let mut db = Self {
+            conn,
+            checkpoint_on_drop: false,
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -369,10 +379,19 @@ impl LibraryDb {
             )?;
             tx.commit()?;
         }
-        let _ = self.conn.execute(
+        let _ = self.conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_play_history_event_uid \
-             ON play_history(event_uid) WHERE event_uid IS NOT NULL AND event_uid != ''",
-            [],
+                 ON play_history(event_uid) WHERE event_uid IS NOT NULL AND event_uid != ''; \
+             CREATE INDEX IF NOT EXISTS idx_play_history_owner_played_id \
+                 ON play_history(LOWER(owner_account), played_at, id); \
+             CREATE INDEX IF NOT EXISTS idx_tracks_liked_added \
+                 ON tracks(liked, added_at DESC, title COLLATE NOCASE) WHERE liked = 1; \
+             CREATE INDEX IF NOT EXISTS idx_tracks_source_sort \
+                 ON tracks(source, artist COLLATE NOCASE, album COLLATE NOCASE, title COLLATE NOCASE); \
+             CREATE INDEX IF NOT EXISTS idx_tracks_missing_path \
+                 ON tracks(file_path) WHERE file_path IS NULL; \
+             CREATE INDEX IF NOT EXISTS idx_playlists_created \
+                 ON playlists(created_at DESC, name COLLATE NOCASE);",
         );
         Ok(())
     }
@@ -413,7 +432,7 @@ impl LibraryDb {
                         WHEN excluded.bitrate_kbps > 0 THEN excluded.bitrate_kbps
                         ELSE tracks.bitrate_kbps
                     END,
-                    isrc = COALESCE(excluded.isrc, tracks.isrc),
+                    isrc = COALESCE(NULLIF(excluded.isrc, ''), tracks.isrc),
                     spotify_id = COALESCE(excluded.spotify_id, tracks.spotify_id),
                     youtube_video_id = COALESCE(excluded.youtube_video_id, tracks.youtube_video_id),
                     replay_gain_db = CASE
@@ -1108,6 +1127,28 @@ impl LibraryDb {
         Ok(recent)
     }
 
+    pub fn has_any_tracks(&self) -> CoreResult<bool> {
+        let exists: i64 =
+            self.conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM tracks LIMIT 1)", [], |r| {
+                    r.get(0)
+                })?;
+        Ok(exists != 0)
+    }
+
+    pub fn list_liked_spotify_ids(&self) -> CoreResult<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT spotify_id FROM tracks \
+             WHERE liked = 1 AND spotify_id IS NOT NULL AND spotify_id != ''",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for item in rows {
+            out.insert(item?);
+        }
+        Ok(out)
+    }
+
     pub fn list_liked_tracks(&self) -> CoreResult<Vec<Track>> {
         let mut stmt = self.conn.prepare(
             r#"
@@ -1179,7 +1220,8 @@ impl LibraryDb {
             .path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             r#"
             INSERT INTO recent_track_meta (
                 id, title, artist, album, duration_ms, file_path, source,
@@ -1218,7 +1260,7 @@ impl LibraryDb {
                     WHEN excluded.bitrate_kbps > 0 THEN excluded.bitrate_kbps
                     ELSE recent_track_meta.bitrate_kbps
                 END,
-                isrc = COALESCE(excluded.isrc, recent_track_meta.isrc),
+                isrc = COALESCE(NULLIF(excluded.isrc, ''), recent_track_meta.isrc),
                 spotify_id = COALESCE(excluded.spotify_id, recent_track_meta.spotify_id),
                 youtube_video_id = COALESCE(excluded.youtube_video_id, recent_track_meta.youtube_video_id),
                 replay_gain_db = CASE
@@ -1249,12 +1291,13 @@ impl LibraryDb {
                 track.thumbnail_url,
             ],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM recent_track_meta WHERE id NOT IN (\
              SELECT id FROM recent_track_meta ORDER BY updated_at DESC LIMIT 100\
              )",
             [],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1800,9 +1843,7 @@ impl LibraryDb {
             migrated = true;
         }
         if migrated && !dec_failed && self.save_accounts(&loaded).is_ok() {
-            let _ = self
-                .conn
-                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         }
         Ok(loaded)
     }
@@ -1909,9 +1950,7 @@ impl LibraryDb {
             out.push(row);
         }
         if migrated_any {
-            let _ = self
-                .conn
-                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         }
         Ok(out)
     }
@@ -2237,51 +2276,91 @@ impl LibraryDb {
         events: &[PlayHistorySyncRecord],
         now_unix_secs: i64,
     ) -> CoreResult<usize> {
+        self.merge_remote_play_history_for_owner("guest", events, now_unix_secs)
+    }
+
+    /// Merge verified remote `play_history` entries idempotently under a specific `owner_account`.
+    pub fn merge_remote_play_history_for_owner(
+        &mut self,
+        owner_account: &str,
+        events: &[PlayHistorySyncRecord],
+        now_unix_secs: i64,
+    ) -> CoreResult<usize> {
+        self.merge_remote_play_history_batch(owner_account, events, now_unix_secs, 120)
+    }
+
+    fn merge_remote_play_history_batch(
+        &mut self,
+        owner_account: &str,
+        events: &[PlayHistorySyncRecord],
+        now_unix_secs: i64,
+        max_rows: usize,
+    ) -> CoreResult<usize> {
         if events.is_empty() {
             return Ok(0);
         }
+        let owner = {
+            let k = owner_account.trim().to_ascii_lowercase();
+            if k.is_empty() { "guest".to_string() } else { k }
+        };
         let max_future = now_unix_secs.saturating_add(86_400);
         let clip = |s: &str, max: usize| -> String { s.trim().chars().take(max).collect() };
         let tx = self.conn.transaction()?;
         let mut inserted = 0usize;
         let mut min_inserted_ts: Option<i64> = None;
-        for ev in events.iter().take(120) {
-            let uid = clip(&ev.event_uid, 128);
-            let tid = clip(&ev.track_id, 256);
-            if uid.is_empty()
-                || tid.is_empty()
-                || ev.listened_ms == 0
-                || ev.played_at <= 0
-                || ev.played_at > max_future
-            {
-                continue;
-            }
-            let dev = clip(&ev.device_id, 96);
-            let title = clip(&ev.title, 256);
-            let artist = clip(&ev.artist, 256);
-            let album = clip(&ev.album, 256);
-            let src = clip(&ev.source, 32);
-            let thumb = ev
-                .thumbnail_url
-                .as_deref()
-                .filter(|u| u.starts_with("https://"))
-                .map(|u| clip(u, 512))
-                .unwrap_or_default();
-            let clamped_ms = i64::try_from(ev.listened_ms.min(86_400_000)).unwrap_or(86_400_000);
-            let dur_ms = i64::try_from(ev.duration_ms.min(86_400_000)).unwrap_or(0);
-            let changed = tx.execute(
+        {
+            let mut stmt = tx.prepare(
                 "INSERT INTO play_history \
-                    (track_id, artist, played_at, listened_ms, event_uid, device_id, title, album, duration_ms, source, thumbnail_url) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                    (track_id, artist, played_at, listened_ms, event_uid, device_id, title, album, duration_ms, source, thumbnail_url, owner_account) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
                  ON CONFLICT(event_uid) WHERE event_uid IS NOT NULL AND event_uid != '' \
                  DO UPDATE SET listened_ms = MAX(play_history.listened_ms, excluded.listened_ms) \
                  WHERE excluded.listened_ms > play_history.listened_ms",
-                params![tid, artist, ev.played_at, clamped_ms, uid, dev, title, album, dur_ms, src, thumb],
             )?;
-            if changed > 0 {
-                inserted += 1;
-                min_inserted_ts =
-                    Some(min_inserted_ts.map_or(ev.played_at, |cur| cur.min(ev.played_at)));
+            for ev in events.iter().take(max_rows) {
+                let uid = clip(&ev.event_uid, 128);
+                let tid = clip(&ev.track_id, 256);
+                if uid.is_empty()
+                    || tid.is_empty()
+                    || ev.listened_ms == 0
+                    || ev.played_at <= 0
+                    || ev.played_at > max_future
+                {
+                    continue;
+                }
+                let dev = clip(&ev.device_id, 96);
+                let title = clip(&ev.title, 256);
+                let artist = clip(&ev.artist, 256);
+                let album = clip(&ev.album, 256);
+                let src = clip(&ev.source, 32);
+                let thumb = ev
+                    .thumbnail_url
+                    .as_deref()
+                    .filter(|u| u.starts_with("https://"))
+                    .map(|u| clip(u, 512))
+                    .unwrap_or_default();
+                let clamped_ms =
+                    i64::try_from(ev.listened_ms.min(86_400_000)).unwrap_or(86_400_000);
+                let dur_ms = i64::try_from(ev.duration_ms.min(86_400_000)).unwrap_or(0);
+                let changed = stmt.execute(params![
+                    tid,
+                    artist,
+                    ev.played_at,
+                    clamped_ms,
+                    uid,
+                    dev,
+                    title,
+                    album,
+                    dur_ms,
+                    src,
+                    thumb,
+                    owner
+                ])?;
+                if changed > 0 {
+                    inserted += 1;
+                    min_inserted_ts =
+                        Some(min_inserted_ts.map_or(ev.played_at, |cur| cur.min(ev.played_at)));
+                }
             }
         }
         tx.commit()?;
@@ -2293,7 +2372,11 @@ impl LibraryDb {
                 .unwrap_or_default();
             let rewind_to = min_ts.saturating_sub(1).max(0);
             let mut dirty = false;
-            for cur in map.values_mut() {
+            let specific_owner = owner != "guest" && !owner.starts_with("guest:");
+            for (k, cur) in &mut map {
+                if specific_owner && k != &owner {
+                    continue;
+                }
                 if cur.push_played_at > rewind_to {
                     cur.push_played_at = rewind_to;
                     cur.push_row_id = 0;
@@ -2335,6 +2418,12 @@ impl LibraryDb {
     pub fn get_or_create_guest_sync_secret(&self) -> CoreResult<String> {
         if let Some(stored) = self.get_setting::<String>("guest_sync_secret")? {
             let outcome = crate::secrets::unprotect_secret_checked(&stored);
+            if outcome.failed {
+                return Err(crate::CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Failed to unlock guest sync secret from OS keystore",
+                )));
+            }
             let clean = outcome.plaintext.trim().to_ascii_lowercase();
             if clean.len() >= 32
                 && clean.len() <= 128
@@ -2643,6 +2732,16 @@ impl LibraryDb {
         json_text: &str,
         now_unix_secs: i64,
     ) -> CoreResult<usize> {
+        self.import_play_history_backup_json_for_owner("guest", json_text, now_unix_secs)
+    }
+
+    /// Restore a portable `.ferric-history.json` backup in a single transaction under `owner_account`.
+    pub fn import_play_history_backup_json_for_owner(
+        &mut self,
+        owner_account: &str,
+        json_text: &str,
+        now_unix_secs: i64,
+    ) -> CoreResult<usize> {
         if json_text.len() > 64 * 1024 * 1024 {
             return Err(crate::CoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -2650,12 +2749,7 @@ impl LibraryDb {
             )));
         }
         let records: Vec<PlayHistorySyncRecord> = serde_json::from_str(json_text)?;
-        let capped = &records[..records.len().min(50_000)];
-        let mut total = 0usize;
-        for chunk in capped.chunks(120) {
-            total += self.merge_remote_play_history(chunk, now_unix_secs)?;
-        }
-        Ok(total)
+        self.merge_remote_play_history_batch(owner_account, &records, now_unix_secs, 50_000)
     }
 
     /// Build a complete Spotify-Wrapped-style annual recap from local + Connect-synced `play_history`.
@@ -2665,6 +2759,11 @@ impl LibraryDb {
         now_unix_secs: i64,
         tz_offset_secs: i64,
     ) -> CoreResult<AnnualRecap> {
+        let tz = tz_offset_secs.clamp(-50_400, 50_400);
+        let start_days = days_from_civil(year.saturating_sub(1).max(1970), 1, 1).saturating_sub(2);
+        let end_days = days_from_civil(year.saturating_add(1).min(9999), 1, 2).saturating_add(2);
+        let min_ts = start_days.saturating_mul(86_400).max(1);
+        let max_ts = end_days.saturating_mul(86_400);
         let mut stmt = self.conn.prepare(
             "SELECT \
                 p.track_id, \
@@ -2678,10 +2777,10 @@ impl LibraryDb {
              FROM play_history p \
              LEFT JOIN tracks t ON t.id = p.track_id \
              LEFT JOIN recent_track_meta rm ON rm.id = p.track_id \
-             WHERE p.played_at > 0 \
+             WHERE p.played_at >= ?1 AND p.played_at <= ?2 \
              ORDER BY p.played_at ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map(params![min_ts, max_ts], |r| {
             let raw_thumb: String = r.get(4)?;
             Ok(RecapInputRow {
                 track_id: r.get(0)?,
@@ -2698,12 +2797,24 @@ impl LibraryDb {
         for row in rows {
             all.push(row?);
         }
-        Ok(build_annual_recap(
-            &all,
-            year,
-            now_unix_secs,
-            tz_offset_secs,
-        ))
+        let mut recap = build_annual_recap(&all, year, now_unix_secs, tz);
+        let mut year_stmt = self.conn.prepare(
+            "SELECT DISTINCT CAST(strftime('%Y', played_at + ?1, 'unixepoch') AS INTEGER) \
+             FROM play_history WHERE played_at > 0",
+        )?;
+        let mut year_set: std::collections::HashSet<i32> =
+            recap.available_years.iter().copied().collect();
+        if let Ok(year_rows) = year_stmt.query_map(params![tz], |r| r.get::<_, Option<i32>>(0)) {
+            for y in year_rows.flatten().flatten() {
+                if (1970..=9999).contains(&y) {
+                    year_set.insert(y);
+                }
+            }
+        }
+        let mut merged_years: Vec<i32> = year_set.into_iter().collect();
+        merged_years.sort_unstable_by(|a, b| b.cmp(a));
+        recap.available_years = merged_years;
+        Ok(recap)
     }
 
     /// Ensure every track referenced by an annual recap Top Songs playlist exists in `tracks`
@@ -2729,16 +2840,25 @@ impl LibraryDb {
                 to_insert.push(meta);
                 continue;
             }
-            let (source, spotify_id, youtube_video_id) =
-                if let Some(vid) = rt.track_id.strip_prefix("yt:video:") {
-                    (TrackSource::YouTubeMusic, None, Some(vid.to_string()))
-                } else if let Some(sid) = rt.track_id.strip_prefix("sp:track:") {
-                    (TrackSource::Spotify, Some(sid.to_string()), None)
-                } else if rt.track_id.starts_with("sub:") {
-                    (TrackSource::Subsonic, None, None)
-                } else {
-                    (TrackSource::YouTubeMusic, None, None)
-                };
+            let (source, spotify_id, youtube_video_id) = if let Some(vid) = rt
+                .track_id
+                .strip_prefix("yt:video:")
+                .or_else(|| rt.track_id.strip_prefix("ytm:"))
+                .or_else(|| rt.track_id.strip_prefix("youtube:"))
+            {
+                (TrackSource::YouTubeMusic, None, Some(vid.to_string()))
+            } else if let Some(sid) = rt
+                .track_id
+                .strip_prefix("spotify:track:")
+                .or_else(|| rt.track_id.strip_prefix("sp:track:"))
+                .or_else(|| rt.track_id.strip_prefix("spotify:"))
+            {
+                (TrackSource::Spotify, Some(sid.to_string()), None)
+            } else if rt.track_id.starts_with("subsonic:") || rt.track_id.starts_with("sub:") {
+                (TrackSource::Subsonic, None, None)
+            } else {
+                (TrackSource::YouTubeMusic, None, None)
+            };
             let avg_ms = rt
                 .listened_ms
                 .checked_div(rt.plays)
@@ -2900,10 +3020,23 @@ impl LibraryDb {
 
 impl Drop for LibraryDb {
     fn drop(&mut self) {
-        let _ = self
-            .conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+        if self.checkpoint_on_drop {
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+        }
     }
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {

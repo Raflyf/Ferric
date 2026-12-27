@@ -191,7 +191,11 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon
+          if [ -n "${FERRIC_KEYSTORE_PATH:-}" ]; then
+            ./gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon
+          else
+            ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon
+          fi
 
       - name: Remove temporary release keystore from runner
         if: always() && github.event_name != 'pull_request'
@@ -201,7 +205,7 @@ jobs:
 
       - name: Stage dual release APKs and SHA256SUMS.txt
         id: stage
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && env.FERRIC_KEYSTORE_PATH != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -217,14 +221,18 @@ jobs:
             cd dist/android
             sha256sum "ferric-v${VER}-android-arm64-v8a.apk" "ferric-v${VER}-android-universal.apk" > SHA256SUMS.txt
           )
-          ZIPALIGN="${ANDROID_HOME}/build-tools/35.0.0/zipalign"
+          ZIPALIGN="${ANDROID_HOME}/build-tools/36.0.0/zipalign"
           READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           "${ZIPALIGN}" -c -P 16 4 "dist/android/ferric-v${VER}-android-arm64-v8a.apk"
           "${ZIPALIGN}" -c -P 16 4 "dist/android/ferric-v${VER}-android-universal.apk"
-          python3 - "dist/android/ferric-v${VER}-android-universal.apk" "${READELF}" <<'PY'
+          python3 - "dist/android/ferric-v${VER}-android-arm64-v8a.apk" "dist/android/ferric-v${VER}-android-universal.apk" "${READELF}" <<'PY'
           import os, subprocess, sys, tempfile, zipfile
-          univ_apk, readelf = sys.argv[1], sys.argv[2]
-          required = [
+          arm64_apk, univ_apk, readelf = sys.argv[1], sys.argv[2], sys.argv[3]
+          arm64_required = [
+              "lib/arm64-v8a/libferric_mobile_ffi.so",
+              "lib/arm64-v8a/libjnidispatch.so",
+          ]
+          univ_required = [
               "lib/arm64-v8a/libferric_mobile_ffi.so",
               "lib/armeabi-v7a/libferric_mobile_ffi.so",
               "lib/x86_64/libferric_mobile_ffi.so",
@@ -234,30 +242,31 @@ jobs:
               "lib/x86_64/libjnidispatch.so",
               "lib/x86/libjnidispatch.so",
           ]
-          with zipfile.ZipFile(univ_apk) as zf, tempfile.TemporaryDirectory() as tmp:
-              names = set(zf.namelist())
-              for entry in required:
-                  if entry not in names:
-                      sys.exit(f"ERROR: universal APK missing {entry}")
-              for entry in sorted(names):
-                  if entry.endswith(".so") and (entry.startswith("lib/arm64-v8a/") or entry.startswith("lib/x86_64/")):
-                      out_path = os.path.join(tmp, os.path.basename(entry))
-                      with zf.open(entry) as src, open(out_path, "wb") as dst:
-                          dst.write(src.read())
-                      out = subprocess.check_output([readelf, "-l", out_path], text=True)
-                      for line in out.splitlines():
-                          parts = line.split()
-                          if parts and parts[0] == "LOAD":
-                              align = int(parts[-1], 0)
-                              if align < 16384:
-                                  sys.exit(f"ERROR: APK bundled {entry} is <16 KB aligned: {line}")
-          print("OK: CI verified 4-ABI universal APK contents, zipalign (-P 16), and 16 KB ELF LOAD alignment")
+          for apk_path, required in [(arm64_apk, arm64_required), (univ_apk, univ_required)]:
+              with zipfile.ZipFile(apk_path) as zf, tempfile.TemporaryDirectory() as tmp:
+                  names = set(zf.namelist())
+                  for entry in required:
+                      if entry not in names:
+                          sys.exit(f"ERROR: {apk_path} missing {entry}")
+                  for entry in sorted(names):
+                      if entry.endswith(".so") and (entry.startswith("lib/arm64-v8a/") or entry.startswith("lib/x86_64/")):
+                          out_path = os.path.join(tmp, os.path.basename(entry))
+                          with zf.open(entry) as src, open(out_path, "wb") as dst:
+                              dst.write(src.read())
+                          out = subprocess.check_output([readelf, "-l", out_path], text=True)
+                          for line in out.splitlines():
+                              parts = line.split()
+                              if parts and parts[0] == "LOAD":
+                                  align = int(parts[-1], 0)
+                                  if align < 16384:
+                                      sys.exit(f"ERROR: APK bundled {entry} is <16 KB aligned: {line}")
+          print("OK: CI verified arm64-v8a + 4-ABI universal APK contents, zipalign (-P 16), and 16 KB ELF LOAD alignment")
           PY
           ls -lh dist/android/
           cat dist/android/SHA256SUMS.txt
 
       - name: Upload Android dual APKs and checksums
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && env.FERRIC_KEYSTORE_PATH != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Ferric-v${{ steps.stage.outputs.version }}-android-apks

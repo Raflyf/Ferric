@@ -84,6 +84,7 @@ impl FerricController {
             st.spotify_auth_gen = st.spotify_auth_gen.wrapping_add(1);
             st.accounts.spotify_web_connected = true;
             st.accounts.spotify_web_access_token = clean_token;
+            st.cloud_sync_session = None;
             if !cookie.trim().is_empty() {
                 st.accounts.spotify_web_cookie = cookie.trim().to_string();
             }
@@ -99,6 +100,7 @@ impl FerricController {
             st.db.save_accounts(&st.accounts)?;
             account_status_from_settings(&st.accounts)
         };
+        self.last_social_401_unix.store(0, Ordering::Relaxed);
         self.sink.on_accounts_changed(status);
         self.sync_connect_accounts();
         if trigger_sync {
@@ -109,6 +111,13 @@ impl FerricController {
 
     /// Synchronize Spotify Liked Songs and playlists off the main thread.
     pub fn sync_spotify_account(self: &Arc<Self>) {
+        if self
+            .spotify_sync_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         let maybe_sync = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             active_spotify_token(&st.accounts).map(|tok| {
@@ -124,131 +133,150 @@ impl FerricController {
             })
         };
         let Some((token, snapshots, expected_gen)) = maybe_sync else {
+            self.spotify_sync_in_flight.store(false, Ordering::Release);
             self.sink.on_toast("Sign in to Spotify first".to_string());
             return;
         };
 
+        struct SpotifySyncGuard(Arc<FerricController>);
+        impl Drop for SpotifySyncGuard {
+            fn drop(&mut self) {
+                self.0
+                    .spotify_sync_in_flight
+                    .store(false, Ordering::Release);
+            }
+        }
+
         let this = Arc::clone(self);
-        let _ = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("ferric-sp-sync".to_string())
-            .spawn(move || match sync_spotify_web_catalog(&token, &snapshots) {
-                Ok(report) => {
-                    let status_opt = {
-                        let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
-                            || st.spotify_auth_gen != expected_gen
-                            || (!st.accounts.spotify_web_connected
-                                && !st.accounts.spotify_connected)
-                        {
-                            None
-                        } else {
-                            let _ = st.db.delete_demo_tracks();
-                            let _ = st.db.upsert_tracks(&report.liked_tracks);
-                            if report.rate_limited_skipped == 0 {
-                                let active_liked_sp: std::collections::HashSet<&str> = report
-                                    .liked_tracks
-                                    .iter()
-                                    .filter_map(|t| t.spotify_id.as_deref())
-                                    .collect();
-                                if let Ok(liked_rows) = st.db.list_liked_tracks() {
-                                    let unliked_ids: Vec<String> = liked_rows
-                                        .into_iter()
-                                        .filter(|t| {
-                                            t.source == TrackSource::Spotify
-                                                && t.spotify_id.as_deref().is_some_and(|sid| {
-                                                    !active_liked_sp.contains(sid)
-                                                })
-                                        })
-                                        .map(|t| t.id)
+            .spawn(move || {
+                let _guard = SpotifySyncGuard(Arc::clone(&this));
+                match sync_spotify_web_catalog(&token, &snapshots) {
+                    Ok(report) => {
+                        let status_opt = {
+                            let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            if this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
+                                || st.spotify_auth_gen != expected_gen
+                                || (!st.accounts.spotify_web_connected
+                                    && !st.accounts.spotify_connected)
+                            {
+                                None
+                            } else {
+                                let _ = st.db.delete_demo_tracks();
+                                let _ = st.db.upsert_tracks(&report.liked_tracks);
+                                if report.rate_limited_skipped == 0 {
+                                    let active_liked_sp: std::collections::HashSet<&str> = report
+                                        .liked_tracks
+                                        .iter()
+                                        .filter_map(|t| t.spotify_id.as_deref())
                                         .collect();
-                                    if !unliked_ids.is_empty() {
-                                        let _ = st.db.set_tracks_liked_batch(&unliked_ids, false);
+                                    if let Ok(liked_rows) = st.db.list_liked_tracks() {
+                                        let unliked_ids: Vec<String> = liked_rows
+                                            .into_iter()
+                                            .filter(|t| {
+                                                t.source == TrackSource::Spotify
+                                                    && t.spotify_id.as_deref().is_some_and(|sid| {
+                                                        !active_liked_sp.contains(sid)
+                                                    })
+                                            })
+                                            .map(|t| t.id)
+                                            .collect();
+                                        if !unliked_ids.is_empty() {
+                                            let _ =
+                                                st.db.set_tracks_liked_batch(&unliked_ids, false);
+                                        }
                                     }
-                                }
-                                let active_pl_ids: std::collections::HashSet<&str> = report
-                                    .active_playlist_ids
-                                    .iter()
-                                    .map(String::as_str)
-                                    .collect();
-                                if let Ok(existing_pls) = st.db.list_playlists() {
-                                    for pl in existing_pls {
-                                        if pl.source == TrackSource::Spotify
-                                            && (pl.id.starts_with("spotify:playlist:")
-                                                || pl.id.starts_with("spotify:premium:playlist:"))
-                                            && !pl.description.starts_with("Imported ")
-                                            && !active_pl_ids.contains(pl.id.as_str())
-                                        {
-                                            let _ = st.db.delete_playlist(&pl.id);
+                                    let active_pl_ids: std::collections::HashSet<&str> = report
+                                        .active_playlist_ids
+                                        .iter()
+                                        .map(String::as_str)
+                                        .collect();
+                                    if let Ok(existing_pls) = st.db.list_playlists() {
+                                        for pl in existing_pls {
+                                            if pl.source == TrackSource::Spotify
+                                                && (pl.id.starts_with("spotify:playlist:")
+                                                    || pl
+                                                        .id
+                                                        .starts_with("spotify:premium:playlist:"))
+                                                && !pl.description.starts_with("Imported ")
+                                                && !active_pl_ids.contains(pl.id.as_str())
+                                            {
+                                                let _ = st.db.delete_playlist(&pl.id);
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            for bundle in &report.playlists {
-                                let _ = st.db.upsert_tracks(&bundle.tracks);
-                                let ids: Vec<String> =
-                                    bundle.tracks.iter().map(|t| t.id.clone()).collect();
-                                let _ = st.db.upsert_playlist(&bundle.playlist, &ids);
-                            }
-                            let _ = st.db.match_cloud_tracks_to_local();
+                                for bundle in &report.playlists {
+                                    let _ = st.db.upsert_tracks(&bundle.tracks);
+                                    let ids: Vec<String> =
+                                        bundle.tracks.iter().map(|t| t.id.clone()).collect();
+                                    let _ = st.db.upsert_playlist(&bundle.playlist, &ids);
+                                }
+                                let _ = st.db.match_cloud_tracks_to_local();
 
-                            if !report.display_name.trim().is_empty() {
-                                st.accounts.spotify_web_user_name = report.display_name.clone();
+                                if !report.display_name.trim().is_empty() {
+                                    st.accounts.spotify_web_user_name = report.display_name.clone();
+                                }
+                                if !report.account_id.trim().is_empty() {
+                                    st.accounts.spotify_user_id = report.account_id.clone();
+                                    let _ = st.db.claim_guest_play_history(&format!(
+                                        "spotify:{}",
+                                        report.account_id.trim()
+                                    ));
+                                }
+                                let total_playlists = report.playlists.len() + report.etag_skipped;
+                                st.accounts.spotify_web_connected = true;
+                                st.accounts.spotify_liked_count = report.liked_tracks.len();
+                                st.accounts.spotify_playlist_count = total_playlists;
+                                let _ = st.db.save_accounts(&st.accounts);
+                                Some(account_status_from_settings(&st.accounts))
                             }
-                            if !report.account_id.trim().is_empty() {
-                                st.accounts.spotify_user_id = report.account_id.clone();
-                                let _ = st.db.claim_guest_play_history(&format!(
-                                    "spotify:{}",
-                                    report.account_id.trim()
-                                ));
-                            }
-                            let total_playlists = report.playlists.len() + report.etag_skipped;
-                            st.accounts.spotify_web_connected = true;
-                            st.accounts.spotify_liked_count = report.liked_tracks.len();
-                            st.accounts.spotify_playlist_count = total_playlists;
-                            let _ = st.db.save_accounts(&st.accounts);
-                            Some(account_status_from_settings(&st.accounts))
+                        };
+                        if let Some(status) = status_opt {
+                            this.sink.on_accounts_changed(status);
+                            this.sync_connect_accounts();
+                            this.sink.on_library_changed();
+                            this.trigger_cloud_history_sync(true, false);
+                            this.sink.on_toast(format!(
+                                "Spotify synced: {} playlists, {} liked songs",
+                                report.playlists.len() + report.etag_skipped,
+                                report.liked_tracks.len()
+                            ));
                         }
-                    };
-                    if let Some(status) = status_opt {
-                        this.sink.on_accounts_changed(status);
-                        this.sync_connect_accounts();
-                        this.sink.on_library_changed();
-                        this.trigger_cloud_history_sync(true, false);
-                        this.sink.on_toast(format!(
-                            "Spotify synced: {} playlists, {} liked songs",
-                            report.playlists.len() + report.etag_skipped,
-                            report.liked_tracks.len()
-                        ));
                     }
-                }
-                Err(SpotifyWebSyncError::AuthExpired) => {
-                    let is_current = {
-                        let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                        !this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
-                            && st.spotify_auth_gen == expected_gen
-                    };
-                    if is_current {
-                        this.sink.on_spotify_auth_expired();
-                        this.sink.on_toast(
-                            "Spotify token expired; refreshing session in background..."
-                                .to_string(),
-                        );
+                    Err(SpotifyWebSyncError::AuthExpired) => {
+                        let is_current = {
+                            let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            !this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
+                                && st.spotify_auth_gen == expected_gen
+                        };
+                        if is_current {
+                            this.sink.on_spotify_auth_expired();
+                            this.sink.on_toast(
+                                "Spotify token expired; refreshing session in background..."
+                                    .to_string(),
+                            );
+                        }
                     }
-                }
-                Err(SpotifyWebSyncError::FallbackToRest(msg)) => {
-                    let is_current = {
-                        let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                        !this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
-                            && st.spotify_auth_gen == expected_gen
-                    };
-                    if is_current {
-                        this.sink.on_toast(ferric_core::errors::humanize_error(
-                            &msg,
-                            Some("sync Spotify"),
-                        ));
+                    Err(SpotifyWebSyncError::FallbackToRest(msg)) => {
+                        let is_current = {
+                            let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            !this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
+                                && st.spotify_auth_gen == expected_gen
+                        };
+                        if is_current {
+                            this.sink.on_toast(ferric_core::errors::humanize_error(
+                                &msg,
+                                Some("sync Spotify"),
+                            ));
+                        }
                     }
                 }
             });
+        if spawn_res.is_err() {
+            self.spotify_sync_in_flight.store(false, Ordering::Release);
+        }
     }
 
     pub fn logout_spotify(&self) -> ControllerResult<()> {
@@ -303,6 +331,7 @@ impl FerricController {
             st.accounts.youtube_connected = true;
             st.accounts.youtube_cookie = clean_cookie;
             st.accounts.youtube_sapisid = clean_sapisid;
+            st.cloud_sync_session = None;
             if !visitor_data.trim().is_empty() {
                 st.accounts.youtube_visitor_data = visitor_data.trim().to_string();
             }
@@ -315,6 +344,7 @@ impl FerricController {
             st.db.save_accounts(&st.accounts)?;
             account_status_from_settings(&st.accounts)
         };
+        self.last_social_401_unix.store(0, Ordering::Relaxed);
         ferric_providers::ytmusic::reset_visionos_auth_flag();
         self.sink.on_accounts_changed(status);
         self.sync_connect_accounts();
@@ -324,122 +354,147 @@ impl FerricController {
 
     /// Synchronize YouTube Music Liked Songs, playlists, and stable `youtube_account_id`.
     pub fn sync_ytm_account(self: &Arc<Self>) {
+        if self
+            .ytm_sync_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         let (session, expected_gen) = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             (active_ytm_session(&st.accounts), st.ytm_auth_gen)
         };
         if !session.is_signed_in() {
+            self.ytm_sync_in_flight.store(false, Ordering::Release);
             self.sink
                 .on_toast("Sign in to YouTube Music first".to_string());
             return;
         }
 
+        struct YtmSyncGuard(Arc<FerricController>);
+        impl Drop for YtmSyncGuard {
+            fn drop(&mut self) {
+                self.0.ytm_sync_in_flight.store(false, Ordering::Release);
+            }
+        }
+
         let this = Arc::clone(self);
-        let _ = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("ferric-ytm-sync".to_string())
-            .spawn(move || match fetch_account_library(&session) {
-                Ok(lib) => {
-                    let pl_count = lib.playlists.len();
-                    let liked_count = lib.liked_tracks.len();
-                    let status_opt = {
-                        let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
-                            || st.ytm_auth_gen != expected_gen
-                            || !st.accounts.youtube_connected
-                        {
-                            None
-                        } else {
-                            let _ = st.db.delete_demo_tracks();
-                            let _ = st.db.upsert_tracks(&lib.liked_tracks);
-                            if lib.liked_complete && !lib.liked_tracks.is_empty() {
-                                let active_yt_vids: std::collections::HashSet<&str> = lib
-                                    .liked_tracks
-                                    .iter()
-                                    .filter_map(|t| t.youtube_video_id.as_deref())
-                                    .collect();
-                                if let Ok(liked_rows) = st.db.list_liked_tracks() {
-                                    let unliked_ids: Vec<String> = liked_rows
-                                        .into_iter()
-                                        .filter(|t| {
-                                            t.source == TrackSource::YouTubeMusic
-                                                && t.youtube_video_id.as_deref().is_some_and(
-                                                    |vid| !active_yt_vids.contains(vid),
-                                                )
-                                        })
-                                        .map(|t| t.id)
+            .spawn(move || {
+                let _guard = YtmSyncGuard(Arc::clone(&this));
+                match fetch_account_library(&session) {
+                    Ok(lib) => {
+                        let pl_count = lib.playlists.len();
+                        let liked_count = lib.liked_tracks.len();
+                        let status_opt = {
+                            let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            if this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
+                                || st.ytm_auth_gen != expected_gen
+                                || !st.accounts.youtube_connected
+                            {
+                                None
+                            } else {
+                                let _ = st.db.delete_demo_tracks();
+                                let _ = st.db.upsert_tracks(&lib.liked_tracks);
+                                if lib.liked_complete && !lib.liked_tracks.is_empty() {
+                                    let active_yt_vids: std::collections::HashSet<&str> = lib
+                                        .liked_tracks
+                                        .iter()
+                                        .filter_map(|t| t.youtube_video_id.as_deref())
                                         .collect();
-                                    if !unliked_ids.is_empty() {
-                                        let _ = st.db.set_tracks_liked_batch(&unliked_ids, false);
-                                    }
-                                }
-                            }
-                            if lib.playlists_complete && !lib.playlists.is_empty() {
-                                let active_ytm_pls: std::collections::HashSet<&str> =
-                                    lib.playlists.iter().map(|(pl, _)| pl.id.as_str()).collect();
-                                if let Ok(existing_pls) = st.db.list_playlists() {
-                                    for pl in existing_pls {
-                                        if pl.source == TrackSource::YouTubeMusic
-                                            && (pl.id.starts_with("ytm:pl:")
-                                                || pl.id.starts_with("ytmusic:playlist:"))
-                                            && !pl.description.starts_with("Imported ")
-                                            && !active_ytm_pls.contains(pl.id.as_str())
-                                        {
-                                            let _ = st.db.delete_playlist(&pl.id);
+                                    if let Ok(liked_rows) = st.db.list_liked_tracks() {
+                                        let unliked_ids: Vec<String> = liked_rows
+                                            .into_iter()
+                                            .filter(|t| {
+                                                t.source == TrackSource::YouTubeMusic
+                                                    && t.youtube_video_id.as_deref().is_some_and(
+                                                        |vid| !active_yt_vids.contains(vid),
+                                                    )
+                                            })
+                                            .map(|t| t.id)
+                                            .collect();
+                                        if !unliked_ids.is_empty() {
+                                            let _ =
+                                                st.db.set_tracks_liked_batch(&unliked_ids, false);
                                         }
                                     }
                                 }
-                            }
-                            for (pl, tracks) in &lib.playlists {
-                                let _ = st.db.upsert_tracks(tracks);
-                                let ids: Vec<String> =
-                                    tracks.iter().map(|t| t.id.clone()).collect();
-                                let _ = st.db.upsert_playlist(pl, &ids);
-                            }
-                            let _ = st.db.match_cloud_tracks_to_local();
+                                if lib.playlists_complete && !lib.playlists.is_empty() {
+                                    let active_ytm_pls: std::collections::HashSet<&str> = lib
+                                        .playlists
+                                        .iter()
+                                        .map(|(pl, _)| pl.id.as_str())
+                                        .collect();
+                                    if let Ok(existing_pls) = st.db.list_playlists() {
+                                        for pl in existing_pls {
+                                            if pl.source == TrackSource::YouTubeMusic
+                                                && (pl.id.starts_with("ytm:pl:")
+                                                    || pl.id.starts_with("ytmusic:playlist:"))
+                                                && !pl.description.starts_with("Imported ")
+                                                && !active_ytm_pls.contains(pl.id.as_str())
+                                            {
+                                                let _ = st.db.delete_playlist(&pl.id);
+                                            }
+                                        }
+                                    }
+                                }
+                                for (pl, tracks) in &lib.playlists {
+                                    let _ = st.db.upsert_tracks(tracks);
+                                    let ids: Vec<String> =
+                                        tracks.iter().map(|t| t.id.clone()).collect();
+                                    let _ = st.db.upsert_playlist(pl, &ids);
+                                }
+                                let _ = st.db.match_cloud_tracks_to_local();
 
-                            if !lib.display_name.trim().is_empty() {
-                                st.accounts.youtube_channel_name = lib.display_name;
+                                if !lib.display_name.trim().is_empty() {
+                                    st.accounts.youtube_channel_name = lib.display_name;
+                                }
+                                if !lib.account_id.trim().is_empty() {
+                                    let _ = st.db.claim_guest_play_history(&format!(
+                                        "ytm:{}",
+                                        lib.account_id.trim()
+                                    ));
+                                    st.accounts.youtube_account_id = lib.account_id;
+                                }
+                                if !lib.visitor_data.trim().is_empty() {
+                                    st.accounts.youtube_visitor_data = lib.visitor_data;
+                                }
+                                st.accounts.youtube_connected = true;
+                                st.accounts.youtube_playlist_count = pl_count;
+                                let _ = st.db.save_accounts(&st.accounts);
+                                Some(account_status_from_settings(&st.accounts))
                             }
-                            if !lib.account_id.trim().is_empty() {
-                                let _ = st.db.claim_guest_play_history(&format!(
-                                    "ytm:{}",
-                                    lib.account_id.trim()
-                                ));
-                                st.accounts.youtube_account_id = lib.account_id;
-                            }
-                            if !lib.visitor_data.trim().is_empty() {
-                                st.accounts.youtube_visitor_data = lib.visitor_data;
-                            }
-                            st.accounts.youtube_connected = true;
-                            st.accounts.youtube_playlist_count = pl_count;
-                            let _ = st.db.save_accounts(&st.accounts);
-                            Some(account_status_from_settings(&st.accounts))
-                        }
-                    };
-                    if let Some(status) = status_opt {
-                        this.sink.on_accounts_changed(status);
-                        this.sync_connect_accounts();
-                        this.sink.on_library_changed();
-                        this.trigger_cloud_history_sync(true, false);
-                        this.sink.on_toast(format!(
+                        };
+                        if let Some(status) = status_opt {
+                            this.sink.on_accounts_changed(status);
+                            this.sync_connect_accounts();
+                            this.sink.on_library_changed();
+                            this.trigger_cloud_history_sync(true, false);
+                            this.sink.on_toast(format!(
                             "YouTube Music synced: {pl_count} playlists, {liked_count} liked songs"
                         ));
+                        }
                     }
-                }
-                Err(err) => {
-                    let is_current = {
-                        let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                        !this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
-                            && st.ytm_auth_gen == expected_gen
-                    };
-                    if is_current {
-                        this.sink.on_toast(ferric_core::errors::humanize_error(
-                            &err.to_string(),
-                            Some("sync YouTube Music"),
-                        ));
+                    Err(err) => {
+                        let is_current = {
+                            let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            !this.monitor_sync.shutdown_flag.load(Ordering::Acquire)
+                                && st.ytm_auth_gen == expected_gen
+                        };
+                        if is_current {
+                            this.sink.on_toast(ferric_core::errors::humanize_error(
+                                &err.to_string(),
+                                Some("sync YouTube Music"),
+                            ));
+                        }
                     }
                 }
             });
+        if spawn_res.is_err() {
+            self.ytm_sync_in_flight.store(false, Ordering::Release);
+        }
     }
 
     pub fn logout_ytm(&self) -> ControllerResult<()> {

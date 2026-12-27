@@ -277,29 +277,6 @@ fn build_home_taste_profile_from_parts(
     }
 }
 
-/// Build the exact Desktop/Spotify-parity weighted taste profile from `ControllerState`.
-fn build_home_taste_profile(
-    st: &crate::ControllerState,
-    lib: &[Track],
-    apply_exclusions: bool,
-) -> YtmHomeTasteProfile {
-    build_home_taste_profile_from_parts(
-        HomeTasteSessionRef {
-            recent_track_ids: &st.session.recent_track_ids,
-            track_play_counts: &st.session.track_play_counts,
-            artist_play_counts: &st.session.artist_play_counts,
-            recent_searches: &st.session.recent_searches,
-        },
-        lib,
-        apply_exclusions.then(|| HomeTasteExclusions {
-            track_ids: st.home_excluded_tracks.clone(),
-            card_ids: st.home_excluded_cards.clone(),
-            artists: st.home_excluded_artists.clone(),
-            continuation_token: st.home_continuation.clone(),
-        }),
-    )
-}
-
 fn track_share_url_for_browse(browse_id: &str, kind: CardKind) -> Option<String> {
     let bid = browse_id.trim();
     if bid.is_empty() {
@@ -359,7 +336,8 @@ impl FerricController {
             gen_id,
             session,
             spotify_token,
-            taste,
+            taste_session,
+            taste_exclusions,
             library_tracks,
             mood_params,
             rotation_epoch,
@@ -373,13 +351,11 @@ impl FerricController {
                 st.home_more_cycle = st.home_more_cycle.wrapping_add(1);
             }
             st.is_loading_more_home = false;
-            let lib: Vec<Track> = st
-                .db
-                .list_tracks("")
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| !t.id.starts_with("demo:"))
-                .collect();
+            let lib: Vec<Track> =
+                crate::sample_library_pool_bounded(&st.db, &st.session.recent_track_ids, 320)
+                    .into_iter()
+                    .filter(|t| !t.id.starts_with("demo:"))
+                    .collect();
 
             let chips_snapshot = st.home_cache.chips.clone();
             let mood_params = mood_idx
@@ -387,7 +363,18 @@ impl FerricController {
                 .map(|c| c.params.clone())
                 .filter(|p| !p.is_empty());
 
-            let taste = build_home_taste_profile(&st, &lib, force_refresh);
+            let taste_session = (
+                st.session.recent_track_ids.clone(),
+                st.session.track_play_counts.clone(),
+                st.session.artist_play_counts.clone(),
+                st.session.recent_searches.clone(),
+            );
+            let taste_exclusions = force_refresh.then(|| HomeTasteExclusions {
+                track_ids: st.home_excluded_tracks.clone(),
+                card_ids: st.home_excluded_cards.clone(),
+                artists: st.home_excluded_artists.clone(),
+                continuation_token: st.home_continuation.clone(),
+            });
 
             st.home_cache.is_loading = true;
             st.home_cache.is_loading_more = false;
@@ -402,7 +389,8 @@ impl FerricController {
                 gen_val,
                 sess,
                 sp_tok,
-                taste,
+                taste_session,
+                taste_exclusions,
                 lib,
                 mood_params,
                 rot,
@@ -414,6 +402,16 @@ impl FerricController {
         let spawn_res = thread::Builder::new()
             .name("ferric-home-load".to_string())
             .spawn(move || {
+                let taste = build_home_taste_profile_from_parts(
+                    HomeTasteSessionRef {
+                        recent_track_ids: &taste_session.0,
+                        track_play_counts: &taste_session.1,
+                        artist_play_counts: &taste_session.2,
+                        recent_searches: &taste_session.3,
+                    },
+                    &library_tracks,
+                    taste_exclusions,
+                );
                 let ytm_res =
                     fetch_rich_home(&session, mood_params.as_deref(), force_refresh, &taste);
 
@@ -454,7 +452,7 @@ impl FerricController {
                         };
                         let cleaned_picks = clean_home_tracks(rich.quick_picks);
                         let quick_picks = if cleaned_picks.is_empty() {
-                            clean_home_tracks(taste.top_tracks.clone())
+                            clean_home_tracks(taste.top_tracks)
                                 .into_iter()
                                 .take(24)
                                 .collect()
@@ -605,7 +603,7 @@ impl FerricController {
     /// Endless scroll continuation for Home: appends fresh YTM continuation shelves, personalized
     /// deep-catalog artist mixes, and additional Quick Picks mirroring Desktop `Load More`.
     pub fn load_home_more(self: &Arc<Self>) -> bool {
-        let (gen_id, session, taste, fallback_mood, lib_pool) = {
+        let (gen_id, session, taste_session, taste_exclusions, fallback_mood, lib_pool) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if st.is_loading_more_home
                 || st.home_cache.is_loading
@@ -613,14 +611,23 @@ impl FerricController {
             {
                 return false;
             }
-            let lib: Vec<Track> = st
-                .db
-                .list_tracks("")
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| !t.id.starts_with("demo:"))
-                .collect();
-            let taste = build_home_taste_profile(&st, &lib, true);
+            let lib: Vec<Track> =
+                crate::sample_library_pool_bounded(&st.db, &st.session.recent_track_ids, 320)
+                    .into_iter()
+                    .filter(|t| !t.id.starts_with("demo:"))
+                    .collect();
+            let taste_session = (
+                st.session.recent_track_ids.clone(),
+                st.session.track_play_counts.clone(),
+                st.session.artist_play_counts.clone(),
+                st.session.recent_searches.clone(),
+            );
+            let taste_exclusions = HomeTasteExclusions {
+                track_ids: st.home_excluded_tracks.clone(),
+                card_ids: st.home_excluded_cards.clone(),
+                artists: st.home_excluded_artists.clone(),
+                continuation_token: st.home_continuation.clone(),
+            };
             let mood = if !st.home_cache.chips.is_empty() {
                 let idx = st.home_more_cycle % st.home_cache.chips.len();
                 st.home_more_cycle = st.home_more_cycle.wrapping_add(1);
@@ -635,13 +642,23 @@ impl FerricController {
             let gen_val = st.home_gen;
             drop(st);
             self.sink.on_home_updated(snap);
-            (gen_val, sess, taste, mood, lib)
+            (gen_val, sess, taste_session, taste_exclusions, mood, lib)
         };
 
         let this = Arc::clone(self);
         let spawn_res = thread::Builder::new()
             .name("ferric-home-more".to_string())
             .spawn(move || {
+                let taste = build_home_taste_profile_from_parts(
+                    HomeTasteSessionRef {
+                        recent_track_ids: &taste_session.0,
+                        track_play_counts: &taste_session.1,
+                        artist_play_counts: &taste_session.2,
+                        recent_searches: &taste_session.3,
+                    },
+                    &lib_pool,
+                    Some(taste_exclusions),
+                );
                 let cont_tok = taste.continuation_token.clone();
                 let res = fetch_home_continuation(
                     &session,

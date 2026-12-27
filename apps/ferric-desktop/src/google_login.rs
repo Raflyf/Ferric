@@ -347,14 +347,15 @@ mod imp {
         }
     }
 
-    static LOGIN_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+    static INTERACTIVE_LOGIN_OPEN: AtomicBool = AtomicBool::new(false);
+    static SILENT_REFRESH_OPEN: AtomicBool = AtomicBool::new(false);
 
     type DoneSlot = Rc<RefCell<Option<Box<dyn FnOnce(LoginPayload) + Send>>>>;
 
-    struct OpenFlagGuard;
+    struct OpenFlagGuard(&'static AtomicBool);
     impl Drop for OpenFlagGuard {
         fn drop(&mut self) {
-            LOGIN_WINDOW_OPEN.store(false, Ordering::SeqCst);
+            self.0.store(false, Ordering::SeqCst);
         }
     }
 
@@ -611,9 +612,13 @@ mod imp {
             ));
             return;
         }
+        let silent_dir = profile_dir
+            .parent()
+            .map(|p| p.join("spotify_silent_profile"))
+            .unwrap_or(profile_dir);
         launch_for(
             LoginTarget::Spotify,
-            profile_dir,
+            silent_dir,
             false,
             Some(raw_val),
             Box::new(move |payload| {
@@ -646,13 +651,21 @@ mod imp {
         silent_sp_dc: Option<String>,
         on_done: Box<dyn FnOnce(LoginPayload) + Send>,
     ) {
-        if LOGIN_WINDOW_OPEN
+        let gate: &'static AtomicBool = if silent_sp_dc.is_some() {
+            &SILENT_REFRESH_OPEN
+        } else {
+            &INTERACTIVE_LOGIN_OPEN
+        };
+        if gate
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            on_done(LoginPayload::Failed(
-                "A sign-in window is already open.".to_string(),
-            ));
+            let msg = if silent_sp_dc.is_some() {
+                "Silent Spotify refresh is already running."
+            } else {
+                "A sign-in window is already open."
+            };
+            on_done(LoginPayload::Failed(msg.to_string()));
             return;
         }
 
@@ -661,7 +674,7 @@ mod imp {
         let spawn_res = thread::Builder::new()
             .name(target.thread_name().to_string())
             .spawn(move || {
-                let _open_guard = OpenFlagGuard;
+                let _open_guard = OpenFlagGuard(gate);
                 let Some(cb) = on_done_thread
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -684,7 +697,7 @@ mod imp {
             });
 
         if let Err(err) = spawn_res {
-            LOGIN_WINDOW_OPEN.store(false, Ordering::SeqCst);
+            gate.store(false, Ordering::SeqCst);
             if let Some(cb) = on_done_slot
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1229,12 +1242,10 @@ mod imp {
                                 if ticks >= 25 {
                                     emit_once(
                                         &done_inner,
-                                        LoginPayload::SpotifySession {
-                                            cookie: cookie_header.clone(),
-                                            token_json:
-                                                "ERR:Timed out waiting for Spotify access token"
-                                                    .to_string(),
-                                        },
+                                        LoginPayload::Failed(
+                                            "Timed out waiting for Spotify access token"
+                                                .to_string(),
+                                        ),
                                     );
                                     // SAFETY: Close the login window after bounded token poll timeout.
                                     unsafe {

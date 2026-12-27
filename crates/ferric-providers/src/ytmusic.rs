@@ -38,7 +38,10 @@ pub const MAX_ARTWORK_CACHE_BYTES: u64 = 96 * 1024 * 1024;
 
 use std::sync::{Mutex, OnceLock};
 
-static CACHE_PRUNE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static STREAM_PRUNE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ARTWORK_PRUNE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LAST_ARTWORK_PRUNE_TS: AtomicU64 = AtomicU64::new(0);
+static ARTWORK_WRITES_SINCE_PRUNE: AtomicUsize = AtomicUsize::new(0);
 static GUEST_VISITOR_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
 static VISIONOS_AUTH_REJECTED_TS: AtomicU64 = AtomicU64::new(0);
 const VISIONOS_AUTH_COOLDOWN_SECS: u64 = 600;
@@ -112,8 +115,13 @@ pub fn is_allowed_stream_url(raw: &str) -> bool {
 /// Enforce a serialized LRU disk-space cap on a flat cache directory.
 /// Removes stale `.part` leftovers (>30 min old) without touching active `.part` files or
 /// `protect_path`, then evicts oldest-modified finalized files until `total <= max_bytes`.
-fn prune_cache_dir_lru(cache_dir: &Path, max_bytes: u64, protect_path: Option<&Path>) {
-    let lock = CACHE_PRUNE_LOCK.get_or_init(|| Mutex::new(()));
+fn prune_cache_dir_lru_with_lock(
+    lock_cell: &OnceLock<Mutex<()>>,
+    cache_dir: &Path,
+    max_bytes: u64,
+    protect_path: Option<&Path>,
+) {
+    let lock = lock_cell.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
@@ -166,15 +174,46 @@ fn prune_cache_dir_lru(cache_dir: &Path, max_bytes: u64, protect_path: Option<&P
     }
 }
 
+fn prune_cache_dir_lru(cache_dir: &Path, max_bytes: u64, protect_path: Option<&Path>) {
+    prune_cache_dir_lru_with_lock(&STREAM_PRUNE_LOCK, cache_dir, max_bytes, protect_path);
+}
+
+fn maybe_prune_artwork_cache_lru(cache_dir: &Path, protect_path: Option<&Path>) {
+    let writes = ARTWORK_WRITES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = unix_timestamp_secs();
+    let last = LAST_ARTWORK_PRUNE_TS.load(Ordering::Relaxed);
+    if writes < 16 && now.saturating_sub(last) < 30 {
+        return;
+    }
+    ARTWORK_WRITES_SINCE_PRUNE.store(0, Ordering::Relaxed);
+    LAST_ARTWORK_PRUNE_TS.store(now, Ordering::Relaxed);
+    prune_cache_dir_lru_with_lock(
+        &ARTWORK_PRUNE_LOCK,
+        cache_dir,
+        MAX_ARTWORK_CACHE_BYTES,
+        protect_path,
+    );
+}
+
 /// Enforce strict LRU disk budgets on both stream and artwork caches at startup or trim events.
 pub fn enforce_media_cache_limits(cache_dir: &Path) {
     let stream_dir = cache_dir.join("stream_cache");
     if stream_dir.is_dir() {
-        prune_cache_dir_lru(&stream_dir, MAX_STREAM_CACHE_BYTES, None);
+        prune_cache_dir_lru_with_lock(
+            &STREAM_PRUNE_LOCK,
+            &stream_dir,
+            MAX_STREAM_CACHE_BYTES,
+            None,
+        );
     }
     let artwork_dir = cache_dir.join("artwork_cache");
     if artwork_dir.is_dir() {
-        prune_cache_dir_lru(&artwork_dir, MAX_ARTWORK_CACHE_BYTES, None);
+        prune_cache_dir_lru_with_lock(
+            &ARTWORK_PRUNE_LOCK,
+            &artwork_dir,
+            MAX_ARTWORK_CACHE_BYTES,
+            None,
+        );
     }
 }
 
@@ -498,7 +537,7 @@ pub fn download_artwork_bytes(url: &str, cache_dir: &Path) -> ProviderResult<Vec
             if fs::rename(&part, &dest).is_err() {
                 let _ = fs::remove_file(&part);
             } else {
-                prune_cache_dir_lru(cache_dir, MAX_ARTWORK_CACHE_BYTES, Some(&dest));
+                maybe_prune_artwork_cache_lru(cache_dir, Some(&dest));
             }
         }
         return Ok(bytes);
@@ -533,7 +572,7 @@ pub fn download_artwork_bytes(url: &str, cache_dir: &Path) -> ProviderResult<Vec
         if fs::rename(&part, &dest).is_err() {
             let _ = fs::remove_file(&part);
         } else {
-            prune_cache_dir_lru(cache_dir, MAX_ARTWORK_CACHE_BYTES, Some(&dest));
+            maybe_prune_artwork_cache_lru(cache_dir, Some(&dest));
         }
     }
     Ok(bytes)
@@ -5626,6 +5665,23 @@ fn fetch_player_root_with_auth_flag(
                 // Pure network/timeout failure: do NOT poison authenticated mode for 10 minutes.
                 return Err(first_err);
             }
+            // HTTP 400 on signed-in requests can come from stale visitorData; retry once signed-in
+            // with a fresh visitorData before degrading Premium users to guest audio.
+            if matches!(&first_err, ProviderError::Http(msg) if msg.contains("HTTP 400")) {
+                invalidate_guest_visitor_cache();
+                if let Ok(root) = fetch_player_root_once(
+                    video_id,
+                    session,
+                    PlayerClientKind::VisionOsLegacy,
+                    true,
+                ) && !player_root_has_tainted_streams(&root)
+                {
+                    if rejected_ts != 0 {
+                        VISIONOS_AUTH_REJECTED_TS.store(0, Ordering::Relaxed);
+                    }
+                    return Ok((root, PlayerClientKind::VisionOsLegacy.user_agent(), true));
+                }
+            }
             match fetch_player_root_as_clean_guest_with_client(video_id, false) {
                 Ok((root, ua)) => {
                     VISIONOS_AUTH_REJECTED_TS.store(now_epoch_secs(), Ordering::Relaxed);
@@ -5903,8 +5959,14 @@ pub fn resolve_and_cache_audio_stream_with_quality(
             &part_path,
         ) {
             let _ = fs::remove_file(&part_path);
-            let is_cdn_403 = matches!(&err, ProviderError::Http(msg) if msg.contains("HTTP 403"));
-            if is_cdn_403 && resolve_attempt < 2 {
+            let is_cdn_retryable = matches!(
+                &err,
+                ProviderError::Http(msg)
+                    if msg.contains("HTTP 403")
+                        || msg.contains("HTTP 400")
+                        || msg.contains("HTTP 410")
+            );
+            if is_cdn_retryable && resolve_attempt < 2 {
                 invalidate_guest_visitor_cache();
                 if resolve_attempt == 0 && used_auth {
                     VISIONOS_AUTH_REJECTED_TS.store(now_epoch_secs(), Ordering::Relaxed);

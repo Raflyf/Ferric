@@ -13,7 +13,7 @@ android {
         applicationId = "dev.livelydesk.ferric"
         minSdk = 28
         targetSdk = 35
-        versionCode = 15
+        versionCode = 16
         versionName = "0.1.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -39,7 +39,10 @@ android {
                 "proguard-rules.pro",
             )
             val releaseSigning = signingConfigs.findByName("release")
-            if (releaseSigning == null && System.getenv("CI")?.isNotBlank() == true) {
+            val isReleaseTaskRequested = gradle.startParameter.taskNames.any {
+                it.contains("Release", ignoreCase = true)
+            }
+            if (releaseSigning == null && System.getenv("CI")?.isNotBlank() == true && isReleaseTaskRequested) {
                 error("CI release builds require FERRIC_KEYSTORE_PATH / keystore secrets.")
             }
             signingConfig = releaseSigning ?: signingConfigs.getByName("debug")

@@ -713,9 +713,10 @@ impl FerricController {
                     events.into_iter().map(Into::into).collect();
                 let (inserted, next_since) = {
                     let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let owner = Self::active_owner_account_key(&st.accounts);
                     let n = st
                         .db
-                        .merge_remote_play_history(&records, now_unix)
+                        .merge_remote_play_history_for_owner(&owner, &records, now_unix)
                         .unwrap_or(0);
                     let prev_cursor = st.db.get_history_sync_cursor(&peer_id);
                     if cursor_played_at > prev_cursor {

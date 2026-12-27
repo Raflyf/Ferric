@@ -975,6 +975,37 @@ impl FerricController {
         };
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let library = st.db.list_tracks("")?;
+        let mut by_path: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::with_capacity(library.len());
+        let mut by_title_artist: std::collections::HashMap<(String, String), &str> =
+            std::collections::HashMap::with_capacity(library.len());
+        let mut by_title: std::collections::HashMap<String, &str> =
+            std::collections::HashMap::with_capacity(library.len());
+        for t in &library {
+            if let Some(p) = t.path.as_ref().and_then(|p| p.to_str()) {
+                by_path.entry(p).or_insert(t.id.as_str());
+            }
+            let t_key = t.title.trim().to_ascii_lowercase();
+            let a_key = t.artist.trim().to_ascii_lowercase();
+            if !t_key.is_empty() {
+                by_title.entry(t_key.clone()).or_insert(t.id.as_str());
+                by_title_artist
+                    .entry((t_key, a_key))
+                    .or_insert(t.id.as_str());
+            }
+        }
+        let lookup_title_artist = |title: &str, artist: &str| -> Option<String> {
+            let tk = title.trim().to_ascii_lowercase();
+            if tk.is_empty() {
+                return None;
+            }
+            let ak = artist.trim().to_ascii_lowercase();
+            if ak.is_empty() {
+                by_title.get(&tk).map(|id| (*id).to_string())
+            } else {
+                by_title_artist.get(&(tk, ak)).map(|id| (*id).to_string())
+            }
+        };
         let mut matched_ids: Vec<String> = Vec::new();
         let mut new_local_tracks: Vec<Track> = Vec::new();
 
@@ -995,11 +1026,8 @@ impl FerricController {
                 if title.is_empty() {
                     continue;
                 }
-                if let Some(found) = library.iter().find(|t| {
-                    t.title.trim().eq_ignore_ascii_case(title)
-                        && (artist.is_empty() || t.artist.trim().eq_ignore_ascii_case(artist))
-                }) {
-                    matched_ids.push(found.id.clone());
+                if let Some(found_id) = lookup_title_artist(title, artist) {
+                    matched_ids.push(found_id);
                 }
             }
         } else {
@@ -1023,14 +1051,9 @@ impl FerricController {
                     continue;
                 }
                 if is_safe_playlist_import_path(line) {
-                    if let Some(existing) = library.iter().find(|t| {
-                        t.path
-                            .as_ref()
-                            .and_then(|p| p.to_str())
-                            .is_some_and(|p| p == line)
-                    }) {
+                    if let Some(&existing_id) = by_path.get(line) {
                         let _ = pending_meta.take();
-                        matched_ids.push(existing.id.clone());
+                        matched_ids.push(existing_id.to_string());
                     } else {
                         let (artist, title) = pending_meta.take().unwrap_or_else(|| {
                             (
@@ -1069,12 +1092,9 @@ impl FerricController {
                         matched_ids.push(id);
                     }
                 } else if let Some((artist, title)) = pending_meta.take()
-                    && let Some(found) = library.iter().find(|t| {
-                        t.title.trim().eq_ignore_ascii_case(&title)
-                            && (artist.is_empty() || t.artist.trim().eq_ignore_ascii_case(&artist))
-                    })
+                    && let Some(found_id) = lookup_title_artist(&title, &artist)
                 {
-                    matched_ids.push(found.id.clone());
+                    matched_ids.push(found_id);
                 }
             }
         }
@@ -1237,14 +1257,16 @@ impl FerricController {
         F: FnOnce(&mut ferric_core::queue::PlayQueue) -> Option<Track>,
     {
         self.ensure_audio_started()?;
-        let current_seq = self.telemetry().track_finished_seq;
+        let tel_snap = self.telemetry();
         let (target, up_next, gen_id, library_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let Some(next_t) = pick(&mut st.queue) else {
                 return Ok(());
             };
             let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
-            st.last_finished_seq = current_seq;
+            st.last_finished_seq = tel_snap.track_finished_seq;
+            st.last_load_ok_seq = tel_snap.load_ok_seq;
+            st.last_load_error_seq = tel_snap.load_error_seq;
             st.awaiting_local_load = true;
             st.pending_advance_after_extend = false;
             st.paused_while_resolving = false;

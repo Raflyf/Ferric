@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1719,7 +1720,7 @@ fun AddToPlaylistDialog(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.height(240.dp),
                 ) {
-                    items(playlists, key = { it.id }) { pl ->
+                    itemsIndexed(playlists, key = { idx, pl -> "${idx}_${pl.id}" }) { _, pl ->
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()

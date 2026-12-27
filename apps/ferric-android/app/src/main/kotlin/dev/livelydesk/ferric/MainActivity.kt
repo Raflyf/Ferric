@@ -1299,26 +1299,33 @@ private fun FerricMainShell(
 
         // Layer 3a: Non-interactive seasonal ambient particles mounted OUTSIDE all Liquid Glass
         // ferricBackdropSource containers so particle motion never invalidates backdrop FBOs.
-        if (!showShareCardSheet && !showRecapSheet && !showSocialSheet && !showLaunchSplash) {
-            val allowedSeasonalLedges = remember(showFullPlayer, hasActiveSheets, state.activeDetail != null, activeTab) {
-                when {
-                    hasActiveSheets -> emptySet()
-                    showFullPlayer -> setOf("fp_mode_pill", "fp_artwork")
-                    state.activeDetail != null -> setOf("mini_player", "nav_pill")
-                    activeTab == FerricTab.HOME -> setOf("home_recent_pill", "mini_player", "nav_pill")
-                    activeTab == FerricTab.SEARCH -> setOf("search_pill", "mini_player", "nav_pill")
-                    else -> setOf("mini_player", "nav_pill")
-                }
+        // Kept mounted and paused when full-screen overlays cover the screen so sprites and
+        // snowdrift accumulation persist without reallocating or resetting on dismiss.
+        val seasonalPaused = showShareCardSheet ||
+            showRecapSheet ||
+            showSocialSheet ||
+            showLaunchSplash ||
+            hasActiveSheets ||
+            state.startupUpdatePopup != null
+        val allowedSeasonalLedges = remember(showFullPlayer, hasActiveSheets, state.activeDetail != null, activeTab) {
+            when {
+                hasActiveSheets -> emptySet()
+                showFullPlayer -> setOf("fp_mode_pill", "fp_artwork")
+                state.activeDetail != null -> setOf("mini_player", "nav_pill")
+                activeTab == FerricTab.HOME -> setOf("home_recent_pill", "mini_player", "nav_pill")
+                activeTab == FerricTab.SEARCH -> setOf("search_pill", "mini_player", "nav_pill")
+                else -> setOf("mini_player", "nav_pill")
             }
-            SeasonalAmbientOverlay(
-                effectSetting = state.themeConfig?.ambientEffect,
-                intensity = state.themeConfig?.ambientIntensity ?: 0.65f,
-                speed = state.themeConfig?.ambientSpeed ?: 1.0f,
-                isLightSurface = palette.isLight,
-                accentColor = palette.accent,
-                allowedLedgeIds = allowedSeasonalLedges,
-            )
         }
+        SeasonalAmbientOverlay(
+            effectSetting = state.themeConfig?.ambientEffect,
+            intensity = state.themeConfig?.ambientIntensity ?: 0.65f,
+            speed = state.themeConfig?.ambientSpeed ?: 1.0f,
+            isLightSurface = palette.isLight,
+            accentColor = palette.accent,
+            allowedLedgeIds = allowedSeasonalLedges,
+            paused = seasonalPaused,
+        )
 
         // Layer 3b: Full-Screen Share Studio (Photo · Video · Poster)
         val hasShareStudioContent = state.activeDisplayTrack() != null || shareCardSeedTracks.isNotEmpty()

@@ -334,8 +334,10 @@ impl FerricController {
     }
 
     pub fn list_offline_track_ids(&self) -> ControllerResult<Vec<String>> {
-        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let rows = st.db.list_offline_downloads()?;
+        let rows = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.db.list_offline_downloads()?
+        };
         Ok(rows
             .into_iter()
             .filter(|r| Path::new(&r.local_path).is_file())
@@ -344,8 +346,10 @@ impl FerricController {
     }
 
     pub fn list_offline_tracks(&self) -> ControllerResult<Vec<Track>> {
-        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let rows = st.db.list_offline_tracks_joined()?;
+        let rows = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.db.list_offline_tracks_joined()?
+        };
         Ok(rows
             .into_iter()
             .filter(|t| t.path.as_ref().is_some_and(|p| p.is_file()))
@@ -384,16 +388,16 @@ impl FerricController {
     }
 
     pub fn get_storage_stats(&self) -> ControllerResult<StorageStatsSnapshot> {
-        let (offline_count, offline_bytes) = {
+        let rows = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let rows = st.db.list_offline_downloads()?;
-            let valid: Vec<_> = rows
-                .into_iter()
-                .filter(|r| Path::new(&r.local_path).is_file())
-                .collect();
-            let sum: u64 = valid.iter().map(|r| r.size_bytes).sum();
-            (valid.len(), sum)
+            st.db.list_offline_downloads()?
         };
+        let valid: Vec<_> = rows
+            .into_iter()
+            .filter(|r| Path::new(&r.local_path).is_file())
+            .collect();
+        let offline_bytes: u64 = valid.iter().map(|r| r.size_bytes).sum();
+        let offline_count = valid.len();
 
         let (stream_cache_bytes, stream_cache_files) =
             dir_size_and_count(&self.cfg.cache_dir.join("stream_cache"));

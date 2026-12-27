@@ -3570,10 +3570,17 @@ impl Widget for FerricSeasonalOverlay {
                 return;
             }
             let dt = if self.last_anim_t > 0.0 {
-                (nf.time - self.last_anim_t).clamp(0.001, 0.05)
+                nf.time - self.last_anim_t
             } else {
-                0.016
+                0.033
             };
+            // Throttle ambient particle redraws to ~30 FPS (~33 ms) so 144-240 Hz monitors
+            // do not spin continuous full-screen GPU redraws for subtle background motion.
+            if self.last_anim_t > 0.0 && dt < 0.032 {
+                self.anim_frame = cx.new_next_frame();
+                return;
+            }
+            let dt = dt.clamp(0.001, 0.06);
             self.last_anim_t = nf.time;
             let dt_f = dt as f32;
             self.draw_bg.phase = (self.draw_bg.phase + dt_f * self.speed) % 6283.18;

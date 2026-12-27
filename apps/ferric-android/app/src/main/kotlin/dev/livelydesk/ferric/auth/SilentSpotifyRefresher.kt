@@ -136,18 +136,21 @@ class SilentSpotifyRefresher(
                 lateinit var pollTask: Runnable
                 lateinit var timeoutRunnable: Runnable
 
+                val tornDown = AtomicBoolean(false)
                 lateinit var teardownFn: () -> Unit
                 teardownFn = {
                     finished.set(true)
-                    mainHandler.post {
-                        if (activeTeardown === teardownFn) activeTeardown = null
-                        mainHandler.removeCallbacks(pollTask)
-                        mainHandler.removeCallbacks(timeoutRunnable)
-                        runCatching {
-                            wv.stopLoading()
-                            wv.destroy()
+                    if (tornDown.compareAndSet(false, true)) {
+                        mainHandler.post {
+                            if (activeTeardown === teardownFn) activeTeardown = null
+                            mainHandler.removeCallbacks(pollTask)
+                            mainHandler.removeCallbacks(timeoutRunnable)
+                            runCatching {
+                                wv.stopLoading()
+                                wv.destroy()
+                            }
+                            inFlight.set(false)
                         }
-                        inFlight.set(false)
                     }
                 }
                 activeTeardown = teardownFn

@@ -65,6 +65,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -78,7 +79,6 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -88,6 +88,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
@@ -99,6 +100,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.livelydesk.ferric.ui.components.ArtworkThumb
 import dev.livelydesk.ferric.ui.theme.blockUnderlyingTouches
 import dev.livelydesk.ferric.util.RecapPosterRenderer
@@ -222,7 +226,6 @@ fun RecapSheet(
     var quizPickedTrackId by remember(selectedYear) { mutableStateOf<String?>(null) }
     var storyPaused by remember { mutableStateOf(false) }
     var holdPaused by remember { mutableStateOf(false) }
-    var storyProgress by remember { mutableFloatStateOf(0f) }
     val confetti = remember { ConfettiPool() }
 
     LaunchedEffect(selectedYear) {
@@ -241,7 +244,6 @@ fun RecapSheet(
 
     // Subtle haptic pulse + finale confetti burst when landing on slide 9
     LaunchedEffect(page, hasData) {
-        storyProgress = 0f
         if (hasData && page == TOTAL_SLIDES - 1) {
             confetti.trigger(selectedYear * 31 + 9, chapter.pop.toArgb(), chapter.secondary.toArgb())
         }
@@ -254,18 +256,6 @@ fun RecapSheet(
         pagerState.isScrollInProgress ||
         (page == 1 && quizPickedTrackId == null && recap.topTracks.isNotEmpty()) ||
         page >= TOTAL_SLIDES - 1
-
-    LaunchedEffect(page, autoAdvanceBlocked) {
-        if (autoAdvanceBlocked) return@LaunchedEffect
-        val stepMs = 40L
-        while (storyProgress < 1f) {
-            delay(stepMs)
-            storyProgress = (storyProgress + stepMs.toFloat() / STORY_SLIDE_MS.toFloat()).coerceAtMost(1f)
-        }
-        if (page < TOTAL_SLIDES - 1) {
-            pagerState.animateScrollToPage(page + 1)
-        }
-    }
 
     val slideBg = Brush.verticalGradient(listOf(animBgTop, animBgMid, animBgBot))
 
@@ -298,42 +288,22 @@ fun RecapSheet(
                 .statusBarsPadding()
                 .navigationBarsPadding(),
         ) {
-            // Story Progress Bars (Instagram / Spotify Wrapped style)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                for (i in 0 until TOTAL_SLIDES) {
-                    val fillFrac = when {
-                        i < page -> 1f
-                        i == page -> if (hasData && page < TOTAL_SLIDES - 1) storyProgress.coerceIn(0.06f, 1f) else 1f
-                        else -> 0f
+            // Story Progress Bars isolated in leaf composable so 25Hz progress ticks never recompose HorizontalPager
+            RecapStoryProgressRow(
+                page = page,
+                hasData = hasData,
+                autoAdvanceBlocked = autoAdvanceBlocked,
+                popColor = animPop,
+                onSelectPage = { idx ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    scope.launch { pagerState.animateScrollToPage(idx) }
+                },
+                onAdvanceNext = {
+                    if (page < TOTAL_SLIDES - 1) {
+                        scope.launch { pagerState.animateScrollToPage(page + 1) }
                     }
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(3.5.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = 0.22f))
-                            .clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                scope.launch { pagerState.animateScrollToPage(i) }
-                            },
-                    ) {
-                        if (fillFrac > 0f) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(fillFrac)
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(if (i == page) animPop else Color.White),
-                            )
-                        }
-                    }
-                }
-            }
+                },
+            )
 
             // Editorial Header Bar
             Row(
@@ -593,6 +563,61 @@ fun RecapSheet(
 }
 
 @Composable
+private fun RecapStoryProgressRow(
+    page: Int,
+    hasData: Boolean,
+    autoAdvanceBlocked: Boolean,
+    popColor: Color,
+    onSelectPage: (Int) -> Unit,
+    onAdvanceNext: () -> Unit,
+) {
+    var storyProgress by remember(page, hasData) { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(page, autoAdvanceBlocked, hasData) {
+        if (autoAdvanceBlocked) return@LaunchedEffect
+        val stepMs = 40L
+        while (storyProgress < 1f) {
+            delay(stepMs)
+            storyProgress = (storyProgress + stepMs.toFloat() / STORY_SLIDE_MS.toFloat()).coerceAtMost(1f)
+        }
+        onAdvanceNext()
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        for (i in 0 until TOTAL_SLIDES) {
+            val fillFrac = when {
+                i < page -> 1f
+                i == page -> if (hasData && page < TOTAL_SLIDES - 1) storyProgress.coerceIn(0.06f, 1f) else 1f
+                else -> 0f
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(3.5.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(Color.White.copy(alpha = 0.22f))
+                    .clickable { onSelectPage(i) },
+            ) {
+                if (fillFrac > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fillFrac)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(if (i == page) popColor else Color.White),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun RecapKineticBackdrop(
     page: Int,
     popColor: Color,
@@ -600,11 +625,32 @@ private fun RecapKineticBackdrop(
     confetti: ConfettiPool,
     modifier: Modifier = Modifier,
 ) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, _ ->
+            isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
     val frameTick = remember { mutableLongStateOf(0L) }
     val elapsedState = remember { floatArrayOf(0f) }
     val wavePath = remember { Path() }
+    val sweepBrush = remember(popColor) {
+        Brush.horizontalGradient(
+            listOf(Color.Transparent, popColor.copy(alpha = 0.22f), Color.Transparent),
+            startX = -130f,
+            endX = 130f,
+        )
+    }
+    val spotlightCache = remember { arrayOf<Any?>(null, -1f, 0) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(isResumed) {
+        if (!isResumed) return@LaunchedEffect
         var last = 0L
         while (true) {
             withFrameNanos { now ->
@@ -629,16 +675,29 @@ private fun RecapKineticBackdrop(
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
 
-        // Soft ambient upper spotlight
-        drawCircle(
-            brush = Brush.radialGradient(
+        // Soft ambient upper spotlight (cached origin-centered RadialGradient translated per frame -> 0 allocs)
+        val spotRadius = w * 0.72f
+        val popArgb = popColor.toArgb()
+        if (spotlightCache[0] == null || spotlightCache[1] != spotRadius || spotlightCache[2] != popArgb) {
+            spotlightCache[0] = Brush.radialGradient(
                 colors = listOf(popColor.copy(alpha = 0.24f), Color.Transparent),
-                center = Offset(w * (0.78f + 0.08f * sin(t * 0.4f)), h * (0.18f + 0.05f * cos(t * 0.3f))),
-                radius = w * 0.72f,
-            ),
-            radius = w * 0.72f,
-            center = Offset(w * (0.78f + 0.08f * sin(t * 0.4f)), h * (0.18f + 0.05f * cos(t * 0.3f))),
-        )
+                center = Offset.Zero,
+                radius = spotRadius,
+            )
+            spotlightCache[1] = spotRadius
+            spotlightCache[2] = popArgb
+        }
+        val spotBrush = spotlightCache[0] as Brush
+        translate(
+            left = w * (0.78f + 0.08f * sin(t * 0.4f)),
+            top = h * (0.18f + 0.05f * cos(t * 0.3f)),
+        ) {
+            drawCircle(
+                brush = spotBrush,
+                radius = spotRadius,
+                center = Offset.Zero,
+            )
+        }
 
         when (page) {
             0 -> {
@@ -700,16 +759,14 @@ private fun RecapKineticBackdrop(
                     )
                 }
                 val sweepX = ((t * 140f) % (w + 260f)) - 130f
-                drawLine(
-                    brush = Brush.horizontalGradient(
-                        listOf(Color.Transparent, popColor.copy(alpha = 0.22f), Color.Transparent),
-                        startX = sweepX - 130f,
-                        endX = sweepX + 130f,
-                    ),
-                    start = Offset(sweepX - 130f, h * 0.30f),
-                    end = Offset(sweepX + 130f, h * 0.30f),
-                    strokeWidth = 4f,
-                )
+                translate(left = sweepX, top = 0f) {
+                    drawLine(
+                        brush = sweepBrush,
+                        start = Offset(-130f, h * 0.30f),
+                        end = Offset(130f, h * 0.30f),
+                        strokeWidth = 4f,
+                    )
+                }
             }
             5 -> {
                 // Giant vinyl silhouette slowly spinning in lower-right
@@ -1054,7 +1111,7 @@ private fun TopSongQuizSlide(
         } else {
             val nailedIt = pickedTrackId == top.trackId
             val infinite = rememberInfiniteTransition(label = "vinyl_spin")
-            val spinDeg by infinite.animateFloat(
+            val spinDegState = infinite.animateFloat(
                 initialValue = 0f,
                 targetValue = 360f,
                 animationSpec = infiniteRepeatable(tween(9000, easing = LinearEasing), RepeatMode.Restart),
@@ -1078,7 +1135,7 @@ private fun TopSongQuizSlide(
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
                             .size(164.dp)
-                            .rotate(spinDeg)
+                            .graphicsLayer { rotationZ = spinDegState.value }
                             .clip(CircleShape)
                             .background(Color(0xFF0A0B0E))
                             .border(2.dp, pal.pop.copy(alpha = 0.55f), CircleShape),
@@ -1431,7 +1488,7 @@ private fun TopAlbumsSlide(recap: FfiAnnualRecap, pal: ChapterPalette, active: B
     }
     val hero = recap.topAlbums.first()
     val infinite = rememberInfiniteTransition(label = "album_vinyl")
-    val spinDeg by infinite.animateFloat(
+    val spinDegState = infinite.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(tween(11000, easing = LinearEasing), RepeatMode.Restart),
@@ -1451,7 +1508,7 @@ private fun TopAlbumsSlide(recap: FfiAnnualRecap, pal: ChapterPalette, active: B
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .size(88.dp)
-                    .rotate(if (active) spinDeg else 0f)
+                    .graphicsLayer { rotationZ = if (active) spinDegState.value else 0f }
                     .clip(CircleShape)
                     .background(Color(0xFF0B0B0D))
                     .border(1.5.dp, pal.pop.copy(alpha = 0.55f), CircleShape),

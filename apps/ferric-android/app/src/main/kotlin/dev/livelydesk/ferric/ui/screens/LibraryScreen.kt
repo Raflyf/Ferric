@@ -487,7 +487,10 @@ fun LibraryScreen(
                         Text("No albums indexed yet.", color = palette.textSecondary)
                     }
                 } else if (gridView) {
-                    items(state.albums.chunked(2), key = { pair -> "albg_${pair.first().name}_${pair.first().artist}" }) { pair ->
+                    itemsIndexed(
+                        state.albums.chunked(2),
+                        key = { idx, pair -> "albg_${idx}_${pair.first().name}_${pair.first().artist}" },
+                    ) { _, pair ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),

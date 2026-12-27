@@ -56,11 +56,11 @@ mod imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HWND_TOP, MSG,
-        PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
-        WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HWND_TOP,
+        MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_MOUSEACTIVATE, WM_SIZE,
+        WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{Interface, PCWSTR, PWSTR, w};
 
@@ -970,6 +970,7 @@ mod imp {
         // SAFETY: Valid Win32 message dispatch on video STA window.
         unsafe {
             match msg {
+                WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
                 WM_SIZE => {
                     if let Some(st) = clone_host_state(hwnd) {
                         let mut rc = RECT::default();

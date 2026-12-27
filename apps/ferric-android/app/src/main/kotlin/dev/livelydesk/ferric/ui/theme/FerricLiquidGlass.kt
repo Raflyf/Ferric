@@ -522,6 +522,9 @@ private class GlassCache {
     var refractionShader: Any? = null
     var rimShader: Any? = null
     var cachedRimBrush: ShaderBrush? = null
+    var lastRimSize: IntSize = IntSize.Zero
+    var lastRimRadiusPx: Float = -1f
+    var lastRimLightMode: Boolean = false
     var cachedPath: Path = Path()
     var cachedPathSize: Size = Size.Zero
     var cachedPathRadius: Float = -1f
@@ -872,9 +875,9 @@ fun Modifier.ferricLiquidGlass(
 
             val rimGeometryDirty = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && (
                 cache.cachedRimBrush == null ||
-                    cache.lastSize != intSize ||
-                    cache.lastRadiusPx != radiusPx ||
-                    cache.lastLightMode != palette.isLight
+                    cache.lastRimSize != intSize ||
+                    cache.lastRimRadiusPx != radiusPx ||
+                    cache.lastRimLightMode != palette.isLight
                 )
             if (rimGeometryDirty && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 GlassApi33Bridge.buildRimBrush(
@@ -884,6 +887,9 @@ fun Modifier.ferricLiquidGlass(
                     radiusPx = radiusPx,
                     isLight = palette.isLight,
                 )
+                cache.lastRimSize = intSize
+                cache.lastRimRadiusPx = radiusPx
+                cache.lastRimLightMode = palette.isLight
             }
 
             val activeBackdrop = backdrop

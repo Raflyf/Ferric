@@ -161,8 +161,8 @@ live_design! {
                 let p = self.pos * self.rect_size;
                 if (p.y < 1.0) {
                     if (self.acrylic_on > 0.5) {
-                        let line_dark = vec4(1.0, 1.0, 1.0, 0.14);
-                        let line_light = vec4(0.05, 0.06, 0.10, 0.18);
+                        let line_dark = vec4(0.14, 0.14, 0.14, 0.14);
+                        let line_light = vec4(0.05 * 0.18, 0.06 * 0.18, 0.10 * 0.18, 0.18);
                         return mix(line_dark, line_light, self.light_mode);
                     }
                     return mix(#181A22, #D5CCB9, self.light_mode);
@@ -5206,6 +5206,8 @@ pub struct App {
     #[rust]
     window_hidden_or_minimized: bool,
     #[rust]
+    app_unfocused: bool,
+    #[rust]
     ui_dirty_while_hidden: bool,
     #[rust]
     tray_second_trim_at: Option<Instant>,
@@ -5367,6 +5369,12 @@ pub struct App {
     social_edit_private: bool,
     #[rust]
     social_pub_playlist_idx: usize,
+    #[rust]
+    social_selected_pub_playlist: Option<ferric_providers::social::SocialSharedPlaylistSummary>,
+    #[rust]
+    social_thread_seq: u64,
+    #[rust]
+    last_social_manual_refresh_at: Option<Instant>,
     #[rust]
     social_auth_error: Option<String>,
     #[rust]
@@ -7816,6 +7824,16 @@ impl App {
                 },
             );
         }
+        // Recap stage is always a dark editorial backdrop; keep recap_next_btn locked to dark-stage styling.
+        let recap_prim_fg = vec4(0.035, 0.035, 0.051, 1.0);
+        self.ui.button(id!(recap_next_btn)).apply_over(
+            cx,
+            live! {
+                draw_bg: { light_mode: 0.0 }
+                draw_text: { color: (recap_prim_fg), color_hover: (recap_prim_fg), color_focus: (recap_prim_fg), color_down: (recap_prim_fg) }
+                draw_icon: { color: (recap_prim_fg), color_hover: (recap_prim_fg), color_focus: (recap_prim_fg), color_down: (recap_prim_fg) }
+            },
+        );
         let text_muted = rgba_to_vec4(pal.text_muted);
         let inp_bg = if self.theme.acrylic_enabled {
             if pal.is_light {
@@ -11968,6 +11986,7 @@ impl App {
         let month = current_local_month(now_unix, local_tz_offset_secs());
         let fx = self.theme.resolved_ambient_effect(month);
         let visible = !self.window_hidden_or_minimized
+            && !self.app_unfocused
             && !win32_is_window_hidden_or_minimized()
             && !self.video_open;
         let pal = self.adaptive_palette();
@@ -12076,20 +12095,61 @@ impl App {
         ferric_providers::cloud_sync::CloudAuthProof,
         Option<ferric_providers::cloud_sync::CloudSyncSession>,
     )> {
-        let guest_secret = self
-            .db
-            .as_ref()
-            .and_then(|db| db.get_or_create_guest_sync_secret().ok());
-        let proof = ferric_providers::cloud_sync::extract_cloud_auth_proof(
-            &self.accounts,
-            guest_secret.as_deref(),
-        )?;
+        let proof = ferric_providers::cloud_sync::extract_cloud_auth_proof(&self.accounts, None)
+            .or_else(|| {
+                let guest_secret = self
+                    .db
+                    .as_ref()
+                    .and_then(|db| db.get_or_create_guest_sync_secret().ok());
+                ferric_providers::cloud_sync::extract_cloud_auth_proof(
+                    &self.accounts,
+                    guest_secret.as_deref(),
+                )
+            })?;
         let expected_prefix = proof.owner_prefix();
         let cached = self
             .cloud_sync_session
             .clone()
             .filter(|s| s.owner_account.starts_with(expected_prefix));
         Some((proof, cached))
+    }
+
+    fn handle_social_error(&mut self, cx: &mut Cx, prefix: &str, err: &str) {
+        let is_401 = err.contains("HTTP 401") || err.contains("Unauthorized");
+        let is_429 = err.contains("HTTP 429") || err.contains("Too many");
+        if is_401 || is_429 {
+            self.social_auth_error = Some(err.to_string());
+            self.social_auth_error_at = Some(Instant::now());
+        }
+        if is_401 {
+            self.cloud_sync_session = None;
+            if self.accounts.spotify_web_connected {
+                let _ = self.start_spotify_silent_refresh(cx, false);
+            }
+        }
+        if self.social_open {
+            self.render_social_modal(cx);
+            self.show_toast(cx, &format!("{prefix}: {err}"));
+        }
+    }
+
+    fn social_inbox_filtered_len(&self) -> usize {
+        let Some(inb) = &self.social_inbox else {
+            return 0;
+        };
+        match self.social_chat_filter {
+            1 => inb.groups.len(),
+            2 => inb
+                .dm_threads
+                .iter()
+                .filter(|t| t.status == "pending")
+                .count(),
+            _ => inb
+                .dm_threads
+                .iter()
+                .filter(|t| t.status != "pending")
+                .count(),
+        }
     }
 
     fn open_social_modal(&mut self, cx: &mut Cx) {
@@ -12108,13 +12168,13 @@ impl App {
         self.sync_video_bounds(cx);
     }
 
-    fn spawn_social_secondary_refresh(&self) {
+    fn spawn_social_secondary_refresh(&mut self) {
         self.spawn_social_feed();
         self.spawn_social_inbox();
-        if let Some(gid) = &self.social_active_group_id {
-            self.spawn_social_thread(None, Some(gid.clone()), true);
-        } else if let Some(peer) = &self.social_active_peer {
-            self.spawn_social_thread(Some(peer.clone()), None, true);
+        if let Some(gid) = self.social_active_group_id.clone() {
+            self.spawn_social_thread(None, Some(gid), true);
+        } else if let Some(peer) = self.social_active_peer.clone() {
+            self.spawn_social_thread(Some(peer), None, true);
         }
         if self.social_search_results.is_empty() {
             self.spawn_social_search(String::new(), "PEOPLE ON FERRIC".to_string());
@@ -12124,7 +12184,7 @@ impl App {
         }
     }
 
-    fn spawn_social_refresh_all(&self) {
+    fn spawn_social_refresh_all(&mut self) {
         // When no cached cloud_sync_session exists yet, authenticate once via `social_me`
         // before fanning out feed/inbox/search so cold open never triggers an auth burst.
         self.spawn_social_me();
@@ -12150,7 +12210,7 @@ impl App {
     }
 
     fn spawn_social_thread(
-        &self,
+        &mut self,
         peer_handle: Option<String>,
         group_id: Option<String>,
         mark_read: bool,
@@ -12159,6 +12219,8 @@ impl App {
         else {
             return;
         };
+        self.social_thread_seq = self.social_thread_seq.wrapping_add(1);
+        let seq = self.social_thread_seq;
         let _ = thread::Builder::new()
             .name("ferric-social-thr".to_string())
             .spawn(move || {
@@ -12171,7 +12233,7 @@ impl App {
                 )
                 .map(Box::new)
                 .map_err(|e| e.to_string());
-                let _ = tx.send(BgMessage::SocialThreadLoaded(res));
+                let _ = tx.send(BgMessage::SocialThreadLoaded { seq, result: res });
                 SignalToUI::set_ui_signal();
             });
     }
@@ -12305,6 +12367,7 @@ impl App {
         self.social_tab = 1;
         self.social_active_group_id = None;
         self.social_active_peer = Some(clean.clone());
+        self.social_thread = None;
         self.social_msg_page = 0;
         self.social_selected_msg_id = None;
         self.render_social_modal(cx);
@@ -12330,10 +12393,10 @@ impl App {
         self.last_social_poll_at = Some(Instant::now());
         match self.social_tab {
             1 => {
-                if let Some(gid) = &self.social_active_group_id {
-                    self.spawn_social_thread(None, Some(gid.clone()), false);
-                } else if let Some(peer) = &self.social_active_peer {
-                    self.spawn_social_thread(Some(peer.clone()), None, false);
+                if let Some(gid) = self.social_active_group_id.clone() {
+                    self.spawn_social_thread(None, Some(gid), false);
+                } else if let Some(peer) = self.social_active_peer.clone() {
+                    self.spawn_social_thread(Some(peer), None, false);
                 } else {
                     self.spawn_social_inbox();
                 }
@@ -12834,10 +12897,7 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let active = if i == tab { 1.0_f64 } else { 0.0_f64 };
-            self.ui
-                .button(tab_id)
-                .apply_over(cx, live! { draw_bg: { active: (active) } });
+            self.style_chip_btn(cx, tab_id, i == tab);
             self.ui.view(panel_id).set_visible(cx, i == tab);
         }
 
@@ -12972,10 +13032,7 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let active = if i == flt { 1.0_f64 } else { 0.0_f64 };
-            self.ui
-                .button(cid)
-                .apply_over(cx, live! { draw_bg: { active: (active) } });
+            self.style_chip_btn(cx, cid, i == flt);
         }
         let inbox_labels: Vec<String> = if let Some(inb) = &self.social_inbox {
             match flt {
@@ -13223,14 +13280,27 @@ impl App {
         }
 
         // Tab 2: Friends, Discover + Profile Inspector + Blend
-        self.ui.label(id!(social_results_hdr_lbl)).set_text(
-            cx,
-            if self.social_search_label.is_empty() {
-                "PEOPLE ON FERRIC"
-            } else {
-                &self.social_search_label
-            },
-        );
+        let results_hdr = if self.social_spotify_follows_mode
+            && self.social_spotify_follows.is_empty()
+            && let Some(note) = &self.social_spotify_follows_note
+        {
+            format!(
+                "{} — {}",
+                if self.social_search_label.is_empty() {
+                    "SPOTIFY FOLLOWS"
+                } else {
+                    &self.social_search_label
+                },
+                clip_text(note, 72)
+            )
+        } else if self.social_search_label.is_empty() {
+            "PEOPLE ON FERRIC".to_string()
+        } else {
+            self.social_search_label.clone()
+        };
+        self.ui
+            .label(id!(social_results_hdr_lbl))
+            .set_text(cx, &results_hdr);
         let list_len = if self.social_spotify_follows_mode {
             self.social_spotify_follows.len()
         } else {
@@ -13646,12 +13716,46 @@ impl App {
             self.ui
                 .label(id!(social_pub_sel_lbl))
                 .set_text(cx, "No playlists in Library");
+            self.ui
+                .button(id!(social_pub_btn))
+                .set_text(cx, "Publish Selected Playlist");
         } else {
             let idx = self.social_pub_playlist_idx % self.playlists.len();
             let pl = &self.playlists[idx];
-            self.ui
-                .label(id!(social_pub_sel_lbl))
-                .set_text(cx, &format!("{} ({} songs)", pl.name, pl.track_count));
+            let owner_acct = self
+                .social_me
+                .as_ref()
+                .map(|m| m.profile.owner_account.as_str())
+                .filter(|s| !s.is_empty());
+            let matched_pub = self.social_me.as_ref().and_then(|m| {
+                let computed = owner_acct.map(|oa| {
+                    ferric_providers::social::social_published_playlist_id(oa, &pl.id, &pl.name)
+                });
+                m.published_playlists.iter().find(|p| {
+                    computed.as_deref() == Some(p.playlist_id.as_str())
+                        || p.title.eq_ignore_ascii_case(&pl.name)
+                })
+            });
+            if let Some(pub_pl) = matched_pub {
+                self.ui.label(id!(social_pub_sel_lbl)).set_text(
+                    cx,
+                    &format!(
+                        "{} ({} songs) · Published ({} saves)",
+                        pl.name, pl.track_count, pub_pl.saves_count
+                    ),
+                );
+                self.ui
+                    .button(id!(social_pub_btn))
+                    .set_text(cx, "Update Published Playlist");
+            } else {
+                self.ui.label(id!(social_pub_sel_lbl)).set_text(
+                    cx,
+                    &format!("{} ({} songs) · Private", pl.name, pl.track_count),
+                );
+                self.ui
+                    .button(id!(social_pub_btn))
+                    .set_text(cx, "Publish Selected Playlist");
+            }
         }
         if let Some(me) = &self.social_me {
             if me.published_playlists.is_empty() {
@@ -14637,8 +14741,6 @@ impl App {
             id!(autoeq_input),
             id!(acrylic_tint_input),
             id!(discord_client_id_input),
-            id!(cmdk_input),
-            id!(tm_new_pl_input),
         ] {
             self.ui.text_input(inp_id).apply_over(
                 cx,
@@ -14684,7 +14786,6 @@ impl App {
             id!(update_now_btn),
             id!(tm_play_btn),
             id!(tm_new_pl_btn),
-            id!(recap_next_btn),
         ] {
             self.ui.button(pbtn_id).apply_over(
                 cx,
@@ -20093,9 +20194,10 @@ impl App {
                     events.into_iter().map(Into::into).collect();
                 let mut follow_up = None;
                 let mut merged = 0usize;
+                let owner_key = self.desktop_owner_account_key();
                 if let Some(db) = &mut self.db {
                     merged = db
-                        .merge_remote_play_history(&records, now_unix)
+                        .merge_remote_play_history_for_owner(&owner_key, &records, now_unix)
                         .unwrap_or(0);
                     let prev_cursor = db.get_history_sync_cursor(&peer_id);
                     if cursor_played_at > prev_cursor {
@@ -20577,6 +20679,14 @@ impl App {
                         .ferric_ambient_stage(id!(fs_backdrop))
                         .set_state(cx, false, false, accent, acr);
                     self.sync_seasonal_overlay(cx);
+                    if self.recap_open {
+                        self.ui.ferric_recap_stage(id!(recap_stage)).set_state(
+                            cx,
+                            false,
+                            self.recap_slide,
+                            false,
+                        );
+                    }
                     self.ui
                         .ferric_lyrics_view(id!(rs_lyrics_scroll))
                         .set_playback_state(cx, 0, false);
@@ -20611,6 +20721,14 @@ impl App {
                         .ferric_ambient_stage(id!(fs_backdrop))
                         .set_state(cx, false, false, accent, acr);
                     self.sync_seasonal_overlay(cx);
+                    if self.recap_open {
+                        self.ui.ferric_recap_stage(id!(recap_stage)).set_state(
+                            cx,
+                            false,
+                            self.recap_slide,
+                            false,
+                        );
+                    }
                     self.ui
                         .ferric_lyrics_view(id!(rs_lyrics_scroll))
                         .set_playback_state(cx, 0, false);
@@ -20641,7 +20759,11 @@ impl App {
                 }
                 TrayEvent::ShowWindow => {
                     self.window_hidden_or_minimized = false;
+                    self.app_unfocused = false;
                     self.sync_seasonal_overlay(cx);
+                    if self.recap_open {
+                        self.render_recap_slide(cx);
+                    }
                     self.tray_second_trim_at = None;
                     self.sync_tick_timer_rate(cx, 100);
                     let (is_playing, pos_ms) = if let Some(peer) = self.active_remote_peer() {
@@ -21540,6 +21662,7 @@ impl App {
                                 let _ = db.save_accounts(&self.accounts);
                             }
                             self.refresh_spotify_account_ui(cx);
+                            self.cloud_sync_session = None;
                             let had_social_err = self.social_auth_error.take().is_some();
                             self.social_auth_error_at = None;
                             if self.social_open || had_social_err {
@@ -21804,24 +21927,28 @@ impl App {
                     Ok(boxed) => {
                         let (sess, bundle) = *boxed;
                         let was_unauthenticated = self.cloud_sync_session.is_none();
+                        let first_profile_load = self.social_me.is_none();
                         self.cloud_sync_session = Some(sess);
                         self.social_auth_error = None;
                         self.social_auth_error_at = None;
                         self.social_edit_public = bundle.profile.is_public;
                         self.social_edit_activity = bundle.profile.share_activity;
                         self.social_edit_private = bundle.profile.private_session_active;
-                        self.ui
-                            .text_input(id!(social_edit_handle_input))
-                            .set_text(cx, &bundle.profile.handle);
-                        self.ui
-                            .text_input(id!(social_edit_name_input))
-                            .set_text(cx, &bundle.profile.display_name);
-                        self.ui
-                            .text_input(id!(social_edit_bio_input))
-                            .set_text(cx, &bundle.profile.bio);
-                        self.ui
-                            .text_input(id!(social_edit_spotify_input))
-                            .set_text(cx, bundle.profile.spotify_user_id.as_deref().unwrap_or(""));
+                        if first_profile_load {
+                            self.ui
+                                .text_input(id!(social_edit_handle_input))
+                                .set_text(cx, &bundle.profile.handle);
+                            self.ui
+                                .text_input(id!(social_edit_name_input))
+                                .set_text(cx, &bundle.profile.display_name);
+                            self.ui
+                                .text_input(id!(social_edit_bio_input))
+                                .set_text(cx, &bundle.profile.bio);
+                            self.ui.text_input(id!(social_edit_spotify_input)).set_text(
+                                cx,
+                                bundle.profile.spotify_user_id.as_deref().unwrap_or(""),
+                            );
+                        }
                         self.social_me = Some(bundle);
                         if was_unauthenticated {
                             self.spawn_social_secondary_refresh();
@@ -21832,15 +21959,7 @@ impl App {
                     }
                     Err(e) => {
                         self.social_auth_error = Some(e.clone());
-                        self.social_auth_error_at = Some(Instant::now());
-                        let is_401 = e.contains("401");
-                        if is_401 && self.accounts.spotify_web_connected {
-                            let _ = self.start_spotify_silent_refresh(cx, false);
-                        }
-                        if self.social_open {
-                            self.render_social_modal(cx);
-                            self.show_toast(cx, &format!("Social profile error: {e}"));
-                        }
+                        self.handle_social_error(cx, "Social profile error", &e);
                     }
                 },
                 BgMessage::SocialProfileUpdated(res) => match res {
@@ -21858,7 +21977,7 @@ impl App {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Profile update failed: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Profile update failed", &e),
                 },
                 BgMessage::SocialSearchLoaded { label, result } => match result {
                     Ok(boxed) => {
@@ -21872,7 +21991,7 @@ impl App {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Profile search failed: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Profile search failed", &e),
                 },
                 BgMessage::SocialProfileLoaded(res) => match res {
                     Ok(boxed) => {
@@ -21885,7 +22004,7 @@ impl App {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Could not open profile: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Could not open profile", &e),
                 },
                 BgMessage::SocialFollowUpdated { handle, result } => match result {
                     Ok(boxed) => {
@@ -21917,7 +22036,7 @@ impl App {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Follow failed: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Follow failed", &e),
                 },
                 BgMessage::SocialFeedLoaded(res) => match res {
                     Ok(boxed) => {
@@ -21930,35 +22049,33 @@ impl App {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => {
-                        if self.social_open {
-                            self.show_toast(cx, &format!("Friend Activity error: {e}"));
-                        }
-                    }
+                    Err(e) => self.handle_social_error(cx, "Friend Activity error", &e),
                 },
-                BgMessage::SocialInboxLoaded(res) => {
-                    if let Ok(boxed) = res {
+                BgMessage::SocialInboxLoaded(res) => match res {
+                    Ok(boxed) => {
                         let (sess, inbox) = *boxed;
                         self.cloud_sync_session = Some(sess);
                         self.social_inbox = Some(inbox);
                         self.render_social_modal(cx);
                     }
-                }
-                BgMessage::SocialThreadLoaded(res) => match res {
-                    Ok(boxed) => {
-                        let (sess, thread) = *boxed;
-                        self.cloud_sync_session = Some(sess);
-                        self.social_thread = Some(thread);
-                        if self.social_open {
-                            self.render_social_modal(cx);
-                        }
-                    }
-                    Err(e) => {
-                        if self.social_open {
-                            self.show_toast(cx, &format!("Could not load chat: {e}"));
-                        }
-                    }
+                    Err(e) => self.handle_social_error(cx, "Messages inbox error", &e),
                 },
+                BgMessage::SocialThreadLoaded { seq, result } => {
+                    if seq != self.social_thread_seq {
+                        continue;
+                    }
+                    match result {
+                        Ok(boxed) => {
+                            let (sess, thread) = *boxed;
+                            self.cloud_sync_session = Some(sess);
+                            self.social_thread = Some(thread);
+                            if self.social_open {
+                                self.render_social_modal(cx);
+                            }
+                        }
+                        Err(e) => self.handle_social_error(cx, "Could not load chat", &e),
+                    }
+                }
                 BgMessage::SocialThreadActionDone {
                     peer_handle,
                     result,
@@ -21986,7 +22103,7 @@ impl App {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Action failed: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Action failed", &e),
                 },
                 BgMessage::SocialReactDone { message_id, result } => match result {
                     Ok(boxed) => {
@@ -22001,7 +22118,7 @@ impl App {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Reaction failed: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Reaction failed", &e),
                 },
                 BgMessage::SocialGroupCreated(res) => match res {
                     Ok(boxed) => {
@@ -22016,6 +22133,7 @@ impl App {
                         self.social_chat_filter = 1;
                         self.social_active_peer = None;
                         self.social_active_group_id = Some(grp.group_id.clone());
+                        self.social_thread = None;
                         self.social_msg_page = 0;
                         self.social_selected_msg_id = None;
                         self.show_toast(cx, &format!("Created group \"{}\"", grp.name));
@@ -22025,7 +22143,7 @@ impl App {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Create group failed: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Create group failed", &e),
                 },
                 BgMessage::SocialGroupActionDone {
                     notice,
@@ -22043,15 +22161,15 @@ impl App {
                         {
                             self.social_active_group_id = None;
                             self.social_thread = None;
-                        } else if let Some(gid) = &self.social_active_group_id {
-                            self.spawn_social_thread(None, Some(gid.clone()), true);
+                        } else if let Some(gid) = self.social_active_group_id.clone() {
+                            self.spawn_social_thread(None, Some(gid), true);
                         }
                         self.spawn_social_inbox();
                         if self.social_open {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Group action failed: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Group action failed", &e),
                 },
                 BgMessage::SocialMessageSent(res) => match res {
                     Ok(sess) => {
@@ -22062,25 +22180,26 @@ impl App {
                         self.social_msg_page = 0;
                         self.show_toast(cx, "Sent!");
                         self.spawn_social_inbox();
-                        if let Some(gid) = &self.social_active_group_id {
-                            self.spawn_social_thread(None, Some(gid.clone()), true);
-                        } else if let Some(peer) = &self.social_active_peer {
-                            self.spawn_social_thread(Some(peer.clone()), None, true);
+                        if let Some(gid) = self.social_active_group_id.clone() {
+                            self.spawn_social_thread(None, Some(gid), true);
+                        } else if let Some(peer) = self.social_active_peer.clone() {
+                            self.spawn_social_thread(Some(peer), None, true);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Send failed: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Send failed", &e),
                 },
                 BgMessage::SocialPlaylistPublished(res) => match res {
                     Ok(boxed) => {
                         let (sess, pl) = *boxed;
                         self.cloud_sync_session = Some(sess);
+                        self.social_selected_pub_playlist = Some(pl.clone());
                         self.show_toast(
                             cx,
                             &format!("Published \"{}\" to Ferric Social", pl.title),
                         );
                         self.spawn_social_me();
                     }
-                    Err(e) => self.show_toast(cx, &format!("Publish failed: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Publish failed", &e),
                 },
                 BgMessage::SocialPlaylistFetched(res) => match res {
                     Ok(boxed) => {
@@ -22123,7 +22242,7 @@ impl App {
                             );
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Save playlist failed: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Save playlist failed", &e),
                 },
                 BgMessage::SocialBlendLoaded(res) => match res {
                     Ok(boxed) => {
@@ -22134,7 +22253,7 @@ impl App {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Blend error: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Blend error", &e),
                 },
                 BgMessage::SocialJamLoaded(res) => match res {
                     Ok(boxed) => {
@@ -22145,7 +22264,7 @@ impl App {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Jam error: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Jam error", &e),
                 },
                 BgMessage::SocialJamActionDone {
                     notice,
@@ -22161,7 +22280,7 @@ impl App {
                             self.render_social_modal(cx);
                         }
                     }
-                    Err(e) => self.show_toast(cx, &format!("Jam action failed: {e}")),
+                    Err(e) => self.handle_social_error(cx, "Jam action failed", &e),
                 },
                 BgMessage::SocialPresenceUpdated(sess) => {
                     self.cloud_sync_session = Some(sess);
@@ -23301,7 +23420,16 @@ impl App {
             self.close_social_modal(cx);
         }
         if self.ui.button(id!(social_refresh_btn)).clicked(actions) {
-            self.spawn_social_refresh_all();
+            let ready = self
+                .last_social_manual_refresh_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(1_500));
+            if ready {
+                self.last_social_manual_refresh_at = Some(Instant::now());
+                self.social_auth_error = None;
+                self.social_auth_error_at = None;
+                self.render_social_modal(cx);
+                self.spawn_social_refresh_all();
+            }
         }
         for (i, tab_id) in [
             id!(social_tab_feed),
@@ -23407,8 +23535,11 @@ impl App {
             self.render_social_modal(cx);
         }
         if self.ui.button(id!(social_chat_next_btn)).clicked(actions) {
-            self.social_chat_page += 1;
-            self.render_social_modal(cx);
+            let chat_pages = self.social_inbox_filtered_len().max(1).div_ceil(6);
+            if self.social_chat_page + 1 < chat_pages {
+                self.social_chat_page += 1;
+                self.render_social_modal(cx);
+            }
         }
         if self
             .ui
@@ -23461,12 +23592,15 @@ impl App {
             if self.ui.button(btn_id).clicked(actions)
                 && let Some(inb) = self.social_inbox.clone()
             {
-                let idx = self.social_chat_page * 6 + slot;
+                let chat_pages = self.social_inbox_filtered_len().max(1).div_ceil(6);
+                let page = self.social_chat_page.min(chat_pages - 1);
+                let idx = page * 6 + slot;
                 match self.social_chat_filter {
                     1 => {
                         if let Some(g) = inb.groups.get(idx) {
                             self.social_active_peer = None;
                             self.social_active_group_id = Some(g.group_id.clone());
+                            self.social_thread = None;
                             self.social_msg_page = 0;
                             self.social_selected_msg_id = None;
                             self.spawn_social_thread(None, Some(g.group_id.clone()), true);
@@ -23502,10 +23636,10 @@ impl App {
             .clicked(actions)
         {
             self.spawn_social_inbox();
-            if let Some(gid) = &self.social_active_group_id {
-                self.spawn_social_thread(None, Some(gid.clone()), true);
-            } else if let Some(peer) = &self.social_active_peer {
-                self.spawn_social_thread(Some(peer.clone()), None, true);
+            if let Some(gid) = self.social_active_group_id.clone() {
+                self.spawn_social_thread(None, Some(gid), true);
+            } else if let Some(peer) = self.social_active_peer.clone() {
+                self.spawn_social_thread(Some(peer), None, true);
             }
         }
         if self.ui.button(id!(social_req_accept_btn)).clicked(actions)
@@ -23549,8 +23683,11 @@ impl App {
             self.spawn_social_group_leave(gid);
         }
         if self.ui.button(id!(social_msg_prev_btn)).clicked(actions) {
-            self.social_msg_page += 1;
-            self.render_social_modal(cx);
+            let total_pages = self.filtered_chat_messages_page().2;
+            if self.social_msg_page + 1 < total_pages {
+                self.social_msg_page += 1;
+                self.render_social_modal(cx);
+            }
         }
         if self.ui.button(id!(social_msg_next_btn)).clicked(actions) {
             self.social_msg_page = self.social_msg_page.saturating_sub(1);
@@ -23736,11 +23873,12 @@ impl App {
         }
         if self.ui.button(id!(social_msg_pl_btn)).clicked(actions) {
             let body = self.ui.text_input(id!(social_msg_body_input)).text();
-            let pub_pl = self
-                .social_me
-                .as_ref()
-                .and_then(|m| m.published_playlists.first())
-                .cloned();
+            let pub_pl = self.social_selected_pub_playlist.clone().or_else(|| {
+                self.social_me
+                    .as_ref()
+                    .and_then(|m| m.published_playlists.first())
+                    .cloned()
+            });
             if let Some(pl) = pub_pl {
                 if self.social_active_group_id.is_none() && self.social_active_peer.is_none() {
                     self.show_toast(cx, "Open a chat or group first");
@@ -23921,6 +24059,7 @@ impl App {
             .clicked(actions)
             && let Some(det) = self.social_selected_profile.clone()
         {
+            self.social_spotify_follows_mode = false;
             let h = det.profile.handle;
             self.spawn_social_list_relation(Some(h.clone()), "friends", format!("@{h}'s FRIENDS"));
         }
@@ -23930,6 +24069,7 @@ impl App {
             .clicked(actions)
             && let Some(det) = self.social_selected_profile.clone()
         {
+            self.social_spotify_follows_mode = false;
             let h = det.profile.handle;
             self.spawn_social_list_relation(
                 Some(h.clone()),
@@ -23943,6 +24083,7 @@ impl App {
             .clicked(actions)
             && let Some(det) = self.social_selected_profile.clone()
         {
+            self.social_spotify_follows_mode = false;
             let h = det.profile.handle;
             self.spawn_social_list_relation(
                 Some(h.clone()),
@@ -23973,6 +24114,11 @@ impl App {
                             });
                             SignalToUI::set_ui_signal();
                         });
+                } else if self.accounts.spotify_web_connected {
+                    let _ = self.start_spotify_silent_refresh(cx, false);
+                    self.show_toast(cx, "Refreshing Spotify session — retry in a moment");
+                } else {
+                    self.show_toast(cx, "Sign in to Spotify in Settings -> Accounts first");
                 }
             } else if let Some(det) = self.social_selected_profile.clone() {
                 self.spawn_social_follow(det.profile.handle, !det.profile.is_following);
@@ -24453,6 +24599,25 @@ impl App {
             }
         }
         if self.ui.button(id!(social_pub_share_btn)).clicked(actions) {
+            if !self.playlists.is_empty()
+                && let Some(me) = &self.social_me
+            {
+                let idx = self.social_pub_playlist_idx % self.playlists.len();
+                let pl = &self.playlists[idx];
+                let expected_id = (!me.profile.owner_account.is_empty()).then(|| {
+                    ferric_providers::social::social_published_playlist_id(
+                        &me.profile.owner_account,
+                        &pl.id,
+                        &pl.name,
+                    )
+                });
+                if let Some(found) = me.published_playlists.iter().find(|p| {
+                    expected_id.as_deref() == Some(p.playlist_id.as_str())
+                        || p.title.eq_ignore_ascii_case(&pl.name)
+                }) {
+                    self.social_selected_pub_playlist = Some(found.clone());
+                }
+            }
             self.social_tab = 1;
             self.spawn_social_inbox();
             self.render_social_modal(cx);
@@ -24635,8 +24800,11 @@ impl App {
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
                     let tz = local_tz_offset_secs();
+                    let owner_key = self.desktop_owner_account_key();
                     if let Some(db) = &mut self.db {
-                        match db.import_play_history_backup_json(&json, now_unix) {
+                        match db
+                            .import_play_history_backup_json_for_owner(&owner_key, &json, now_unix)
+                        {
                             Ok(n) => {
                                 self.recap_cache =
                                     db.get_annual_recap(self.recap_year, now_unix, tz).ok();
@@ -28087,21 +28255,42 @@ impl AppMain for App {
             self.sync_seasonal_ledges(cx);
         }
 
+        if matches!(event, Event::AppLostFocus) {
+            self.app_unfocused = true;
+            self.sync_seasonal_overlay(cx);
+            if self.recap_open {
+                self.ui.ferric_recap_stage(id!(recap_stage)).set_state(
+                    cx,
+                    false,
+                    self.recap_slide,
+                    false,
+                );
+            }
+        }
+        if matches!(event, Event::AppGotFocus) {
+            self.app_unfocused = false;
+            self.sync_seasonal_overlay(cx);
+            if self.recap_open {
+                self.render_recap_slide(cx);
+            }
+            self.sync_video_bounds(cx);
+        }
+
         // Modal Backdrop Isolation:
-        // When any modal popup is open, block all pointer interaction with the background UI,
-        // and dismiss the popup cleanly whenever the user clicks outside the modal card.
-        let active_modal: Option<(&'static [LiveId], &'static [LiveId])> = if self.track_menu_open {
-            Some((id!(track_menu_modal), id!(card_track_menu)))
-        } else if self.quality_menu_open {
+        // Strict reverse XML paint order: quality_menu > track_menu > update_popup > cmdk > social > recap.
+        let active_modal: Option<(&'static [LiveId], &'static [LiveId])> = if self.quality_menu_open
+        {
             Some((id!(quality_menu_modal), id!(card_quality_menu)))
-        } else if self.recap_open {
-            Some((id!(recap_modal), id!(card_recap_modal)))
-        } else if self.social_open {
-            Some((id!(social_modal), id!(card_social_modal)))
-        } else if self.cmdk_open {
-            Some((id!(cmdk_modal), id!(card_cmdk)))
+        } else if self.track_menu_open {
+            Some((id!(track_menu_modal), id!(card_track_menu)))
         } else if self.update_popup_visible {
             Some((id!(update_popup), id!(card_update_popup)))
+        } else if self.cmdk_open {
+            Some((id!(cmdk_modal), id!(card_cmdk)))
+        } else if self.social_open {
+            Some((id!(social_modal), id!(card_social_modal)))
+        } else if self.recap_open {
+            Some((id!(recap_modal), id!(card_recap_modal)))
         } else {
             None
         };
@@ -28120,18 +28309,18 @@ impl AppMain for App {
                 Event::MouseDown(md) => {
                     let card_r = self.ui.view(card_id).area().rect(cx);
                     if card_r.size.x > 0.0 && !card_r.contains(md.abs) {
-                        if self.track_menu_open {
-                            self.close_track_menu(cx);
-                        } else if self.quality_menu_open {
+                        if self.quality_menu_open {
                             self.close_quality_menu(cx);
-                        } else if self.recap_open {
-                            self.close_recap_modal(cx);
-                        } else if self.social_open {
-                            self.close_social_modal(cx);
-                        } else if self.cmdk_open {
-                            self.close_cmdk(cx);
+                        } else if self.track_menu_open {
+                            self.close_track_menu(cx);
                         } else if self.update_popup_visible {
                             self.dismiss_update_popup(cx);
+                        } else if self.cmdk_open {
+                            self.close_cmdk(cx);
+                        } else if self.social_open {
+                            self.close_social_modal(cx);
+                        } else if self.recap_open {
+                            self.close_recap_modal(cx);
                         }
                         self.modal_dismissed_swallow_up = true;
                         return;
@@ -28278,7 +28467,7 @@ impl AppMain for App {
             if ke.modifiers.control && ke.key_code == KeyCode::KeyP {
                 if self.cmdk_open {
                     self.close_cmdk(cx);
-                } else {
+                } else if !modal_open {
                     self.open_cmdk(cx);
                 }
                 return;
@@ -28345,7 +28534,8 @@ impl AppMain for App {
                 self.navigate_to_entry(cx, next);
                 return;
             }
-            if ke.modifiers.shift && ke.key_code == KeyCode::ArrowRight {
+            let typing = self.is_text_input_focused(cx);
+            if !typing && !modal_open && ke.modifiers.shift && ke.key_code == KeyCode::ArrowRight {
                 if self.is_controlling_remote()
                     && let Some(engine) = &self.connect_engine
                 {
@@ -28356,7 +28546,7 @@ impl AppMain for App {
                     return;
                 }
             }
-            if ke.modifiers.shift && ke.key_code == KeyCode::ArrowLeft {
+            if !typing && !modal_open && ke.modifiers.shift && ke.key_code == KeyCode::ArrowLeft {
                 if self.is_controlling_remote()
                     && let Some(engine) = &self.connect_engine
                 {
@@ -28415,7 +28605,6 @@ impl AppMain for App {
                 self.push_connect_playback_snapshot();
                 return;
             }
-            let typing = self.is_text_input_focused(cx);
             if !typing
                 && !modal_open
                 && !ke.modifiers.control
@@ -28664,23 +28853,23 @@ impl AppMain for App {
                 }
             }
             if ke.key_code == KeyCode::Escape {
-                if self.track_menu_open {
-                    self.close_track_menu(cx);
-                    return;
-                } else if self.quality_menu_open {
+                if self.quality_menu_open {
                     self.close_quality_menu(cx);
                     return;
-                } else if self.recap_open {
-                    self.close_recap_modal(cx);
+                } else if self.track_menu_open {
+                    self.close_track_menu(cx);
                     return;
-                } else if self.social_open {
-                    self.close_social_modal(cx);
+                } else if self.update_popup_visible {
+                    self.dismiss_update_popup(cx);
                     return;
                 } else if self.cmdk_open {
                     self.close_cmdk(cx);
                     return;
-                } else if self.update_popup_visible {
-                    self.dismiss_update_popup(cx);
+                } else if self.social_open {
+                    self.close_social_modal(cx);
+                    return;
+                } else if self.recap_open {
+                    self.close_recap_modal(cx);
                     return;
                 } else if self.video_open {
                     self.close_native_video_stage(cx);

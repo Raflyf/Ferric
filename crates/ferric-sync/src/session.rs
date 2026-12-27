@@ -640,7 +640,9 @@ impl ConnectEngine {
                     last_relay_sweep_at: Instant::now(),
                     local_playback: LocalPlaybackSnapshot::default(),
                     active_speaker_id: dev_id,
-                    revision: 1,
+                    revision: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(1, |d| (d.as_millis() as u64).max(1)),
                     cmd_seq: 1,
                     discovered: HashMap::new(),
                     connected: HashMap::new(),
@@ -2762,6 +2764,9 @@ impl EngineRunner {
         self.discovered.remove(peer_id);
         self.beacon.remove_peer(peer_id);
         if let Some(p) = self.connected.remove(peer_id) {
+            if let Some(w) = &p.lan_writer {
+                w.shutdown_socket();
+            }
             let snap = (
                 p.device_name,
                 p.last_state,
@@ -3554,6 +3559,43 @@ impl EngineRunner {
                         start_index: idx,
                         context: String::new(),
                     },
+                }
+            }
+            SyncFrame::HistorySyncBatch {
+                events,
+                has_more,
+                cursor_played_at,
+            } => {
+                let mut take = events.len();
+                while take > 1 {
+                    take /= 2;
+                    let sliced = events[..take].to_vec();
+                    let next_cursor = sliced.last().map_or(*cursor_played_at, |e| e.played_at);
+                    let cand = SyncFrame::HistorySyncBatch {
+                        events: sliced,
+                        has_more: true,
+                        cursor_played_at: next_cursor,
+                    };
+                    if ok_len(&cand) {
+                        return cand;
+                    }
+                }
+                if let Some(first) = events.first() {
+                    let mut single = first.clone();
+                    single.thumbnail_url = None;
+                    let cand = SyncFrame::HistorySyncBatch {
+                        events: vec![single],
+                        has_more: *has_more || events.len() > 1,
+                        cursor_played_at: first.played_at,
+                    };
+                    if ok_len(&cand) {
+                        return cand;
+                    }
+                }
+                SyncFrame::HistorySyncBatch {
+                    events: Vec::new(),
+                    has_more: false,
+                    cursor_played_at: *cursor_played_at,
                 }
             }
             other => other.clone(),

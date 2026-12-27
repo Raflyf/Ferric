@@ -731,28 +731,32 @@ impl Win32Window {
                     match key_code {
                         KeyCode::KeyV => { // paste
                             if let Ok(()) = OpenClipboard(None) {
-                                let mut data: Vec<u16> = Vec::new();
-                                let h_clipboard_data = GetClipboardData(CF_UNICODETEXT.0 as u32).unwrap();
-                                let h_clipboard_ptr = GlobalLock(std::mem::transmute::<_,HGLOBAL>(h_clipboard_data)) as *mut u16;
-                                let clipboard_size = GlobalSize(std::mem::transmute::<_,HGLOBAL>(h_clipboard_data));
-                                if clipboard_size > 2 {
-                                    data.resize((clipboard_size >> 1) - 1, 0);
-                                    std::ptr::copy_nonoverlapping(h_clipboard_ptr, data.as_mut_ptr(), data.len());
-                                    GlobalUnlock(std::mem::transmute::<_,HGLOBAL>(h_clipboard_data)).unwrap();
-                                    CloseClipboard().unwrap();
-                                    if let Ok(utf8) = String::from_utf16(&data) {
-                                        window.do_callback(
-                                            Win32Event::TextInput(TextInputEvent {
-                                                input: utf8,
-                                                was_paste: true,
-                                                replace_last: false
-                                            })
-                                        );
+                                let mut utf8_out: Option<String> = None;
+                                if let Ok(h_clipboard_data) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+                                    let h_global = std::mem::transmute::<_, HGLOBAL>(h_clipboard_data);
+                                    let clipboard_size = GlobalSize(h_global);
+                                    let h_clipboard_ptr = GlobalLock(h_global) as *const u16;
+                                    if !h_clipboard_ptr.is_null() {
+                                        if clipboard_size > 2 {
+                                            let mut data: Vec<u16> = vec![0; (clipboard_size >> 1) - 1];
+                                            std::ptr::copy_nonoverlapping(h_clipboard_ptr, data.as_mut_ptr(), data.len());
+                                            if let Some(nul) = data.iter().position(|&c| c == 0) {
+                                                data.truncate(nul);
+                                            }
+                                            utf8_out = String::from_utf16(&data).ok();
+                                        }
+                                        let _ = GlobalUnlock(h_global);
                                     }
                                 }
-                                else {
-                                    GlobalUnlock(std::mem::transmute::<_,HGLOBAL>(h_clipboard_data)).unwrap();
-                                    CloseClipboard().unwrap();
+                                let _ = CloseClipboard();
+                                if let Some(utf8) = utf8_out {
+                                    window.do_callback(
+                                        Win32Event::TextInput(TextInputEvent {
+                                            input: utf8,
+                                            was_paste: true,
+                                            replace_last: false
+                                        })
+                                    );
                                 }
                             }
                         }
@@ -945,19 +949,21 @@ impl Win32Window {
         // plug it into the windows clipboard
         // make utf16 dta
         if let Ok(()) = OpenClipboard(None) {
-            EmptyClipboard().unwrap();
-
-            let data: Vec<u16> = OsStr::new(text).encode_wide().chain(Some(0).into_iter()).collect();
-
-            let h_clipboard_data = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_DDESHARE), 2 * data.len()).expect("GlobalAlloc for clipboard failed");
-
-            let h_clipboard_ptr = GlobalLock(h_clipboard_data) as *mut u16;
-
-            std::ptr::copy_nonoverlapping(data.as_ptr(), h_clipboard_ptr, data.len());
-
-            GlobalUnlock(h_clipboard_data).unwrap();
-            SetClipboardData(CF_UNICODETEXT.0 as u32, std::mem::transmute::<_,HANDLE>(h_clipboard_data)).unwrap();
-            CloseClipboard().unwrap();
+            if EmptyClipboard().is_ok() {
+                let data: Vec<u16> = OsStr::new(text).encode_wide().chain(Some(0).into_iter()).collect();
+                if let Ok(h_clipboard_data) = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_DDESHARE), 2 * data.len()) {
+                    let h_clipboard_ptr = GlobalLock(h_clipboard_data) as *mut u16;
+                    if !h_clipboard_ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), h_clipboard_ptr, data.len());
+                        let _ = GlobalUnlock(h_clipboard_data);
+                        let _ = SetClipboardData(
+                            CF_UNICODETEXT.0 as u32,
+                            std::mem::transmute::<_, HANDLE>(h_clipboard_data),
+                        );
+                    }
+                }
+            }
+            let _ = CloseClipboard();
         }
     }
     

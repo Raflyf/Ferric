@@ -70,6 +70,12 @@ pub struct AudioTelemetry {
     pub(crate) active_epoch: AtomicU32,
     /// Set to `true` when WASAPI/cpal reports a stream disconnect or device stall.
     pub(crate) device_lost: AtomicBool,
+    /// Monotonic counter incremented on every `mark_device_lost()` so a stale recovery or
+    /// device-switch builder never clears a newer disconnect that arrived mid-build.
+    pub(crate) device_lost_seq: AtomicU64,
+    /// Monotonic counter bumped when `AudioEngine::send()` wakes playback so `decode_loop`
+    /// never sets `idle_silent = true` across a concurrent Play/Load wake.
+    pub(crate) wake_seq: AtomicU64,
     /// Monotonic timestamp (ms) when `mark_device_lost()` fired on Android.
     #[cfg(target_os = "android")]
     pub(crate) device_lost_at_ms: AtomicU64,
@@ -158,6 +164,7 @@ impl AudioTelemetry {
     }
 
     pub(crate) fn mark_device_lost(&self) {
+        self.device_lost_seq.fetch_add(1, Ordering::AcqRel);
         if self.is_playing.swap(false, Ordering::AcqRel) {
             self.resume_on_recovery.store(true, Ordering::Release);
         }
@@ -641,6 +648,7 @@ fn poll_recovery_inner(
     };
     drop(old_stream);
 
+    let lost_seq_before = telemetry.device_lost_seq.load(Ordering::Acquire);
     let want_play = telemetry.is_playing.load(Ordering::Acquire)
         || telemetry.resume_on_recovery.load(Ordering::Acquire);
     match build_output_stream_and_producer(telemetry, preferred_device.as_deref(), want_play) {
@@ -683,7 +691,11 @@ fn poll_recovery_inner(
             }
             slot.stream = Some(new_stream);
             slot.stream_paused = !final_play;
-            telemetry.device_lost.store(false, Ordering::Release);
+            if telemetry.device_lost_seq.load(Ordering::Acquire) == lost_seq_before {
+                telemetry.device_lost.store(false, Ordering::Release);
+            } else {
+                telemetry.wake_supervisor();
+            }
             slot.active_device_name = active_name;
             let _ = cmd_tx.send(EngineCommand::ReplaceOutputRing {
                 producer: new_producer,
@@ -913,6 +925,7 @@ impl AudioEngine {
             (slot.stream.take(), slot.switch_epoch)
         };
         drop(old_stream);
+        let lost_seq_before = self.telemetry.device_lost_seq.load(Ordering::Acquire);
         match build_output_stream_and_producer(&self.telemetry, cleaned_pref.as_deref(), want_play)
         {
             Ok((mut new_stream, new_producer, new_rate, active_name)) => {
@@ -966,7 +979,11 @@ impl AudioEngine {
                 }
                 slot.stream = Some(new_stream);
                 slot.stream_paused = !final_play;
-                self.telemetry.device_lost.store(false, Ordering::Release);
+                if self.telemetry.device_lost_seq.load(Ordering::Acquire) == lost_seq_before {
+                    self.telemetry.device_lost.store(false, Ordering::Release);
+                } else {
+                    self.telemetry.wake_supervisor();
+                }
                 slot.active_device_name = active_name.clone();
                 self.active_device_name = active_name.clone();
                 let _ = self.cmd_tx.send(EngineCommand::ReplaceOutputRing {
@@ -1042,12 +1059,14 @@ impl AudioEngine {
             EngineCommand::LoadAndPlay(_)
                 | EngineCommand::LoadAndPlayTrack { .. }
                 | EngineCommand::CrossfadeToTrack { .. }
-        ) || (matches!(cmd, EngineCommand::Play) && has_deck);
+                | EngineCommand::Play
+        );
         let needs_audio_wake = explicit_play_start
             || (matches!(cmd, EngineCommand::TogglePlayPause)
                 && has_deck
                 && !self.telemetry.is_playing.load(Ordering::Acquire));
         if needs_audio_wake && !self.headless {
+            self.telemetry.wake_seq.fetch_add(1, Ordering::AcqRel);
             self.telemetry.idle_silent.store(false, Ordering::Release);
             let mut wake_failed = false;
             {
@@ -1500,6 +1519,8 @@ impl ActiveDeck {
 
     fn update_output_rate(&mut self, out_rate: u32, speed: f32) {
         let clamped = safe_speed(speed);
+        self.pending_stereo.clear();
+        self.pending_offset = 0;
         let needs_resampler = self.sample_rate != out_rate || (clamped - 1.0).abs() > 1e-4;
         self.resampler = if needs_resampler {
             StereoResampler::new(self.sample_rate, out_rate, clamped).ok()
@@ -3014,7 +3035,31 @@ fn decode_loop(
                     last_hb = telemetry.cb_heartbeat.load(Ordering::Relaxed);
                     telemetry.bump_epoch();
                     if new_rate != out_rate {
+                        let old_rate = out_rate.max(8_000);
                         out_rate = new_rate.max(8_000);
+                        let rescale = |frames: u64| -> u64 {
+                            frames.saturating_mul(u64::from(out_rate)) / u64::from(old_rate)
+                        };
+                        if let Some(xf) = &mut rt.crossfade_state {
+                            xf.elapsed_frames = rescale(xf.elapsed_frames);
+                            xf.total_frames = rescale(xf.total_frames).max(1);
+                        }
+                        match &mut rt.micro_fade {
+                            MicroFade::FadingIn {
+                                elapsed_frames,
+                                total_frames,
+                                ..
+                            }
+                            | MicroFade::Pausing {
+                                elapsed_frames,
+                                total_frames,
+                                ..
+                            } => {
+                                *elapsed_frames = rescale(*elapsed_frames);
+                                *total_frames = rescale(*total_frames).max(1);
+                            }
+                            MicroFade::Steady(_) => {}
+                        }
                         rt.eq.set_sample_rate(out_rate, &eq_config);
                         rt.bass_swap.set_sample_rate(out_rate);
                         rt.spectrum = SpectrumAnalyzer8::new(out_rate);
@@ -3058,6 +3103,7 @@ fn decode_loop(
             telemetry.store_spectrum(idle_bins);
             if idle_bins == [0; 8] {
                 if !telemetry.idle_silent.load(Ordering::Acquire) {
+                    let wake_before = telemetry.wake_seq.load(Ordering::Acquire);
                     // Let the 260 ms SPSC output ring finish draining cleanly before pausing WASAPI.
                     match cmd_rx.recv_timeout(Duration::from_millis(280)) {
                         Ok(cmd) => {
@@ -3065,7 +3111,9 @@ fn decode_loop(
                             continue;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            telemetry.idle_silent.store(true, Ordering::Release);
+                            if telemetry.wake_seq.load(Ordering::Acquire) == wake_before {
+                                telemetry.idle_silent.store(true, Ordering::Release);
+                            }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }

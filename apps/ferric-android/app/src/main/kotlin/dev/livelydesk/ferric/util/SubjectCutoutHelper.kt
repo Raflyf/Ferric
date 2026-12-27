@@ -190,7 +190,14 @@ object SubjectCutoutHelper {
     private suspend fun trySubjectSegmentation(context: Context, bmp: Bitmap): MaskGrid? {
         var segmenter: com.google.mlkit.vision.segmentation.subject.SubjectSegmenter? = null
         var mlBmp: Bitmap? = null
-        var ownershipTransferred = false
+        val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+        var deferredCloseOnComplete = false
+        val releaseNow = {
+            if (closed.compareAndSet(false, true)) {
+                runCatching { segmenter?.close() }
+                runCatching { mlBmp?.recycle() }
+            }
+        }
         return try {
             val subjectResultOpts = SubjectSegmenterOptions.SubjectResultOptions.Builder()
                 .enableConfidenceMask()
@@ -206,12 +213,13 @@ object SubjectCutoutHelper {
             mlBmp = copy
             val input = InputImage.fromBitmap(copy, 0)
             val task = client.process(input)
-            ownershipTransferred = true
-            task.addOnCompleteListener {
-                runCatching { client.close() }
-                runCatching { copy.recycle() }
+            val result = try {
+                task.awaitTask()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                deferredCloseOnComplete = true
+                task.addOnCompleteListener { releaseNow() }
+                throw e
             }
-            val result = task.awaitTask()
             val w = bmp.width
             val h = bmp.height
             val count = w * h
@@ -244,9 +252,8 @@ object SubjectCutoutHelper {
             }
             null
         } finally {
-            if (!ownershipTransferred) {
-                runCatching { segmenter?.close() }
-                runCatching { mlBmp?.recycle() }
+            if (!deferredCloseOnComplete) {
+                releaseNow()
             }
         }
     }
@@ -690,7 +697,14 @@ object SubjectCutoutHelper {
     private suspend fun trySelfieSegmentation(bmp: Bitmap): MaskGrid? {
         var segmenter: com.google.mlkit.vision.segmentation.Segmenter? = null
         var mlBmp: Bitmap? = null
-        var ownershipTransferred = false
+        val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+        var deferredCloseOnComplete = false
+        val releaseNow = {
+            if (closed.compareAndSet(false, true)) {
+                runCatching { segmenter?.close() }
+                runCatching { mlBmp?.recycle() }
+            }
+        }
         return try {
             val options = SelfieSegmenterOptions.Builder()
                 .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
@@ -702,12 +716,13 @@ object SubjectCutoutHelper {
             mlBmp = copy
             val input = InputImage.fromBitmap(copy, 0)
             val task = client.process(input)
-            ownershipTransferred = true
-            task.addOnCompleteListener {
-                runCatching { client.close() }
-                runCatching { copy.recycle() }
+            val mask = try {
+                task.awaitTask()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                deferredCloseOnComplete = true
+                task.addOnCompleteListener { releaseNow() }
+                throw e
             }
-            val mask = task.awaitTask()
             val byteBuf = mask.buffer
             byteBuf.order(ByteOrder.nativeOrder())
             byteBuf.rewind()
@@ -726,9 +741,8 @@ object SubjectCutoutHelper {
         } catch (_: Throwable) {
             null
         } finally {
-            if (!ownershipTransferred) {
-                runCatching { segmenter?.close() }
-                runCatching { mlBmp?.recycle() }
+            if (!deferredCloseOnComplete) {
+                releaseNow()
             }
         }
     }

@@ -186,6 +186,11 @@ pub struct FerricController {
     update_download_cancel: Mutex<Option<Arc<AtomicBool>>>,
     spectrum_enabled: AtomicBool,
     cloud_sync_in_flight: AtomicBool,
+    spotify_sync_in_flight: AtomicBool,
+    ytm_sync_in_flight: AtomicBool,
+    last_social_401_unix: std::sync::atomic::AtomicU64,
+    social_presence_pending: Mutex<Option<(Track, bool, u64)>>,
+    social_presence_running: AtomicBool,
 }
 
 struct MonitorTrackChange {
@@ -368,6 +373,11 @@ impl FerricController {
             update_download_cancel: Mutex::new(None),
             spectrum_enabled: AtomicBool::new(true),
             cloud_sync_in_flight: AtomicBool::new(false),
+            spotify_sync_in_flight: AtomicBool::new(false),
+            ytm_sync_in_flight: AtomicBool::new(false),
+            last_social_401_unix: std::sync::atomic::AtomicU64::new(0),
+            social_presence_pending: Mutex::new(None),
+            social_presence_running: AtomicBool::new(false),
         });
 
         {
@@ -523,7 +533,7 @@ impl FerricController {
     pub fn ensure_demo_seed(&self) -> ControllerResult<usize> {
         let existing_empty = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.db.list_tracks("")?.is_empty()
+            !st.db.has_any_tracks()?
         };
         if !existing_empty {
             return Ok(0);
@@ -621,7 +631,9 @@ impl FerricController {
     }
 
     pub(crate) fn active_owner_account_key(accounts: &AccountSettings) -> String {
-        if accounts.spotify_web_connected && !accounts.spotify_user_id.trim().is_empty() {
+        if (accounts.spotify_web_connected || accounts.spotify_connected)
+            && !accounts.spotify_user_id.trim().is_empty()
+        {
             return format!("spotify:{}", accounts.spotify_user_id.trim());
         }
         if accounts.youtube_connected && !accounts.youtube_account_id.trim().is_empty() {
@@ -722,7 +734,7 @@ impl FerricController {
         }
         self.ensure_audio_started()?;
         let clamped_idx = start_index.min(tracks.len() - 1);
-        let current_seq = self.telemetry().track_finished_seq;
+        let tel_snap = self.telemetry();
         let (current, up_next, gen_id, should_auto_extend, library_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(req_gen) = expected_handoff_gen {
@@ -744,7 +756,9 @@ impl FerricController {
                 st.queue.set_tracks(tracks, Some(clamped_idx));
             }
             st.queue_context = context;
-            st.last_finished_seq = current_seq;
+            st.last_finished_seq = tel_snap.track_finished_seq;
+            st.last_load_ok_seq = tel_snap.load_ok_seq;
+            st.last_load_error_seq = tel_snap.load_error_seq;
             st.awaiting_local_load = true;
             st.pending_advance_after_extend = false;
             st.paused_while_resolving = start_paused;
@@ -1170,6 +1184,9 @@ impl FerricController {
         }
         let (candidate, gen_id) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.queue.repeat == RepeatMode::One {
+                return;
+            }
             let next_track = st.queue.peek_upcoming(1).into_iter().next().cloned();
             let needs_fetch = next_track.filter(|next| {
                 let has_offline = st
@@ -1234,20 +1251,24 @@ impl FerricController {
     fn queue_upcoming_deck_b(&self) {
         let next_spec = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let cur = st.queue.current();
-            let upcoming = st.queue.peek_upcoming(1).into_iter().next().cloned();
-            upcoming.and_then(|next| {
-                let path = st
-                    .db
-                    .get_offline_download(&next.id)
-                    .ok()
-                    .flatten()
-                    .map(|d| PathBuf::from(d.local_path))
-                    .filter(|p| is_playable_local_path(p))
-                    .or_else(|| next.path.clone().filter(|p| is_playable_local_path(p)))?;
-                let same_album = cur.is_some_and(|c| same_album_consecutive(c, &next));
-                Some((path, same_album, next.replay_gain_db, next.duration_ms))
-            })
+            if st.queue.repeat == RepeatMode::One {
+                None
+            } else {
+                let cur = st.queue.current();
+                let upcoming = st.queue.peek_upcoming(1).into_iter().next().cloned();
+                upcoming.and_then(|next| {
+                    let path = st
+                        .db
+                        .get_offline_download(&next.id)
+                        .ok()
+                        .flatten()
+                        .map(|d| PathBuf::from(d.local_path))
+                        .filter(|p| is_playable_local_path(p))
+                        .or_else(|| next.path.clone().filter(|p| is_playable_local_path(p)))?;
+                    let same_album = cur.is_some_and(|c| same_album_consecutive(c, &next));
+                    Some((path, same_album, next.replay_gain_db, next.duration_ms))
+                })
+            }
         };
         match next_spec {
             Some((path, same_album_consecutive, replay_gain_db, fallback_duration_ms)) => {
@@ -1394,7 +1415,7 @@ impl FerricController {
 
     pub(crate) fn next_local_only(self: &Arc<Self>) -> ControllerResult<()> {
         self.ensure_audio_started()?;
-        let current_seq = self.telemetry().track_finished_seq;
+        let tel_snap = self.telemetry();
         let (next_track, up_next, gen_id, should_extend, end_of_queue_refresh, library_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let next_t = st.queue.next_track_manual().cloned();
@@ -1408,7 +1429,9 @@ impl FerricController {
                 (None, Vec::new(), st.resolve_gen, false, has_cur, false)
             } else {
                 let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
-                st.last_finished_seq = current_seq;
+                st.last_finished_seq = tel_snap.track_finished_seq;
+                st.last_load_ok_seq = tel_snap.load_ok_seq;
+                st.last_load_error_seq = tel_snap.load_error_seq;
                 st.awaiting_local_load = true;
                 st.pending_advance_after_extend = false;
                 st.paused_while_resolving = false;
@@ -1808,14 +1831,16 @@ impl FerricController {
             self.wake_monitor();
             return Ok(());
         }
-        let current_seq = self.telemetry().track_finished_seq;
+        let tel_snap = self.telemetry();
         let (prev_track, up_next, gen_id, library_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let Some(prev_t) = st.queue.prev_track().cloned() else {
                 return Ok(());
             };
             let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
-            st.last_finished_seq = current_seq;
+            st.last_finished_seq = tel_snap.track_finished_seq;
+            st.last_load_ok_seq = tel_snap.load_ok_seq;
+            st.last_load_error_seq = tel_snap.load_error_seq;
             st.awaiting_local_load = true;
             st.pending_advance_after_extend = false;
             st.paused_while_resolving = false;
@@ -2202,8 +2227,9 @@ impl FerricController {
     pub fn import_play_history_backup_json(&self, json_text: &str) -> ControllerResult<usize> {
         let count = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let owner = Self::active_owner_account_key(&st.accounts);
             st.db
-                .import_play_history_backup_json(json_text, unix_now_secs())?
+                .import_play_history_backup_json_for_owner(&owner, json_text, unix_now_secs())?
         };
         if count > 0 {
             self.sink.on_library_changed();
@@ -2571,6 +2597,7 @@ impl FerricController {
             self.sink.on_now_playing(display_track);
             self.sink.on_queue_changed(up_next);
             let mut immediate_local = auto_transitioned;
+            let has_next_track = next_track.is_some();
             if auto_transitioned {
                 self.queue_upcoming_deck_b();
                 self.prefetch_upcoming_online_track();
@@ -2578,7 +2605,16 @@ impl FerricController {
                 immediate_local = self.dispatch_track_playback(&t, gen_id).unwrap_or(false);
             }
             if should_extend {
-                let _ = self.extend_queue_up_next();
+                if !has_next_track {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.pending_advance_after_extend = true;
+                }
+                if !self.extend_queue_up_next() && !has_next_track {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if !st.is_extending_queue {
+                        st.pending_advance_after_extend = false;
+                    }
+                }
             }
             if immediate_local {
                 self.push_connect_playback_snapshot();

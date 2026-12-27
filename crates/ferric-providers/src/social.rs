@@ -14,6 +14,36 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// Deterministic public playlist ID matching `ferric-recap-sync` (`fpl_<16hex>`).
+#[must_use]
+pub fn social_published_playlist_id(
+    owner_account: &str,
+    raw_playlist_id: &str,
+    title: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let clean_pid: String = raw_playlist_id.trim().chars().take(64).collect();
+    let clean_title: String = title.trim().chars().take(120).collect();
+    let key = if clean_pid.is_empty() {
+        clean_title.as_str()
+    } else {
+        clean_pid.as_str()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(owner_account.as_bytes());
+    hasher.update(b":");
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(20);
+    out.push_str("fpl_");
+    for &b in &digest[..8] {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0F)]));
+    }
+    out
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocialProfileSummary {
     #[serde(default)]
@@ -135,7 +165,8 @@ impl SocialSharedTrack {
             || self.spotify_id.is_some();
         let sp_id = self.spotify_id.clone().or_else(|| {
             self.track_id
-                .strip_prefix("spotify:")
+                .strip_prefix("spotify:track:")
+                .or_else(|| self.track_id.strip_prefix("spotify:"))
                 .or_else(|| self.track_id.strip_prefix("sp:track:"))
                 .map(ToOwned::to_owned)
         });
@@ -462,6 +493,9 @@ fn extract_error_message(status: u16, body: &str, action: &str) -> String {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
+        if (status == 401 || status == 429) && !msg.contains(&format!("{status}")) {
+            return format!("HTTP {status}: {msg}");
+        }
         return msg.to_string();
     }
     format!("social {action} HTTP {status}")

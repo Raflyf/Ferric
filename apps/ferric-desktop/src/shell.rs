@@ -908,7 +908,18 @@ mod win_impl {
                 cy_bottom_height: -1,
             };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &raw const margins);
+            let backdrop_none: i32 = DWMSBT_NONE;
             let backdrop: i32 = DWMSBT_TRANSIENTWINDOW;
+            if flush_frame && IsWindowVisible(hwnd.0) != 0 {
+                // Cycle DWMSBT_NONE -> DWMSBT_TRANSIENTWINDOW after SW_SHOW so Win11 DWM always
+                // tears down any stale solid fallback surface from rapid tray hide/restore.
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    (&raw const backdrop_none).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
             let hr = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE,
@@ -1786,20 +1797,18 @@ mod win_impl {
                 CMD_SHOW => {
                     let from_tray = HIDDEN_IN_TRAY.swap(false, Ordering::AcqRel);
                     WINDOW_HIDDEN_OR_MIN.store(false, Ordering::Release);
-                    if from_tray {
-                        reassert_acrylic_backdrop_now(hwnd, false);
-                    } else {
+                    if !from_tray {
                         keep_acrylic_frame_alive(hwnd, false);
                     }
                     let _ = ShowWindow(hwnd, SW_SHOW);
                     if IsIconic(hwnd.0) != 0 {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                     }
+                    if from_tray {
+                        reassert_acrylic_backdrop_now(hwnd, true);
+                    }
                     let _ = SetForegroundWindow(hwnd);
                     apply_dwm_corner_pref(hwnd, IsZoomed(hwnd.0) != 0);
-                    if from_tray {
-                        let _ = DwmFlush();
-                    }
                     push_event(TrayEvent::ShowWindow);
                 }
                 CMD_PLAY_PAUSE => push_event(TrayEvent::TogglePlayPause),
@@ -1830,20 +1839,18 @@ mod win_impl {
             if act_msg != 0 && msg == act_msg {
                 let from_tray = HIDDEN_IN_TRAY.swap(false, Ordering::AcqRel);
                 WINDOW_HIDDEN_OR_MIN.store(false, Ordering::Release);
-                if from_tray {
-                    reassert_acrylic_backdrop_now(hwnd, false);
-                } else {
+                if !from_tray {
                     keep_acrylic_frame_alive(hwnd, false);
                 }
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 if IsIconic(hwnd.0) != 0 {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
+                if from_tray {
+                    reassert_acrylic_backdrop_now(hwnd, true);
+                }
                 let _ = SetForegroundWindow(hwnd);
                 apply_dwm_corner_pref(hwnd, IsZoomed(hwnd.0) != 0);
-                if from_tray {
-                    let _ = DwmFlush();
-                }
                 push_event(TrayEvent::ShowWindow);
                 return LRESULT(0);
             }
@@ -2061,20 +2068,18 @@ mod win_impl {
                     if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                         let from_tray = HIDDEN_IN_TRAY.swap(false, Ordering::AcqRel);
                         WINDOW_HIDDEN_OR_MIN.store(false, Ordering::Release);
-                        if from_tray {
-                            reassert_acrylic_backdrop_now(hwnd, false);
-                        } else {
+                        if !from_tray {
                             keep_acrylic_frame_alive(hwnd, false);
                         }
                         let _ = ShowWindow(hwnd, SW_SHOW);
                         if IsIconic(hwnd.0) != 0 {
                             let _ = ShowWindow(hwnd, SW_RESTORE);
                         }
+                        if from_tray {
+                            reassert_acrylic_backdrop_now(hwnd, true);
+                        }
                         let _ = SetForegroundWindow(hwnd);
                         apply_dwm_corner_pref(hwnd, IsZoomed(hwnd.0) != 0);
-                        if from_tray {
-                            let _ = DwmFlush();
-                        }
                         push_event(TrayEvent::ShowWindow);
                         return LRESULT(0);
                     }

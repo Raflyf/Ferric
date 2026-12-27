@@ -323,8 +323,8 @@ jobs:
           VER: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          ZIPALIGN="${ANDROID_HOME}/build-tools/35.0.0/zipalign"
-          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          ZIPALIGN="${ANDROID_HOME}/build-tools/36.0.0/zipalign"
+          APKSIGNER="${ANDROID_HOME}/build-tools/36.0.0/apksigner"
           READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           ARM64_NAME="ferric-v${VER}-android-arm64-v8a.apk"
           UNIV_NAME="ferric-v${VER}-android-universal.apk"
@@ -336,10 +336,14 @@ jobs:
             "${ZIPALIGN}" -c -P 16 4 "${apk}"
           done
 
-          python3 - "dist/android/${UNIV_NAME}" "${READELF}" <<'PY'
+          python3 - "dist/android/${ARM64_NAME}" "dist/android/${UNIV_NAME}" "${READELF}" <<'PY'
           import os, subprocess, sys, tempfile, zipfile
-          univ_apk, readelf = sys.argv[1], sys.argv[2]
-          required = [
+          arm64_apk, univ_apk, readelf = sys.argv[1], sys.argv[2], sys.argv[3]
+          arm64_required = [
+              "lib/arm64-v8a/libferric_mobile_ffi.so",
+              "lib/arm64-v8a/libjnidispatch.so",
+          ]
+          univ_required = [
               "lib/arm64-v8a/libferric_mobile_ffi.so",
               "lib/armeabi-v7a/libferric_mobile_ffi.so",
               "lib/x86_64/libferric_mobile_ffi.so",
@@ -349,24 +353,25 @@ jobs:
               "lib/x86_64/libjnidispatch.so",
               "lib/x86/libjnidispatch.so",
           ]
-          with zipfile.ZipFile(univ_apk) as zf, tempfile.TemporaryDirectory() as tmp:
-              names = set(zf.namelist())
-              for entry in required:
-                  if entry not in names:
-                      sys.exit(f"ERROR: universal APK missing {entry}")
-              for entry in sorted(names):
-                  if entry.endswith(".so") and (entry.startswith("lib/arm64-v8a/") or entry.startswith("lib/x86_64/")):
-                      out_path = os.path.join(tmp, os.path.basename(entry))
-                      with zf.open(entry) as src, open(out_path, "wb") as dst:
-                          dst.write(src.read())
-                      out = subprocess.check_output([readelf, "-l", out_path], text=True)
-                      for line in out.splitlines():
-                          parts = line.split()
-                          if parts and parts[0] == "LOAD":
-                              align = int(parts[-1], 0)
-                              if align < 16384:
-                                  sys.exit(f"ERROR: APK bundled {entry} is <16 KB aligned: {line}")
-          print("OK: All APK-bundled 64-bit native libraries and zipalign (-P 16) verified")
+          for apk_path, required in [(arm64_apk, arm64_required), (univ_apk, univ_required)]:
+              with zipfile.ZipFile(apk_path) as zf, tempfile.TemporaryDirectory() as tmp:
+                  names = set(zf.namelist())
+                  for entry in required:
+                      if entry not in names:
+                          sys.exit(f"ERROR: {apk_path} missing {entry}")
+                  for entry in sorted(names):
+                      if entry.endswith(".so") and (entry.startswith("lib/arm64-v8a/") or entry.startswith("lib/x86_64/")):
+                          out_path = os.path.join(tmp, os.path.basename(entry))
+                          with zf.open(entry) as src, open(out_path, "wb") as dst:
+                              dst.write(src.read())
+                          out = subprocess.check_output([readelf, "-l", out_path], text=True)
+                          for line in out.splitlines():
+                              parts = line.split()
+                              if parts and parts[0] == "LOAD":
+                                  align = int(parts[-1], 0)
+                                  if align < 16384:
+                                      sys.exit(f"ERROR: APK bundled {entry} is <16 KB aligned: {line}")
+          print("OK: All arm64-v8a + 4-ABI universal APK native libraries and zipalign (-P 16) verified")
           PY
 
           "${APKSIGNER}" verify --print-certs "dist/android/${ARM64_NAME}" > dist/android/arm64-certs.txt

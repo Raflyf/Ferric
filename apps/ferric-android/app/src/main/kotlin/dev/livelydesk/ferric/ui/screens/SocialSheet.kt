@@ -1,5 +1,6 @@
 package dev.livelydesk.ferric.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -100,6 +102,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
@@ -259,12 +262,27 @@ fun SocialSheet(
     val activeTab = SocialTab.entries[activeTabIdx.coerceIn(0, SocialTab.entries.lastIndex)]
     val unreadCount = social.inbox?.totalUnread?.toInt() ?: 0
 
+    BackHandler {
+        val isSpotifyList = social.followListKind == "sp_followers" || social.followListKind == "sp_following"
+        when {
+            !social.activePeerHandle.isNullOrBlank() || !social.activeGroupId.isNullOrBlank() -> onCloseActiveThread()
+            social.spotifyProfile != null -> onClearSelectedProfile()
+            social.followListTitle != null && !isSpotifyList -> onCloseFollowList()
+            social.activeBlend != null -> onClearBlend()
+            social.selectedProfile != null -> onClearSelectedProfile()
+            else -> onDismiss()
+        }
+    }
+
     // Live auto-refresh polling for Messages v2 (10s) and Jam Room (10s), paused in background
     LaunchedEffect(isResumed, activeTab, social.activePeerHandle, social.activeGroupId, social.activeJam?.roomCode) {
         if (!isResumed) return@LaunchedEffect
         when (activeTab) {
             SocialTab.MESSAGES -> {
-                onRefreshInboxAndThread()
+                val inThread = !social.activePeerHandle.isNullOrBlank() || !social.activeGroupId.isNullOrBlank()
+                if (!inThread) {
+                    onRefreshInboxAndThread()
+                }
                 while (true) {
                     delay(10_000L)
                     onRefreshInboxAndThread()
@@ -305,7 +323,8 @@ fun SocialSheet(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .imePadding(),
         ) {
             // Top editorial header
             Row(
@@ -648,13 +667,6 @@ private fun ActivityFeedTab(
     onOpenMessages: () -> Unit,
 ) {
     val palette = LocalFerricPalette.current
-    val pulseTransition = rememberInfiniteTransition(label = "live_pulse")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "live_pulse_alpha",
-    )
     val unread = social.inbox?.totalUnread?.toInt() ?: 0
     val pendingReqs = social.inbox?.pendingRequestsCount?.toInt() ?: 0
 
@@ -728,7 +740,6 @@ private fun ActivityFeedTab(
             ) { _, item ->
                 FriendActivityCard(
                     item = item,
-                    pulseAlpha = pulseAlpha,
                     cardBg = cardBg,
                     cardBorder = cardBorder,
                     onPlay = {
@@ -768,9 +779,24 @@ private fun ActivityFeedTab(
 }
 
 @Composable
+private fun LivePulseBadge() {
+    val pulseTransition = rememberInfiniteTransition(label = "live_pulse")
+    val pulseAlphaState = pulseTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+        label = "live_pulse_alpha",
+    )
+    Box(
+        modifier = Modifier.graphicsLayer { alpha = pulseAlphaState.value },
+    ) {
+        StatusBadge("LIVE", Color(0xFF22C55E))
+    }
+}
+
+@Composable
 private fun FriendActivityCard(
     item: FfiSocialFeedItem,
-    pulseAlpha: Float,
     cardBg: Color,
     cardBorder: Color,
     onPlay: () -> Unit,
@@ -824,7 +850,7 @@ private fun FriendActivityCard(
                     if (isSpotify) {
                         StatusBadge("Spotify", SPOTIFY_GREEN)
                     } else if (item.isPlaying) {
-                        StatusBadge("LIVE", Color(0xFF22C55E).copy(alpha = pulseAlpha))
+                        LivePulseBadge()
                     }
                 }
                 Text(
@@ -935,8 +961,9 @@ private fun MessagesV2Tab(
     var groupName by rememberSaveable { mutableStateOf("") }
     var groupHandles by rememberSaveable { mutableStateOf("") }
 
-    val dmThreads = social.inbox?.dmThreads.orEmpty().filter { it.status != "pending" }
-    val requestThreads = social.inbox?.dmThreads.orEmpty().filter { it.status == "pending" }
+    val allDms = social.inbox?.dmThreads.orEmpty()
+    val dmThreads = remember(allDms) { allDms.filter { it.status != "pending" } }
+    val requestThreads = remember(allDms) { allDms.filter { it.status == "pending" } }
     val groups = social.inbox?.groups.orEmpty()
 
     LazyColumn(
@@ -1284,7 +1311,7 @@ private fun ChatThreadView(
     var showGroupAdd by rememberSaveable { mutableStateOf(false) }
     var newMemberHandle by rememberSaveable { mutableStateOf("") }
     var showPlaylistPicker by rememberSaveable { mutableStateOf(false) }
-    var pickerMessageId by remember { mutableStateOf<Long?>(null) }
+    var pickerMessageId by remember(peerHandle, groupId) { mutableStateOf<Long?>(null) }
 
     val listState = rememberLazyListState()
     LaunchedEffect(messages.size) {
@@ -2160,34 +2187,8 @@ private fun DiscoverAndProfilesTab(
         return
     }
 
-    // Sub-screen 2: Selected Ferric Profile (with Blend Card & Public Playlists)
-    val selected = social.selectedProfile
-    if (selected != null) {
-        FerricProfileDetailView(
-            detail = selected,
-            blend = social.activeBlend,
-            hasActiveJam = social.activeJam != null,
-            cardBg = cardBg,
-            cardBorder = cardBorder,
-            onBack = onClearSelectedProfile,
-            onToggleFollow = { onToggleFollow(selected.profile.handle, !selected.profile.isFollowing) },
-            onLoadFriends = { onLoadFriendsList(selected.profile.handle, "@${selected.profile.handle}'s Friends") },
-            onLoadFollowList = { followers, title ->
-                onLoadFollowList(selected.profile.handle, followers, title)
-            },
-            onCreateBlend = { onCreateBlend(selected.profile.handle) },
-            onClearBlend = onClearBlend,
-            onSaveBlendPlaylist = onSaveBlendPlaylist,
-            onShareBlendInChat = onShareBlendInChat,
-            onSaveSharedPlaylist = onSaveSharedPlaylist,
-            onPlaySharedTracks = onPlaySharedTracks,
-            onMessage = { onMessageHandle(selected.profile.handle) },
-            onInviteJam = { onInviteJam(selected.profile.handle) },
-        )
-        return
-    }
-
-    // Sub-screen 3: Browsable Ferric Friends / Followers / Following list (never shadowed by Spotify lists)
+    // Sub-screen 2: Browsable Ferric Friends / Followers / Following list (takes priority over selectedProfile
+    // so tapping Friends/Followers/Following from inside another user's profile renders the list immediately)
     val isSpotifyList = social.followListKind == "sp_followers" || social.followListKind == "sp_following"
     if (social.followListTitle != null && !isSpotifyList) {
         LazyColumn(
@@ -2233,6 +2234,33 @@ private fun DiscoverAndProfilesTab(
                 }
             }
         }
+        return
+    }
+
+    // Sub-screen 3: Selected Ferric Profile (with Blend Card & Public Playlists)
+    val selected = social.selectedProfile
+    if (selected != null) {
+        FerricProfileDetailView(
+            detail = selected,
+            blend = social.activeBlend,
+            hasActiveJam = social.activeJam != null,
+            cardBg = cardBg,
+            cardBorder = cardBorder,
+            onBack = onClearSelectedProfile,
+            onToggleFollow = { onToggleFollow(selected.profile.handle, !selected.profile.isFollowing) },
+            onLoadFriends = { onLoadFriendsList(selected.profile.handle, "@${selected.profile.handle}'s Friends") },
+            onLoadFollowList = { followers, title ->
+                onLoadFollowList(selected.profile.handle, followers, title)
+            },
+            onCreateBlend = { onCreateBlend(selected.profile.handle) },
+            onClearBlend = onClearBlend,
+            onSaveBlendPlaylist = onSaveBlendPlaylist,
+            onShareBlendInChat = onShareBlendInChat,
+            onSaveSharedPlaylist = onSaveSharedPlaylist,
+            onPlaySharedTracks = onPlaySharedTracks,
+            onMessage = { onMessageHandle(selected.profile.handle) },
+            onInviteJam = { onInviteJam(selected.profile.handle) },
+        )
         return
     }
 
@@ -3259,6 +3287,11 @@ private fun MyProfileAndPrivacyTab(
     var privateSession by remember(prof?.privateSessionActive) {
         mutableStateOf(prof?.privateSessionActive ?: false)
     }
+    val myOwnerAccount = social.myProfile?.profile?.ownerAccount.orEmpty()
+    val publishedList = social.myProfile?.publishedPlaylists.orEmpty()
+    val publishedById = remember(publishedList) { publishedList.associateBy { it.playlistId } }
+    val publishedByTitle = remember(publishedList) { publishedList.associateBy { it.title.trim().lowercase() } }
+    val publishable = remember(myPlaylists) { myPlaylists.filter { it.trackCount > 0u }.take(15) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -3422,11 +3455,6 @@ private fun MyProfileAndPrivacyTab(
             }
         }
 
-        val myOwnerAccount = social.myProfile?.profile?.ownerAccount.orEmpty()
-        val publishedList = social.myProfile?.publishedPlaylists.orEmpty()
-        val publishedById = publishedList.associateBy { it.playlistId }
-        val publishedByTitle = publishedList.associateBy { it.title.trim().lowercase() }
-        val publishable = myPlaylists.filter { it.trackCount > 0u }
         if (publishable.isEmpty()) {
             item(key = "no_pub_pls") {
                 Text(
@@ -3436,7 +3464,7 @@ private fun MyProfileAndPrivacyTab(
                 )
             }
         } else {
-            itemsIndexed(publishable.take(15), key = { idx, pl -> "${idx}_${pl.id}" }) { _, pl ->
+            itemsIndexed(publishable, key = { idx, pl -> "${idx}_${pl.id}" }) { _, pl ->
                 val expectedHashId = remember(myOwnerAccount, pl.id, pl.name) {
                     computeSocialPublishedPlaylistId(myOwnerAccount, pl.id, pl.name)
                 }

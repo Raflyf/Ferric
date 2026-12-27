@@ -23,11 +23,9 @@ use ferric_providers::spotify_web::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-static LAST_SOCIAL_401_UNIX: AtomicU64 = AtomicU64::new(0);
 
 fn unix_now_secs_social() -> u64 {
     SystemTime::now()
@@ -41,8 +39,9 @@ impl FerricController {
         proof: &CloudAuthProof,
         err: &ferric_providers::ProviderError,
     ) {
-        if err.to_string().contains("401") {
-            LAST_SOCIAL_401_UNIX.store(unix_now_secs_social(), Ordering::Relaxed);
+        if err.to_string().contains("HTTP 401") {
+            self.last_social_401_unix
+                .store(unix_now_secs_social(), Ordering::Relaxed);
             if matches!(proof, CloudAuthProof::Spotify { .. }) {
                 self.sink.on_spotify_auth_expired();
             }
@@ -56,7 +55,7 @@ impl FerricController {
     ) -> ControllerResult<T> {
         match res {
             Ok((session, val)) => {
-                LAST_SOCIAL_401_UNIX.store(0, Ordering::Relaxed);
+                self.last_social_401_unix.store(0, Ordering::Relaxed);
                 self.store_social_session(session);
                 Ok(val)
             }
@@ -74,7 +73,7 @@ impl FerricController {
     ) -> ControllerResult<()> {
         match res {
             Ok(session) => {
-                LAST_SOCIAL_401_UNIX.store(0, Ordering::Relaxed);
+                self.last_social_401_unix.store(0, Ordering::Relaxed);
                 self.store_social_session(session);
                 Ok(())
             }
@@ -87,9 +86,12 @@ impl FerricController {
 
     fn extract_social_auth(&self) -> ControllerResult<(CloudAuthProof, Option<CloudSyncSession>)> {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let guest_secret = st.db.get_or_create_guest_sync_secret().ok();
-        let proof =
-            extract_cloud_auth_proof(&st.accounts, guest_secret.as_deref()).ok_or_else(|| {
+        let proof = extract_cloud_auth_proof(&st.accounts, None)
+            .or_else(|| {
+                let guest_secret = st.db.get_or_create_guest_sync_secret().ok();
+                extract_cloud_auth_proof(&st.accounts, guest_secret.as_deref())
+            })
+            .ok_or_else(|| {
                 ControllerError::State(
                     "Unable to initialize cloud identity for Ferric Social".to_string(),
                 )
@@ -308,7 +310,7 @@ impl FerricController {
         Ok(items)
     }
 
-    /// Fire-and-forget presence heartbeat on playback changes (non-blocking, silently skips offline).
+    /// Fire-and-forget presence heartbeat on playback changes (non-blocking, coalesced single-flight).
     pub fn social_update_presence_async(
         self: &Arc<Self>,
         track: Track,
@@ -318,37 +320,81 @@ impl FerricController {
         if self.cfg.headless_audio {
             return;
         }
-        let last_401 = LAST_SOCIAL_401_UNIX.load(Ordering::Relaxed);
+        let last_401 = self.last_social_401_unix.load(Ordering::Relaxed);
         if last_401 > 0 && unix_now_secs_social().saturating_sub(last_401) < 120 {
             return;
         }
-        let Ok((proof, cached)) = self.extract_social_auth() else {
+        {
+            let mut slot = self
+                .social_presence_pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *slot = Some((track, is_playing, position_ms));
+        }
+        if self
+            .social_presence_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
-        };
+        }
+
+        struct PresenceRunGuard(Arc<FerricController>);
+        impl Drop for PresenceRunGuard {
+            fn drop(&mut self) {
+                self.0
+                    .social_presence_running
+                    .store(false, Ordering::Release);
+            }
+        }
+
         let this = Arc::clone(self);
-        let _ = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("ferric-social-pres".to_string())
             .spawn(move || {
-                match ferric_providers::social::social_update_presence(
-                    &proof,
-                    cached,
-                    &track.id,
-                    &track.title,
-                    &track.artist,
-                    &track.album,
-                    track.thumbnail_url.as_deref(),
-                    is_playing,
-                    position_ms,
-                ) {
-                    Ok(session) => {
-                        LAST_SOCIAL_401_UNIX.store(0, Ordering::Relaxed);
-                        this.store_social_session(session);
+                let _guard = PresenceRunGuard(Arc::clone(&this));
+                loop {
+                    let next_item = {
+                        let mut slot = this
+                            .social_presence_pending
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        slot.take()
+                    };
+                    let Some((track, is_playing, position_ms)) = next_item else {
+                        break;
+                    };
+                    let last_401 = this.last_social_401_unix.load(Ordering::Relaxed);
+                    if last_401 > 0 && unix_now_secs_social().saturating_sub(last_401) < 120 {
+                        break;
                     }
-                    Err(err) => {
-                        this.notify_if_social_auth_401(&proof, &err);
+                    let Ok((proof, cached)) = this.extract_social_auth() else {
+                        break;
+                    };
+                    match ferric_providers::social::social_update_presence(
+                        &proof,
+                        cached,
+                        &track.id,
+                        &track.title,
+                        &track.artist,
+                        &track.album,
+                        track.thumbnail_url.as_deref(),
+                        is_playing,
+                        position_ms,
+                    ) {
+                        Ok(session) => {
+                            this.last_social_401_unix.store(0, Ordering::Relaxed);
+                            this.store_social_session(session);
+                        }
+                        Err(err) => {
+                            this.notify_if_social_auth_401(&proof, &err);
+                        }
                     }
                 }
             });
+        if spawn_res.is_err() {
+            self.social_presence_running.store(false, Ordering::Release);
+        }
     }
 
     pub fn social_publish_playlist(
@@ -732,14 +778,7 @@ impl FerricController {
         let (tok, liked_ids) = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let tok = active_spotify_token(&st.accounts);
-            let liked: HashSet<String> = st
-                .db
-                .list_tracks("")
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| t.liked)
-                .filter_map(|t| t.spotify_id)
-                .collect();
+            let liked = st.db.list_liked_spotify_ids().unwrap_or_default();
             (tok, liked)
         };
         let clean_pid = clean_spotify_playlist_id(&playlist_id)

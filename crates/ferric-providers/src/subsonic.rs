@@ -753,7 +753,11 @@ fn redact_subsonic_url_error(err: &str) -> String {
     out
 }
 
+static SUBSONIC_PRUNE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 fn prune_subsonic_cache_lru(cache_dir: &std::path::Path, max_bytes: u64, keep: &std::path::Path) {
+    let lock = SUBSONIC_PRUNE_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     let Ok(entries) = std::fs::read_dir(cache_dir) else {
         return;
     };
@@ -1083,7 +1087,8 @@ pub fn download_and_cache_subsonic_stream(
 
     let final_ext = sanitize_subsonic_ext(suffix_hint, content_type.as_deref());
     let dest_path = cache_dir.join(format!("subsonic_{key}.{final_ext}"));
-    let part_path = cache_dir.join(format!("subsonic_{key}_{}.part", fastrand::u64(..)));
+    let nonce = ferric_core::secrets::csprng_hex(8);
+    let part_path = cache_dir.join(format!("subsonic_{key}_{nonce}.part"));
 
     struct PartCleanupGuard<'a> {
         path: &'a std::path::Path,
@@ -1102,7 +1107,10 @@ pub fn download_and_cache_subsonic_stream(
     };
 
     let mut reader = resp.into_body().into_reader();
-    let mut out = std::fs::File::create(&part_path)?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)?;
     let mut buf = vec![0u8; 32 * 1024];
     let mut total: u64 = 0;
     let mut header_checked = false;

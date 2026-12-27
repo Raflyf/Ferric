@@ -88,6 +88,14 @@ try {
     Write-Host "[1/5] Building ferric-mobile-ffi for ABIs: $($Abis -join ', ')"
     $jniLibsDir = "${freeDrive}\apps\ferric-android\app\src\main\jniLibs"
     New-Item -ItemType Directory -Force -Path $jniLibsDir | Out-Null
+    foreach ($knownAbi in @('arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86')) {
+        if ($Abis -notcontains $knownAbi) {
+            $staleSo = Join-Path $jniLibsDir "$knownAbi\libferric_mobile_ffi.so"
+            if (Test-Path -LiteralPath $staleSo -PathType Leaf) {
+                [System.IO.File]::Delete($staleSo)
+            }
+        }
+    }
 
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
     $rustFlags = @(
@@ -276,7 +284,11 @@ try {
     # Verify zipalign 16 KB page alignment and APK signature (reject debug certs unless -AllowDebugSigning)
     $buildToolsRoot = Join-Path $androidHome 'build-tools'
     if (Test-Path -LiteralPath $buildToolsRoot -PathType Container) {
-        $btDir = Get-ChildItem -LiteralPath $buildToolsRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+        $btDir = Get-ChildItem -LiteralPath $buildToolsRoot -Directory |
+            Sort-Object {
+                try { [version]$_.Name } catch { [version]'0.0.0' }
+            } -Descending |
+            Select-Object -First 1
         if ($btDir) {
             $zipalignExe = Join-Path $btDir.FullName 'zipalign.exe'
             $apksignerBat = Join-Path $btDir.FullName 'apksigner.bat'

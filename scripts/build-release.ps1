@@ -62,8 +62,8 @@ try {
     $cargoTrim = $activeCargoHome.TrimEnd('\')
     $cargoSlash = $activeCargoHome.Replace('\', '/')
     $origCargoSlash = $origCargoHome.Replace('\', '/')
-    $env:CFLAGS = "/guard:cf /d1trimfile:${substDrive}\ /d1trimfile:$cargoTrim /d1trimfile:$origCargoHome /d1trimfile:$userProf"
-    $env:CXXFLAGS = "/guard:cf /d1trimfile:${substDrive}\ /d1trimfile:$cargoTrim /d1trimfile:$origCargoHome /d1trimfile:$userProf"
+    $env:CFLAGS = "/guard:cf /d1trimfile:`"${substDrive}\`" /d1trimfile:`"$cargoTrim`" /d1trimfile:`"$origCargoHome`" /d1trimfile:`"$userProf`""
+    $env:CXXFLAGS = "/guard:cf /d1trimfile:`"${substDrive}\`" /d1trimfile:`"$cargoTrim`" /d1trimfile:`"$origCargoHome`" /d1trimfile:`"$userProf`""
 
     $flags = @(
         '-C', 'control-flow-guard=yes',

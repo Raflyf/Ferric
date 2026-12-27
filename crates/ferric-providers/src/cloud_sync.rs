@@ -331,7 +331,7 @@ pub fn run_cloud_history_sync_with_db(
     let now_unix = unix_now_secs();
     let mut reused_cached = false;
     let mut session = match cached_session {
-        Some(s) if s.is_fresh(now_unix) => {
+        Some(s) if s.is_fresh(now_unix) && s.owner_account.starts_with(proof.owner_prefix()) => {
             reused_cached = true;
             s
         }

@@ -1503,6 +1503,11 @@ fn spotify_rest_json(
         .map_err(|e| SpotifyWebSyncError::FallbackToRest(format!("{method} {url} net: {e}")))?;
 
         let status = resp.status().as_u16();
+        let retry_after_secs = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
         let bytes = resp
             .into_body()
             .into_with_config()
@@ -1512,6 +1517,9 @@ fn spotify_rest_json(
 
         if status == 401 {
             return Err(SpotifyWebSyncError::AuthExpired);
+        }
+        if status == 429 {
+            note_spotify_rest_429_secs(retry_after_secs.unwrap_or(90));
         }
         if status == 403 && attempt == 0 {
             invalidate_cached_client_token();
@@ -2057,25 +2065,46 @@ fn parse_spotify_user_profile_json(
     }
 }
 
-static SPOTIFY_PROFILE_CACHE: OnceLock<Mutex<HashMap<String, (Instant, SpotifyPublicProfile)>>> =
-    OnceLock::new();
+type SpotifyProfileCacheMap = HashMap<(String, String), (Instant, SpotifyPublicProfile)>;
+static SPOTIFY_PROFILE_CACHE: OnceLock<Mutex<SpotifyProfileCacheMap>> = OnceLock::new();
 static SPOTIFY_REST_429_COOLDOWN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn spotify_token_fingerprint(access_token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(access_token.trim().as_bytes());
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for &b in &digest[..8] {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0F)]));
+    }
+    out
+}
 
 fn is_spotify_rest_in_429_cooldown() -> bool {
     let lock = SPOTIFY_REST_429_COOLDOWN.get_or_init(|| Mutex::new(None));
     let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-    guard.is_some_and(|t| t.elapsed() < Duration::from_secs(90))
+    guard.is_some_and(|until| Instant::now() < until)
+}
+
+fn note_spotify_rest_429_secs(secs: u64) {
+    let lock = SPOTIFY_REST_429_COOLDOWN.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let until = Instant::now() + Duration::from_secs(secs.clamp(15, 300));
+    if guard.is_none_or(|prev| until > prev) {
+        *guard = Some(until);
+    }
 }
 
 fn note_spotify_rest_429() {
-    let lock = SPOTIFY_REST_429_COOLDOWN.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-    *guard = Some(Instant::now());
+    note_spotify_rest_429_secs(90);
 }
 
-fn cached_spotify_profile(uid: &str) -> Option<SpotifyPublicProfile> {
+fn cached_spotify_profile(token_fp: &str, uid: &str) -> Option<SpotifyPublicProfile> {
     let lock = SPOTIFY_PROFILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = uid.to_ascii_lowercase();
+    let key = (token_fp.to_string(), uid.to_ascii_lowercase());
     let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     let (ts, prof) = guard.get(&key)?;
     if ts.elapsed() < Duration::from_secs(60) {
@@ -2087,12 +2116,13 @@ fn cached_spotify_profile(uid: &str) -> Option<SpotifyPublicProfile> {
 
 fn invalidate_spotify_profile_cache(uid: &str) {
     if let Some(lock) = SPOTIFY_PROFILE_CACHE.get() {
+        let target = uid.to_ascii_lowercase();
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        guard.remove(&uid.to_ascii_lowercase());
+        guard.retain(|(_, cached_uid), _| cached_uid != &target);
     }
 }
 
-fn store_spotify_profile_cache(uid: &str, profile: &SpotifyPublicProfile) {
+fn store_spotify_profile_cache(token_fp: &str, uid: &str, profile: &SpotifyPublicProfile) {
     let lock = SPOTIFY_PROFILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     guard.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(60));
@@ -2104,7 +2134,10 @@ fn store_spotify_profile_cache(uid: &str, profile: &SpotifyPublicProfile) {
     {
         guard.remove(&oldest);
     }
-    guard.insert(uid.to_ascii_lowercase(), (Instant::now(), profile.clone()));
+    guard.insert(
+        (token_fp.to_string(), uid.to_ascii_lowercase()),
+        (Instant::now(), profile.clone()),
+    );
 }
 
 fn parse_spotify_spclient_profile_json(user_id: &str, val: &Value) -> SpotifyPublicProfile {
@@ -2204,25 +2237,70 @@ fn parse_spotify_spclient_profile_json(user_id: &str, val: &Value) -> SpotifyPub
     }
 }
 
-fn extract_meta_content(html: &str, property: &str) -> Option<String> {
-    let needle = format!("property=\"{property}\"");
-    for line in html.split("<meta ") {
-        if !line.contains(&needle) {
-            continue;
+fn decode_html_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let matched = if let Some(after) = tail.strip_prefix("&quot;") {
+            Some(('"', after))
+        } else if let Some(after) = tail.strip_prefix("&apos;") {
+            Some(('\'', after))
+        } else if let Some(after) = tail.strip_prefix("&#39;") {
+            Some(('\'', after))
+        } else if let Some(after) = tail
+            .strip_prefix("&#x27;")
+            .or_else(|| tail.strip_prefix("&#X27;"))
+        {
+            Some(('\'', after))
+        } else if let Some(after) = tail.strip_prefix("&lt;") {
+            Some(('<', after))
+        } else if let Some(after) = tail.strip_prefix("&gt;") {
+            Some(('>', after))
+        } else {
+            tail.strip_prefix("&amp;").map(|after| ('&', after))
+        };
+        if let Some((ch, after)) = matched {
+            out.push(ch);
+            rest = after;
+        } else {
+            out.push('&');
+            rest = &tail[1..];
         }
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_meta_content(html: &str, property: &str) -> Option<String> {
+    let needle_dq = format!("property=\"{property}\"");
+    let needle_sq = format!("property='{property}'");
+    for line in html.split("<meta ") {
         let end = line.find('>').unwrap_or(line.len());
         let tag = &line[..end];
-        let pos = tag.find("content=")?;
-        let rest = &tag[pos + "content=".len()..];
-        let quote = rest.chars().next()?;
-        if quote != '"' && quote != '\'' {
+        if !tag.contains(&needle_dq) && !tag.contains(&needle_sq) {
             continue;
         }
-        let inner = &rest[1..];
-        let close = inner.find(quote)?;
-        let cleaned = strip_html_tags(&inner[..close]);
-        if !cleaned.is_empty() {
-            return Some(cleaned);
+        let mut search_from = 0usize;
+        while let Some(rel) = tag[search_from..].find("content=") {
+            let pos = search_from + rel;
+            let preceded_by_ws = pos == 0 || tag.as_bytes()[pos - 1].is_ascii_whitespace();
+            search_from = pos + "content=".len();
+            if !preceded_by_ws {
+                continue;
+            }
+            let rest = &tag[search_from..];
+            let quote = rest.chars().next()?;
+            if quote != '"' && quote != '\'' {
+                continue;
+            }
+            let inner = &rest[1..];
+            let close = inner.find(quote)?;
+            let cleaned = decode_html_entities(&inner[..close]);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
         }
     }
     None
@@ -2255,44 +2333,59 @@ fn parse_spotify_profile_html_og(user_id: &str, html: &str) -> Option<SpotifyPub
 fn fetch_spotify_profile_spclient_fallback(
     agent: &ureq::Agent,
     access_token: &str,
-    client_token: Option<&str>,
+    client_token: &mut String,
     uid: &str,
-) -> Option<SpotifyPublicProfile> {
+) -> Result<Option<SpotifyPublicProfile>, SpotifyWebSyncError> {
     let encoded_uid = percent_encode_query(uid);
     for host in [
         "https://spclient.wg.spotify.com",
         "https://guc-spclient.spotify.com",
     ] {
         let url = format!("{host}/user-profile-view/v3/profile/{encoded_uid}?market=from_token");
-        let mut req = agent
-            .get(&url)
-            .header("Authorization", &format!("Bearer {access_token}"))
-            .header("Accept", "application/json")
-            .header("Origin", "https://open.spotify.com")
-            .header("Referer", "https://open.spotify.com/")
-            .header("User-Agent", SPOTIFY_WEB_UA);
-        if let Some(ct) = client_token.filter(|s| !s.is_empty()) {
-            req = req.header("client-token", ct);
-        }
-        let Ok(resp) = req.call() else {
-            continue;
-        };
-        if resp.status().as_u16() != 200 {
-            continue;
-        }
-        let Ok(bytes) = resp
-            .into_body()
-            .into_with_config()
-            .limit(2 * 1024 * 1024)
-            .read_to_vec()
-        else {
-            continue;
-        };
-        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-            return Some(parse_spotify_spclient_profile_json(uid, &val));
+        for attempt in 0..2 {
+            let mut req = agent
+                .get(&url)
+                .header("Authorization", &format!("Bearer {access_token}"))
+                .header("Accept", "application/json")
+                .header("Origin", "https://open.spotify.com")
+                .header("Referer", "https://open.spotify.com/")
+                .header("User-Agent", SPOTIFY_WEB_UA);
+            if !client_token.is_empty() {
+                req = req.header("client-token", client_token.as_str());
+            }
+            let Ok(resp) = req.call() else {
+                break;
+            };
+            let status = resp.status().as_u16();
+            if status == 401 {
+                return Err(SpotifyWebSyncError::AuthExpired);
+            }
+            if status == 403 && attempt == 0 {
+                invalidate_cached_client_token();
+                if let Ok(fresh) = fetch_client_token(agent) {
+                    *client_token = fresh;
+                    continue;
+                }
+                break;
+            }
+            if status != 200 {
+                break;
+            }
+            let Ok(bytes) = resp
+                .into_body()
+                .into_with_config()
+                .limit(2 * 1024 * 1024)
+                .read_to_vec()
+            else {
+                break;
+            };
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                return Ok(Some(parse_spotify_spclient_profile_json(uid, &val)));
+            }
+            break;
         }
     }
-    None
+    Ok(None)
 }
 
 fn fetch_spotify_profile_html_fallback(
@@ -2303,15 +2396,7 @@ fn fetch_spotify_profile_html_fallback(
         "https://open.spotify.com/user/{}",
         percent_encode_query(uid)
     );
-    let resp = agent
-        .get(&url)
-        .header("User-Agent", SPOTIFY_WEB_UA)
-        .header("Accept", "text/html")
-        .call()
-        .ok()?;
-    if resp.status().as_u16() != 200 {
-        return None;
-    }
+    let resp = fetch_allowlisted_spotify_get(agent, &url)?;
     let bytes = resp
         .into_body()
         .into_with_config()
@@ -2335,7 +2420,8 @@ pub fn fetch_spotify_user_profile(
                 .to_string(),
         )
     })?;
-    if let Some(hit) = cached_spotify_profile(&uid) {
+    let token_fp = spotify_token_fingerprint(access_token);
+    if let Some(hit) = cached_spotify_profile(&token_fp, &uid) {
         return Ok(hit);
     }
     let agent = pathfinder_agent();
@@ -2377,6 +2463,9 @@ pub fn fetch_spotify_user_profile(
             &mut client_token,
             None,
         );
+        if matches!(&playlists_res, Err(SpotifyWebSyncError::AuthExpired)) {
+            return Err(SpotifyWebSyncError::AuthExpired);
+        }
         let hit_pl_429 = matches!(
             &playlists_res,
             Err(SpotifyWebSyncError::FallbackToRest(msg)) if msg.contains("HTTP 429")
@@ -2384,23 +2473,32 @@ pub fn fetch_spotify_user_profile(
         if hit_pl_429 {
             note_spotify_rest_429();
         }
-        let is_following = if hit_pl_429 {
-            false
+        let (is_following, follow_known) = if hit_pl_429 || is_spotify_rest_in_429_cooldown() {
+            (false, false)
         } else {
             let follow_url = format!(
                 "https://api.spotify.com/v1/me/following/contains?type=user&ids={encoded_uid}"
             );
-            spotify_rest_json(
+            match spotify_rest_json(
                 &agent,
                 "GET",
                 &follow_url,
                 access_token,
                 &mut client_token,
                 None,
-            )
-            .ok()
-            .and_then(|v| v.as_array()?.first()?.as_bool())
-            .unwrap_or(false)
+            ) {
+                Ok(v) => (
+                    v.as_array()
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    true,
+                ),
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    return Err(SpotifyWebSyncError::AuthExpired);
+                }
+                Err(_) => (false, false),
+            }
         };
 
         let mut prof = parse_spotify_user_profile_json(
@@ -2413,31 +2511,29 @@ pub fn fetch_spotify_user_profile(
             && let Some(sp_prof) = fetch_spotify_profile_spclient_fallback(
                 &agent,
                 access_token,
-                Some(client_token.as_str()),
+                &mut client_token,
                 &uid,
-            )
+            )?
         {
             prof.playlists = sp_prof.playlists;
             if prof.followers_count == 0 {
                 prof.followers_count = sp_prof.followers_count;
             }
         }
-        store_spotify_profile_cache(&uid, &prof);
+        if !hit_pl_429 && follow_known {
+            store_spotify_profile_cache(&token_fp, &uid, &prof);
+        }
         return Ok(prof);
     }
 
     // REST /v1/users/{id} failed or returned 429: fall back without issuing extra /v1 requests.
-    if let Some(sp_prof) = fetch_spotify_profile_spclient_fallback(
-        &agent,
-        access_token,
-        (!client_token.is_empty()).then_some(client_token.as_str()),
-        &uid,
-    ) {
-        store_spotify_profile_cache(&uid, &sp_prof);
+    // Do not poison the 60s cache with degraded fallback profiles whose `is_following` is unknown.
+    if let Some(sp_prof) =
+        fetch_spotify_profile_spclient_fallback(&agent, access_token, &mut client_token, &uid)?
+    {
         return Ok(sp_prof);
     }
     if let Some(og_prof) = fetch_spotify_profile_html_fallback(&agent, &uid) {
-        store_spotify_profile_cache(&uid, &og_prof);
         return Ok(og_prof);
     }
     match rest_res {
@@ -2747,7 +2843,7 @@ pub fn fetch_spotify_profile_follows_best_effort(
         };
     }
     let agent = pathfinder_agent();
-    let client_token = fetch_client_token(&agent).ok();
+    let mut client_token = fetch_client_token(&agent).ok();
     let uid = target_user_id
         .and_then(parse_spotify_user_id)
         .or_else(|| fetch_spotify_self_user_id_best_effort(&agent, tok, client_token.as_deref()));
@@ -2770,43 +2866,54 @@ pub fn fetch_spotify_profile_follows_best_effort(
     ] {
         let url =
             format!("{host}/user-profile-view/v3/profile/{encoded_uid}/{kind}?market=from_token");
-        let mut req = agent
-            .get(&url)
-            .header("Authorization", &format!("Bearer {tok}"))
-            .header("Accept", "application/json")
-            .header("Origin", "https://open.spotify.com")
-            .header("Referer", "https://open.spotify.com/")
-            .header("User-Agent", SPOTIFY_WEB_UA);
-        if let Some(ref ct) = client_token {
-            req = req.header("client-token", ct);
-        }
-        let Ok(resp) = req.call() else {
-            continue;
-        };
-        let status = resp.status().as_u16();
-        last_status = Some(status);
-        if status != 200 {
-            continue;
-        }
-        let Ok(bytes) = resp
-            .into_body()
-            .into_with_config()
-            .limit(2 * 1024 * 1024)
-            .read_to_vec()
-        else {
-            continue;
-        };
-        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-            let parsed = parse_spotify_spclient_follows_json(&val);
-            let note = if parsed.is_empty() {
-                Some(format!("No visible Spotify {kind} returned for @{uid}"))
-            } else {
-                None
+        for attempt in 0..2 {
+            let mut req = agent
+                .get(&url)
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("Accept", "application/json")
+                .header("Origin", "https://open.spotify.com")
+                .header("Referer", "https://open.spotify.com/")
+                .header("User-Agent", SPOTIFY_WEB_UA);
+            if let Some(ref ct) = client_token {
+                req = req.header("client-token", ct);
+            }
+            let Ok(resp) = req.call() else {
+                break;
             };
-            return SpotifyFollowsResult {
-                profiles: parsed,
-                note,
+            let status = resp.status().as_u16();
+            last_status = Some(status);
+            if status == 403 && attempt == 0 {
+                invalidate_cached_client_token();
+                if let Ok(fresh) = fetch_client_token(&agent) {
+                    client_token = Some(fresh);
+                    continue;
+                }
+                break;
+            }
+            if status != 200 {
+                break;
+            }
+            let Ok(bytes) = resp
+                .into_body()
+                .into_with_config()
+                .limit(2 * 1024 * 1024)
+                .read_to_vec()
+            else {
+                break;
             };
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                let parsed = parse_spotify_spclient_follows_json(&val);
+                let note = if parsed.is_empty() {
+                    Some(format!("No visible Spotify {kind} returned for @{uid}"))
+                } else {
+                    None
+                };
+                return SpotifyFollowsResult {
+                    profiles: parsed,
+                    note,
+                };
+            }
+            break;
         }
     }
 
@@ -3270,17 +3377,20 @@ mod tests {
         assert_eq!(sp_prof.playlists[0].title, "Night Drive");
         assert_eq!(sp_prof.playlists[0].track_count, 25);
 
-        let og_html = r#"<html><head><meta property="og:title" content="Budi Santoso on Spotify" /><meta property="og:image" content="https://i.scdn.co/image/budi.jpg" /></head></html>"#;
+        let og_html = r#"<html><head><meta property='og:title' data-content="wrong" content="Budi &amp; &lt;3 Santoso on Spotify" /><meta property="og:image" content="https://i.scdn.co/image/budi.jpg" /></head></html>"#;
         let og_prof = parse_spotify_profile_html_og("budi99", og_html).unwrap();
-        assert_eq!(og_prof.display_name, "Budi Santoso");
+        assert_eq!(og_prof.display_name, "Budi & <3 Santoso");
         assert_eq!(
             og_prof.avatar_url.as_deref(),
             Some("https://i.scdn.co/image/budi.jpg")
         );
 
-        store_spotify_profile_cache("CacheTestUser", &sp_prof);
-        assert!(cached_spotify_profile("cachetestuser").is_some());
+        let fp_a = spotify_token_fingerprint("token-account-a");
+        let fp_b = spotify_token_fingerprint("token-account-b");
+        store_spotify_profile_cache(&fp_a, "CacheTestUser", &sp_prof);
+        assert!(cached_spotify_profile(&fp_a, "cachetestuser").is_some());
+        assert!(cached_spotify_profile(&fp_b, "cachetestuser").is_none());
         invalidate_spotify_profile_cache("CACHETESTUSER");
-        assert!(cached_spotify_profile("cachetestuser").is_none());
+        assert!(cached_spotify_profile(&fp_a, "cachetestuser").is_none());
     }
 }

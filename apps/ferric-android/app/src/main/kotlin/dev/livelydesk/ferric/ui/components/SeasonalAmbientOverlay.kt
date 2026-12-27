@@ -438,6 +438,7 @@ fun SeasonalAmbientOverlay(
     maxParticles: Int = Int.MAX_VALUE,
     ledgeRegistry: SeasonalLedgeRegistry? = LocalSeasonalLedges.current,
     allowedLedgeIds: Set<String>? = null,
+    paused: Boolean = false,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -511,8 +512,8 @@ fun SeasonalAmbientOverlay(
     val frameTick = remember { mutableLongStateOf(0L) }
     val elapsedState = remember { floatArrayOf(0f) }
 
-    LaunchedEffect(resolved, isResumed, powerSave, ledgeRegistry) {
-        if (!isResumed) return@LaunchedEffect
+    LaunchedEffect(resolved, isResumed, paused, powerSave, ledgeRegistry) {
+        if (!isResumed || paused) return@LaunchedEffect
         var lastNanos = 0L
         var powerSaveSkip = false
         while (true) {
@@ -561,6 +562,7 @@ fun SeasonalAmbientOverlay(
                 overlayRootPos[3] = coords.size.height.toFloat()
             },
     ) {
+        if (paused) return@Canvas
         // Observe tick strictly inside draw scope -> zero recomposition overhead
         val tick = frameTick.longValue
         if (tick < 0L) return@Canvas
@@ -834,7 +836,7 @@ private fun DrawScope.drawSeasonalLedges(
                             val lvl = ledge.bins[bin]
                             val layerLvl = (lvl - layer * 0.45f).coerceAtLeast(0f)
                             if (layerLvl < 0.14f) continue
-                            val edgeTaper = sin(u * PI.toFloat()).pow(0.35f)
+                            val edgeTaper = seasonalEdgeTaper(u, 0.35f)
                             val px = startX + u * span + sin(k * 2.7f + layer * 3.1f) * 3.5f * density
                             val py = top - (1.2f + layer * 3.4f + min(layerLvl, 1.35f) * 3.2f) * density * edgeTaper
                             val bmp = list[(k + lIdx + layer) % list.size]
@@ -871,7 +873,7 @@ private fun DrawScope.drawSeasonalLedges(
                             val lvl = ledge.bins[bin]
                             val layerLvl = (lvl - layer * 0.45f).coerceAtLeast(0f)
                             if (layerLvl < 0.14f) continue
-                            val edgeTaper = sin(u * PI.toFloat()).pow(0.35f)
+                            val edgeTaper = seasonalEdgeTaper(u, 0.35f)
                             val px = startX + u * span + sin(k * 3.1f + layer * 2.3f) * 4f * density
                             val py = top - (1.4f + layer * 3.8f + min(layerLvl, 1.35f) * 3.6f) * density * edgeTaper
                             val bmp = list[(k + lIdx + layer) % list.size]

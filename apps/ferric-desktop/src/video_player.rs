@@ -56,11 +56,11 @@ mod imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetClientRect, GetMessageW, GetWindowLongPtrW, HWND_TOP, MSG, PostMessageW,
-        PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE,
-        WM_DESTROY, WM_SIZE, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_POPUP,
+        GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HWND_TOP, MSG,
+        PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
+        WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{Interface, PCWSTR, PWSTR, w};
 
@@ -631,17 +631,23 @@ mod imp {
             height: init_h,
         };
         unsafe {
+            let owner_fg = owner.is_some_and(|o| GetForegroundWindow() == o);
+            let (insert_after, swp_flags) = if owner_fg {
+                (Some(HWND_TOP), SWP_NOACTIVATE)
+            } else {
+                (None, SWP_NOZORDER | SWP_NOACTIVATE)
+            };
             let _ = SetWindowPos(
                 hwnd,
-                Some(HWND_TOP),
+                insert_after,
                 init_rect.x,
                 init_rect.y,
                 init_w,
                 init_h,
-                SWP_NOACTIVATE,
+                swp_flags,
             );
             apply_rounded_video_corners(hwnd, init_w, init_h);
-            if initially_visible {
+            if initially_visible && owner_fg {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 let _ = UpdateWindow(hwnd);
             }

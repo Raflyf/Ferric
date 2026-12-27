@@ -5,7 +5,7 @@ use ferric_controller::social::{
     SocialGroupSummary, SocialInboxBundle, SocialJamRoom, SocialMeBundle, SocialMessageItem,
     SocialProfileDetail, SocialProfileSummary, SocialReactionCount, SocialSendMessageRequest,
     SocialSharedPlaylistSummary, SocialSharedTrack, SocialThreadBundle, SocialUpdateProfileRequest,
-    SpotifyPublicPlaylistSummary, SpotifyPublicProfile,
+    SpotifyFollowUser, SpotifyFollowsResult, SpotifyPublicPlaylistSummary, SpotifyPublicProfile,
 };
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -584,6 +584,50 @@ impl From<SpotifyPublicProfile> for FfiSpotifyPublicProfile {
             profile_url: p.profile_url,
             is_following: p.is_following,
             playlists: p.playlists.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSpotifyFollowUser {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub followers_count: u64,
+    pub profile_url: String,
+    pub matched_ferric_handle: Option<String>,
+    pub matched_ferric_display_name: Option<String>,
+    pub matched_ferric_is_following: bool,
+    pub matched_ferric_is_friend: bool,
+}
+
+impl From<SpotifyFollowUser> for FfiSpotifyFollowUser {
+    fn from(u: SpotifyFollowUser) -> Self {
+        Self {
+            user_id: u.user_id,
+            display_name: u.display_name,
+            avatar_url: u.avatar_url,
+            followers_count: u.followers_count,
+            profile_url: u.profile_url,
+            matched_ferric_handle: u.matched_ferric_handle,
+            matched_ferric_display_name: u.matched_ferric_display_name,
+            matched_ferric_is_following: u.matched_ferric_is_following,
+            matched_ferric_is_friend: u.matched_ferric_is_friend,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSpotifyFollowsResult {
+    pub profiles: Vec<FfiSpotifyFollowUser>,
+    pub note: Option<String>,
+}
+
+impl From<SpotifyFollowsResult> for FfiSpotifyFollowsResult {
+    fn from(r: SpotifyFollowsResult) -> Self {
+        Self {
+            profiles: r.profiles.into_iter().map(Into::into).collect(),
+            note: r.note,
         }
     }
 }

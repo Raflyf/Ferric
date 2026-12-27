@@ -72,6 +72,7 @@ import uniffi.ferric_mobile_ffi.FfiSocialSendMessageRequest
 import uniffi.ferric_mobile_ffi.FfiSocialSharedTrack
 import uniffi.ferric_mobile_ffi.FfiSocialThreadBundle
 import uniffi.ferric_mobile_ffi.FfiSocialUpdateProfileRequest
+import uniffi.ferric_mobile_ffi.FfiSpotifyFollowUser
 import uniffi.ferric_mobile_ffi.FfiSpotifyPublicProfile
 import uniffi.ferric_mobile_ffi.FfiStorageStats
 import uniffi.ferric_mobile_ffi.FfiTelemetry
@@ -167,6 +168,9 @@ data class SocialUiState(
     val followListTitle: String? = null,
     val followListKind: String? = null,
     val followListProfiles: List<FfiSocialProfileSummary> = emptyList(),
+    val spotifyFollowList: List<FfiSpotifyFollowUser> = emptyList(),
+    val spotifyFollowListNote: String? = null,
+    val authError: String? = null,
 )
 
 @Immutable
@@ -3048,7 +3052,9 @@ class CoreStateStore(private val appContext: Context) {
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             _socialState.update { it.copy(isLoading = true) }
-            val me = runCatching { handle.socialMe() }.getOrNull()
+            val meRes = runCatching { handle.socialMe() }
+            val me = meRes.getOrNull()
+            val authErr = if (me == null) meRes.exceptionOrNull()?.message else null
             val feed = runCatching { handle.socialFeed() }.getOrNull()
             val inbox = runCatching { handle.socialInbox() }.getOrNull()
             val friends = runCatching { handle.socialListFriends(null) }.getOrNull()
@@ -3081,6 +3087,7 @@ class CoreStateStore(private val appContext: Context) {
                     activeThread = refreshedThread ?: prev.activeThread,
                     searchResults = people ?: prev.searchResults,
                     activeJam = refreshedJam ?: prev.activeJam,
+                    authError = if (me != null) null else authErr ?: prev.authError,
                 )
             }
         }
@@ -3301,6 +3308,41 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
+    fun loadSpotifyFollowList(followers: Boolean, targetUserId: String? = null, title: String? = null) {
+        val kind = if (followers) "sp_followers" else "sp_following"
+        val hdr = title ?: if (followers) "Spotify Followers" else "Spotify Following"
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update {
+                it.copy(
+                    isLoading = true,
+                    followListKind = kind,
+                    followListTitle = hdr,
+                )
+            }
+            runCatching { handle.spotifyListFollows(followers, targetUserId) }
+                .onSuccess { res ->
+                    _socialState.update {
+                        it.copy(
+                            isLoading = false,
+                            followListKind = kind,
+                            followListTitle = hdr,
+                            spotifyFollowList = res.profiles,
+                            spotifyFollowListNote = res.note,
+                        )
+                    }
+                    val note = res.note
+                    if (res.profiles.isEmpty() && !note.isNullOrBlank()) {
+                        postToast(note)
+                    }
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "load Spotify follows"))
+                }
+        }
+    }
+
     fun updateSocialProfile(req: FfiSocialUpdateProfileRequest) {
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
@@ -3504,8 +3546,9 @@ class CoreStateStore(private val appContext: Context) {
             val handle = getOrCreateCore() ?: return@launch
             _socialState.update { it.copy(isLoading = true) }
             runCatching { handle.socialPublishPlaylist(playlistId) }
-                .onSuccess {
+                .onSuccess { published ->
                     _socialState.update { prev -> prev.copy(isLoading = false) }
+                    postToast("Published \"${published.title}\" — visible on your profile & ready to share in Messages")
                     refreshSocialAll()
                 }
                 .onFailure { err ->

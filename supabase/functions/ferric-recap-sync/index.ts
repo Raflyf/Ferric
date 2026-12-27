@@ -435,17 +435,84 @@ function findUcChannelBrowseId(val: unknown): string | null {
   return null;
 }
 
+const SPOTIFY_WEB_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+const SPOTIFY_WEB_CLIENT_ID = "d8a5ed958d274c2e8ee717e6a4b0971d";
+const SPOTIFY_WEB_CLIENT_VERSION = "1.2.58.0.g00000000";
+const HASH_PROFILE_ATTRIBUTES =
+  "08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0";
+let cachedSpotifyClientToken: { token: string; expiresAtMs: number } | null = null;
+
+async function fetchSpotifyClientToken(): Promise<string | null> {
+  if (cachedSpotifyClientToken && Date.now() < cachedSpotifyClientToken.expiresAtMs) {
+    return cachedSpotifyClientToken.token;
+  }
+  try {
+    const devBytes = new Uint8Array(12);
+    crypto.getRandomValues(devBytes);
+    let devHex = "";
+    for (let i = 0; i < devBytes.length; i++) {
+      devHex += devBytes[i].toString(16).padStart(2, "0");
+    }
+    const resp = await fetch("https://clienttoken.spotify.com/v1/clienttoken", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Origin: "https://open.spotify.com",
+        Referer: "https://open.spotify.com/",
+        "User-Agent": SPOTIFY_WEB_UA,
+      },
+      body: JSON.stringify({
+        client_data: {
+          client_version: SPOTIFY_WEB_CLIENT_VERSION,
+          client_id: SPOTIFY_WEB_CLIENT_ID,
+          js_sdk_data: {
+            device_brand: "unknown",
+            device_model: "unknown",
+            os: "windows",
+            os_version: "NT 10.0",
+            device_id: `ferric-${devHex}`,
+            device_type: "computer",
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const token = typeof data?.granted_token?.token === "string"
+      ? data.granted_token.token.trim()
+      : "";
+    if (!token) return null;
+    const refreshSecs = Number(data?.granted_token?.refresh_after_seconds ?? 3600);
+    cachedSpotifyClientToken = {
+      token,
+      expiresAtMs: Date.now() + Math.max(60, refreshSecs - 60) * 1000,
+    };
+    return token;
+  } catch {
+    return null;
+  }
+}
+
 async function verifySpotifyIdentity(accessToken: string): Promise<string | null> {
   const clean = accessToken.trim();
   if (clean.length < 16 || clean.length > 4096) return null;
+  const clientToken = await fetchSpotifyClientToken();
+  const baseHeaders: Record<string, string> = {
+    Authorization: `Bearer ${clean}`,
+    Accept: "application/json",
+    Origin: "https://open.spotify.com",
+    Referer: "https://open.spotify.com/",
+    "User-Agent": SPOTIFY_WEB_UA,
+  };
+  if (clientToken) baseHeaders["client-token"] = clientToken;
 
   // Primary: Spotify Web API /v1/me
   try {
     const resp = await fetch("https://api.spotify.com/v1/me", {
-      headers: {
-        Authorization: `Bearer ${clean}`,
-        Accept: "application/json",
-      },
+      headers: baseHeaders,
       signal: AbortSignal.timeout(8000),
     });
     if (resp.ok) {
@@ -457,14 +524,13 @@ async function verifySpotifyIdentity(accessToken: string): Promise<string | null
     // Fall through to Pathfinder check for web-session tokens.
   }
 
-  // Fallback: Spotify Pathfinder profileAttributes (same endpoint used by Ferric Web Session)
+  // Fallback: Spotify Pathfinder profileAttributes (exact hash & WebPlayer headers used by Ferric)
   try {
     const resp = await fetch("https://api-partner.spotify.com/pathfinder/v2/query", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${clean}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
+        ...baseHeaders,
+        "Content-Type": "application/json;charset=UTF-8",
         "app-platform": "WebPlayer",
       },
       body: JSON.stringify({
@@ -473,8 +539,7 @@ async function verifySpotifyIdentity(accessToken: string): Promise<string | null
         extensions: {
           persistedQuery: {
             version: 1,
-            sha256Hash:
-              "53bcb064f6cd18c23f752bc324a791194d20df612d8e1239c735144ab0399ced",
+            sha256Hash: HASH_PROFILE_ATTRIBUTES,
           },
         },
       }),

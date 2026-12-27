@@ -553,6 +553,10 @@ pub enum BgMessage {
     },
     SocialPresenceUpdated(ferric_providers::cloud_sync::CloudSyncSession),
     SpotifyProfileLoaded(Result<Box<ferric_providers::spotify_web::SpotifyPublicProfile>, String>),
+    SpotifyFollowsLoaded {
+        label: String,
+        result: Box<ferric_providers::spotify_web::SpotifyFollowsResult>,
+    },
     SpotifyFollowUserDone {
         user_id: String,
         follow: bool,

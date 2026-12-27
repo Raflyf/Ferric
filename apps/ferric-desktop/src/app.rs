@@ -201,6 +201,7 @@ live_design! {
         show_bg: true,
         draw_bg: {
             uniform acrylic_on: 0.0
+            uniform modal_mode: 0.0
             uniform accent_col: #E86A2C
             uniform card_col: #0D0E13
             uniform border_col: #1D1F29
@@ -213,10 +214,16 @@ live_design! {
                 let solid_fill = mix(self.card_col, vec4(0.918, 0.890, 0.835, 1.0), self.light_mode);
                 let acr_tint_rgb = clamp(self.tint_col.xyz * 1.40 + vec3(0.08, 0.08, 0.08), 0.0, 1.0);
                 let acr_rgb = mix(ink, acr_tint_rgb, 0.42 * (1.0 - self.light_mode));
-                let acrylic_fill = vec4(acr_rgb, 0.075 + 0.035 * self.light_mode);
+                let card_acr_fill = vec4(acr_rgb, 0.075 + 0.035 * self.light_mode);
+                let modal_acr_dark = clamp(self.tint_col.xyz * 0.92 + vec3(0.045, 0.048, 0.062), 0.0, 1.0);
+                let modal_acr_rgb = mix(modal_acr_dark, vec3(0.955, 0.935, 0.895), self.light_mode);
+                let modal_acr_a = 0.58 + 0.16 * self.light_mode;
+                let modal_acr_fill = vec4(modal_acr_rgb * modal_acr_a, modal_acr_a);
+                let acrylic_fill = mix(card_acr_fill, modal_acr_fill, self.modal_mode);
                 sdf.fill_keep(mix(solid_fill, acrylic_fill, self.acrylic_on));
                 let solid_border = mix(self.border_col, vec4(0.80, 0.76, 0.69, 1.0), self.light_mode);
-                let acrylic_border = vec4(ink, 0.085 + 0.085 * self.light_mode);
+                let acr_b_alpha = mix(0.085 + 0.085 * self.light_mode, 0.20 + 0.08 * self.light_mode, self.modal_mode);
+                let acrylic_border = vec4(ink, acr_b_alpha);
                 sdf.stroke(mix(solid_border, acrylic_border, self.acrylic_on), 1.0);
                 return sdf.result;
             }
@@ -4304,7 +4311,7 @@ live_design! {
                                     social_feed_inbox_lbl = <Label> {
                                         width: Fill,
                                         draw_text: { color: #D8DFF2, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 9.0, line_spacing: 1.45 } },
-                                        text: "Open Messages for 1-on-1 DMs, group chats, message requests, reactions, song drops, playlists & Blend cards."
+                                        text: "Open Messages for 1-on-1 DMs, group chats, message requests, reactions, song drops, playlists, and Blend cards."
                                     }
                                     social_feed_open_chat_btn = <FerricPrimaryBtn> { width: Fill, height: 30, text: "Open Messages" }
                                     social_feed_open_friends_btn = <FerricBtn> { width: Fill, height: 30, text: "View Mutual Friends" }
@@ -4439,9 +4446,14 @@ live_design! {
                                     social_search_input = <FerricInput> { width: Fill, height: 30, empty_text: "Search Ferric @handle/name OR paste open.spotify.com/user/<id>" }
                                     social_search_btn = <FerricPrimaryBtn> { height: 30, padding: { left: 10, right: 10 }, text: "Search" }
                                     social_spotify_lookup_btn = <FerricBtn> { height: 30, padding: { left: 9, right: 9 }, text: "Spotify User" }
-                                    social_my_friends_btn = <FerricBtn> { height: 30, padding: { left: 9, right: 9 }, text: "Friends" }
-                                    social_my_followers_btn = <FerricBtn> { height: 30, padding: { left: 9, right: 9 }, text: "Followers" }
-                                    social_my_following_btn = <FerricBtn> { height: 30, padding: { left: 9, right: 9 }, text: "Following" }
+                                }
+                                <View> {
+                                    width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 5,
+                                    social_my_friends_btn = <FerricBtn> { height: 26, padding: { left: 9, right: 9 }, text: "Friends" }
+                                    social_my_followers_btn = <FerricBtn> { height: 26, padding: { left: 9, right: 9 }, text: "Followers" }
+                                    social_my_following_btn = <FerricBtn> { height: 26, padding: { left: 9, right: 9 }, text: "Following" }
+                                    social_my_sp_followers_btn = <FerricBtn> { height: 26, padding: { left: 9, right: 9 }, text: "SP Followers" }
+                                    social_my_sp_following_btn = <FerricBtn> { height: 26, padding: { left: 9, right: 9 }, text: "SP Following" }
                                 }
 
                                 <View> {
@@ -4601,12 +4613,16 @@ live_design! {
                                         social_pub_sel_lbl = <Label> { width: Fill, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 9.2 } }, text: "No playlists yet" }
                                         social_pub_next_btn = <FerricBtn> { height: 28, padding: { left: 9, right: 9 }, text: ">" }
                                     }
-                                    social_pub_btn = <FerricPrimaryBtn> { height: 30, padding: { left: 14, right: 14 }, text: "Publish Selected Playlist" }
+                                    <View> {
+                                        width: Fill, height: Fit, flow: Right, spacing: 6,
+                                        social_pub_btn = <FerricPrimaryBtn> { height: 30, padding: { left: 14, right: 14 }, text: "Publish Selected Playlist" }
+                                        social_pub_share_btn = <FerricBtn> { height: 30, padding: { left: 12, right: 12 }, text: "Share in Chat" }
+                                    }
                                     social_my_published_lbl = <Label> {
                                         width: Fill,
                                         height: Fill,
                                         draw_text: { color: #B4B8C8, wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 8.9, line_spacing: 1.44 } },
-                                        text: "Published playlists appear on your public profile and can be shared inside chat."
+                                        text: "Publishing uploads up to 250 songs to your public Ferric profile so friends can save the playlist in 1 click, and lets you attach it as a card inside Messages."
                                     }
                                 }
                             }
@@ -5334,6 +5350,12 @@ pub struct App {
     #[rust]
     social_spotify_profile: Option<ferric_providers::spotify_web::SpotifyPublicProfile>,
     #[rust]
+    social_spotify_follows_mode: bool,
+    #[rust]
+    social_spotify_follows: Vec<ferric_providers::spotify_web::SpotifyFollowUser>,
+    #[rust]
+    social_spotify_follows_note: Option<String>,
+    #[rust]
     social_blend: Option<ferric_providers::social::SocialBlendBundle>,
     #[rust]
     social_jam: Option<ferric_providers::social::SocialJamRoom>,
@@ -5345,6 +5367,10 @@ pub struct App {
     social_edit_private: bool,
     #[rust]
     social_pub_playlist_idx: usize,
+    #[rust]
+    social_auth_error: Option<String>,
+    #[rust]
+    social_auth_error_at: Option<Instant>,
     #[rust]
     last_social_presence_key: String,
     #[rust]
@@ -7325,10 +7351,16 @@ impl App {
         let clamped = f64::from(t.clamp(0.0, 1.0));
         let ease = 1.0 - (1.0 - clamped).powi(3);
         let y_align = base_y + 0.022 * (1.0 - ease);
-        let scrim_alpha = if self.theme.is_light_surface() {
-            0.42
+        let scrim_alpha = if self.theme.acrylic_enabled {
+            if self.theme.is_light_surface() {
+                0.22
+            } else {
+                0.36
+            }
+        } else if self.theme.is_light_surface() {
+            0.40
         } else {
-            0.66
+            0.64
         };
         let scrim = vec4(0.0, 0.0, 0.0, (scrim_alpha * ease) as f32);
         self.ui.view(modal_id).apply_over(
@@ -7389,8 +7421,32 @@ impl App {
         let pal = self.adaptive_palette();
         let accent = rgba_to_vec4(pal.accent);
         let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
+        let acr = if self.theme.acrylic_enabled {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
         let (card_col, btn_col, card_border, acrylic_tint) = self.theme_surface_tokens();
         let is_amoled = self.theme.canvas_hex.eq_ignore_ascii_case("#000000");
+        let backdrop_alpha = if self.theme.acrylic_enabled {
+            if pal.is_light { 0.22_f32 } else { 0.36_f32 }
+        } else if pal.is_light {
+            0.40_f32
+        } else {
+            0.64_f32
+        };
+        let modal_backdrop = vec4(0.0, 0.0, 0.0, backdrop_alpha);
+        for backdrop_id in [
+            id!(social_modal),
+            id!(cmdk_modal),
+            id!(update_popup),
+            id!(track_menu_modal),
+            id!(quality_menu_modal),
+        ] {
+            self.ui
+                .view(backdrop_id)
+                .apply_over(cx, live! { draw_bg: { color: (modal_backdrop) } });
+        }
         let modal_card_col = if pal.is_light {
             card_col
         } else if self.theme.acrylic_enabled {
@@ -7398,13 +7454,13 @@ impl App {
                 (acrylic_tint.x * 0.45 + 0.055).min(0.95),
                 (acrylic_tint.y * 0.45 + 0.058).min(0.95),
                 (acrylic_tint.z * 0.45 + 0.072).min(0.95),
-                0.96,
+                0.88,
             );
             vec4(
                 card_col.x * 0.45 + tint_lift.x * 0.55,
                 card_col.y * 0.45 + tint_lift.y * 0.55,
                 card_col.z * 0.45 + tint_lift.z * 0.55,
-                0.96,
+                0.88,
             )
         } else if is_amoled {
             vec4(0.072, 0.076, 0.098, 1.0)
@@ -7437,7 +7493,8 @@ impl App {
                 cx,
                 live! {
                     draw_bg: {
-                        acrylic_on: 0.0,
+                        acrylic_on: (acr),
+                        modal_mode: 1.0,
                         accent_col: (accent),
                         card_col: (modal_card_col),
                         border_col: (modal_border),
@@ -7561,6 +7618,8 @@ impl App {
             id!(social_my_friends_btn),
             id!(social_my_followers_btn),
             id!(social_my_following_btn),
+            id!(social_my_sp_followers_btn),
+            id!(social_my_sp_following_btn),
             id!(social_res_0),
             id!(social_res_1),
             id!(social_res_2),
@@ -7603,12 +7662,13 @@ impl App {
             id!(social_tog_private_btn),
             id!(social_pub_prev_btn),
             id!(social_pub_next_btn),
+            id!(social_pub_share_btn),
         ] {
             self.ui.button(btn_id).apply_over(
                 cx,
                 live! {
                     draw_bg: {
-                        acrylic_on: 0.0,
+                        acrylic_on: (acr),
                         accent_col: (accent),
                         surface_col: (modal_btn_col),
                         border_col: (modal_border),
@@ -7623,7 +7683,7 @@ impl App {
             cx,
             live! {
                 draw_bg: {
-                    acrylic_on: 0.0,
+                    acrylic_on: (acr),
                     accent_col: (accent),
                     surface_col: (modal_btn_col),
                     border_col: (modal_border),
@@ -7657,7 +7717,7 @@ impl App {
                 cx,
                 live! {
                     draw_bg: {
-                        acrylic_on: 0.0,
+                        acrylic_on: (acr),
                         surface_col: (modal_btn_col),
                         border_col: (modal_border),
                         tint_col: (acrylic_tint),
@@ -12398,6 +12458,72 @@ impl App {
             });
     }
 
+    fn spawn_spotify_follows(&mut self, cx: &mut Cx, followers: bool, target_uid: Option<String>) {
+        let Some(tok) = self.active_spotify_write_token() else {
+            self.show_toast(
+                cx,
+                "Sign in to Spotify first to view Spotify followers & following",
+            );
+            return;
+        };
+        let Some(tx) = self.bg_tx.clone() else {
+            return;
+        };
+        let social_auth = self.social_auth_pair();
+        let saved_uid = if target_uid.is_none() && !self.accounts.spotify_user_id.trim().is_empty()
+        {
+            Some(self.accounts.spotify_user_id.clone())
+        } else {
+            target_uid
+        };
+        let label = if followers {
+            "SPOTIFY FOLLOWERS".to_string()
+        } else {
+            "SPOTIFY FOLLOWING".to_string()
+        };
+        let _ = thread::Builder::new()
+            .name("ferric-sp-flws".to_string())
+            .spawn(move || {
+                let mut res =
+                    ferric_providers::spotify_web::fetch_spotify_profile_follows_best_effort(
+                        &tok,
+                        saved_uid.as_deref(),
+                        followers,
+                    );
+                if !res.profiles.is_empty()
+                    && let Some((proof, cached)) = social_auth
+                    && let Ok((_, ferric_profiles)) =
+                        ferric_providers::social::social_search_profiles(&proof, cached, "")
+                {
+                    let by_sp_id: std::collections::HashMap<String, _> = ferric_profiles
+                        .iter()
+                        .filter_map(|p| {
+                            p.spotify_user_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|id| (id.to_ascii_lowercase(), p))
+                        })
+                        .collect();
+                    for item in &mut res.profiles {
+                        if let Some(fp) = by_sp_id.get(&item.user_id.to_ascii_lowercase()) {
+                            item.matched_ferric_handle = Some(fp.handle.clone());
+                            item.matched_ferric_display_name = Some(fp.display_name.clone());
+                            item.matched_ferric_is_following = fp.is_following;
+                            item.matched_ferric_is_friend = fp.is_friend;
+                        }
+                    }
+                    res.profiles
+                        .sort_by_key(|u| std::cmp::Reverse(u.matched_ferric_handle.is_some()));
+                }
+                let _ = tx.send(BgMessage::SpotifyFollowsLoaded {
+                    label,
+                    result: Box::new(res),
+                });
+                SignalToUI::set_ui_signal();
+            });
+    }
+
     fn spawn_spotify_playlist_save(&self, playlist_id: String) {
         let Some(tx) = self.bg_tx.clone() else {
             return;
@@ -12469,6 +12595,12 @@ impl App {
             .last_social_presence_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
         if !changed || (!cooled && self.last_social_presence_key.starts_with(&track.id)) {
+            return;
+        }
+        if self
+            .social_auth_error_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(120))
+        {
             return;
         }
         let (Some(tx), Some((proof, cached))) = (self.bg_tx.clone(), self.social_auth_pair())
@@ -12596,6 +12728,13 @@ impl App {
             self.ui
                 .button(id!(social_stat_following_btn))
                 .set_text(cx, &format!("{} Following", me.profile.following_count));
+        } else if let Some(err) = &self.social_auth_error {
+            let txt = if self.spotify_silent_refresh_in_flight {
+                "Refreshing Spotify session for Ferric Social...".to_string()
+            } else {
+                format!("Auth issue: {} — Click Refresh", clip_text(err, 68))
+            };
+            self.ui.label(id!(social_status_lbl)).set_text(cx, &txt);
         } else {
             self.ui
                 .label(id!(social_status_lbl))
@@ -12650,7 +12789,7 @@ impl App {
                 inb.groups.len(),
             )
         } else {
-            "Open Messages for 1-on-1 DMs, group chats, message requests, reactions, song drops, playlists & Blend cards.".to_string()
+            "Open Messages for 1-on-1 DMs, group chats, message requests, reactions, song drops, playlists, and Blend cards.".to_string()
         };
         self.ui
             .label(id!(social_feed_inbox_lbl))
@@ -12925,7 +13064,12 @@ impl App {
                 &self.social_search_label
             },
         );
-        let res_pages = self.social_search_results.len().max(1).div_ceil(6);
+        let list_len = if self.social_spotify_follows_mode {
+            self.social_spotify_follows.len()
+        } else {
+            self.social_search_results.len()
+        };
+        let res_pages = list_len.max(1).div_ceil(6);
         let res_page = self.social_search_page.min(res_pages - 1);
         self.ui
             .label(id!(social_res_page_lbl))
@@ -12938,42 +13082,78 @@ impl App {
             (id!(social_res_4), id!(social_res_act_4)),
             (id!(social_res_5), id!(social_res_act_5)),
         ];
-        for (i, (btn_id, act_id)) in res_ids.into_iter().enumerate() {
-            if let Some(p) = self.social_search_results.get(res_page * 6 + i) {
-                self.ui.button(btn_id).set_visible(cx, true);
-                let live = if p.now_playing_active { " · LIVE" } else { "" };
-                let rel = if p.is_friend {
-                    " [FRD]"
-                } else if p.follows_you && !p.is_following {
-                    " [Follows you]"
-                } else {
-                    ""
-                };
-                self.ui.button(btn_id).set_text(
-                    cx,
-                    &format!(
-                        "{} (@{}){} · {} flw{}",
-                        p.display_name, p.handle, rel, p.followers_count, live
-                    ),
-                );
-                if p.is_self {
-                    self.ui.button(act_id).set_visible(cx, false);
-                } else {
+        if self.social_spotify_follows_mode {
+            for (i, (btn_id, act_id)) in res_ids.into_iter().enumerate() {
+                if let Some(u) = self.social_spotify_follows.get(res_page * 6 + i) {
+                    self.ui.button(btn_id).set_visible(cx, true);
+                    let match_tag = u
+                        .matched_ferric_handle
+                        .as_deref()
+                        .map(|h| format!(" [Ferric @{h}]"))
+                        .unwrap_or_default();
+                    self.ui.button(btn_id).set_text(
+                        cx,
+                        &format!("{} (@{}){match_tag}", u.display_name, u.user_id),
+                    );
                     self.ui.button(act_id).set_visible(cx, true);
                     self.ui.button(act_id).set_text(
                         cx,
-                        if p.is_following {
-                            "Unfollow"
-                        } else if p.follows_you {
-                            "Back"
+                        if u.matched_ferric_handle.is_some() {
+                            "Chat"
                         } else {
-                            "Follow"
+                            "Open"
                         },
                     );
+                } else {
+                    self.ui.button(btn_id).set_visible(cx, false);
+                    self.ui.button(act_id).set_visible(cx, false);
                 }
-            } else {
-                self.ui.button(btn_id).set_visible(cx, false);
-                self.ui.button(act_id).set_visible(cx, false);
+            }
+            if let Some(note) = &self.social_spotify_follows_note
+                && self.social_spotify_follows.is_empty()
+                && self.social_spotify_profile.is_none()
+                && self.social_selected_profile.is_none()
+            {
+                self.ui.label(id!(social_prof_meta_lbl)).set_text(cx, note);
+            }
+        } else {
+            for (i, (btn_id, act_id)) in res_ids.into_iter().enumerate() {
+                if let Some(p) = self.social_search_results.get(res_page * 6 + i) {
+                    self.ui.button(btn_id).set_visible(cx, true);
+                    let live = if p.now_playing_active { " · LIVE" } else { "" };
+                    let rel = if p.is_friend {
+                        " [FRD]"
+                    } else if p.follows_you && !p.is_following {
+                        " [Follows you]"
+                    } else {
+                        ""
+                    };
+                    self.ui.button(btn_id).set_text(
+                        cx,
+                        &format!(
+                            "{} (@{}){} · {} flw{}",
+                            p.display_name, p.handle, rel, p.followers_count, live
+                        ),
+                    );
+                    if p.is_self {
+                        self.ui.button(act_id).set_visible(cx, false);
+                    } else {
+                        self.ui.button(act_id).set_visible(cx, true);
+                        self.ui.button(act_id).set_text(
+                            cx,
+                            if p.is_following {
+                                "Unfollow"
+                            } else if p.follows_you {
+                                "Back"
+                            } else {
+                                "Follow"
+                            },
+                        );
+                    }
+                } else {
+                    self.ui.button(btn_id).set_visible(cx, false);
+                    self.ui.button(act_id).set_visible(cx, false);
+                }
             }
         }
 
@@ -13310,7 +13490,7 @@ impl App {
             if me.published_playlists.is_empty() {
                 self.ui.label(id!(social_my_published_lbl)).set_text(
                     cx,
-                    "No published playlists yet. Publish any playlist above so friends can save it from your profile.",
+                    "No published playlists yet. Publishing uploads up to 250 songs to your public Ferric profile so friends can save it in 1 click, and makes it attachable in Messages.",
                 );
             } else {
                 let lines: Vec<String> = me
@@ -13326,7 +13506,11 @@ impl App {
                     .collect();
                 self.ui.label(id!(social_my_published_lbl)).set_text(
                     cx,
-                    &format!("PUBLISHED ON YOUR PROFILE:\n{}", lines.join("\n")),
+                    &format!(
+                        "PUBLISHED ON @{} (friends can save in 1 click, or click Share in Chat):\n{}",
+                        me.profile.handle,
+                        lines.join("\n")
+                    ),
                 );
             }
         }
@@ -21189,6 +21373,11 @@ impl App {
                                 let _ = db.save_accounts(&self.accounts);
                             }
                             self.refresh_spotify_account_ui(cx);
+                            let had_social_err = self.social_auth_error.take().is_some();
+                            self.social_auth_error_at = None;
+                            if self.social_open || had_social_err {
+                                self.spawn_social_refresh_all();
+                            }
                             if retry_sync {
                                 self.sync_spotify_library_for(cx, true, 150);
                             } else {
@@ -21448,6 +21637,8 @@ impl App {
                     Ok(boxed) => {
                         let (sess, bundle) = *boxed;
                         self.cloud_sync_session = Some(sess);
+                        self.social_auth_error = None;
+                        self.social_auth_error_at = None;
                         self.social_edit_public = bundle.profile.is_public;
                         self.social_edit_activity = bundle.profile.share_activity;
                         self.social_edit_private = bundle.profile.private_session_active;
@@ -21469,7 +21660,14 @@ impl App {
                         }
                     }
                     Err(e) => {
+                        self.social_auth_error = Some(e.clone());
+                        self.social_auth_error_at = Some(Instant::now());
+                        let is_401 = e.contains("401");
+                        if is_401 && self.accounts.spotify_web_connected {
+                            let _ = self.start_spotify_silent_refresh(cx, false);
+                        }
                         if self.social_open {
+                            self.render_social_modal(cx);
                             self.show_toast(cx, &format!("Social profile error: {e}"));
                         }
                     }
@@ -21495,6 +21693,7 @@ impl App {
                     Ok(boxed) => {
                         let (sess, profiles) = *boxed;
                         self.cloud_sync_session = Some(sess);
+                        self.social_spotify_follows_mode = false;
                         self.social_search_label = label;
                         self.social_search_results = profiles;
                         self.social_search_page = 0;
@@ -21807,6 +22006,22 @@ impl App {
                     }
                     Err(e) => self.show_toast(cx, &format!("Spotify lookup failed: {e}")),
                 },
+                BgMessage::SpotifyFollowsLoaded { label, result } => {
+                    self.social_spotify_follows_mode = true;
+                    self.social_search_label = label;
+                    self.social_search_page = 0;
+                    self.social_spotify_follows = result.profiles;
+                    self.social_spotify_follows_note = result.note;
+                    if let Some(note) = self.social_spotify_follows_note.clone()
+                        && self.social_spotify_follows.is_empty()
+                        && self.social_open
+                    {
+                        self.show_toast(cx, &note);
+                    }
+                    if self.social_open {
+                        self.render_social_modal(cx);
+                    }
+                }
                 BgMessage::SpotifyFollowUserDone {
                     user_id,
                     follow,
@@ -23435,6 +23650,7 @@ impl App {
             self.spawn_spotify_user_lookup(cx, q);
         }
         if self.ui.button(id!(social_my_friends_btn)).clicked(actions) {
+            self.social_spotify_follows_mode = false;
             self.spawn_social_list_relation(None, "friends", "MUTUAL FRIENDS".to_string());
         }
         if self
@@ -23442,6 +23658,7 @@ impl App {
             .button(id!(social_my_followers_btn))
             .clicked(actions)
         {
+            self.social_spotify_follows_mode = false;
             self.spawn_social_list_relation(None, "followers", "MY FOLLOWERS".to_string());
         }
         if self
@@ -23449,14 +23666,34 @@ impl App {
             .button(id!(social_my_following_btn))
             .clicked(actions)
         {
+            self.social_spotify_follows_mode = false;
             self.spawn_social_list_relation(None, "following", "FOLLOWING".to_string());
+        }
+        if self
+            .ui
+            .button(id!(social_my_sp_followers_btn))
+            .clicked(actions)
+        {
+            self.spawn_spotify_follows(cx, true, None);
+        }
+        if self
+            .ui
+            .button(id!(social_my_sp_following_btn))
+            .clicked(actions)
+        {
+            self.spawn_spotify_follows(cx, false, None);
         }
         if self.ui.button(id!(social_res_prev_btn)).clicked(actions) {
             self.social_search_page = self.social_search_page.saturating_sub(1);
             self.render_social_modal(cx);
         }
         if self.ui.button(id!(social_res_next_btn)).clicked(actions) {
-            let pages = self.social_search_results.len().max(1).div_ceil(6);
+            let list_len = if self.social_spotify_follows_mode {
+                self.social_spotify_follows.len()
+            } else {
+                self.social_search_results.len()
+            };
+            let pages = list_len.max(1).div_ceil(6);
             if self.social_search_page + 1 < pages {
                 self.social_search_page += 1;
                 self.render_social_modal(cx);
@@ -23474,16 +23711,37 @@ impl App {
         .enumerate()
         {
             let idx = self.social_search_page * 6 + i;
-            if self.ui.button(btn_id).clicked(actions)
-                && let Some(p) = self.social_search_results.get(idx).cloned()
-            {
-                self.spawn_social_get_profile(p.handle);
-            }
-            if self.ui.button(act_id).clicked(actions)
-                && let Some(p) = self.social_search_results.get(idx).cloned()
-                && !p.is_self
-            {
-                self.spawn_social_follow(p.handle, !p.is_following);
+            if self.social_spotify_follows_mode {
+                if self.ui.button(btn_id).clicked(actions)
+                    && let Some(u) = self.social_spotify_follows.get(idx).cloned()
+                {
+                    if let Some(fh) = u.matched_ferric_handle {
+                        self.spawn_social_get_profile(fh);
+                    } else {
+                        self.spawn_spotify_user_lookup(cx, u.user_id);
+                    }
+                }
+                if self.ui.button(act_id).clicked(actions)
+                    && let Some(u) = self.social_spotify_follows.get(idx).cloned()
+                {
+                    if let Some(fh) = u.matched_ferric_handle {
+                        self.open_dm_thread_with(cx, &fh);
+                    } else {
+                        self.spawn_spotify_user_lookup(cx, u.user_id);
+                    }
+                }
+            } else {
+                if self.ui.button(btn_id).clicked(actions)
+                    && let Some(p) = self.social_search_results.get(idx).cloned()
+                {
+                    self.spawn_social_get_profile(p.handle);
+                }
+                if self.ui.button(act_id).clicked(actions)
+                    && let Some(p) = self.social_search_results.get(idx).cloned()
+                    && !p.is_self
+                {
+                    self.spawn_social_follow(p.handle, !p.is_following);
+                }
             }
         }
         if self
@@ -24022,6 +24280,11 @@ impl App {
                         SignalToUI::set_ui_signal();
                     });
             }
+        }
+        if self.ui.button(id!(social_pub_share_btn)).clicked(actions) {
+            self.social_tab = 1;
+            self.spawn_social_inbox();
+            self.render_social_modal(cx);
         }
         if self.ui.button(id!(recap_close_btn)).clicked(actions) {
             self.close_recap_modal(cx);

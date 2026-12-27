@@ -1452,6 +1452,9 @@ private fun FerricMainShell(
                 onAddGroupMember = { gid, handle -> store.addSocialGroupMember(gid, handle) },
                 onLeaveGroup = { gid -> store.leaveSocialGroup(gid) },
                 onLoadFriendsList = { handle, title -> store.loadSocialFriendsList(handle, title) },
+                onLoadSpotifyFollowList = { followers, targetUid, title ->
+                    store.loadSpotifyFollowList(followers, targetUid, title)
+                },
                 onRefreshFriendsOnly = { store.refreshSocialFriendsOnly() },
                 onCreateJam = { name, guestCtrl -> store.createSocialJam(name, guestCtrl) },
                 onJoinJam = { code -> store.joinSocialJam(code) },

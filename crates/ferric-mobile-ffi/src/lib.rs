@@ -2084,6 +2084,17 @@ impl FerricMobileCore {
         Ok(())
     }
 
+    pub fn spotify_list_follows(
+        &self,
+        followers: bool,
+        target_user_id: Option<String>,
+    ) -> Result<FfiSpotifyFollowsResult, FfiError> {
+        Ok(self
+            .controller
+            .spotify_list_follows(followers, target_user_id)?
+            .into())
+    }
+
     pub fn spotify_follow_and_import_playlist(
         &self,
         playlist_id: String,

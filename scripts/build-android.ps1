@@ -6,7 +6,7 @@ param(
     [switch]$SkipLint,
     [switch]$AllowDebugSigning,
     [string]$VersionOverride,
-    [string[]]$Abis = @('arm64-v8a', 'armeabi-v7a', 'x86_64')
+    [string[]]$Abis = @('arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -233,7 +233,7 @@ try {
 
     foreach ($check in @(
         @{ Path = $arm64Dst; Expected = @('lib/arm64-v8a/libferric_mobile_ffi.so', 'lib/arm64-v8a/libjnidispatch.so') },
-        @{ Path = $univDst; Expected = @('lib/arm64-v8a/libferric_mobile_ffi.so', 'lib/armeabi-v7a/libferric_mobile_ffi.so', 'lib/x86_64/libferric_mobile_ffi.so', 'lib/arm64-v8a/libjnidispatch.so', 'lib/armeabi-v7a/libjnidispatch.so', 'lib/x86_64/libjnidispatch.so') }
+        @{ Path = $univDst; Expected = @('lib/arm64-v8a/libferric_mobile_ffi.so', 'lib/armeabi-v7a/libferric_mobile_ffi.so', 'lib/x86_64/libferric_mobile_ffi.so', 'lib/x86/libferric_mobile_ffi.so', 'lib/arm64-v8a/libjnidispatch.so', 'lib/armeabi-v7a/libjnidispatch.so', 'lib/x86_64/libjnidispatch.so', 'lib/x86/libjnidispatch.so') }
     )) {
         $zip = [System.IO.Compression.ZipFile]::OpenRead($check.Path)
         try {

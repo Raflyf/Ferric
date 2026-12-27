@@ -104,7 +104,7 @@ fun formatSeasonalPreviewSubtitle(
 }
 
 private const val LEDGE_BINS = 24
-private const val MAX_LEDGE_BIN = 1.85f
+private const val MAX_LEDGE_BIN = 2.45f
 private const val MAX_BURST_PARTICLES = 32
 
 /**
@@ -113,7 +113,7 @@ private const val MAX_BURST_PARTICLES = 32
  * thicker over time, and scatter into sprite bursts when tapped or rubbed.
  */
 class SeasonalLedgeRegistry(
-    private val initialFill: Float = 0.56f,
+    private val initialFill: Float = 1.08f,
 ) {
     internal class LedgeState(val id: String, seedFill: Float) {
         var leftRootPx: Float = 0f
@@ -123,12 +123,17 @@ class SeasonalLedgeRegistry(
         var visible: Boolean = false
         val bins = FloatArray(LEDGE_BINS) { idx ->
             val u = idx.toFloat() / (LEDGE_BINS - 1).toFloat()
-            (seedFill + 0.16f * sin(u * PI.toFloat() * 3.0f + id.hashCode() * 0.7f))
-                .coerceIn(0.24f, MAX_LEDGE_BIN)
+            (seedFill + 0.22f * sin(u * PI.toFloat() * 3.0f + id.hashCode() * 0.7f))
+                .coerceIn(0.45f, MAX_LEDGE_BIN)
         }
     }
 
     internal val ledges = ArrayList<LedgeState>(8)
+    internal val groundBins = FloatArray(LEDGE_BINS) { idx ->
+        val u = idx.toFloat() / (LEDGE_BINS - 1).toFloat()
+        (initialFill * 0.95f + 0.26f * sin(u * PI.toFloat() * 4.0f + 0.6f))
+            .coerceIn(0.55f, MAX_LEDGE_BIN)
+    }
 
     // Fixed-size zero-allocation burst pool for raindrop splashes & interactive touch/rub scatter
     internal val burstX = FloatArray(MAX_BURST_PARTICLES)
@@ -172,12 +177,32 @@ class SeasonalLedgeRegistry(
             val l = ledges[i]
             for (b in 0 until LEDGE_BINS) {
                 val u = b.toFloat() / (LEDGE_BINS - 1).toFloat()
-                l.bins[b] = (initialFill + 0.16f * sin(u * PI.toFloat() * 3.0f + i * 1.9f))
-                    .coerceIn(0.24f, MAX_LEDGE_BIN)
+                l.bins[b] = (initialFill + 0.22f * sin(u * PI.toFloat() * 3.0f + i * 1.9f))
+                    .coerceIn(0.45f, MAX_LEDGE_BIN)
             }
+        }
+        for (b in 0 until LEDGE_BINS) {
+            val u = b.toFloat() / (LEDGE_BINS - 1).toFloat()
+            groundBins[b] = (initialFill * 0.95f + 0.26f * sin(u * PI.toFloat() * 4.0f + 0.6f))
+                .coerceIn(0.55f, MAX_LEDGE_BIN)
         }
         for (i in 0 until MAX_BURST_PARTICLES) {
             burstLife[i] = 0f
+        }
+    }
+
+    internal fun addGroundDeposit(normU: Float, amount: Float) {
+        val center = (normU.coerceIn(0f, 1f) * (LEDGE_BINS - 1)).roundToInt()
+        for (d in -2..2) {
+            val idx = center + d
+            if (idx in 0 until LEDGE_BINS) {
+                val w = when (abs(d)) {
+                    0 -> 1.0f
+                    1 -> 0.65f
+                    else -> 0.28f
+                }
+                groundBins[idx] = (groundBins[idx] + amount * w).coerceAtMost(MAX_LEDGE_BIN)
+            }
         }
     }
 
@@ -226,7 +251,7 @@ class SeasonalLedgeRegistry(
             val idx = center + d
             if (idx in 0 until LEDGE_BINS) {
                 val falloff = 1f - abs(d) / 4.6f
-                ledge.bins[idx] = (ledge.bins[idx] * (1f - 0.86f * falloff)).coerceAtLeast(0.06f)
+                ledge.bins[idx] = (ledge.bins[idx] * (1f - 0.58f * falloff)).coerceAtLeast(0.34f)
             }
         }
         val baseSeed = touchRootX.toInt() xor (System.nanoTime().toInt() and 0xFFFF)
@@ -259,7 +284,7 @@ class SeasonalLedgeRegistry(
     internal fun stepAmbientBuildup(dt: Float) {
         // Progressive accumulation so snowdrifts, petal beds, and autumn leaf piles grow visibly
         // thicker the longer the seasonal effect runs, and recover naturally after brushing.
-        val rate = dt * 0.026f
+        val rate = dt * 0.06f
         for (i in 0 until ledges.size) {
             val l = ledges[i]
             if (!l.visible) continue
@@ -267,6 +292,11 @@ class SeasonalLedgeRegistry(
                 if (l.bins[b] < MAX_LEDGE_BIN) {
                     l.bins[b] = (l.bins[b] + rate).coerceAtMost(MAX_LEDGE_BIN)
                 }
+            }
+        }
+        for (b in 0 until LEDGE_BINS) {
+            if (groundBins[b] < MAX_LEDGE_BIN) {
+                groundBins[b] = (groundBins[b] + rate * 0.9f).coerceAtMost(MAX_LEDGE_BIN)
             }
         }
     }
@@ -433,10 +463,10 @@ fun SeasonalAmbientOverlay(
     }
 
     val baseCapacity = when (resolved) {
-        "snow" -> 32
+        "snow" -> 42
         "rain" -> 36
-        "sakura" -> 20
-        "autumn_maple" -> 18
+        "sakura" -> 22
+        "autumn_maple" -> 20
         "shooting_stars" -> 24
         "fireflies" -> 16
         "bokeh" -> 12
@@ -534,7 +564,7 @@ fun SeasonalAmbientOverlay(
             "rain" -> drawRain(pool, activeCount, w, h, t, clampedIntensity, isLightSurface, spriteSet, drawMatrix, drawPaint, ripplePaint)
             "bokeh" -> drawBokeh(pool, activeCount, w, h, t, clampedIntensity, spriteSet, drawMatrix, drawPaint)
         }
-        if (ledgeRegistry != null && ledgeRegistry.ledges.isNotEmpty()) {
+        if (ledgeRegistry != null) {
             drawSeasonalLedges(
                 effect = resolved,
                 registry = ledgeRegistry,
@@ -615,38 +645,46 @@ private fun advancePool(
             }
         }
 
-        // Physical landing detection on visible UI ledges (only foreground/mid particles settle)
-        if (canCollide && pool.depth[i] > 0.30f && pool.y[i] > prevY && ledges != null) {
+        // Physical landing deposit on visible UI ledges WITHOUT blocking falling snow/petals/leaves,
+        // so every flake continues drifting past top cards all the way to the bottom of the screen.
+        if (canCollide && pool.y[i] > prevY && ledges != null) {
             val prevRootY = ovY + prevY * ovH
             val curRootY = ovY + pool.y[i] * ovH
             val curRootX = ovX + pool.x[i] * ovW
-            for (lIdx in 0 until ledges.ledges.size) {
-                val ledge = ledges.ledges[lIdx]
-                if (!ledge.visible) continue
-                val inset = ledge.cornerRadiusPx * 0.35f
-                if (prevRootY <= ledge.topRootPx + 4f &&
-                    curRootY >= ledge.topRootPx - 2f &&
-                    curRootX >= ledge.leftRootPx + inset &&
-                    curRootX <= ledge.rightRootPx - inset
-                ) {
-                    val w = (ledge.rightRootPx - ledge.leftRootPx).coerceAtLeast(1f)
-                    val u = (curRootX - ledge.leftRootPx) / w
-                    if (effect == "rain") {
-                        ledges.addDeposit(ledge, u, 0.14f)
-                        val vx = (pool.variant[i] - 0.5f) * 125f
-                        ledges.spawnBurst(
-                            rootX = curRootX,
-                            rootY = ledge.topRootPx - 1f,
-                            vx = vx,
-                            vy = -(64f + pool.depth[i] * 68f),
-                            maxLifeSec = 0.34f,
-                            sizeFactor = 0.85f,
-                        )
-                    } else {
-                        ledges.addDeposit(ledge, u, 0.13f)
+            if (prevY < 1.0f && pool.y[i] >= 1.0f) {
+                ledges.addGroundDeposit(pool.x[i], if (effect == "rain") 0.05f else 0.06f)
+            }
+            if (pool.depth[i] > 0.30f) {
+                for (lIdx in 0 until ledges.ledges.size) {
+                    val ledge = ledges.ledges[lIdx]
+                    if (!ledge.visible) continue
+                    val inset = ledge.cornerRadiusPx * 0.25f
+                    if (prevRootY <= ledge.topRootPx + 3f &&
+                        curRootY >= ledge.topRootPx - 1f &&
+                        curRootX >= ledge.leftRootPx + inset &&
+                        curRootX <= ledge.rightRootPx - inset
+                    ) {
+                        val w = (ledge.rightRootPx - ledge.leftRootPx).coerceAtLeast(1f)
+                        val u = (curRootX - ledge.leftRootPx) / w
+                        if (effect == "rain") {
+                            ledges.addDeposit(ledge, u, 0.09f)
+                            val vx = (pool.variant[i] - 0.5f) * 125f
+                            ledges.spawnBurst(
+                                rootX = curRootX,
+                                rootY = ledge.topRootPx - 1f,
+                                vx = vx,
+                                vy = -(64f + pool.depth[i] * 68f),
+                                maxLifeSec = 0.34f,
+                                sizeFactor = 0.85f,
+                            )
+                            if ((i and 3) == 0) {
+                                pool.y[i] = -0.06f
+                            }
+                        } else {
+                            ledges.addDeposit(ledge, u, 0.055f)
+                        }
+                        break
                     }
-                    pool.y[i] = -0.06f
-                    break
                 }
             }
         }
@@ -688,17 +726,17 @@ private fun DrawScope.drawSeasonalLedges(
         when (effect) {
             "snow" -> {
                 // Progressively thickening pillowy snowdrift hugging the rounded top rim
-                val unitH = (8.6f * density) * (0.64f + 0.36f * alphaScale)
+                val unitH = (10.5f * density) * (0.70f + 0.30f * alphaScale)
                 path.reset()
-                path.moveTo(startX, top + 2.2f * density)
+                path.moveTo(startX, top + 2.6f * density)
                 var prevX = startX
                 var prevY = top
                 for (b in 0 until LEDGE_BINS) {
                     val u = b.toFloat() / (LEDGE_BINS - 1).toFloat()
                     val x = startX + u * span
-                    val edgeTaper = sin(u * PI.toFloat()).pow(0.36f)
-                    val ripple = 0.80f + 0.18f * sin(u * 18f + lIdx * 2.1f) + 0.10f * cos(u * 33f - lIdx)
-                    val hPx = (ledge.bins[b] * unitH * edgeTaper * ripple).coerceAtLeast(0.6f * density)
+                    val edgeTaper = sin(u * PI.toFloat()).pow(0.28f)
+                    val ripple = 0.82f + 0.16f * sin(u * 18f + lIdx * 2.1f) + 0.09f * cos(u * 33f - lIdx)
+                    val hPx = (ledge.bins[b] * unitH * edgeTaper * ripple).coerceAtLeast(1.8f * density)
                     val y = top - hPx
                     if (b == 0) {
                         path.lineTo(x, y)
@@ -710,45 +748,45 @@ private fun DrawScope.drawSeasonalLedges(
                     prevX = x
                     prevY = y
                 }
-                path.lineTo(endX, top + 2.2f * density)
+                path.lineTo(endX, top + 2.6f * density)
                 // Soft scalloped icy underside hugging just below the top pill border
                 path.quadTo(
                     (startX + endX) * 0.5f,
-                    top + 3.4f * density,
+                    top + 4.2f * density,
                     startX,
-                    top + 2.2f * density,
+                    top + 2.6f * density,
                 )
                 path.close()
 
-                // Rich icy-blue rim shadow so the snowdrift pops cleanly even on bright glass rims
+                // Rich icy-blue rim shadow so the snowdrift pops cleanly on both bright & dark cards
                 shadowPaint.style = AndroidPaint.Style.FILL
                 shadowPaint.color = if (isLight) {
-                    argb(0.58f * alphaScale, 76, 112, 162)
+                    argb(0.68f * (0.65f + 0.35f * alphaScale), 68, 108, 168)
                 } else {
-                    argb(0.72f * alphaScale, 126, 178, 236)
+                    argb(0.76f * (0.65f + 0.35f * alphaScale), 118, 174, 240)
                 }
                 canvas.save()
-                canvas.translate(0f, 1.85f * density)
+                canvas.translate(0f, 2.1f * density)
                 canvas.drawPath(path, shadowPaint)
                 canvas.restore()
 
                 // Luminous sculpted snowdrift pillow body
                 fillPaint.style = AndroidPaint.Style.FILL
                 fillPaint.color = if (isLight) {
-                    argb(0.92f * alphaScale, 218, 232, 248)
+                    argb(0.95f * (0.72f + 0.28f * alphaScale), 232, 242, 255)
                 } else {
-                    argb(0.96f * alphaScale, 242, 248, 255)
+                    argb(0.98f * (0.72f + 0.28f * alphaScale), 246, 250, 255)
                 }
                 canvas.drawPath(path, fillPaint)
 
                 // Crisp bright sunlit highlight crest along the top ridge
                 shadowPaint.style = AndroidPaint.Style.STROKE
-                shadowPaint.strokeWidth = 1.4f * density
-                shadowPaint.color = argb(0.98f * alphaScale, 255, 255, 255)
+                shadowPaint.strokeWidth = 1.6f * density
+                shadowPaint.color = argb(0.98f * (0.75f + 0.25f * alphaScale), 255, 255, 255)
                 canvas.drawPath(path, shadowPaint)
 
                 // Subtle twinkling frost micro-crystals along the snow crest
-                fillPaint.color = argb(0.96f * alphaScale, 255, 255, 255)
+                fillPaint.color = argb(0.98f * (0.75f + 0.25f * alphaScale), 255, 255, 255)
                 for (g in 0 until 5) {
                     val u = 0.14f + g * 0.18f
                     val bin = (u * (LEDGE_BINS - 1)).roundToInt().coerceIn(0, LEDGE_BINS - 1)
@@ -756,9 +794,9 @@ private fun DrawScope.drawSeasonalLedges(
                     val spark = tw * tw * tw
                     if (spark > 0.18f && ledge.bins[bin] > 0.25f) {
                         val sx = startX + u * span
-                        val sy = top - ledge.bins[bin] * unitH * sin(u * PI.toFloat()).pow(0.36f)
-                        fillPaint.alpha = (spark * 245f * alphaScale).roundToInt().coerceIn(0, 255)
-                        canvas.drawCircle(sx, sy, (1.4f + spark * 1.3f) * density, fillPaint)
+                        val sy = top - ledge.bins[bin] * unitH * sin(u * PI.toFloat()).pow(0.28f)
+                        fillPaint.alpha = (spark * 245f).roundToInt().coerceIn(0, 255)
+                        canvas.drawCircle(sx, sy, (1.6f + spark * 1.4f) * density, fillPaint)
                     }
                 }
             }
@@ -956,6 +994,52 @@ private fun DrawScope.drawSeasonalLedges(
                 }
             }
         }
+    }
+
+    // Sculpted ground snowbank along the very bottom of the screen so accumulation is always visible
+    if (effect == "snow" && size.height > 180f) {
+        val baseTop = size.height
+        val unitH = (8.2f * density) * (0.68f + 0.32f * alphaScale)
+        path.reset()
+        path.moveTo(0f, baseTop)
+        var prevX = 0f
+        var prevY = baseTop
+        for (b in 0 until LEDGE_BINS) {
+            val u = b.toFloat() / (LEDGE_BINS - 1).toFloat()
+            val x = u * size.width
+            val wave = 0.78f + 0.20f * sin(u * PI.toFloat() * 3.2f + 0.4f) + 0.12f * cos(u * PI.toFloat() * 6.5f)
+            val hPx = (registry.groundBins[b] * unitH * wave).coerceAtLeast(3.5f * density)
+            val y = baseTop - hPx
+            if (b == 0) {
+                path.lineTo(x, y)
+            } else {
+                path.quadTo(prevX, prevY, (prevX + x) * 0.5f, (prevY + y) * 0.5f)
+            }
+            prevX = x
+            prevY = y
+        }
+        path.lineTo(size.width, prevY)
+        path.lineTo(size.width, baseTop)
+        path.close()
+
+        shadowPaint.style = AndroidPaint.Style.FILL
+        shadowPaint.color = if (isLight) {
+            argb(0.45f * alphaScale, 82, 122, 178)
+        } else {
+            argb(0.55f * alphaScale, 124, 176, 240)
+        }
+        canvas.save()
+        canvas.translate(0f, -1.8f * density)
+        canvas.drawPath(path, shadowPaint)
+        canvas.restore()
+
+        fillPaint.style = AndroidPaint.Style.FILL
+        fillPaint.color = if (isLight) {
+            argb(0.84f * alphaScale, 232, 242, 255)
+        } else {
+            argb(0.88f * alphaScale, 244, 249, 255)
+        }
+        canvas.drawPath(path, fillPaint)
     }
 
     // Draw live scatter / raindrop splash bursts using crisp seasonal sprites (zero alloc!)

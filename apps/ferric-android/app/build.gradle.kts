@@ -13,7 +13,7 @@ android {
         applicationId = "dev.livelydesk.ferric"
         minSdk = 28
         targetSdk = 35
-        versionCode = 13
+        versionCode = 14
         versionName = "0.1.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -54,7 +54,7 @@ android {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a", "x86_64")
+            include("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
             isUniversalApk = true
         }
     }
@@ -87,7 +87,6 @@ android {
                 "lib/armeabi/**",
                 "lib/mips/**",
                 "lib/mips64/**",
-                "lib/x86/**",
             )
         }
     }

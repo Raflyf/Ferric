@@ -119,6 +119,7 @@ import uniffi.ferric_mobile_ffi.FfiSocialProfileSummary
 import uniffi.ferric_mobile_ffi.FfiSocialSendMessageRequest
 import uniffi.ferric_mobile_ffi.FfiSocialSharedTrack
 import uniffi.ferric_mobile_ffi.FfiSocialUpdateProfileRequest
+import uniffi.ferric_mobile_ffi.FfiSpotifyFollowUser
 import uniffi.ferric_mobile_ffi.FfiSpotifyPublicProfile
 import uniffi.ferric_mobile_ffi.FfiTrack
 
@@ -225,6 +226,7 @@ fun SocialSheet(
     onAddGroupMember: (String, String) -> Unit,
     onLeaveGroup: (String) -> Unit,
     onLoadFriendsList: (String?, String) -> Unit,
+    onLoadSpotifyFollowList: (Boolean, String?, String?) -> Unit,
     onRefreshFriendsOnly: () -> Unit,
     onCreateJam: (String, Boolean) -> Unit,
     onJoinJam: (String) -> Unit,
@@ -336,13 +338,13 @@ fun SocialSheet(
                     }
                     val me = social.myProfile?.profile
                     Text(
-                        text = if (me != null) {
-                            "@${me.handle} · ${me.followersCount} followers · ${me.followingCount} following"
-                        } else {
-                            "Connecting your social profile..."
+                        text = when {
+                            me != null -> "@${me.handle} · ${me.followersCount} followers · ${me.followingCount} following"
+                            !social.authError.isNullOrBlank() -> "Auth issue: ${social.authError.take(72)} · Tap refresh"
+                            else -> "Connecting your social profile..."
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = palette.textSecondary,
+                        color = if (me == null && !social.authError.isNullOrBlank()) palette.accent else palette.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -479,6 +481,12 @@ fun SocialSheet(
                         onLoadFriends = { onLoadFriendsList(null, "Mutual Friends") },
                         onLoadFollowers = { onLoadFollowList(null, true, "My Followers") },
                         onLoadFollowing = { onLoadFollowList(null, false, "Following") },
+                        onLoadSpotifyFollowers = { onLoadSpotifyFollowList(true, null, "Spotify Followers") },
+                        onLoadSpotifyFollowing = { onLoadSpotifyFollowList(false, null, "Spotify Following") },
+                        onLookupSpotifyProfile = { uid ->
+                            activeTabIdx = SocialTab.DISCOVER.ordinal
+                            onLookupSpotifyProfile(uid)
+                        },
                         onOpenProfile = { handle ->
                             activeTabIdx = SocialTab.DISCOVER.ordinal
                             onOpenProfile(handle)
@@ -594,6 +602,9 @@ fun SocialSheet(
                         cardBorder = cardBorder,
                         onUpdateProfile = onUpdateProfile,
                         onPublishPlaylist = onPublishPlaylist,
+                        onOpenMessages = {
+                            activeTabIdx = SocialTab.MESSAGES.ordinal
+                        },
                         onOpenFriends = {
                             activeTabIdx = SocialTab.FRIENDS.ordinal
                             onLoadFriendsList(null, "Mutual Friends")
@@ -1802,6 +1813,9 @@ private fun FriendsDirectoryTab(
     onLoadFriends: () -> Unit,
     onLoadFollowers: () -> Unit,
     onLoadFollowing: () -> Unit,
+    onLoadSpotifyFollowers: () -> Unit,
+    onLoadSpotifyFollowing: () -> Unit,
+    onLookupSpotifyProfile: (String) -> Unit,
     onOpenProfile: (String) -> Unit,
     onChat: (String) -> Unit,
     onBlend: (String) -> Unit,
@@ -1810,6 +1824,7 @@ private fun FriendsDirectoryTab(
 ) {
     val palette = LocalFerricPalette.current
     val activeKind = social.followListKind ?: "friends"
+    val isSpotifyMode = activeKind == "sp_followers" || activeKind == "sp_following"
     val displayed = if (social.followListTitle != null) social.followListProfiles else social.friends
 
     LazyColumn(
@@ -1818,22 +1833,49 @@ private fun FriendsDirectoryTab(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item(key = "friends_switcher") {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterPill("Mutual Friends", activeKind == "friends", cardBg, cardBorder, onLoadFriends)
-                FilterPill("Followers", activeKind == "followers", cardBg, cardBorder, onLoadFollowers)
-                FilterPill("Following", activeKind == "following", cardBg, cardBorder, onLoadFollowing)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item { FilterPill("Friends", activeKind == "friends", cardBg, cardBorder, onLoadFriends) }
+                item { FilterPill("Followers", activeKind == "followers", cardBg, cardBorder, onLoadFollowers) }
+                item { FilterPill("Following", activeKind == "following", cardBg, cardBorder, onLoadFollowing) }
+                item { FilterPill("Spotify Flw", activeKind == "sp_followers", cardBg, cardBorder, onLoadSpotifyFollowers) }
+                item { FilterPill("Spotify Flwg", activeKind == "sp_following", cardBg, cardBorder, onLoadSpotifyFollowing) }
             }
             Spacer(Modifier.height(6.dp))
             Text(
                 text = (social.followListTitle ?: "Mutual Friends (${social.friends.size})").uppercase(),
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
-                color = palette.textSecondary,
+                color = if (isSpotifyMode) SPOTIFY_GREEN else palette.textSecondary,
                 letterSpacing = 0.7.sp,
             )
         }
 
-        if (displayed.isEmpty()) {
+        if (isSpotifyMode) {
+            if (social.spotifyFollowList.isEmpty()) {
+                item(key = "sp_friends_empty") {
+                    SocialCard(cardBg, SPOTIFY_GREEN.copy(alpha = 0.35f)) {
+                        Text(
+                            text = social.spotifyFollowListNote
+                                ?: "Tap Spotify Flw or Spotify Flwg to sync from your Spotify account.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary,
+                        )
+                    }
+                }
+            } else {
+                items(social.spotifyFollowList, key = { "sp_${it.userId}" }) { sp ->
+                    SpotifyFollowRowCard(
+                        user = sp,
+                        cardBg = cardBg,
+                        cardBorder = cardBorder,
+                        onOpenSpotify = { onLookupSpotifyProfile(sp.userId) },
+                        onOpenFerric = { sp.matchedFerricHandle?.let(onOpenProfile) },
+                        onChatFerric = { sp.matchedFerricHandle?.let(onChat) },
+                        onBlendFerric = { sp.matchedFerricHandle?.let(onBlend) },
+                    )
+                }
+            }
+        } else if (displayed.isEmpty()) {
             item(key = "friends_empty") {
                 SocialCard(cardBg, cardBorder) {
                     Text(
@@ -1860,6 +1902,96 @@ private fun FriendsDirectoryTab(
                     onInviteJam = { onInviteJam(prof.handle) },
                     onToggleFollow = { onToggleFollow(prof.handle, !prof.isFollowing) },
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpotifyFollowRowCard(
+    user: FfiSpotifyFollowUser,
+    cardBg: Color,
+    cardBorder: Color,
+    onOpenSpotify: () -> Unit,
+    onOpenFerric: () -> Unit,
+    onChatFerric: () -> Unit,
+    onBlendFerric: () -> Unit,
+) {
+    val palette = LocalFerricPalette.current
+    val ferricHandle = user.matchedFerricHandle
+    SocialCard(
+        cardBg = cardBg,
+        cardBorder = if (ferricHandle != null) SPOTIFY_GREEN.copy(alpha = 0.55f) else cardBorder,
+        onClick = { if (ferricHandle != null) onOpenFerric() else onOpenSpotify() },
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            ProfileAvatarCircle(user.displayName, user.avatarUrl, 44.dp)
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = user.displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (ferricHandle != null) {
+                        StatusBadge("ON FERRIC", BLEND_NEON_C)
+                    } else {
+                        StatusBadge("SPOTIFY", SPOTIFY_GREEN)
+                    }
+                }
+                Text(
+                    text = if (ferricHandle != null) {
+                        "@$ferricHandle · Spotify ${user.userId}"
+                    } else {
+                        "@${user.userId} · ${user.followersCount} followers"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (ferricHandle != null) {
+                OutlinedButton(
+                    onClick = onChatFerric,
+                    border = BorderStroke(1.dp, cardBorder),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Chat", color = palette.textPrimary, style = MaterialTheme.typography.labelSmall)
+                }
+                OutlinedButton(
+                    onClick = onBlendFerric,
+                    border = BorderStroke(1.dp, BLEND_NEON_B.copy(alpha = 0.55f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Blend", color = BLEND_NEON_B, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            OutlinedButton(
+                onClick = onOpenSpotify,
+                border = BorderStroke(1.dp, SPOTIFY_GREEN.copy(alpha = 0.65f)),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = if (ferricHandle == null) Modifier.weight(1f) else Modifier,
+            ) {
+                Text("Spotify Profile", color = SPOTIFY_GREEN, style = MaterialTheme.typography.labelSmall)
             }
         }
     }
@@ -3094,6 +3226,7 @@ private fun MyProfileAndPrivacyTab(
     cardBorder: Color,
     onUpdateProfile: (FfiSocialUpdateProfileRequest) -> Unit,
     onPublishPlaylist: (String) -> Unit,
+    onOpenMessages: () -> Unit,
     onOpenFriends: () -> Unit,
     onOpenFollowList: (Boolean, String) -> Unit,
 ) {
@@ -3255,15 +3388,23 @@ private fun MyProfileAndPrivacyTab(
         }
 
         item(key = "publish_pl_hdr") {
-            Text(
-                text = "PUBLISH PLAYLISTS TO YOUR PROFILE & CHAT",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = palette.accent,
-                letterSpacing = 0.8.sp,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "PUBLISH PLAYLISTS TO YOUR PROFILE & CHAT",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.accent,
+                    letterSpacing = 0.8.sp,
+                )
+                Text(
+                    text = "Publishing uploads up to 250 songs to your public Ferric profile so friends can save it in 1 tap, and lets you send it as a card inside Messages.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary,
+                )
+            }
         }
 
+        val publishedById = social.myProfile?.publishedPlaylists.orEmpty().associateBy { it.playlistId }
         val publishable = myPlaylists.filter { it.trackCount > 0u }
         if (publishable.isEmpty()) {
             item(key = "no_pub_pls") {
@@ -3275,13 +3416,14 @@ private fun MyProfileAndPrivacyTab(
             }
         } else {
             items(publishable.take(15), key = { it.id }) { pl ->
+                val pub = publishedById[pl.id]
                 SocialCard(cardBg, cardBorder) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = pl.name,
                                 style = MaterialTheme.typography.titleSmall,
@@ -3291,16 +3433,28 @@ private fun MyProfileAndPrivacyTab(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${pl.trackCount} songs",
+                                text = if (pub != null) {
+                                    "${pl.trackCount} songs · Published (${pub.savesCount} saves)"
+                                } else {
+                                    "${pl.trackCount} songs · Private"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = palette.textSecondary,
+                                color = if (pub != null) palette.accent else palette.textSecondary,
                             )
+                        }
+                        if (pub != null) {
+                            OutlinedButton(
+                                onClick = onOpenMessages,
+                                border = BorderStroke(1.dp, BLEND_NEON_C.copy(alpha = 0.7f)),
+                            ) {
+                                Text("Share", color = BLEND_NEON_C)
+                            }
                         }
                         OutlinedButton(
                             onClick = { onPublishPlaylist(pl.id) },
                             border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.7f)),
                         ) {
-                            Text("Publish", color = palette.accent)
+                            Text(if (pub != null) "Update" else "Publish", color = palette.accent)
                         }
                     }
                 }

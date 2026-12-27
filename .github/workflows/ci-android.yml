@@ -48,7 +48,7 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -100,7 +100,7 @@ jobs:
           cargo clippy -p ferric-core -p ferric-audio -p ferric-providers -p ferric-sync -p ferric-controller -p ferric-mobile-ffi --all-targets --locked -- -D warnings
           cargo test -p ferric-core -p ferric-audio -p ferric-providers -p ferric-sync -p ferric-controller -p ferric-mobile-ffi --locked
 
-      - name: Build Android native libraries (arm64-v8a, armeabi-v7a, x86_64) with 16 KB ELF alignment
+      - name: Build Android native libraries (arm64-v8a, armeabi-v7a, x86_64, x86) with 16 KB ELF alignment
         shell: bash
         run: |
           set -euo pipefail
@@ -112,6 +112,7 @@ jobs:
             -t arm64-v8a \
             -t armeabi-v7a \
             -t x86_64 \
+            -t x86 \
             --platform 28 \
             -o apps/ferric-android/app/src/main/jniLibs \
             build --release -p ferric-mobile-ffi --locked

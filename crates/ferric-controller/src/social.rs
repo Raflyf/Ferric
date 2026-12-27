@@ -13,13 +13,15 @@ pub use ferric_providers::social::{
     SocialProfileDetail, SocialProfileSummary, SocialReactionCount, SocialSendMessageRequest,
     SocialSharedPlaylistSummary, SocialSharedTrack, SocialThreadBundle, SocialUpdateProfileRequest,
 };
-pub use ferric_providers::spotify_web::{SpotifyPublicPlaylistSummary, SpotifyPublicProfile};
+pub use ferric_providers::spotify_web::{
+    SpotifyFollowUser, SpotifyFollowsResult, SpotifyPublicPlaylistSummary, SpotifyPublicProfile,
+};
 use ferric_providers::spotify_web::{
     SpotifyWebSyncError, clean_spotify_playlist_id, fetch_spotify_friend_activity_best_effort,
-    fetch_spotify_playlist_by_id, fetch_spotify_user_profile, follow_spotify_playlist,
-    set_spotify_follow_user,
+    fetch_spotify_playlist_by_id, fetch_spotify_profile_follows_best_effort,
+    fetch_spotify_user_profile, follow_spotify_playlist, set_spotify_follow_user,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::thread;
 
@@ -552,6 +554,64 @@ impl FerricController {
         let session = ferric_providers::social::social_jam_leave(&proof, cached, &room_code)?;
         self.store_social_session(session);
         Ok(())
+    }
+
+    /// Best-effort Spotify Followers/Following lookup via `spclient` `user-profile-view/v3`
+    /// with automatic matching against Ferric Social accounts sharing the same `spotify_user_id`.
+    pub fn spotify_list_follows(
+        &self,
+        followers: bool,
+        target_user_id: Option<String>,
+    ) -> ControllerResult<SpotifyFollowsResult> {
+        let (tok, saved_uid) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                active_spotify_token(&st.accounts),
+                Some(st.accounts.spotify_user_id.clone()).filter(|s| !s.trim().is_empty()),
+            )
+        };
+        let Some(token) = tok else {
+            return Ok(SpotifyFollowsResult {
+                profiles: Vec::new(),
+                note: Some("Sign in to Spotify to view Spotify followers & following".to_string()),
+            });
+        };
+        let resolved_uid = target_user_id
+            .filter(|s| !s.trim().is_empty())
+            .or(saved_uid);
+        let mut result =
+            fetch_spotify_profile_follows_best_effort(&token, resolved_uid.as_deref(), followers);
+
+        if !result.profiles.is_empty()
+            && let Ok((proof, cached)) = self.extract_social_auth()
+            && let Ok((session, ferric_profiles)) =
+                ferric_providers::social::social_search_profiles(&proof, cached, "")
+        {
+            self.store_social_session(session);
+            let by_sp_id: HashMap<String, &SocialProfileSummary> = ferric_profiles
+                .iter()
+                .filter_map(|p| {
+                    p.spotify_user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|id| (id.to_ascii_lowercase(), p))
+                })
+                .collect();
+            for item in &mut result.profiles {
+                if let Some(fp) = by_sp_id.get(&item.user_id.to_ascii_lowercase()) {
+                    item.matched_ferric_handle = Some(fp.handle.clone());
+                    item.matched_ferric_display_name = Some(fp.display_name.clone());
+                    item.matched_ferric_is_following = fp.is_following;
+                    item.matched_ferric_is_friend = fp.is_friend;
+                }
+            }
+            result
+                .profiles
+                .sort_by_key(|u| std::cmp::Reverse(u.matched_ferric_handle.is_some()));
+        }
+
+        Ok(result)
     }
 
     /// Spotify-Native Social: look up any Spotify user profile + public playlists by URL/URI/ID.

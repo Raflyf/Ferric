@@ -28,6 +28,12 @@ live_design! {
             intensity: 0.65
             phase: 0.0
             light_mode: 0.0
+            ledge0: vec4(0.0, 0.0, 0.0, 0.0)
+            ledge1: vec4(0.0, 0.0, 0.0, 0.0)
+            accum: 0.45
+            brush_x: -1000.0
+            brush_y: -1000.0
+            brush_amt: 0.0
 
             fn h21(self, p: vec2) -> float {
                 let q = fract(p * vec2(123.34, 456.21));
@@ -113,78 +119,78 @@ live_design! {
                 return vec2(out_a, core_bright);
             }
 
-            fn snow_layer(self, uv: vec2, t: float, scale: float, fall_spd: float, seed: float, detail: float) -> vec2 {
+            fn snow_layer(self, uv: vec2, t: float, scale: float, fall_spd: float, seed: float, detail: float, sparsity: float) -> vec2 {
                 let aspect = self.rect_size.x / max(self.rect_size.y, 1.0);
-                let wind = sin(t * 0.24) * 0.28;
+                let wind = sin(t * 0.22) * 0.20;
                 let mut gp = vec2(uv.x * aspect, uv.y) * scale;
                 gp.y -= t * fall_spd;
-                gp.x += wind + sin(t * 0.36 + seed * 3.1 + gp.y * 0.22) * 0.30;
+                gp.x += wind + sin(t * 0.30 + seed * 3.1 + gp.y * 0.18) * 0.22;
                 let id = floor(gp) + vec2(seed * 17.0, seed * 31.0);
                 let f = fract(gp) - 0.5;
                 let rnd = self.h21(id);
                 let rnd2 = self.h21(id + vec2(19.1, 7.3));
                 let rnd3 = self.h21(id + vec2(37.4, 13.9));
-                if (rnd < 0.48) {
+                if (rnd < sparsity) {
                     return vec2(0.0, 0.0);
                 }
                 let off = vec2(
-                    (rnd - 0.5) * 0.32 + sin(t * (0.70 + rnd2 * 0.65) + rnd * 6.28) * 0.075,
-                    (rnd2 - 0.5) * 0.32
+                    (rnd - 0.5) * 0.30 + sin(t * (0.55 + rnd2 * 0.45) + rnd * 6.28) * 0.065,
+                    (rnd2 - 0.5) * 0.30
                 );
                 let local = f - off;
                 let mut spin_dir = -1.0;
                 if (rnd2 > 0.5) {
                     spin_dir = 1.0;
                 }
-                let ang = t * (0.30 + rnd * 0.55) * spin_dir + rnd2 * 6.28;
+                let ang = t * (0.24 + rnd * 0.42) * spin_dir + rnd2 * 6.28;
                 let ca = cos(ang);
                 let sa = sin(ang);
                 let rp = vec2(local.x * ca - local.y * sa, local.x * sa + local.y * ca);
-                let mut rad = 0.044 + rnd2 * 0.040;
+                let mut rad = 0.036 + rnd2 * 0.032;
                 if (detail > 0.5) {
-                    rad = 0.110 + rnd2 * 0.080;
+                    rad = 0.082 + rnd2 * 0.056;
                 }
-                let tilt = 0.80 + 0.20 * abs(cos(t * 0.65 + rnd3 * 6.28));
+                let tilt = 0.82 + 0.18 * abs(cos(t * 0.55 + rnd3 * 6.28));
                 let tilted = vec2(rp.x, rp.y / max(tilt, 0.5));
                 let c_val = self.snowflake_crystal(tilted, rad, rnd3, detail);
-                let shimmer = 0.78 + 0.22 * sin(t * 1.8 + rnd * 12.0);
-                let glint_s = max(0.0, sin(t * 2.7 + rnd3 * 25.0));
-                let glint = glint_s * glint_s * glint_s * glint_s * 0.35;
+                let shimmer = 0.80 + 0.20 * sin(t * 1.5 + rnd * 12.0);
+                let glint_s = max(0.0, sin(t * 2.2 + rnd3 * 25.0));
+                let glint = glint_s * glint_s * glint_s * glint_s * 0.30;
                 return vec2(c_val.x * shimmer, clamp(c_val.y + glint * c_val.x, 0.0, 1.0));
             }
 
-            fn petal_layer(self, uv: vec2, t: float, scale: float, fall_spd: float, seed: float, is_maple: float) -> vec4 {
+            fn petal_layer(self, uv: vec2, t: float, scale: float, fall_spd: float, seed: float, is_maple: float, sparsity: float) -> vec4 {
                 let aspect = self.rect_size.x / max(self.rect_size.y, 1.0);
-                let wind = sin(t * 0.28 + seed) * 0.24;
+                let wind = sin(t * 0.24 + seed) * 0.18;
                 let mut gp = vec2(uv.x * aspect, uv.y) * scale;
                 gp.y -= t * fall_spd;
-                gp.x -= t * fall_spd * 0.42 - wind;
-                gp.x += sin(t * 0.50 + seed * 2.0 + gp.y * 0.28) * 0.36;
+                gp.x -= t * fall_spd * 0.36 - wind;
+                gp.x += sin(t * 0.42 + seed * 2.0 + gp.y * 0.22) * 0.28;
                 let id = floor(gp) + vec2(seed * 23.0, seed * 41.0);
                 let f = fract(gp) - 0.5;
                 let rnd = self.h21(id);
                 let rnd2 = self.h21(id + vec2(11.7, 29.4));
-                if (rnd < 0.58) {
+                if (rnd < sparsity) {
                     return vec4(0.0, rnd2, 0.0, 0.0);
                 }
                 let off = vec2(
-                    (rnd - 0.5) * 0.32 + sin(t * 0.92 + rnd2 * 6.28) * 0.085,
-                    (rnd2 - 0.5) * 0.32
+                    (rnd - 0.5) * 0.30 + sin(t * 0.72 + rnd2 * 6.28) * 0.075,
+                    (rnd2 - 0.5) * 0.30
                 );
                 let local = f - off;
-                let mut ang = t * (0.62 + rnd * 1.20) + rnd2 * 6.28;
+                let mut ang = t * (0.48 + rnd * 0.90) + rnd2 * 6.28;
                 if (is_maple > 0.5) {
                     // Pendulum rocking glide like a real falling maple leaf
-                    ang = rnd2 * 6.28 + sin(t * 1.15 + rnd * 9.0) * 0.68 + t * 0.18;
+                    ang = rnd2 * 6.28 + sin(t * 0.95 + rnd * 9.0) * 0.58 + t * 0.14;
                 }
                 let ca = cos(ang);
                 let sa = sin(ang);
                 let rp = vec2(local.x * ca - local.y * sa, local.x * sa + local.y * ca);
-                let tumble = 0.36 + 0.64 * abs(cos(t * 1.22 + rnd * 9.0));
+                let tumble = 0.40 + 0.60 * abs(cos(t * 0.95 + rnd * 9.0));
                 if (is_maple > 0.5) {
-                    let qp = vec2(rp.x / max(tumble, 0.38), rp.y);
+                    let qp = vec2(rp.x / max(tumble, 0.40), rp.y);
                     let r = length(qp);
-                    let sz = 0.120 + rnd2 * 0.072;
+                    let sz = 0.090 + rnd2 * 0.052;
                     if (r > sz * 1.25) {
                         return vec4(0.0, rnd2, 0.0, 0.0);
                     }
@@ -206,8 +212,8 @@ live_design! {
                     return vec4(mask, rnd2, grad, clamp(vein + stem_mask * 0.6, 0.0, 1.0));
                 }
                 // Authentic notched Japanese sakura petal (heart-teardrop + top V-cleft + center crease)
-                let qp = vec2(rp.x * (1.20 / max(tumble, 0.36)), rp.y);
-                let sz = 0.102 + rnd2 * 0.062;
+                let qp = vec2(rp.x * (1.20 / max(tumble, 0.38)), rp.y);
+                let sz = 0.078 + rnd2 * 0.046;
                 if (length(qp) > sz * 1.25) {
                     return vec4(0.0, rnd2, 0.0, 0.0);
                 }
@@ -234,138 +240,130 @@ live_design! {
                 let mut alpha = 0.0;
 
                 if (eff < 1.5) {
-                    // 1: Snowfall (3 crisp crystalline snowflake parallax layers + far bokeh depth flurries)
-                    let s1 = self.snow_layer(uv, t, 4.6, 0.48, 1.0, 1.0);
-                    let s2 = self.snow_layer(uv, t, 7.4, 0.35, 2.0, 1.0);
-                    let s3 = self.snow_layer(uv, t, 11.2, 0.25, 3.0, 1.0);
-                    let s4 = self.snow_layer(uv, t, 16.5, 0.17, 5.0, 0.0);
-                    let a1 = s1.x * 0.78;
-                    let a2 = s2.x * 0.56;
-                    let a3 = s3.x * 0.38;
-                    let a4 = s4.x * 0.24;
-                    alpha = clamp(a1 + a2 + a3 + a4, 0.0, 0.96);
-                    let core_mix = clamp((s1.y * a1 + s2.y * a2 + s3.y * a3 + s4.y * a4) / max(a1 + a2 + a3 + a4, 0.001), 0.0, 1.0);
-                    let dark_snow = mix(vec3(0.68, 0.87, 1.0), vec3(1.0, 1.0, 1.0), core_mix);
+                    // 1: Snowfall (calm, airy 3-layer crystalline snowflakes — never crowds the UI)
+                    let s1 = self.snow_layer(uv, t, 3.6, 0.28, 1.0, 1.0, 0.80);
+                    let s2 = self.snow_layer(uv, t, 6.2, 0.20, 2.0, 1.0, 0.82);
+                    let s3 = self.snow_layer(uv, t, 10.5, 0.13, 5.0, 0.0, 0.86);
+                    let a1 = s1.x * 0.68;
+                    let a2 = s2.x * 0.44;
+                    let a3 = s3.x * 0.20;
+                    alpha = clamp(a1 + a2 + a3, 0.0, 0.85);
+                    let core_mix = clamp((s1.y * a1 + s2.y * a2 + s3.y * a3) / max(a1 + a2 + a3, 0.001), 0.0, 1.0);
+                    let dark_snow = mix(vec3(0.70, 0.88, 1.0), vec3(1.0, 1.0, 1.0), core_mix);
                     let light_snow = mix(vec3(0.36, 0.52, 0.74), vec3(0.18, 0.30, 0.50), core_mix);
                     col = mix(dark_snow, light_snow, self.light_mode);
                 } else if (eff < 2.5) {
-                    // 2: Sakura Petals (3 depth layers of notched cherry blossom petals with 3D sheen & blush gradient)
-                    let p1 = self.petal_layer(uv, t, 4.3, 0.38, 4.0, 0.0);
-                    let p2 = self.petal_layer(uv, t, 6.8, 0.27, 7.0, 0.0);
-                    let p3 = self.petal_layer(uv, t, 10.2, 0.18, 11.0, 0.0);
+                    // 2: Sakura Petals (2 airy layers of notched cherry blossom petals)
+                    let p1 = self.petal_layer(uv, t, 3.4, 0.24, 4.0, 0.0, 0.80);
+                    let p2 = self.petal_layer(uv, t, 5.8, 0.16, 7.0, 0.0, 0.84);
                     let base_a = mix(vec3(1.0, 0.46, 0.68), vec3(0.74, 0.20, 0.40), self.light_mode);
                     let mid_a = mix(vec3(1.0, 0.78, 0.88), vec3(0.88, 0.44, 0.62), self.light_mode);
                     let tip_a = mix(vec3(1.0, 0.95, 0.98), vec3(0.96, 0.66, 0.78), self.light_mode);
                     let c1 = mix(mix(base_a, mid_a, p1.z), tip_a, clamp(p1.z * 0.7 + p1.w * 0.35, 0.0, 1.0));
                     let c2 = mix(mix(base_a, mid_a, p2.z), tip_a, clamp(p2.z * 0.65 + p2.w * 0.30, 0.0, 1.0));
-                    let c3 = mix(mid_a, tip_a, 0.55);
-                    let a1 = p1.x * 0.76;
-                    let a2 = p2.x * 0.52;
-                    let a3 = p3.x * 0.30;
-                    alpha = clamp(a1 + a2 + a3, 0.0, 0.94);
-                    col = (c1 * a1 + c2 * a2 + c3 * a3) / max(a1 + a2 + a3, 0.001);
+                    let a1 = p1.x * 0.66;
+                    let a2 = p2.x * 0.38;
+                    alpha = clamp(a1 + a2, 0.0, 0.82);
+                    col = (c1 * a1 + c2 * a2) / max(a1 + a2, 0.001);
                 } else if (eff < 3.5) {
-                    // 3: Autumn Maple Leaves (3 depth layers of 5-lobed serrated momiji with stem & veins)
-                    let m1 = self.petal_layer(uv, t, 4.0, 0.32, 9.0, 1.0);
-                    let m2 = self.petal_layer(uv, t, 6.4, 0.22, 13.0, 1.0);
-                    let m3 = self.petal_layer(uv, t, 9.6, 0.15, 17.0, 1.0);
+                    // 3: Autumn Maple Leaves (2 airy layers of 5-lobed serrated momiji with stem & veins)
+                    let m1 = self.petal_layer(uv, t, 3.2, 0.21, 9.0, 1.0, 0.82);
+                    let m2 = self.petal_layer(uv, t, 5.4, 0.14, 13.0, 1.0, 0.86);
                     let gold = vec3(1.0, 0.82, 0.32);
                     let amber = vec3(0.93, 0.44, 0.16);
                     let crimson = vec3(0.75, 0.16, 0.14);
                     let vein_col = vec3(0.46, 0.14, 0.08);
-                    let a1 = m1.x * 0.76;
-                    let a2 = m2.x * 0.52;
-                    let a3 = m3.x * 0.30;
-                    alpha = clamp(a1 + a2 + a3, 0.0, 0.94);
+                    let a1 = m1.x * 0.66;
+                    let a2 = m2.x * 0.38;
+                    alpha = clamp(a1 + a2, 0.0, 0.82);
                     let col1 = mix(mix(gold, mix(amber, crimson, m1.y), clamp(m1.z * 1.15, 0.0, 1.0)), vein_col, m1.w * 0.42);
                     let col2 = mix(mix(amber, crimson, clamp(m2.z * 0.9 + m2.y * 0.25, 0.0, 1.0)), vein_col, m2.w * 0.35);
-                    let col3 = mix(gold, amber, m3.y);
-                    col = (col1 * a1 + col2 * a2 + col3 * a3) / max(a1 + a2 + a3, 0.001);
+                    col = (col1 * a1 + col2 * a2) / max(a1 + a2, 0.001);
                 } else if (eff < 4.5) {
-                    // 4: Shooting Stars (2-layer multi-temp 4-point diffraction starfield + 4 chromatic meteors)
+                    // 4: Shooting Stars (refined sparse constellation sky + 2 calm staggered chromatic meteors)
                     let mut star_a = 0.0;
                     let mut star_col = vec3(0.0, 0.0, 0.0);
-                    for s_idx in 0..2 {
-                        let fs = float(s_idx);
-                        let sg = vec2(uv.x * aspect, uv.y) * (10.5 + fs * 8.5);
-                        let sid = floor(sg) + vec2(fs * 29.0, fs * 13.0);
+                    if (uv.y < 0.78) {
+                        let sg = vec2(uv.x * aspect, uv.y) * 9.0;
+                        let sid = floor(sg);
                         let sf = fract(sg) - 0.5;
                         let sr = self.h21(sid);
                         let sr2 = self.h21(sid + vec2(3.7, 19.3));
-                        if (sr > 0.74) {
-                            let sp = sf - vec2((sr - 0.87) * 2.1, (sr2 - 0.5) * 0.46);
+                        if (sr > 0.87) {
+                            let sp = sf - vec2((sr - 0.93) * 3.0, (sr2 - 0.5) * 0.44);
                             let sd = length(sp);
-                            let tw_b = max(0.0001, 0.5 + 0.5 * sin(t * (1.1 + sr * 2.5) + sr2 * 24.0));
+                            let tw_b = max(0.0001, 0.5 + 0.5 * sin(t * (1.0 + sr * 2.0) + sr2 * 24.0));
                             let tw = 0.30 + 0.70 * (tw_b * tw_b);
-                            let core = exp(-sd * sd * (240.0 + fs * 140.0));
-                            let cross_x = exp(-abs(sp.y) * 62.0) * exp(-abs(sp.x) * (9.0 + fs * 5.0));
-                            let cross_y = exp(-abs(sp.x) * 62.0) * exp(-abs(sp.y) * (9.0 + fs * 5.0));
-                            let sa = clamp(core + (cross_x + cross_y) * (0.62 - fs * 0.22), 0.0, 1.0) * tw * (0.58 - fs * 0.16);
+                            let core = exp(-sd * sd * 260.0);
+                            let cross_x = exp(-abs(sp.y) * 64.0) * exp(-abs(sp.x) * 10.0);
+                            let cross_y = exp(-abs(sp.x) * 64.0) * exp(-abs(sp.y) * 10.0);
+                            let sky_fade = smoothstep(0.78, 0.40, uv.y);
+                            let sa = clamp(core + (cross_x + cross_y) * 0.55, 0.0, 1.0) * tw * 0.48 * sky_fade;
                             let st_tint = mix(vec3(0.76, 0.90, 1.0), vec3(1.0, 0.93, 0.78), sr2);
-                            star_a += sa;
-                            star_col += mix(st_tint, vec3(1.0, 1.0, 1.0), core) * sa;
+                            star_a = sa;
+                            star_col = mix(st_tint, vec3(1.0, 1.0, 1.0), core) * sa;
                         }
                     }
                     let mut meteor = 0.0;
                     let mut meteor_col = vec3(0.0, 0.0, 0.0);
-                    for i in 0..4 {
+                    for i in 0..2 {
                         let fi = float(i);
-                        let speed_m = 0.17 + fi * 0.025;
-                        let cycle = fract(t * speed_m + fi * 0.27);
-                        let period_id = floor(t * speed_m + fi * 0.27);
-                        let active_m = smoothstep(0.0, 0.045, cycle) * smoothstep(0.50, 0.22, cycle);
+                        let speed_m = 0.12 + fi * 0.03;
+                        let cycle = fract(t * speed_m + fi * 0.48);
+                        let period_id = floor(t * speed_m + fi * 0.48);
+                        let active_m = smoothstep(0.0, 0.04, cycle) * smoothstep(0.42, 0.18, cycle);
                         let start = vec2(
-                            0.20 + self.h21(vec2(fi * 3.1, period_id)) * 0.78,
-                            0.03 + fi * 0.12 + self.h21(vec2(period_id, fi * 7.3)) * 0.08
+                            0.24 + self.h21(vec2(fi * 3.1, period_id)) * 0.72,
+                            0.04 + fi * 0.16 + self.h21(vec2(period_id, fi * 7.3)) * 0.08
                         );
                         let dir = normalize(vec2(-0.82, 0.57));
-                        let head = start + dir * (cycle * 1.18);
+                        let head = start + dir * (cycle * 1.10);
                         let rel = vec2((uv.x - head.x) * aspect, uv.y - head.y);
                         let proj = dot(rel, -dir);
                         let perp = length(rel + dir * proj);
-                        let tail_len = 0.28 + fi * 0.04;
+                        let tail_len = 0.26 + fi * 0.04;
                         let tail = smoothstep(0.0, 0.012, proj) * smoothstep(tail_len, 0.0, proj);
                         let h_core = exp(-length(rel) * length(rel) * 1900.0);
                         let h_flare = (exp(-abs(rel.x) * 230.0) * exp(-abs(rel.y) * 24.0)
-                            + exp(-abs(rel.y) * 230.0) * exp(-abs(rel.x) * 24.0)) * 0.72;
-                        let inner_s = exp(-perp * perp * 18000.0) * tail * 0.90;
-                        let outer_s = exp(-perp * perp * 2200.0) * tail * 0.34;
+                            + exp(-abs(rel.y) * 230.0) * exp(-abs(rel.x) * 24.0)) * 0.70;
+                        let inner_s = exp(-perp * perp * 18000.0) * tail * 0.88;
+                        let outer_s = exp(-perp * perp * 2400.0) * tail * 0.30;
                         let spark_n = self.h21(floor(vec2(proj * 95.0, perp * 140.0) + period_id * 11.0));
-                        let dust = smoothstep(0.86, 0.98, spark_n) * exp(-perp * perp * 3800.0) * tail * 0.45;
+                        let dust = smoothstep(0.88, 0.98, spark_n) * exp(-perp * perp * 3800.0) * tail * 0.40;
                         let m_val = (h_core + h_flare + inner_s + outer_s + dust) * active_m;
                         let m_tint = mix(vec3(0.54, 0.84, 1.0), vec3(1.0, 1.0, 1.0), clamp((h_core + h_flare + inner_s) * 1.2, 0.0, 1.0));
                         meteor += m_val;
                         meteor_col += m_tint * m_val;
                     }
-                    let total_w = star_a + meteor * 0.85;
-                    alpha = clamp(total_w, 0.0, 0.96);
-                    let dark_c = (star_col + meteor_col * 0.85) / max(total_w, 0.001);
+                    let total_w = star_a + meteor * 0.82;
+                    alpha = clamp(total_w, 0.0, 0.88);
+                    let dark_c = (star_col + meteor_col * 0.82) / max(total_w, 0.001);
                     col = mix(dark_c, vec3(0.34, 0.34, 0.66), self.light_mode);
                 } else if (eff < 5.5) {
-                    // 5: Fireflies (3 depth layers, warm gold + forest chartreuse bioluminescence + motion wake)
+                    // 5: Fireflies (2 calm sparse layers, warm gold + soft chartreuse bioluminescence)
                     let mut fa = 0.0;
                     let mut fc = vec3(0.0, 0.0, 0.0);
-                    for i in 0..3 {
+                    for i in 0..2 {
                         let fi = float(i);
-                        let scale = 3.6 + fi * 2.2;
+                        let scale = 3.2 + fi * 2.0;
                         let gp = vec2(uv.x * aspect, uv.y) * scale;
                         let id = floor(gp) + vec2(fi * 31.0, fi * 17.0);
                         let f = fract(gp) - 0.5;
                         let r1 = self.h21(id);
                         let r2 = self.h21(id + vec2(5.1, 13.7));
-                        if (r1 > 0.46) {
-                            let wx = 0.40 + r2 * 0.36;
-                            let wy = 0.34 + r1 * 0.34;
+                        if (r1 > 0.74) {
+                            let wx = 0.28 + r2 * 0.24;
+                            let wy = 0.24 + r1 * 0.22;
                             let pos = vec2(sin(t * wx + r1 * 6.28) * 0.28, cos(t * wy + r2 * 6.28) * 0.26);
-                            let prev_pos = vec2(sin((t - 0.16) * wx + r1 * 6.28) * 0.28, cos((t - 0.16) * wy + r2 * 6.28) * 0.26);
+                            let prev_pos = vec2(sin((t - 0.14) * wx + r1 * 6.28) * 0.28, cos((t - 0.14) * wy + r2 * 6.28) * 0.26);
                             let d = length(f - pos);
                             let d_wake = self.seg_dist(f, pos, prev_pos);
-                            let sp = max(0.0, sin(t * (0.95 + r2 * 1.35) + r1 * 18.0));
+                            let sp = max(0.0, sin(t * (0.78 + r2 * 0.95) + r1 * 18.0));
                             let pulse = sp * sp * sp;
-                            let halo = exp(-d * d * 32.0) * 0.48;
-                            let core = exp(-d * d * 420.0) * 0.90;
-                            let wake = exp(-d_wake * d_wake * 180.0) * 0.22;
-                            let w = (halo + core + wake) * pulse * (0.82 - fi * 0.16);
+                            let halo = exp(-d * d * 42.0) * 0.42;
+                            let core = exp(-d * d * 480.0) * 0.85;
+                            let wake = exp(-d_wake * d_wake * 220.0) * 0.16;
+                            let w = (halo + core + wake) * pulse * (0.76 - fi * 0.18);
                             let warm_h = vec3(1.0, 0.72, 0.18);
                             let lime_h = vec3(0.72, 0.94, 0.30);
                             let outer_h = mix(warm_h, lime_h, step(0.65, r2));
@@ -374,71 +372,69 @@ live_design! {
                             fc += ff_c * w;
                         }
                     }
-                    alpha = clamp(fa, 0.0, 0.92);
+                    alpha = clamp(fa, 0.0, 0.82);
                     col = mix(fc / max(fa, 0.001), vec3(0.84, 0.54, 0.08), self.light_mode);
                 } else if (eff < 6.5) {
-                    // 6: Gentle Rain (3 parallax wind-slanted tapered raindrop planes + bottom splash ripples)
+                    // 6: Gentle Rain (2 delicate light-drizzle planes + 3 subtle bottom splash ripples)
                     let mut ra = 0.0;
-                    for i in 0..3 {
+                    for i in 0..2 {
                         let fi = float(i);
-                        let sc = 9.5 + fi * 5.0;
-                        let rp = vec2((uv.x * aspect + uv.y * 0.22) * sc, uv.y * (sc * 0.27) - t * (4.1 - fi * 0.65));
+                        let sc = 9.0 + fi * 5.5;
+                        let rp = vec2((uv.x * aspect + uv.y * 0.20) * sc, uv.y * (sc * 0.24) - t * (3.2 - fi * 0.65));
                         let id = floor(rp) + vec2(fi * 11.0, fi * 23.0);
                         let f = fract(rp);
                         let rnd = self.h21(id);
-                        if (rnd > 0.50) {
-                            let taper_w = 0.018 + 0.032 * f.y;
+                        if (rnd > 0.76) {
+                            let taper_w = 0.014 + 0.024 * f.y;
                             let streak_x = smoothstep(taper_w, 0.0, abs(f.x - (0.2 + rnd * 0.6)));
-                            let streak_y = smoothstep(0.05, 0.85, f.y) * smoothstep(0.99, 0.90, f.y);
-                            ra += streak_x * streak_y * (0.38 - fi * 0.08);
+                            let streak_y = smoothstep(0.08, 0.86, f.y) * smoothstep(0.99, 0.90, f.y);
+                            ra += streak_x * streak_y * (0.30 - fi * 0.08);
                         }
                     }
-                    // Subtle elliptical splash ripples along the lower mist edge
-                    if (uv.y > 0.82) {
-                        for r_i in 0..5 {
+                    if (uv.y > 0.84) {
+                        for r_i in 0..3 {
                             let fr = float(r_i);
-                            let life = fract(t * 0.82 + fr * 0.21);
-                            let pid = floor(t * 0.82 + fr * 0.21);
+                            let life = fract(t * 0.72 + fr * 0.31);
+                            let pid = floor(t * 0.72 + fr * 0.31);
                             let rx = 0.08 + self.h21(vec2(fr * 9.3, pid)) * 0.84;
-                            let ry = 0.87 + self.h21(vec2(pid, fr * 5.7)) * 0.10;
+                            let ry = 0.88 + self.h21(vec2(pid, fr * 5.7)) * 0.09;
                             let dp = vec2((uv.x - rx) * aspect, (uv.y - ry) * 3.4);
-                            let rad_r = 0.008 + life * 0.042;
-                            let ring = smoothstep(0.005, 0.001, abs(length(dp) - rad_r));
+                            let rad_r = 0.007 + life * 0.036;
+                            let ring = smoothstep(0.0045, 0.001, abs(length(dp) - rad_r));
                             let fade = (1.0 - life) * (1.0 - life);
-                            ra += ring * fade * 0.34;
+                            ra += ring * fade * 0.28;
                         }
                     }
-                    alpha = clamp(ra, 0.0, 0.80);
+                    alpha = clamp(ra, 0.0, 0.65);
                     col = mix(vec3(0.82, 0.92, 1.0), vec3(0.26, 0.38, 0.58), self.light_mode);
                 } else {
-                    // 7: Soft Optical Lens Bokeh (3 layers: circular + 7-blade polygonal aperture + spherical-aberration rim)
+                    // 7: Soft Optical Lens Bokeh (2 spacious dreamy layers: circular + 7-blade aperture)
                     let mut ba = 0.0;
                     let mut bc = vec3(0.0, 0.0, 0.0);
-                    for i in 0..3 {
+                    for i in 0..2 {
                         let fi = float(i);
-                        let sc = 2.2 + fi * 1.3;
+                        let sc = 2.0 + fi * 1.4;
                         let mut gp = vec2(uv.x * aspect, uv.y) * sc;
-                        gp.y -= t * (0.072 + fi * 0.032);
-                        gp.x += sin(t * 0.13 + fi * 2.1) * 0.22;
+                        gp.y -= t * (0.055 + fi * 0.025);
+                        gp.x += sin(t * 0.11 + fi * 2.1) * 0.18;
                         let id = floor(gp) + vec2(fi * 43.0, fi * 19.0);
                         let f = fract(gp) - 0.5;
                         let r1 = self.h21(id);
                         let r2 = self.h21(id + vec2(8.3, 4.9));
-                        if (r1 > 0.46) {
+                        if (r1 > 0.74) {
                             let lp = f - vec2((r1 - 0.5) * 0.22, (r2 - 0.5) * 0.22);
                             let mut d = length(lp);
-                            // Half of the bokeh discs use authentic 7-blade camera aperture geometry
                             if (r2 > 0.52) {
                                 let sec7 = 0.8975979;
                                 let th7 = atan(lp.y, lp.x + 0.000001) + 3.14159265 + r1 * 6.28;
                                 let f7 = abs(th7 - sec7 * floor(th7 / sec7) - sec7 * 0.5);
                                 d = d * cos(f7) / 0.9009689;
                             }
-                            let rad = 0.18 + r2 * 0.17;
-                            let breath = 0.80 + 0.20 * sin(t * 0.65 + r1 * 12.0);
-                            let disc = smoothstep(rad, rad * 0.48, d) * (0.14 - fi * 0.025);
+                            let rad = 0.16 + r2 * 0.15;
+                            let breath = 0.82 + 0.18 * sin(t * 0.55 + r1 * 12.0);
+                            let disc = smoothstep(rad, rad * 0.48, d) * (0.11 - fi * 0.025);
                             let dr = (d - rad * 0.83) / max(rad * 0.10, 0.001);
-                            let rim = exp(-(dr * dr)) * (0.15 - fi * 0.025);
+                            let rim = exp(-(dr * dr)) * (0.12 - fi * 0.025);
                             let w = (disc + rim) * smoothstep(rad * 1.06, rad * 0.92, d) * breath;
                             ba += w;
                             let warm_c = mix(self.accent.xyz, vec3(1.0, 0.91, 0.78), r2);
@@ -447,12 +443,202 @@ live_design! {
                             bc += tint * w;
                         }
                     }
-                    alpha = clamp(ba, 0.0, 0.72);
+                    alpha = clamp(ba, 0.0, 0.52);
                     col = bc / max(ba, 0.001);
                 }
 
-                let fa = clamp(alpha * self.intensity * 0.86, 0.0, 0.78);
-                return vec4(clamp(col, 0.0, 1.0) * fa, fa);
+                // Gently soften the central reading area so library tracks/lyrics stay crisp & unobstructed
+                let edge_bias = 0.54 + 0.46 * smoothstep(0.16, 0.56, length(uv - vec2(0.5, 0.5)));
+                let mut fa = clamp(alpha * self.intensity * 0.62 * edge_bias, 0.0, 0.52);
+                let mut out_rgb = clamp(col, 0.0, 1.0) * fa;
+
+                // Interactive seasonal accumulation clinging along top edges of Desktop UI bars/pills
+                let px = uv * self.rect_size;
+                let l0 = self.eval_ledge(px, self.ledge0, eff, t, 1.7);
+                let l1 = self.eval_ledge(px, self.ledge1, eff, t, 4.3);
+                if (l0.w > 0.002) {
+                    out_rgb = l0.xyz + out_rgb * (1.0 - l0.w);
+                    fa = clamp(l0.w + fa * (1.0 - l0.w), 0.0, 1.0);
+                }
+                if (l1.w > 0.002) {
+                    out_rgb = l1.xyz + out_rgb * (1.0 - l1.w);
+                    fa = clamp(l1.w + fa * (1.0 - l1.w), 0.0, 1.0);
+                }
+                return vec4(out_rgb, fa);
+            }
+
+            fn eval_ledge(self, px: vec2, ledge: vec4, eff: float, t: float, seed: float) -> vec4 {
+                let width = ledge.y - ledge.x;
+                if (width < 24.0 || ledge.z < 1.0) {
+                    return vec4(0.0, 0.0, 0.0, 0.0);
+                }
+                // Distance above the top rim of the UI bar/pill (dy > 0 is above the rim)
+                let dy = ledge.z - px.y;
+                if (dy < -3.5 || dy > 15.0) {
+                    return vec4(0.0, 0.0, 0.0, 0.0);
+                }
+                let x_in = px.x - ledge.x;
+                if (x_in < -4.0 || x_in > width + 4.0) {
+                    return vec4(0.0, 0.0, 0.0, 0.0);
+                }
+                let corner = max(ledge.w * 1.4, 8.0);
+                let end_taper = smoothstep(0.0, corner, x_in) * smoothstep(0.0, corner, width - x_in);
+                if (end_taper <= 0.005) {
+                    return vec4(0.0, 0.0, 0.0, 0.0);
+                }
+                // Interactive mouse-brush dip: cursor gently parts snow/petals/leaves along the ledge
+                let b_dx = px.x - self.brush_x;
+                let b_dy = ledge.z - self.brush_y;
+                let brush_dip = exp(-(b_dx * b_dx) / 1450.0) * exp(-(b_dy * b_dy) / 1200.0) * self.brush_amt;
+                let lvl = clamp(self.accum * (1.0 - brush_dip * 0.92), 0.0, 1.0);
+                let inten = clamp(self.intensity, 0.15, 1.0);
+
+                if (eff < 1.5) {
+                    // 1: Snowfall — pillowy organic undulating snow cap hugging the rounded rim
+                    let h_px = (3.4 + 1.35 * sin(x_in * 0.042 + seed)
+                        + 0.85 * sin(x_in * 0.105 - seed * 2.1)
+                        + 0.45 * sin(x_in * 0.23 + seed * 3.7)) * end_taper * lvl * (0.55 + 0.45 * inten);
+                    let top_edge = smoothstep(h_px + 1.1, h_px - 0.8, dy);
+                    let bot_edge = smoothstep(-1.4, 0.6, dy);
+                    let mask = top_edge * bot_edge;
+                    if (mask <= 0.004) {
+                        return vec4(0.0, 0.0, 0.0, 0.0);
+                    }
+                    let crest = clamp(dy / max(h_px, 0.8), 0.0, 1.0);
+                    let spark_n = self.h21(vec2(floor(x_in * 0.25), floor(seed * 10.0)));
+                    let spark_w = max(0.0, sin(t * 2.4 + spark_n * 18.0));
+                    let glint = spark_w * spark_w * spark_w * spark_w * smoothstep(0.65, 1.0, crest) * step(0.80, spark_n);
+                    let dark_c = mix(vec3(0.60, 0.78, 0.96), vec3(0.97, 0.99, 1.0), smoothstep(0.0, 0.72, crest));
+                    let light_c = mix(vec3(0.42, 0.58, 0.78), vec3(0.94, 0.97, 1.0), smoothstep(0.0, 0.65, crest));
+                    let rgb = clamp(mix(dark_c, light_c, self.light_mode) + vec3(0.18, 0.20, 0.24) * glint, 0.0, 1.0);
+                    let a = clamp(mask * (0.86 * inten + 0.12), 0.0, 0.94);
+                    return vec4(rgb * a, a);
+                } else if (eff < 2.5) {
+                    // 2: Sakura — fallen pink cherry blossom petals perched naturally along the rim
+                    let cell_x = x_in / 17.0;
+                    let cid = floor(cell_x);
+                    let fx = fract(cell_x) - 0.5;
+                    let r1 = self.h21(vec2(cid, seed * 7.1));
+                    let r2 = self.h21(vec2(cid + 13.7, seed * 3.3));
+                    if (r1 < 0.28 || lvl < 0.15) {
+                        return vec4(0.0, 0.0, 0.0, 0.0);
+                    }
+                    let px_c = (fx - (r2 - 0.5) * 0.30) * 17.0;
+                    let py_c = dy - (1.4 + r1 * 2.4) * end_taper * lvl;
+                    let ang = (r2 - 0.5) * 0.95 + sin(t * 1.4 + cid) * 0.06;
+                    let ca = cos(ang);
+                    let sa = sin(ang);
+                    let lp = vec2(px_c * ca - py_c * sa, px_c * sa + py_c * ca);
+                    let el = length(vec2(lp.x * 0.20, lp.y * 0.55));
+                    let notch = smoothstep(0.45, 0.05, abs(lp.x * 0.25)) * smoothstep(0.25, 0.75, lp.y * 0.45);
+                    let mask = clamp(smoothstep(1.0, 0.52, el) - notch * 0.6, 0.0, 1.0) * end_taper * smoothstep(-1.2, 0.4, dy);
+                    let base_c = mix(vec3(1.0, 0.56, 0.74), vec3(0.80, 0.26, 0.46), self.light_mode);
+                    let tip_c = mix(vec3(1.0, 0.91, 0.95), vec3(0.96, 0.62, 0.76), self.light_mode);
+                    let rgb = mix(base_c, tip_c, r2);
+                    let a = clamp(mask * 0.80 * lvl * inten, 0.0, 0.88);
+                    return vec4(rgb * a, a);
+                } else if (eff < 3.5) {
+                    // 3: Autumn Maple — fallen golden/amber/crimson leaves resting along the rim
+                    let cell_x = x_in / 22.0;
+                    let cid = floor(cell_x);
+                    let fx = fract(cell_x) - 0.5;
+                    let r1 = self.h21(vec2(cid, seed * 11.3));
+                    let r2 = self.h21(vec2(cid + 7.9, seed * 5.7));
+                    if (r1 < 0.34 || lvl < 0.15) {
+                        return vec4(0.0, 0.0, 0.0, 0.0);
+                    }
+                    let px_c = (fx - (r2 - 0.5) * 0.26) * 22.0;
+                    let py_c = dy - (1.8 + r1 * 2.8) * end_taper * lvl;
+                    let ang = (r2 - 0.5) * 1.1;
+                    let ca = cos(ang);
+                    let sa = sin(ang);
+                    let lp = vec2(px_c * ca - py_c * sa, (px_c * sa + py_c * ca) * 1.65);
+                    let r = length(lp);
+                    let th = atan(lp.y, lp.x + 0.0001);
+                    let lobes = 4.6 + 2.4 * (0.5 + 0.5 * cos(5.0 * th));
+                    let mask = smoothstep(lobes, lobes * 0.55, r) * end_taper * smoothstep(-1.2, 0.5, dy);
+                    let gold = vec3(1.0, 0.80, 0.30);
+                    let amber = vec3(0.92, 0.44, 0.16);
+                    let crim = vec3(0.76, 0.18, 0.15);
+                    let rgb = mix(gold, mix(amber, crim, r1), r2);
+                    let a = clamp(mask * 0.82 * lvl * inten, 0.0, 0.90);
+                    return vec4(rgb * a, a);
+                } else if (eff < 4.5) {
+                    // 4: Shooting Stars — delicate stardust frost sheen & twinkling micro-glints on rim
+                    let sheen = exp(-(dy * dy) / 2.2) * end_taper * 0.28;
+                    let cell_x = x_in / 38.0;
+                    let cid = floor(cell_x);
+                    let fx = (fract(cell_x) - 0.5) * 38.0;
+                    let r1 = self.h21(vec2(cid, seed * 19.1));
+                    let mut star = 0.0;
+                    if (r1 > 0.62) {
+                        let tw_b = max(0.0001, 0.5 + 0.5 * sin(t * (1.8 + r1 * 2.0) + cid * 3.7));
+                        let tw = tw_b * tw_b;
+                        let sd = length(vec2(fx, dy - 0.6));
+                        let sp = exp(-sd * sd * 0.45) + exp(-abs(dy - 0.6) * 1.9) * exp(-abs(fx) * 0.22) * 0.6;
+                        star = clamp(sp, 0.0, 1.0) * tw * end_taper * 0.72;
+                    }
+                    let a = clamp((sheen + star) * inten, 0.0, 0.85);
+                    let rgb = mix(vec3(0.76, 0.90, 1.0), vec3(0.42, 0.40, 0.72), self.light_mode);
+                    return vec4(rgb * a, a);
+                } else if (eff < 5.5) {
+                    // 5: Fireflies — 2-3 perched bioluminescent fireflies gently pulsing along the rim
+                    let cell_x = x_in / 86.0;
+                    let cid = floor(cell_x);
+                    let fx = (fract(cell_x) - 0.5) * 86.0;
+                    let r1 = self.h21(vec2(cid, seed * 23.7));
+                    if (r1 < 0.62) {
+                        return vec4(0.0, 0.0, 0.0, 0.0);
+                    }
+                    let px_c = fx - sin(t * 0.45 + cid * 4.1) * 10.0;
+                    let py_c = dy - (2.4 + 2.0 * sin(t * 0.9 + cid * 2.3));
+                    let d = length(vec2(px_c, py_c));
+                    let sp = max(0.0, sin(t * (1.0 + r1 * 1.1) + cid * 5.2));
+                    let pulse = sp * sp * sp;
+                    let glow = (exp(-(d * d) / 28.0) * 0.45 + exp(-(d * d) / 3.2) * 0.85) * pulse * end_taper;
+                    let rgb = mix(vec3(1.0, 0.74, 0.18), vec3(1.0, 0.99, 0.90), exp(-(d * d) / 5.0));
+                    let a = clamp(glow * inten, 0.0, 0.90);
+                    return vec4(rgb * a, a);
+                } else if (eff < 6.5) {
+                    // 6: Gentle Rain — glistening wet rim + water droplet beads + popping micro-splashes
+                    let sheen = exp(-(dy * dy) / 1.8) * end_taper * 0.34;
+                    let cell_x = x_in / 20.0;
+                    let cid = floor(cell_x);
+                    let fx = (fract(cell_x) - 0.5) * 20.0;
+                    let r1 = self.h21(vec2(cid, seed * 17.3));
+                    let mut bead = 0.0;
+                    let mut spec = 0.0;
+                    if (r1 > 0.35 && lvl > 0.12) {
+                        let br = (1.6 + r1 * 1.8) * lvl;
+                        let d_b = length(vec2(fx * 0.75, dy - br * 0.45));
+                        bead = smoothstep(br, br * 0.45, d_b) * smoothstep(-0.6, 0.2, dy) * 0.58;
+                        spec = smoothstep(br * 0.5, 0.0, length(vec2(fx + br * 0.35, dy - br * 0.65))) * 0.45;
+                    }
+                    // Periodic tiny water splash bouncing upward from the rim
+                    let s_cell = x_in / 64.0;
+                    let sid = floor(s_cell);
+                    let sx = (fract(s_cell) - 0.5) * 64.0;
+                    let sr = self.h21(vec2(sid, seed * 29.3));
+                    let life = fract(t * (0.95 + sr * 0.45) + sr * 7.3);
+                    let mut splash = 0.0;
+                    if (sr > 0.55 && life < 0.45) {
+                        let u_s = life / 0.45;
+                        let arch_y = (u_s * (1.0 - u_s)) * 28.0;
+                        let spread = u_s * 11.0;
+                        let d1 = length(vec2(sx - spread, dy - arch_y));
+                        let d2 = length(vec2(sx + spread, dy - arch_y));
+                        splash = (smoothstep(1.6, 0.4, d1) + smoothstep(1.6, 0.4, d2)) * (1.0 - u_s) * 0.65;
+                    }
+                    let a = clamp((sheen + bead + splash) * end_taper * inten, 0.0, 0.85);
+                    let base_w = mix(vec3(0.76, 0.89, 1.0), vec3(0.28, 0.42, 0.62), self.light_mode);
+                    let rgb = clamp(base_w + vec3(0.24, 0.24, 0.24) * spec, 0.0, 1.0);
+                    return vec4(rgb * a, a);
+                } else {
+                    // 7: Soft Bokeh — subtle warm optical rim-glow hugging the top edge
+                    let glow = exp(-(dy * dy) / 5.5) * end_taper * 0.26 * inten;
+                    let rgb = mix(self.accent.xyz, vec3(1.0, 0.94, 0.86), 0.45);
+                    return vec4(rgb * glow, glow);
+                }
             }
         }
     }
@@ -2966,10 +3152,23 @@ pub struct DrawSeasonalOverlay {
     phase: f32,
     #[live(0.0_f32)]
     light_mode: f32,
+    #[live]
+    ledge0: Vec4,
+    #[live]
+    ledge1: Vec4,
+    #[live(0.45_f32)]
+    accum: f32,
+    #[live(-1000.0_f32)]
+    brush_x: f32,
+    #[live(-1000.0_f32)]
+    brush_y: f32,
+    #[live(0.0_f32)]
+    brush_amt: f32,
 }
 
-/// Non-interactive, zero-texture GPU seasonal ambient particle overlay.
-/// Emits 0 GPU vertices and stops its timer completely when `effect_id == 0` or hidden/minimized.
+/// Non-interactive, zero-texture GPU seasonal ambient particle overlay driven by native VSync
+/// (`NextFrame`) for butter-smooth 60/120/144 Hz motion. Emits 0 GPU vertices and stops scheduling
+/// frames completely when `effect_id == 0` or hidden/minimized.
 #[derive(Live, LiveHook, Widget)]
 pub struct FerricSeasonalOverlay {
     #[walk]
@@ -2982,29 +3181,77 @@ pub struct FerricSeasonalOverlay {
     #[rust(1.0_f32)]
     speed: f32,
     #[rust]
-    anim_timer: Timer,
+    anim_frame: NextFrame,
+    #[rust]
+    frame_scheduled: bool,
+    #[rust]
+    last_anim_t: f64,
 }
 
 impl FerricSeasonalOverlay {
-    fn sync_timer(&mut self, cx: &mut Cx) {
+    fn sync_frame(&mut self, cx: &mut Cx) {
         let want = self.active && self.draw_bg.effect_id >= 0.5 && self.draw_bg.intensity > 0.01;
-        if want && self.anim_timer.is_empty() {
-            self.anim_timer = cx.start_interval(0.033);
-        } else if !want && !self.anim_timer.is_empty() {
-            cx.stop_timer(self.anim_timer);
-            self.anim_timer = Timer::empty();
+        if want && !self.frame_scheduled {
+            self.frame_scheduled = true;
+            self.last_anim_t = 0.0;
+            self.anim_frame = cx.new_next_frame();
+        } else if !want && self.frame_scheduled {
+            self.frame_scheduled = false;
+            self.last_anim_t = 0.0;
+            self.anim_frame = NextFrame::default();
         }
     }
 }
 
 impl Widget for FerricSeasonalOverlay {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
-        if self.anim_timer.is_event(event).is_some() {
-            if !self.active || self.draw_bg.effect_id < 0.5 || self.draw_bg.intensity <= 0.01 {
-                self.sync_timer(cx);
+        // Passive mouse-move observer: brushes snow/petals/leaves apart along UI ledges without
+        // stealing or intercepting any clicks from underlying controls.
+        if self.active
+            && self.draw_bg.effect_id >= 0.5
+            && let Event::MouseMove(mm) = event
+        {
+            let ov = self.draw_bg.area().rect(cx);
+            if ov.size.x > 10.0 && ov.size.y > 10.0 {
+                let lx = (mm.abs.x - ov.pos.x) as f32;
+                let ly = (mm.abs.y - ov.pos.y) as f32;
+                let near_ledge = |l: Vec4| -> bool {
+                    l.y > l.x + 24.0
+                        && lx >= l.x - 18.0
+                        && lx <= l.y + 18.0
+                        && (ly - l.z).abs() <= 26.0
+                };
+                if near_ledge(self.draw_bg.ledge0) || near_ledge(self.draw_bg.ledge1) {
+                    self.draw_bg.brush_x = lx;
+                    self.draw_bg.brush_y = ly;
+                    self.draw_bg.brush_amt = 1.0;
+                }
+            }
+        }
+        if let Some(nf) = self.anim_frame.is_event(event) {
+            let want =
+                self.active && self.draw_bg.effect_id >= 0.5 && self.draw_bg.intensity > 0.01;
+            if !want {
+                self.frame_scheduled = false;
+                self.last_anim_t = 0.0;
+                self.anim_frame = NextFrame::default();
                 return;
             }
-            self.draw_bg.phase = (self.draw_bg.phase + 0.033 * self.speed) % 6283.18;
+            let dt = if self.last_anim_t > 0.0 {
+                (nf.time - self.last_anim_t).clamp(0.001, 0.05)
+            } else {
+                0.016
+            };
+            self.last_anim_t = nf.time;
+            let dt_f = dt as f32;
+            self.draw_bg.phase = (self.draw_bg.phase + dt_f * self.speed) % 6283.18;
+            if self.draw_bg.accum < 1.0 {
+                self.draw_bg.accum = (self.draw_bg.accum + dt_f * 0.055 * self.speed).min(1.0);
+            }
+            if self.draw_bg.brush_amt > 0.0 {
+                self.draw_bg.brush_amt = (self.draw_bg.brush_amt - dt_f * 0.16).max(0.0);
+            }
+            self.anim_frame = cx.new_next_frame();
             self.draw_bg.redraw(cx);
         }
     }
@@ -3052,17 +3299,47 @@ impl FerricSeasonalOverlayRef {
                 || (inner.draw_bg.accent.x - accent.x).abs() > 0.01
                 || (inner.draw_bg.accent.y - accent.y).abs() > 0.01
                 || (inner.draw_bg.accent.z - accent.z).abs() > 0.01;
+            let effect_switched = (inner.draw_bg.effect_id - next_id).abs() > 0.1;
             inner.active = params.active;
             inner.speed = next_spd;
             inner.draw_bg.effect_id = next_id;
             inner.draw_bg.intensity = next_int;
             inner.draw_bg.light_mode = next_lm;
             inner.draw_bg.accent = accent;
-            inner.sync_timer(cx);
+            if effect_switched {
+                inner.draw_bg.accum = 0.30;
+                inner.draw_bg.brush_amt = 0.0;
+            }
+            inner.sync_frame(cx);
             if changed {
                 inner.draw_bg.redraw(cx);
             }
         }
+    }
+
+    pub fn set_ledges(&self, cx: &mut Cx, ledge0: Vec4, ledge1: Vec4) {
+        if let Some(mut inner) = self.borrow_mut() {
+            let diff = (inner.draw_bg.ledge0.x - ledge0.x).abs()
+                + (inner.draw_bg.ledge0.y - ledge0.y).abs()
+                + (inner.draw_bg.ledge0.z - ledge0.z).abs()
+                + (inner.draw_bg.ledge1.x - ledge1.x).abs()
+                + (inner.draw_bg.ledge1.y - ledge1.y).abs()
+                + (inner.draw_bg.ledge1.z - ledge1.z).abs();
+            if diff > 0.5 {
+                inner.draw_bg.ledge0 = ledge0;
+                inner.draw_bg.ledge1 = ledge1;
+                if inner.active && inner.draw_bg.effect_id >= 0.5 {
+                    inner.draw_bg.redraw(cx);
+                }
+            }
+        }
+    }
+
+    pub fn overlay_rect(&self, cx: &Cx) -> Rect {
+        if let Some(inner) = self.borrow() {
+            return inner.draw_bg.area().rect(cx);
+        }
+        Rect::default()
     }
 }
 

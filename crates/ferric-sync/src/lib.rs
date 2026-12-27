@@ -123,15 +123,26 @@ impl QueueEntry {
     /// Convert a wire descriptor into a playable [`Track`] (online resolution if no local path exists).
     #[must_use]
     pub fn into_track(self) -> Track {
-        let source = if self.youtube_video_id.is_some() || self.track_id.starts_with("yt:") {
-            TrackSource::YouTubeMusic
-        } else if self.spotify_id.is_some() || self.track_id.starts_with("sp:") {
+        let source = if self.spotify_id.is_some()
+            || self.track_id.starts_with("sp:")
+            || self.track_id.starts_with("spotify:")
+        {
             TrackSource::Spotify
+        } else if self.youtube_video_id.is_some() || self.track_id.starts_with("yt:") {
+            TrackSource::YouTubeMusic
         } else if self.track_id.starts_with("subsonic:") {
             TrackSource::Subsonic
         } else {
             TrackSource::Local
         };
+        let resolved_vid = self
+            .youtube_video_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.track_id
+                    .strip_prefix("yt:video:")
+                    .map(ToOwned::to_owned)
+            });
         Track {
             id: self.track_id,
             title: self.title,
@@ -150,7 +161,7 @@ impl QueueEntry {
             bitrate_kbps: 128,
             isrc: None,
             spotify_id: self.spotify_id,
-            youtube_video_id: self.youtube_video_id,
+            youtube_video_id: resolved_vid,
             thumbnail_url: self.thumbnail_url,
             replay_gain_db: 0,
             liked: false,
@@ -198,6 +209,8 @@ pub struct SessionState {
     pub track_artist: String,
     #[serde(default)]
     pub track_thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub track_youtube_video_id: Option<String>,
     #[serde(default)]
     pub duration_ms: u64,
     pub base_position_ms: u64,

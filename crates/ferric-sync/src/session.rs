@@ -1307,15 +1307,25 @@ impl EngineRunner {
                             .as_ref()
                             .map(|t| t.track_id.clone());
                         let next_track = snap.current_track.as_ref().map(|t| t.track_id.clone());
+                        let prev_vid = self
+                            .local_playback
+                            .current_track
+                            .as_ref()
+                            .and_then(|t| t.youtube_video_id.clone());
+                        let next_vid = snap
+                            .current_track
+                            .as_ref()
+                            .and_then(|t| t.youtube_video_id.clone());
                         let queue_changed = self.local_playback.queue.len() != snap.queue.len()
                             || self.local_playback.current_index != snap.current_index
                             || prev_track != next_track
-                            || self
-                                .local_playback
-                                .queue
-                                .iter()
-                                .zip(snap.queue.iter())
-                                .any(|(a, b)| a.track_id != b.track_id);
+                            || prev_vid != next_vid
+                            || self.local_playback.queue.iter().zip(snap.queue.iter()).any(
+                                |(a, b)| {
+                                    a.track_id != b.track_id
+                                        || a.youtube_video_id != b.youtube_video_id
+                                },
+                            );
 
                         self.local_playback = *snap;
                         // Claim active speaker authority on explicit play transition outside post-yield fade guard.
@@ -2874,6 +2884,7 @@ impl EngineRunner {
                             || prev.track_title != st.track_title
                             || prev.track_artist != st.track_artist
                             || prev.track_thumbnail_url != st.track_thumbnail_url
+                            || prev.track_youtube_video_id != st.track_youtube_video_id
                             || prev.duration_ms != st.duration_ms
                             || (prev.volume_norm - st.volume_norm).abs() > 0.015
                             || prev.repeat_mode != st.repeat_mode
@@ -3394,6 +3405,7 @@ impl EngineRunner {
             track_title: cur.map(|t| t.title.clone()).unwrap_or_default(),
             track_artist: cur.map(|t| t.artist.clone()).unwrap_or_default(),
             track_thumbnail_url: cur.and_then(|t| t.thumbnail_url.clone()),
+            track_youtube_video_id: cur.and_then(|t| t.youtube_video_id.clone()),
             duration_ms: cur.map(|t| t.duration_ms).unwrap_or(0),
             base_position_ms: self.local_playback.position_ms,
             anchor_utc_ms: if self.local_playback.anchor_utc_ms > 0 {
@@ -5043,6 +5055,7 @@ mod tests {
             track_title: "t10".to_string(),
             track_artist: "A".to_string(),
             track_thumbnail_url: None,
+            track_youtube_video_id: None,
             duration_ms: 1_000,
             base_position_ms: 0,
             anchor_utc_ms: now_anchor,
@@ -5198,6 +5211,7 @@ mod tests {
                     track_title: entry.title.clone(),
                     track_artist: entry.artist.clone(),
                     track_thumbnail_url: None,
+                    track_youtube_video_id: entry.youtube_video_id.clone(),
                     duration_ms: entry.duration_ms,
                     base_position_ms: 10_000,
                     anchor_utc_ms: unix_now_utc_ms(),

@@ -4936,15 +4936,215 @@ pub fn search_music(session: &YtmSession, query: &str, limit: usize) -> Provider
     Ok(tracks)
 }
 
+/// Normalize title/artist strings for deterministic cross-platform track matching.
+fn normalize_match_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Strip parenthetical/bracketed `(feat. ...)` or `[feat. ...]` segments for core-title matching.
+fn strip_feat_segments(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut base = raw;
+    for marker in [" (feat.", " [feat.", " (ft.", " [ft.", " feat. ", " ft. "] {
+        if let Some(pos) = lower.find(marker) {
+            base = &raw[..pos];
+            break;
+        }
+    }
+    normalize_match_text(base)
+}
+
+const TRACK_VARIANT_TAGS: &[&str] = &[
+    "remix",
+    "live",
+    "acoustic",
+    "karaoke",
+    "instrumental",
+    "cover",
+    "sped up",
+    "speed up",
+    "slowed",
+    "reverb",
+    "nightcore",
+    "8d",
+    "extended",
+    "mashup",
+    "tribute",
+    "parody",
+    "lofi",
+    "lo fi",
+    "orchestral",
+    "piano",
+    "guitar cover",
+    "clean",
+    "censored",
+    "vip",
+    "bootleg",
+    "demo",
+    "unplugged",
+    "concert",
+    "tour",
+    "performance",
+    "tiktok",
+    "music video",
+    "official video",
+    "lyric video",
+    "lyrics",
+];
+
+fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+    let padded_h = format!(" {haystack} ");
+    let padded_p = format!(" {phrase} ");
+    padded_h.contains(&padded_p)
+}
+
+/// Deterministically rank YouTube Music song candidates against `(artist, title, duration_ms)` so
+/// Desktop and Android consistently pick the original studio track instead of a remix/live/cover/MV.
+#[must_use]
+pub fn select_best_matching_video_id(
+    candidates: &[Track],
+    target_artist: &str,
+    target_title: &str,
+    target_duration_ms: u64,
+) -> Option<String> {
+    let norm_t = normalize_match_text(target_title);
+    let core_t = strip_feat_segments(target_title);
+    let norm_a = normalize_match_text(target_artist);
+    let primary_a = target_artist
+        .split([',', '&', '×', ';'])
+        .next()
+        .map(normalize_match_text)
+        .unwrap_or_default();
+    let artist_tokens: Vec<&str> = norm_a
+        .split_whitespace()
+        .filter(|w| w.len() >= 2 && *w != "the" && *w != "and" && *w != "feat" && *w != "ft")
+        .collect();
+
+    let mut best: Option<(i32, String)> = None;
+    for (rank, cand) in candidates.iter().enumerate() {
+        let Some(vid) = cand
+            .youtube_video_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let c_title = normalize_match_text(&cand.title);
+        let c_core = strip_feat_segments(&cand.title);
+        let c_artist = normalize_match_text(&cand.artist);
+        let c_album = normalize_match_text(&cand.album);
+        let c_meta = format!("{c_title} {c_album}");
+
+        let mut score: i32 = (candidates.len().saturating_sub(rank) as i32).min(12) * 2;
+
+        // 1. Title fidelity
+        if !norm_t.is_empty() {
+            if c_title == norm_t {
+                score += 95;
+            } else if !core_t.is_empty() && c_core == core_t {
+                score += 80;
+            } else if !core_t.is_empty() && (c_title.contains(&core_t) || core_t.contains(&c_core))
+            {
+                score += 42;
+            } else {
+                score -= 75;
+            }
+        }
+
+        // 2. Artist fidelity
+        if !primary_a.is_empty() {
+            if c_artist == primary_a
+                || c_artist.contains(&primary_a)
+                || primary_a.contains(&c_artist)
+            {
+                score += 65;
+            } else if !artist_tokens.is_empty() {
+                let matched = artist_tokens
+                    .iter()
+                    .filter(|tok| contains_word_phrase(&c_artist, tok))
+                    .count();
+                if matched > 0 {
+                    score += (matched as i32 * 25).min(55);
+                } else {
+                    score -= 70;
+                }
+            }
+        }
+
+        // 3. Variant / remix / live / cover / slowed / sped-up guard
+        for tag in TRACK_VARIANT_TAGS {
+            let wanted = contains_word_phrase(&norm_t, tag);
+            let present = contains_word_phrase(&c_meta, tag);
+            match (wanted, present) {
+                (false, true) => score -= 120,
+                (true, true) => score += 45,
+                (true, false) => score -= 45,
+                (false, false) => {}
+            }
+        }
+
+        // 4. Studio duration proximity (strongest differentiator between studio master vs MV/remix/live)
+        if target_duration_ms > 15_000 && cand.duration_ms > 15_000 {
+            let diff = target_duration_ms.abs_diff(cand.duration_ms);
+            if diff <= 3_000 {
+                score += 75;
+            } else if diff <= 8_000 {
+                score += 48;
+            } else if diff <= 15_000 {
+                score += 15;
+            } else if diff > 50_000 {
+                score -= 95;
+            } else if diff > 25_000 {
+                score -= 48;
+            }
+        }
+
+        if best.as_ref().is_none_or(|(best_s, _)| score > *best_s) {
+            best = Some((score, vid.to_string()));
+        }
+    }
+    best.map(|(_, vid)| vid)
+}
+
+/// Find the best matching YouTube Music `videoId` for a Spotify/local metadata track using exact
+/// title, artist, variant-guard, and studio duration scoring.
+pub fn resolve_best_video_id_for_track_with_duration(
+    session: &YtmSession,
+    artist: &str,
+    title: &str,
+    target_duration_ms: u64,
+) -> ProviderResult<Option<String>> {
+    let query = format!("{artist} {title}").trim().to_string();
+    let hits = search_music(session, &query, 10)?;
+    Ok(select_best_matching_video_id(
+        &hits,
+        artist,
+        title,
+        target_duration_ms,
+    ))
+}
+
 /// Find the best matching YouTube Music `videoId` for a Spotify/local metadata track so it can stream immediately.
 pub fn resolve_best_video_id_for_track(
     session: &YtmSession,
     artist: &str,
     title: &str,
 ) -> ProviderResult<Option<String>> {
-    let query = format!("{artist} {title}").trim().to_string();
-    let hits = search_music(session, &query, 5)?;
-    Ok(hits.into_iter().find_map(|t| t.youtube_video_id))
+    resolve_best_video_id_for_track_with_duration(session, artist, title, 0)
 }
 
 /// Fetch signed-in Google account name, Liked Songs, Playlists, and personalized Home feed.
@@ -6089,15 +6289,18 @@ fn extract_video_streams_from_player(
             let height = fmt.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
             let width = fmt.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
             let bitrate = fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let tier = match height {
+            let fps = fmt.get("fps").and_then(Value::as_u64).unwrap_or(30) as u32;
+            // Classify cinema-aspect widescreen MVs (e.g. 1920x800 2.39:1) by effective 16:9 tier.
+            let eff_height = height.max(width.saturating_mul(9) / 16);
+            let tier = match eff_height {
                 320..=400 => VideoQuality::P360,
                 401..=540 => VideoQuality::P480,
                 541..=800 => VideoQuality::P720,
                 801..=1200 => VideoQuality::P1080,
                 _ => continue,
             };
-            // Strongly prefer H.264 MP4 (`avc1`) for universal DXVA hardware decode in WebView2,
-            // falling back to VP9 WebM if unavailable.
+            // Strongly prefer H.264 MP4 (`avc1`) for universal DXVA/MediaCodec hardware decode,
+            // falling back to VP9 WebM if unavailable, and preferring higher bitrate + 60fps.
             let codec_rank = if mime.contains("avc1") {
                 3_000_000_u32
             } else if mime.starts_with("video/mp4") && !mime.contains("av01") {
@@ -6107,7 +6310,9 @@ fn extract_video_streams_from_player(
             } else {
                 250_000_u32
             };
-            let score = codec_rank.saturating_add(bitrate / 1_000);
+            let score = codec_rank
+                .saturating_add(bitrate / 1_000)
+                .saturating_add(fps.min(60) * 15);
             let opt = VideoStreamOption {
                 quality: tier,
                 label: tier.label().to_string(),
@@ -8888,6 +9093,62 @@ mod tests {
         assert!(is_player_auth_rejection(&ProviderError::Http(
             "YouTube player returned HTTP 403".to_string()
         )));
+    }
+
+    #[test]
+    fn select_best_matching_video_id_prefers_original_studio_over_remix_live_or_mv() {
+        let mk = |vid: &str, title: &str, artist: &str, dur_ms: u64| Track {
+            id: format!("yt:video:{vid}"),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: "24K Magic".to_string(),
+            duration_ms: dur_ms,
+            path: None,
+            source: TrackSource::YouTubeMusic,
+            codec: "OPUS".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 128,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: Some(vid.to_string()),
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+        let candidates = vec![
+            mk(
+                "remix_vid",
+                "24K Magic (R3hab Remix)",
+                "Bruno Mars",
+                204_000,
+            ),
+            mk(
+                "mv_vid",
+                "24K Magic (Official Music Video)",
+                "Bruno Mars",
+                274_000,
+            ),
+            mk("orig_vid", "24K Magic", "Bruno Mars", 226_000),
+            mk("live_vid", "24K Magic (Live)", "Bruno Mars", 248_000),
+        ];
+        // Studio track duration (3:46 = 226_000 ms) must win even if remix/MV ranked higher
+        assert_eq!(
+            select_best_matching_video_id(&candidates, "Bruno Mars", "24K Magic", 225_983)
+                .as_deref(),
+            Some("orig_vid")
+        );
+        // Explicitly requesting Remix must still select the Remix
+        assert_eq!(
+            select_best_matching_video_id(
+                &candidates,
+                "Bruno Mars",
+                "24K Magic (R3hab Remix)",
+                204_000
+            )
+            .as_deref(),
+            Some("remix_vid")
+        );
     }
 
     #[test]

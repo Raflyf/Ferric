@@ -151,25 +151,82 @@ object LoginHostAllowlist {
   if (window.__ferricTokenHook) return;
   window.__ferricTokenHook = true;
   window.__ferricToken = null;
+  window.__ferricAnonSession = false;
   const isTokenUrl = (u) => {
     try { return /(\/api\/token|get_access_token|\/token)/.test(String(u)); } catch (e) { return false; }
   };
+  const isSpotifyApiUrl = (u) => {
+    try {
+      const s = String(u || '');
+      return s.startsWith('/') || /^https:\/\/([a-z0-9-]+\.)?spotify\.com\//i.test(s);
+    } catch (e) { return false; }
+  };
   const onPlayer = () => {
     try { return location.hostname === 'open.spotify.com'; } catch (e) { return false; }
+  };
+  const isAnonSession = () => {
+    if (window.__ferricAnonSession) return true;
+    try {
+      const sessEl = document.getElementById('session');
+      if (sessEl && sessEl.textContent) {
+        const parsed = JSON.parse(sessEl.textContent);
+        if (parsed && parsed.isAnonymous === true) {
+          window.__ferricAnonSession = true;
+          return true;
+        }
+      }
+    } catch (e) {}
+    return false;
   };
   const setToken = (text) => {
     if (!onPlayer() || typeof text !== 'string' || text.length > 65536) return;
     if (text.indexOf('accessToken') === -1) return;
     try {
       const parsed = JSON.parse(text);
-      if (!parsed || !parsed.accessToken || parsed.isAnonymous === true) return;
+      if (!parsed) return;
+      if (parsed.isAnonymous === true) {
+        window.__ferricAnonSession = true;
+        return;
+      }
+      if (!parsed.accessToken) return;
+      window.__ferricAnonSession = false;
       window.__ferricToken = text;
+    } catch (e) {}
+  };
+  const setBearer = (value, reqUrl) => {
+    if (!onPlayer() || typeof value !== 'string' || isAnonSession()) return;
+    if (reqUrl && !isSpotifyApiUrl(reqUrl)) return;
+    const match = /^Bearer\s+(.+)$/i.exec(value.trim());
+    if (!match) return;
+    const token = match[1].trim();
+    if (token.length < 20) return;
+    if (!window.__ferricToken) {
+      window.__ferricToken = JSON.stringify({ accessToken: token, isAnonymous: false, source: 'bearer' });
+    }
+  };
+  const readHeaders = (headers, reqUrl) => {
+    try {
+      if (!headers) return;
+      if (typeof headers.get === 'function') { setBearer(headers.get('authorization'), reqUrl); return; }
+      if (Array.isArray(headers)) {
+        headers.forEach((pair) => {
+          if (pair && String(pair[0]).toLowerCase() === 'authorization') setBearer(pair[1], reqUrl);
+        });
+        return;
+      }
+      Object.keys(headers).forEach((k) => {
+        if (k.toLowerCase() === 'authorization') setBearer(headers[k], reqUrl);
+      });
     } catch (e) {}
   };
   const originalFetch = window.fetch;
   if (originalFetch) {
     window.fetch = function (input, init) {
       const url = (input && input.url) || input;
+      try {
+        if (input && typeof input === 'object' && input.headers) readHeaders(input.headers, url);
+        if (init && init.headers) readHeaders(init.headers, url);
+      } catch (e) {}
       const pending = originalFetch.apply(this, arguments);
       if (isTokenUrl(url)) {
         pending.then((res) => res.clone().text()).then(setToken).catch(() => {});
@@ -177,8 +234,14 @@ object LoginHostAllowlist {
       return pending;
     };
   }
+  const originalSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    if (String(name).toLowerCase() === 'authorization') setBearer(value, this.__ferricUrl);
+    return originalSetHeader.apply(this, arguments);
+  };
   const originalOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url) {
+    try { this.__ferricUrl = url; } catch (e) {}
     if (isTokenUrl(url)) {
       this.addEventListener('load', () => {
         try { setToken(this.responseText); } catch (e) {}
@@ -187,5 +250,44 @@ object LoginHostAllowlist {
     return originalOpen.apply(this, arguments);
   };
 })();
+"""
+
+    const val SPOTIFY_TOKEN_READ_JS: String = """
+(() => {
+  if (window.__ferricToken) return window.__ferricToken;
+  try {
+    const sessEl = document.getElementById('session');
+    if (sessEl && sessEl.textContent && sessEl.textContent.indexOf('accessToken') !== -1) {
+      const parsed = JSON.parse(sessEl.textContent);
+      if (parsed && parsed.accessToken && parsed.isAnonymous !== true) {
+        window.__ferricToken = sessEl.textContent;
+        return window.__ferricToken;
+      }
+    }
+  } catch (e) {}
+  if (!window.__ferricTokenFetching) {
+    window.__ferricTokenFetching = true;
+    fetch('/get_access_token?reason=transport&productType=web_player', {
+      credentials: 'include',
+      headers: { 'app-platform': 'WebPlayer' },
+    })
+      .then((res) => res.text())
+      .then((body) => {
+        if (body && body.indexOf('accessToken') !== -1) {
+          try {
+            const parsed = JSON.parse(body);
+            if (parsed && parsed.accessToken && parsed.isAnonymous !== true) {
+              window.__ferricToken = body;
+            }
+          } catch (e) {}
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        window.__ferricTokenFetching = false;
+      });
+  }
+  return null;
+})()
 """
 }

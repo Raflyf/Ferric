@@ -373,6 +373,11 @@ pub enum BgMessage {
         token_json: String,
     },
     SpotifyWebLoginFailed(String),
+    SpotifySilentRefreshResult {
+        sp_dc: String,
+        token_json: String,
+    },
+    SpotifySilentRefreshFailed(String),
     RecommendedStationsLoaded {
         seq: u64,
         stations: Vec<RecommendedStation>,

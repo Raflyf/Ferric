@@ -178,7 +178,7 @@ impl VideoQuality {
 
     pub fn target_height(self) -> u32 {
         match self {
-            Self::Auto => 720,
+            Self::Auto => 1080,
             Self::P360 => 360,
             Self::P480 => 480,
             Self::P720 => 720,

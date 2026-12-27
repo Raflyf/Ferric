@@ -102,6 +102,15 @@ pub fn launch_spotify_login_window<F>(
     imp::launch_spotify(profile_dir, clear_existing_cookies, on_done);
 }
 
+/// Silently refresh Spotify's 1-hour web-player `accessToken` in a hidden offscreen WebView2
+/// using the persisted 1-year `sp_dc` cookie so users never have to re-sign in every hour.
+pub fn refresh_spotify_token_silently<F>(profile_dir: PathBuf, saved_sp_dc: String, on_done: F)
+where
+    F: FnOnce(SpotifyLoginOutcome) + Send + 'static,
+{
+    imp::refresh_spotify_silently(profile_dir, saved_sp_dc, on_done);
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use super::{LoginPayload, LoginTarget, SpotifyLoginOutcome};
@@ -158,23 +167,51 @@ mod imp {
   if (window.__ferricTokenHook) return;
   window.__ferricTokenHook = true;
   window.__ferricToken = null;
+  window.__ferricAnonSession = false;
   const isTokenUrl = (u) => {
     try { return /(\/api\/token|get_access_token|\/token)/.test(String(u)); } catch (e) { return false; }
   };
+  const isSpotifyApiUrl = (u) => {
+    try {
+      const s = String(u || '');
+      return s.startsWith('/') || /^https:\/\/([a-z0-9-]+\.)?spotify\.com\//i.test(s);
+    } catch (e) { return false; }
+  };
   const onPlayer = () => {
     try { return location.hostname === 'open.spotify.com'; } catch (e) { return false; }
+  };
+  const isAnonSession = () => {
+    if (window.__ferricAnonSession) return true;
+    try {
+      const sessEl = document.getElementById('session');
+      if (sessEl && sessEl.textContent) {
+        const parsed = JSON.parse(sessEl.textContent);
+        if (parsed && parsed.isAnonymous === true) {
+          window.__ferricAnonSession = true;
+          return true;
+        }
+      }
+    } catch (e) {}
+    return false;
   };
   const setToken = (text) => {
     if (!onPlayer() || typeof text !== 'string' || text.length > 65536) return;
     if (text.indexOf('accessToken') === -1) return;
     try {
       const parsed = JSON.parse(text);
-      if (!parsed || !parsed.accessToken || parsed.isAnonymous === true) return;
+      if (!parsed) return;
+      if (parsed.isAnonymous === true) {
+        window.__ferricAnonSession = true;
+        return;
+      }
+      if (!parsed.accessToken) return;
+      window.__ferricAnonSession = false;
       window.__ferricToken = text;
     } catch (e) {}
   };
-  const setBearer = (value) => {
-    if (!onPlayer() || typeof value !== 'string') return;
+  const setBearer = (value, reqUrl) => {
+    if (!onPlayer() || typeof value !== 'string' || isAnonSession()) return;
+    if (reqUrl && !isSpotifyApiUrl(reqUrl)) return;
     const match = /^Bearer\s+(.+)$/i.exec(value.trim());
     if (!match) return;
     const token = match[1].trim();
@@ -183,29 +220,29 @@ mod imp {
       window.__ferricToken = JSON.stringify({ accessToken: token, isAnonymous: false, source: 'bearer' });
     }
   };
-  const readHeaders = (headers) => {
+  const readHeaders = (headers, reqUrl) => {
     try {
       if (!headers) return;
-      if (typeof headers.get === 'function') { setBearer(headers.get('authorization')); return; }
+      if (typeof headers.get === 'function') { setBearer(headers.get('authorization'), reqUrl); return; }
       if (Array.isArray(headers)) {
         headers.forEach((pair) => {
-          if (pair && String(pair[0]).toLowerCase() === 'authorization') setBearer(pair[1]);
+          if (pair && String(pair[0]).toLowerCase() === 'authorization') setBearer(pair[1], reqUrl);
         });
         return;
       }
       Object.keys(headers).forEach((k) => {
-        if (k.toLowerCase() === 'authorization') setBearer(headers[k]);
+        if (k.toLowerCase() === 'authorization') setBearer(headers[k], reqUrl);
       });
     } catch (e) {}
   };
   const originalFetch = window.fetch;
   if (originalFetch) {
     window.fetch = function (input, init) {
-      try {
-        if (input && typeof input === 'object' && input.headers) readHeaders(input.headers);
-        if (init && init.headers) readHeaders(init.headers);
-      } catch (e) {}
       const url = (input && input.url) || input;
+      try {
+        if (input && typeof input === 'object' && input.headers) readHeaders(input.headers, url);
+        if (init && init.headers) readHeaders(init.headers, url);
+      } catch (e) {}
       const pending = originalFetch.apply(this, arguments);
       if (isTokenUrl(url)) {
         pending.then((res) => res.clone().text()).then(setToken).catch(() => {});
@@ -215,11 +252,12 @@ mod imp {
   }
   const originalSetHeader = XMLHttpRequest.prototype.setRequestHeader;
   XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
-    if (String(name).toLowerCase() === 'authorization') setBearer(value);
+    if (String(name).toLowerCase() === 'authorization') setBearer(value, this.__ferricUrl);
     return originalSetHeader.apply(this, arguments);
   };
   const originalOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url) {
+    try { this.__ferricUrl = url; } catch (e) {}
     if (isTokenUrl(url)) {
       this.addEventListener('load', () => {
         try { setToken(this.responseText); } catch (e) {}
@@ -230,13 +268,22 @@ mod imp {
 })();
 "#;
 
-    /// Synchronously polls the token captured by `SPOTIFY_TOKEN_HOOK_JS` (since WebView2
-    /// `ExecuteScript` does not await JS Promises and returns `"{}"` for async IIFEs).
-    /// When no token is captured yet, kicks off a single background `/get_access_token` fetch
-    /// that writes into `window.__ferricToken` for the next 900 ms timer tick to read.
+    /// Synchronously polls the token captured by `SPOTIFY_TOKEN_HOOK_JS` (or embedded inside
+    /// Spotify's SSR `<script id="session">` JSON), kicking off one background `/get_access_token`
+    /// fetch if neither has populated `window.__ferricToken` yet.
     const SPOTIFY_TOKEN_READ_JS: &str = r#"
 (() => {
   if (window.__ferricToken) return window.__ferricToken;
+  try {
+    const sessEl = document.getElementById('session');
+    if (sessEl && sessEl.textContent && sessEl.textContent.indexOf('accessToken') !== -1) {
+      const parsed = JSON.parse(sessEl.textContent);
+      if (parsed && parsed.accessToken && parsed.isAnonymous !== true) {
+        window.__ferricToken = sessEl.textContent;
+        return window.__ferricToken;
+      }
+    }
+  } catch (e) {}
   if (!window.__ferricTokenFetching) {
     window.__ferricTokenFetching = true;
     fetch('/get_access_token?reason=transport&productType=web_player', {
@@ -326,6 +373,8 @@ mod imp {
         capture_in_flight: Rc<Cell<bool>>,
         destroyed: Rc<Cell<bool>>,
         token_poll_ticks: Rc<Cell<u32>>,
+        silent_mode: bool,
+        silent_total_ticks: Rc<Cell<u32>>,
         target: LoginTarget,
     }
 
@@ -494,6 +543,7 @@ mod imp {
             LoginTarget::GoogleYtm,
             profile_dir,
             clear_existing_cookies,
+            None,
             Box::new(move |payload| {
                 let outcome = match payload {
                     LoginPayload::Cookie(cookie) => match extract_sapisid_from_cookie(&cookie) {
@@ -521,6 +571,7 @@ mod imp {
             LoginTarget::Spotify,
             profile_dir,
             clear_existing_cookies,
+            None,
             Box::new(move |payload| {
                 let outcome = match payload {
                     LoginPayload::SpotifySession { cookie, token_json } => {
@@ -542,10 +593,57 @@ mod imp {
         );
     }
 
+    pub fn refresh_spotify_silently<F>(profile_dir: PathBuf, saved_sp_dc: String, on_done: F)
+    where
+        F: FnOnce(SpotifyLoginOutcome) + Send + 'static,
+    {
+        let raw_val = extract_sp_dc(&saved_sp_dc).unwrap_or_else(|| {
+            let trimmed = saved_sp_dc.trim();
+            if !trimmed.is_empty() && !trimmed.contains(';') && !trimmed.contains('=') {
+                trimmed.to_string()
+            } else {
+                String::new()
+            }
+        });
+        if raw_val.is_empty() {
+            on_done(SpotifyLoginOutcome::Failed(
+                "No saved Spotify sp_dc cookie available".to_string(),
+            ));
+            return;
+        }
+        launch_for(
+            LoginTarget::Spotify,
+            profile_dir,
+            false,
+            Some(raw_val),
+            Box::new(move |payload| {
+                let outcome = match payload {
+                    LoginPayload::SpotifySession { cookie, token_json } => {
+                        match extract_sp_dc(&cookie) {
+                            Some(sp_dc) => SpotifyLoginOutcome::SignedIn { sp_dc, token_json },
+                            None => SpotifyLoginOutcome::Failed(
+                                "Spotify session expired; please sign in again".to_string(),
+                            ),
+                        }
+                    }
+                    LoginPayload::Cookie(_) => SpotifyLoginOutcome::Failed(
+                        "Silent Spotify refresh did not return a token".to_string(),
+                    ),
+                    LoginPayload::Cancelled => {
+                        SpotifyLoginOutcome::Failed("Spotify silent refresh cancelled".to_string())
+                    }
+                    LoginPayload::Failed(err) => SpotifyLoginOutcome::Failed(err),
+                };
+                on_done(outcome);
+            }),
+        );
+    }
+
     fn launch_for(
         target: LoginTarget,
         profile_dir: PathBuf,
         clear_existing_cookies: bool,
+        silent_sp_dc: Option<String>,
         on_done: Box<dyn FnOnce(LoginPayload) + Send>,
     ) {
         if LOGIN_WINDOW_OPEN
@@ -575,6 +673,7 @@ mod imp {
                 if let Err(err) = run_login_window(
                     &profile_dir,
                     clear_existing_cookies,
+                    silent_sp_dc.as_deref(),
                     target,
                     Rc::clone(&done_cb),
                 ) {
@@ -676,6 +775,7 @@ mod imp {
     fn run_login_window(
         profile_dir: &Path,
         clear_existing_cookies: bool,
+        silent_sp_dc: Option<&str>,
         target: LoginTarget,
         done_cb: DoneSlot,
     ) -> Result<(), String> {
@@ -733,12 +833,14 @@ mod imp {
         }
         .map_err(|e| format!("Failed to create sign-in window: {e}"))?;
 
-        crate::shell::win32_style_dialog_window(hwnd.0 as isize);
-
-        // SAFETY: Present sign-in window immediately before WebView2 finishes loading.
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = UpdateWindow(hwnd);
+        let silent_mode = silent_sp_dc.is_some();
+        if !silent_mode {
+            crate::shell::win32_style_dialog_window(hwnd.0 as isize);
+            // SAFETY: Present sign-in window immediately before WebView2 finishes loading.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = UpdateWindow(hwnd);
+            }
         }
 
         let cleanup_hwnd = |h: HWND| {
@@ -860,10 +962,33 @@ mod imp {
         }
 
         if clear_existing_cookies && let Ok(wv2) = webview.cast::<ICoreWebView2_2>() {
-            // SAFETY: Clear cached Google cookies on explicit re-login after Sign Out.
+            // SAFETY: Clear cached cookies on explicit re-login after Sign Out.
             unsafe {
                 if let Ok(cm) = wv2.CookieManager() {
                     let _ = cm.DeleteAllCookies();
+                }
+            }
+        } else if let Some(sp_dc_val) = silent_sp_dc
+            && let Ok(wv2) = webview.cast::<ICoreWebView2_2>()
+        {
+            // SAFETY: Seed persisted 1-year `sp_dc` cookie so silent refresh succeeds even if
+            // the original sign-in happened via system Edge/Chrome instead of WebView2.
+            unsafe {
+                if let Ok(cm) = wv2.CookieManager() {
+                    let n = CoTaskMemPWSTR::from("sp_dc");
+                    let v = CoTaskMemPWSTR::from(sp_dc_val);
+                    let d = CoTaskMemPWSTR::from(".spotify.com");
+                    let p = CoTaskMemPWSTR::from("/");
+                    if let Ok(cookie) = cm.CreateCookie(
+                        *n.as_ref().as_pcwstr(),
+                        *v.as_ref().as_pcwstr(),
+                        *d.as_ref().as_pcwstr(),
+                        *p.as_ref().as_pcwstr(),
+                    ) {
+                        let _ = cookie.SetIsSecure(true);
+                        let _ = cookie.SetIsHttpOnly(true);
+                        let _ = cm.AddOrUpdateCookie(&cookie);
+                    }
                 }
             }
         }
@@ -926,12 +1051,19 @@ mod imp {
                 capture_in_flight,
                 destroyed,
                 token_poll_ticks,
+                silent_mode,
+                silent_total_ticks: Rc::new(Cell::new(0_u32)),
                 target,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(state) as isize);
             let _ = SetTimer(Some(hwnd), COOKIE_POLL_TIMER_ID, 900, None);
 
-            let login_url = CoTaskMemPWSTR::from(target.login_url());
+            let start_url = if silent_mode {
+                "https://open.spotify.com/"
+            } else {
+                target.login_url()
+            };
+            let login_url = CoTaskMemPWSTR::from(start_url);
             let _ = webview.Navigate(*login_url.as_ref().as_pcwstr());
         }
 
@@ -1182,6 +1314,21 @@ mod imp {
                     if w_param.0 == COOKIE_POLL_TIMER_ID
                         && let Some(state) = clone_login_state(hwnd)
                     {
+                        if state.silent_mode {
+                            let total = state.silent_total_ticks.get().saturating_add(1);
+                            state.silent_total_ticks.set(total);
+                            if total >= 28 {
+                                emit_once(
+                                    &state.done_cb,
+                                    LoginPayload::Failed(
+                                        "Spotify silent session refresh timed out; please sign in again"
+                                            .to_string(),
+                                    ),
+                                );
+                                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                                return LRESULT(0);
+                            }
+                        }
                         try_capture_ytm_cookies(
                             hwnd,
                             &state.webview,
@@ -1241,6 +1388,15 @@ mod imp {
     {
         on_done(SpotifyLoginOutcome::Failed(
             "Native Spotify WebView2 sign-in is only supported on Windows.".to_string(),
+        ));
+    }
+
+    pub fn refresh_spotify_silently<F>(_profile_dir: PathBuf, _saved_sp_dc: String, on_done: F)
+    where
+        F: FnOnce(SpotifyLoginOutcome) + Send + 'static,
+    {
+        on_done(SpotifyLoginOutcome::Failed(
+            "Native Spotify WebView2 silent refresh is only supported on Windows.".to_string(),
         ));
     }
 }

@@ -105,7 +105,9 @@ import dev.livelydesk.ferric.ui.components.FerricSnackbar
 import dev.livelydesk.ferric.ui.components.FerricTab
 import dev.livelydesk.ferric.ui.components.FerricUpdateDialogOverlay
 import dev.livelydesk.ferric.ui.components.FloatingLiquidGlassDock
+import dev.livelydesk.ferric.ui.components.LocalSeasonalLedges
 import dev.livelydesk.ferric.ui.components.SeasonalAmbientOverlay
+import dev.livelydesk.ferric.ui.components.SeasonalLedgeRegistry
 import dev.livelydesk.ferric.ui.screens.AboutSheet
 import dev.livelydesk.ferric.ui.screens.AccountsSheet
 import dev.livelydesk.ferric.ui.screens.ConnectSheet
@@ -809,7 +811,11 @@ private fun FerricMainShell(
         }
     }
 
-    CompositionLocalProvider(LocalFerricSheetHost provides sheetHost) {
+    val seasonalLedges = remember { SeasonalLedgeRegistry() }
+    CompositionLocalProvider(
+        LocalFerricSheetHost provides sheetHost,
+        LocalSeasonalLedges provides seasonalLedges,
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()

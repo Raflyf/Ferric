@@ -4,7 +4,7 @@ use crate::discord_rpc::{
 };
 use crate::google_login::{
     GoogleLoginOutcome, SpotifyLoginOutcome, launch_google_ytm_login_window,
-    launch_spotify_login_window,
+    launch_spotify_login_window, refresh_spotify_token_silently,
 };
 use crate::shell::{
     TrayEvent, copy_text_to_clipboard, launch_verified_installer, local_tz_offset_secs,
@@ -77,7 +77,8 @@ use ferric_providers::ytmusic::{
     fetch_browse_detail, fetch_home_continuation, fetch_radio_up_next_for_track, fetch_rich_home,
     fetch_rich_search, normalize_ytm_thumbnail_url, remove_video_from_ytm_playlist,
     rename_ytm_playlist, resolve_and_cache_audio_stream_with_quality,
-    resolve_best_video_id_for_track, resolve_music_video_streams, set_ytm_track_liked,
+    resolve_best_video_id_for_track_with_duration, resolve_music_video_streams,
+    set_ytm_track_liked,
 };
 use ferric_sync::{
     ConnectConfig, ConnectEngine, ConnectEvent, ConnectSnapshot, DeviceKind, LocalPlaybackSnapshot,
@@ -4543,6 +4544,12 @@ pub struct App {
     radio_loading: bool,
     #[rust]
     spotify_sync_in_flight: bool,
+    #[rust]
+    spotify_silent_refresh_in_flight: bool,
+    #[rust]
+    spotify_silent_refresh_retry_sync: bool,
+    #[rust]
+    last_spotify_silent_refresh_at: Option<Instant>,
     #[rust]
     ytm_auth_gen: u64,
     #[rust]
@@ -11027,6 +11034,39 @@ impl App {
                     accent,
                 },
             );
+        self.sync_seasonal_ledges(cx);
+    }
+
+    fn sync_seasonal_ledges(&self, cx: &mut Cx) {
+        let ov_ref = self.ui.ferric_seasonal_overlay(id!(seasonal_overlay));
+        let ov = ov_ref.overlay_rect(cx);
+        if ov.size.x < 40.0 || ov.size.y < 40.0 || self.fullscreen_open {
+            ov_ref.set_ledges(cx, vec4(0.0, 0.0, 0.0, 0.0), vec4(0.0, 0.0, 0.0, 0.0));
+            return;
+        }
+        let bot = self.ui.view(id!(bottom_bar)).area().rect(cx);
+        let l0 = if bot.size.x > 40.0 && bot.size.y > 10.0 {
+            vec4(
+                (bot.pos.x - ov.pos.x) as f32,
+                (bot.pos.x + bot.size.x - ov.pos.x) as f32,
+                (bot.pos.y - ov.pos.y) as f32,
+                4.0,
+            )
+        } else {
+            vec4(0.0, 0.0, 0.0, 0.0)
+        };
+        let srch = self.ui.view(id!(top_search_box)).area().rect(cx);
+        let l1 = if srch.size.x > 40.0 && srch.size.y > 10.0 {
+            vec4(
+                (srch.pos.x - ov.pos.x) as f32,
+                (srch.pos.x + srch.size.x - ov.pos.x) as f32,
+                (srch.pos.y - ov.pos.y) as f32,
+                9.0,
+            )
+        } else {
+            vec4(0.0, 0.0, 0.0, 0.0)
+        };
+        ov_ref.set_ledges(cx, l0, l1);
     }
 
     fn open_recap_modal(&mut self, cx: &mut Cx) {
@@ -14206,7 +14246,11 @@ impl App {
         let track_id = track.id;
         let artist = track.artist;
         let title = track.title;
-        let existing_vid = track.youtube_video_id;
+        let target_duration_ms = track.duration_ms;
+        let existing_vid = track
+            .youtube_video_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| track_id.strip_prefix("yt:video:").map(ToOwned::to_owned));
 
         thread::spawn(move || {
             let is_stale =
@@ -14241,11 +14285,14 @@ impl App {
                 (|| {
                     let vid = match existing_vid {
                         Some(v) if !v.trim().is_empty() => v,
-                        _ => resolve_best_video_id_for_track(&session, &artist, &title)
-                            .map_err(|e| e.to_string())?
-                            .ok_or_else(|| {
-                                format!("No YouTube Music stream found for '{title}'")
-                            })?,
+                        _ => resolve_best_video_id_for_track_with_duration(
+                            &session,
+                            &artist,
+                            &title,
+                            target_duration_ms,
+                        )
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("No YouTube Music stream found for '{title}'"))?,
                     };
                     if is_stale() {
                         return Err(String::new());
@@ -15697,6 +15744,48 @@ impl App {
         self.refresh_top_account_btn(cx);
     }
 
+    fn start_spotify_silent_refresh(&mut self, cx: &mut Cx, retry_sync_after: bool) -> bool {
+        if self.spotify_silent_refresh_in_flight {
+            self.spotify_silent_refresh_retry_sync |= retry_sync_after;
+            return true;
+        }
+        let sp_dc = self.accounts.spotify_web_cookie.trim().to_string();
+        if !self.accounts.spotify_web_connected || sp_dc.is_empty() {
+            return false;
+        }
+        if self
+            .last_spotify_silent_refresh_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(90))
+        {
+            return false;
+        }
+        let Some(tx) = self.bg_tx.clone() else {
+            return false;
+        };
+        self.spotify_silent_refresh_in_flight = true;
+        self.spotify_silent_refresh_retry_sync = retry_sync_after;
+        self.last_spotify_silent_refresh_at = Some(Instant::now());
+        self.ui.label(id!(spotify_web_status_lbl)).set_text(
+            cx,
+            "Refreshing Spotify session automatically in background...",
+        );
+        let profile_dir = app_data_dir().join("spotify_web_profile");
+        refresh_spotify_token_silently(profile_dir, sp_dc, move |outcome| {
+            let msg = match outcome {
+                SpotifyLoginOutcome::SignedIn { sp_dc, token_json } => {
+                    BgMessage::SpotifySilentRefreshResult { sp_dc, token_json }
+                }
+                SpotifyLoginOutcome::Cancelled => {
+                    BgMessage::SpotifySilentRefreshFailed("Silent refresh cancelled".to_string())
+                }
+                SpotifyLoginOutcome::Failed(err) => BgMessage::SpotifySilentRefreshFailed(err),
+            };
+            let _ = tx.send(msg);
+            SignalToUI::set_ui_signal();
+        });
+        true
+    }
+
     fn sync_spotify_library_for(&mut self, cx: &mut Cx, web_session: bool, initial_delay_ms: u64) {
         let status_lbl = id!(spotify_web_status_lbl);
         if self.spotify_sync_in_flight {
@@ -15712,6 +15801,9 @@ impl App {
             self.accounts.spotify_access_token.trim().to_string()
         };
         if token.is_empty() {
+            if web_session && self.start_spotify_silent_refresh(cx, true) {
+                return;
+            }
             self.ui.label(status_lbl).set_text(
                 cx,
                 if web_session {
@@ -17002,6 +17094,11 @@ impl App {
                 if tracks.is_empty()
                     && let Some(tid) = state.track_id.clone()
                 {
+                    let fallback_vid = state
+                        .track_youtube_video_id
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| tid.strip_prefix("yt:video:").map(ToOwned::to_owned));
                     tracks.push(
                         QueueEntry {
                             track_id: tid,
@@ -17010,7 +17107,7 @@ impl App {
                             album: String::new(),
                             duration_ms: state.duration_ms,
                             spotify_id: None,
-                            youtube_video_id: None,
+                            youtube_video_id: fallback_vid,
                             thumbnail_url: state.track_thumbnail_url.clone(),
                         }
                         .into_track(),
@@ -17384,8 +17481,32 @@ impl App {
         entries
             .into_iter()
             .map(|e| {
+                let sender_vid = e
+                    .youtube_video_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| e.track_id.strip_prefix("yt:video:").map(ToOwned::to_owned));
                 if let Some(existing) = local_map.get(e.track_id.as_str()) {
-                    (*existing).clone()
+                    let mut merged = (*existing).clone();
+                    // Honor the sending peer's resolved `youtube_video_id` so linked Desktop <->
+                    // Android devices always play the exact same studio audio version.
+                    if let Some(vid) = sender_vid
+                        && merged.youtube_video_id.as_deref() != Some(vid.as_str())
+                    {
+                        merged.youtube_video_id = Some(vid);
+                        if merged.source != TrackSource::Local {
+                            merged.path = None;
+                        }
+                    }
+                    if merged.duration_ms == 0 && e.duration_ms > 0 {
+                        merged.duration_ms = e.duration_ms;
+                    }
+                    if merged.thumbnail_url.is_none() && e.thumbnail_url.is_some() {
+                        merged.thumbnail_url = e.thumbnail_url;
+                    }
+                    merged
                 } else {
                     e.into_track()
                 }
@@ -18530,10 +18651,59 @@ impl App {
                         continue;
                     }
                     self.spotify_sync_in_flight = false;
+                    let lower = error.to_ascii_lowercase();
+                    let is_expired = lower.contains("expired")
+                        || lower.contains("401")
+                        || lower.contains("unauthorized");
+                    if is_expired && self.start_spotify_silent_refresh(cx, true) {
+                        continue;
+                    }
                     let clean = friendly_error_context(&error, "sync Spotify");
                     self.ui
                         .label(id!(spotify_web_status_lbl))
                         .set_text(cx, &clean);
+                }
+                BgMessage::SpotifySilentRefreshResult { sp_dc, token_json } => {
+                    self.spotify_silent_refresh_in_flight = false;
+                    let retry_sync = self.spotify_silent_refresh_retry_sync;
+                    self.spotify_silent_refresh_retry_sync = false;
+                    if !self.accounts.spotify_web_connected {
+                        continue;
+                    }
+                    match ferric_providers::spotify_web::parse_web_token_json(&token_json) {
+                        Ok(token) => {
+                            self.spotify_auth_gen = self.spotify_auth_gen.wrapping_add(1);
+                            self.accounts.spotify_web_cookie = sp_dc;
+                            self.accounts.spotify_web_access_token = token;
+                            self.accounts.spotify_web_connected = true;
+                            if let Some(db) = &self.db {
+                                let _ = db.save_accounts(&self.accounts);
+                            }
+                            self.refresh_spotify_account_ui(cx);
+                            if retry_sync {
+                                self.sync_spotify_library_for(cx, true, 150);
+                            } else {
+                                self.ui
+                                    .label(id!(spotify_web_status_lbl))
+                                    .set_text(cx, "Spotify session refreshed automatically.");
+                            }
+                        }
+                        Err(_) => {
+                            self.ui.label(id!(spotify_web_status_lbl)).set_text(
+                                cx,
+                                "Spotify session expired. Click 'Sign in via Web' to reconnect.",
+                            );
+                        }
+                    }
+                }
+                BgMessage::SpotifySilentRefreshFailed(err) => {
+                    eprintln!("[ferric-spotify] silent refresh failed: {err}");
+                    self.spotify_silent_refresh_in_flight = false;
+                    self.spotify_silent_refresh_retry_sync = false;
+                    self.ui.label(id!(spotify_web_status_lbl)).set_text(
+                        cx,
+                        "Spotify session expired. Click 'Sign in via Web' to reconnect.",
+                    );
                 }
                 BgMessage::SpotifyWebLoginResult { sp_dc, token_json } => {
                     match ferric_providers::spotify_web::parse_web_token_json(&token_json) {
@@ -22035,7 +22205,9 @@ impl App {
             self.start_spotify_web_login(cx);
         }
         if self.ui.button(id!(spotify_web_sync_btn)).clicked(actions) {
-            if self.accounts.spotify_web_access_token.trim().is_empty() {
+            if self.accounts.spotify_web_access_token.trim().is_empty()
+                && self.accounts.spotify_web_cookie.trim().is_empty()
+            {
                 self.start_spotify_web_login(cx);
             } else {
                 self.sync_spotify_library_for(cx, true, 0);
@@ -22049,6 +22221,9 @@ impl App {
             } else {
                 self.spotify_auth_gen = self.spotify_auth_gen.wrapping_add(1);
                 self.spotify_sync_in_flight = false;
+                self.spotify_silent_refresh_in_flight = false;
+                self.spotify_silent_refresh_retry_sync = false;
+                self.last_spotify_silent_refresh_at = None;
                 self.accounts.zeroize_spotify_web_secrets();
                 self.accounts.zeroize_spotify_direct_secrets();
                 self.accounts.spotify_web_connected = false;
@@ -23356,6 +23531,7 @@ impl AppMain for App {
                 .set_maximized(cx, is_max);
             self.sync_maximized_chrome_padding(cx, is_max);
             self.sync_video_bounds(cx);
+            self.sync_seasonal_ledges(cx);
         }
 
         // Modal Backdrop Isolation:
@@ -23504,6 +23680,7 @@ impl AppMain for App {
 
         if self.tick_timer.is_event(event).is_some() || matches!(event, Event::Signal) {
             self.handle_tick(cx);
+            self.sync_seasonal_ledges(cx);
         }
 
         // Keyboard Shortcuts (including Ctrl+ / Ctrl- / Ctrl+0 UI Zoom)

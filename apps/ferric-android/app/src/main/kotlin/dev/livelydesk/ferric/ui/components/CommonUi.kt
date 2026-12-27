@@ -617,7 +617,8 @@ fun FloatingLiquidGlassDock(
                                 y = miniYDp.roundToPx(),
                             )
                         }
-                        .width(miniW),
+                        .width(miniW)
+                        .reportSeasonalLedge("mini_player", cornerRadius = 28.dp),
                 )
             }
 
@@ -631,7 +632,8 @@ fun FloatingLiquidGlassDock(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .width(navW)
-                    .height(navH),
+                    .height(navH)
+                    .reportSeasonalLedge("nav_pill", cornerRadius = 32.dp),
             )
         }
     }

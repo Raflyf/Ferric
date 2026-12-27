@@ -639,6 +639,9 @@ class CoreStateStore(private val appContext: Context) {
         PlaybackFocusCoordinator.ensureInitialized(appContext, this)
     }
 
+    @Volatile
+    private var cachedSpotifySpDc: String? = null
+
     private val silentSpotifyRefresher = SilentSpotifyRefresher(
         appContext = appContext,
         onRefreshed = { token, cookie ->
@@ -654,6 +657,7 @@ class CoreStateStore(private val appContext: Context) {
                 it.copy(statusMessage = "Spotify session expired. Open You > Accounts to sign in again.")
             }
         },
+        fallbackSpDcProvider = { cachedSpotifySpDc },
     )
 
     private val nsdHelper = ConnectNsdHelper(appContext) { devId, devName, kind, ip, port, tags ->
@@ -2506,6 +2510,9 @@ class CoreStateStore(private val appContext: Context) {
         triggerSync: Boolean,
         fromSilentRefresh: Boolean = false,
     ) {
+        if (cookie.isNotBlank()) {
+            cachedSpotifySpDc = cookie
+        }
         if (!fromSilentRefresh) {
             silentSpotifyRefresher.resetBackoff()
         }
@@ -2530,6 +2537,7 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun logoutSpotify() {
+        cachedSpotifySpDc = null
         silentSpotifyRefresher.cancel()
         silentSpotifyRefresher.resetBackoff()
         scope.launch {

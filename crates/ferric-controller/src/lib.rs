@@ -26,7 +26,7 @@ use ferric_providers::subsonic::{SubsonicCredentials, download_and_cache_subsoni
 use ferric_providers::ytmusic::{
     MusicLocale, RecommendedStation, detect_track_locale, fetch_radio_up_next_for_track,
     is_low_quality_radio_candidate, is_same_song_variant, normalize_core_title, primary_artist_key,
-    resolve_and_cache_audio_stream_with_quality, resolve_best_video_id_for_track,
+    resolve_and_cache_audio_stream_with_quality, resolve_best_video_id_for_track_with_duration,
 };
 
 const UP_NEXT_EMIT_LIMIT: usize = 250;
@@ -929,8 +929,13 @@ impl FerricController {
             .clone()
             .or_else(|| track.id.strip_prefix("yt:video:").map(ToOwned::to_owned));
         if video_id.is_none() {
-            video_id = resolve_best_video_id_for_track(&session, &track.artist, &track.title)
-                .map_err(|e| e.to_string())?;
+            video_id = resolve_best_video_id_for_track_with_duration(
+                &session,
+                &track.artist,
+                &track.title,
+                track.duration_ms,
+            )
+            .map_err(|e| e.to_string())?;
         }
         let vid =
             video_id.ok_or_else(|| format!("No playable stream source for {}", track.title))?;
@@ -1006,7 +1011,8 @@ impl FerricController {
         duration_ms: u64,
         replay_gain_db: i32,
     ) {
-        let needs_vid = track.youtube_video_id.is_none() && vid.is_some();
+        let clean_vid = vid.map(str::trim).filter(|s| !s.is_empty());
+        let needs_vid = clean_vid.is_some() && track.youtube_video_id.as_deref() != clean_vid;
         let needs_dur = track.duration_ms == 0 && duration_ms > 0;
         let needs_rg = replay_gain_db != 0 && track.replay_gain_db == 0;
         if !needs_vid && !needs_dur && !needs_rg {
@@ -1016,8 +1022,10 @@ impl FerricController {
             .get_track_by_id(&track.id)
             .map(|o| o.unwrap_or_else(|| track.clone()))
         {
-            if db_track.youtube_video_id.is_none() {
-                db_track.youtube_video_id = vid.map(str::to_owned);
+            if let Some(v) = clean_vid
+                && db_track.youtube_video_id.as_deref() != Some(v)
+            {
+                db_track.youtube_video_id = Some(v.to_owned());
             }
             if db_track.duration_ms == 0 && duration_ms > 0 {
                 db_track.duration_ms = duration_ms;
@@ -1672,10 +1680,11 @@ impl FerricController {
                                 .map(ToOwned::to_owned)
                         })
                         .or_else(|| {
-                            resolve_best_video_id_for_track(
+                            resolve_best_video_id_for_track_with_duration(
                                 &session,
                                 &candidate.artist,
                                 &candidate.title,
+                                candidate.duration_ms,
                             )
                             .ok()
                             .flatten()

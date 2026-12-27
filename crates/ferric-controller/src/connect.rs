@@ -907,6 +907,11 @@ impl FerricController {
         if tracks.is_empty()
             && let Some(tid) = state.track_id.clone()
         {
+            let fallback_vid = state
+                .track_youtube_video_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| tid.strip_prefix("yt:video:").map(ToOwned::to_owned));
             tracks.push(
                 QueueEntry {
                     track_id: tid,
@@ -915,7 +920,7 @@ impl FerricController {
                     album: String::new(),
                     duration_ms: state.duration_ms,
                     spotify_id: None,
-                    youtube_video_id: None,
+                    youtube_video_id: fallback_vid,
                     thumbnail_url: state.track_thumbnail_url.clone(),
                 }
                 .into_track(),
@@ -1015,8 +1020,32 @@ impl FerricController {
         entries
             .into_iter()
             .map(|e| {
+                let sender_vid = e
+                    .youtube_video_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| e.track_id.strip_prefix("yt:video:").map(ToOwned::to_owned));
                 if let Some(existing) = local_map.get(&e.track_id) {
-                    existing.clone()
+                    let mut merged = existing.clone();
+                    // Honor the sending peer's resolved `youtube_video_id` so linked Desktop <->
+                    // Android devices always play the exact same studio audio version.
+                    if let Some(vid) = sender_vid
+                        && merged.youtube_video_id.as_deref() != Some(vid.as_str())
+                    {
+                        merged.youtube_video_id = Some(vid);
+                        if merged.source != TrackSource::Local {
+                            merged.path = None;
+                        }
+                    }
+                    if merged.duration_ms == 0 && e.duration_ms > 0 {
+                        merged.duration_ms = e.duration_ms;
+                    }
+                    if merged.thumbnail_url.is_none() && e.thumbnail_url.is_some() {
+                        merged.thumbnail_url = e.thumbnail_url;
+                    }
+                    merged
                 } else {
                     e.into_track()
                 }

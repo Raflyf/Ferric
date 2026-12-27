@@ -51,10 +51,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
+import dev.livelydesk.ferric.ui.components.LocalSeasonalLedges
 import dev.livelydesk.ferric.ui.components.SeasonalAmbientOverlay
+import dev.livelydesk.ferric.ui.components.SeasonalLedgeRegistry
 import dev.livelydesk.ferric.ui.components.ambientEffectLabel
 import dev.livelydesk.ferric.ui.components.currentCalendarMonth1To12
 import dev.livelydesk.ferric.ui.components.formatSeasonalPreviewSubtitle
+import dev.livelydesk.ferric.ui.components.reportSeasonalLedge
 import dev.livelydesk.ferric.ui.components.resolveSeasonalAmbientEffect
 import java.util.Locale
 import dev.livelydesk.ferric.ui.theme.FerricChoicePill
@@ -264,38 +267,51 @@ fun ThemeStudioSheet(
                         )
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(112.dp)
-                        .clip(previewShape)
-                        .background(previewStageBrush)
-                        .border(1.dp, palette.border, previewShape),
-                ) {
-                    SeasonalAmbientOverlay(
-                        effectSetting = themeConfig.ambientEffect,
-                        intensity = draftAmbIntensity,
-                        speed = draftAmbSpeed,
-                        isLightSurface = palette.isLight,
-                        accentColor = palette.accent,
-                        maxParticles = 16,
-                    )
-                    Column(
+                val previewLedges = remember { SeasonalLedgeRegistry() }
+                androidx.compose.runtime.CompositionLocalProvider(LocalSeasonalLedges provides previewLedges) {
+                    Box(
                         modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(
-                                if (palette.isLight) Color.White.copy(alpha = 0.72f)
-                                else Color.Black.copy(alpha = 0.42f),
-                            )
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                            .fillMaxWidth()
+                            .height(128.dp)
+                            .clip(previewShape)
+                            .background(previewStageBrush)
+                            .border(1.dp, palette.border, previewShape),
                     ) {
-                        Text("Live Seasonal Preview", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
-                        Text(
-                            text = formatSeasonalPreviewSubtitle(activeAmbLabel, draftAmbIntensity, draftAmbSpeed),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = palette.textSecondary,
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(
+                                    if (palette.isLight) Color.White.copy(alpha = 0.84f)
+                                    else Color(0xFF141926).copy(alpha = 0.88f),
+                                )
+                                .border(1.dp, palette.border, RoundedCornerShape(18.dp))
+                                .reportSeasonalLedge("preview_pill", cornerRadius = 18.dp)
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                        ) {
+                            Column {
+                                Text(
+                                    "Live Seasonal Preview · Tap pill to brush",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = palette.textPrimary,
+                                )
+                                Text(
+                                    text = formatSeasonalPreviewSubtitle(activeAmbLabel, draftAmbIntensity, draftAmbSpeed),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textSecondary,
+                                )
+                            }
+                        }
+                        SeasonalAmbientOverlay(
+                            effectSetting = themeConfig.ambientEffect,
+                            intensity = draftAmbIntensity,
+                            speed = draftAmbSpeed,
+                            isLightSurface = palette.isLight,
+                            accentColor = palette.accent,
+                            maxParticles = 14,
+                            ledgeRegistry = previewLedges,
                         )
                     }
                 }

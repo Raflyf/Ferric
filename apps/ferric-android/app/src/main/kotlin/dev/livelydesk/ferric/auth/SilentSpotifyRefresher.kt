@@ -24,6 +24,7 @@ class SilentSpotifyRefresher(
     private val appContext: Context,
     private val onRefreshed: (accessToken: String, cookie: String) -> Unit,
     private val onFailed: () -> Unit,
+    private val fallbackSpDcProvider: () -> String? = { null },
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val inFlight = AtomicBoolean(false)
@@ -35,8 +36,12 @@ class SilentSpotifyRefresher(
     private var attemptsInWindow = 0
 
     companion object {
-        private const val BACKOFF_WINDOW_MS = 5 * 60 * 1000L
+        private const val BACKOFF_WINDOW_MS = 3 * 60 * 1000L
         private const val MAX_ATTEMPTS_PER_WINDOW = 2
+        // Use a Desktop Chrome UA so open.spotify.com boots the full Web Player (emitting SSR
+        // `<script id="session">` + Pathfinder Bearer tokens) instead of Android's app-upsell page.
+        private const val DESKTOP_CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 
     fun resetBackoff() {
@@ -84,8 +89,22 @@ class SilentSpotifyRefresher(
                     return@post
                 }
                 val cm = CookieManager.getInstance()
-                val cookie = cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN).orEmpty()
-                val spDc = LoginHostAllowlist.extractSpDc(cookie)
+                cm.setAcceptCookie(true)
+                var cookie = cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN).orEmpty()
+                var spDc = LoginHostAllowlist.extractSpDc(cookie)
+                if (spDc.isNullOrEmpty()) {
+                    val savedRaw = fallbackSpDcProvider()?.trim().orEmpty()
+                    val recovered = LoginHostAllowlist.extractSpDc(savedRaw)
+                        ?: savedRaw.takeIf { it.length >= 20 && !it.contains('=') }
+                    if (!recovered.isNullOrEmpty()) {
+                        cm.setCookie(
+                            LoginHostAllowlist.SPOTIFY_ORIGIN,
+                            "sp_dc=$recovered; Domain=.spotify.com; Path=/; Secure; HttpOnly",
+                        )
+                        cm.flush()
+                        spDc = recovered
+                    }
+                }
                 if (spDc.isNullOrEmpty()) {
                     inFlight.set(false)
                     if (gen == sessionGen.get()) onFailed()
@@ -100,13 +119,10 @@ class SilentSpotifyRefresher(
                     settings.allowContentAccess = false
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     settings.setSupportMultipleWindows(false)
-                    settings.userAgentString = settings.userAgentString
-                        ?.replace("; wv", "")
-                        ?.replace("Version/4.0 ", "")
-                        ?: settings.userAgentString
+                    settings.userAgentString = DESKTOP_CHROME_UA
+                    layout(0, 0, 1280, 720)
                 }
                 wvRef = wv
-                cm.setAcceptCookie(true)
                 cm.setAcceptThirdPartyCookies(wv, true)
 
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -150,7 +166,7 @@ class SilentSpotifyRefresher(
                             return
                         }
                         try {
-                            wv.evaluateJavascript("window.__ferricToken || null") { raw ->
+                            wv.evaluateJavascript(LoginHostAllowlist.SPOTIFY_TOKEN_READ_JS) { raw ->
                                 if (gen != sessionGen.get()) {
                                     teardownFn()
                                     return@evaluateJavascript
@@ -160,7 +176,9 @@ class SilentSpotifyRefresher(
                                     val latestCookie = runCatching { cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN) }
                                         .getOrNull()
                                         .orEmpty()
-                                    val latestSpDc = LoginHostAllowlist.extractSpDc(latestCookie)
+                                    val latestSpDc = LoginHostAllowlist.extractSpDc(latestCookie) ?: spDc
+                                    runCatching { cm.flush() }
+                                    resetBackoff()
                                     teardownFn()
                                     if (gen == sessionGen.get() && !latestSpDc.isNullOrEmpty()) {
                                         onRefreshed(token, "sp_dc=$latestSpDc")
@@ -168,7 +186,7 @@ class SilentSpotifyRefresher(
                                         onFailed()
                                     }
                                 } else if (!finished.get()) {
-                                    mainHandler.postDelayed(this, 1_000L)
+                                    mainHandler.postDelayed(this, 900L)
                                 }
                             }
                         } catch (_: Throwable) {
@@ -225,8 +243,8 @@ class SilentSpotifyRefresher(
                     teardownFn()
                     return@post
                 }
-                mainHandler.postDelayed(timeoutRunnable, 15_000L)
-                mainHandler.postDelayed(pollTask, 1_500L)
+                mainHandler.postDelayed(timeoutRunnable, 25_000L)
+                mainHandler.postDelayed(pollTask, 1_100L)
                 wv.loadUrl("${LoginHostAllowlist.SPOTIFY_ORIGIN}/")
             } catch (_: Throwable) {
                 activeTeardown = null

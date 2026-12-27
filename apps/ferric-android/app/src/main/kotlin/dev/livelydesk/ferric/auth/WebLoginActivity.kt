@@ -389,7 +389,7 @@ class WebLoginActivity : ComponentActivity() {
                 if (!LoginHostAllowlist.isExactOrigin(currentUrl, LoginHostAllowlist.SPOTIFY_ORIGIN)) return
                 val cookie = cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN).orEmpty()
                 val spDc = LoginHostAllowlist.extractSpDc(cookie) ?: return
-                wv.evaluateJavascript("window.__ferricToken || null") { raw ->
+                wv.evaluateJavascript(LoginHostAllowlist.SPOTIFY_TOKEN_READ_JS) { raw ->
                     val token = LoginHostAllowlist.parseAccessTokenFromJson(raw)
                     if (token != null && completed.compareAndSet(false, true)) {
                         cm.flush()

@@ -1486,7 +1486,21 @@ private fun DockedVideoStage(
         state.isPlaying
     }
     val video = state.videoStreams
-    var selectedOptIdx by remember(video.trackId, video.options.size) { mutableIntStateOf(0) }
+    // Default to crisp 1080p HD (falling back to highest available tier) instead of index 0 (360p!),
+    // and remember the user's selected resolution across songs.
+    var preferredVideoHeight by androidx.compose.runtime.saveable.rememberSaveable {
+        mutableIntStateOf(1080)
+    }
+    var selectedOptIdx by remember(video.trackId, video.options.size) {
+        val bestIdx = if (video.options.isEmpty()) {
+            0
+        } else {
+            video.options.indices.minByOrNull { i ->
+                abs(video.options[i].height.toInt() - preferredVideoHeight)
+            } ?: (video.options.size - 1)
+        }
+        mutableIntStateOf(bestIdx)
+    }
     val selectedOption = video.options.getOrNull(selectedOptIdx)
     var lastSyncSeekUptimeMs by remember { mutableLongStateOf(0L) }
     var lastHandledSeekNonce by remember { mutableLongStateOf(state.seekSyncNonce) }
@@ -1748,7 +1762,10 @@ private fun DockedVideoStage(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(if (sel) palette.accent else videoTextColor.copy(alpha = 0.14f))
-                                    .clickable { selectedOptIdx = idx }
+                                    .clickable {
+                                        selectedOptIdx = idx
+                                        preferredVideoHeight = opt.height.toInt()
+                                    }
                                     .padding(horizontal = 10.dp, vertical = 4.dp),
                             ) {
                                 Text(

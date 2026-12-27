@@ -214,7 +214,7 @@ fun SocialSheet(
     onClearSelectedProfile: () -> Unit,
     onToggleFollow: (String, Boolean) -> Unit,
     onToggleSpotifyFollow: (String, Boolean) -> Unit,
-    onLoadFollowList: (String?, Boolean, String) -> Unit,
+    onLoadFollowList: (String?, Boolean, String, Boolean) -> Unit,
     onCloseFollowList: () -> Unit,
     onPublishPlaylist: (String) -> Unit,
     onSaveSharedPlaylist: (String) -> Unit,
@@ -233,7 +233,7 @@ fun SocialSheet(
     onCreateGroup: (String, List<String>) -> Unit,
     onAddGroupMember: (String, String) -> Unit,
     onLeaveGroup: (String) -> Unit,
-    onLoadFriendsList: (String?, String) -> Unit,
+    onLoadFriendsList: (String?, String, Boolean) -> Unit,
     onLoadSpotifyFollowList: (Boolean, String?, String?) -> Unit,
     onRefreshFriendsOnly: () -> Unit,
     onCreateJam: (String, Boolean) -> Unit,
@@ -265,11 +265,18 @@ fun SocialSheet(
     BackHandler {
         val isSpotifyList = social.followListKind == "sp_followers" || social.followListKind == "sp_following"
         when {
-            !social.activePeerHandle.isNullOrBlank() || !social.activeGroupId.isNullOrBlank() -> onCloseActiveThread()
-            social.spotifyProfile != null -> onClearSelectedProfile()
-            social.followListTitle != null && !isSpotifyList -> onCloseFollowList()
-            social.activeBlend != null -> onClearBlend()
-            social.selectedProfile != null -> onClearSelectedProfile()
+            activeTab == SocialTab.MESSAGES &&
+                (!social.activePeerHandle.isNullOrBlank() || !social.activeGroupId.isNullOrBlank()) ->
+                onCloseActiveThread()
+            activeTab == SocialTab.DISCOVER && social.spotifyProfile != null ->
+                onClearSelectedProfile()
+            activeTab == SocialTab.DISCOVER && social.followListFromDiscover &&
+                social.followListTitle != null && !isSpotifyList ->
+                onCloseFollowList()
+            activeTab == SocialTab.DISCOVER && social.activeBlend != null ->
+                onClearBlend()
+            activeTab == SocialTab.DISCOVER && social.selectedProfile != null ->
+                onClearSelectedProfile()
             else -> onDismiss()
         }
     }
@@ -514,9 +521,9 @@ fun SocialSheet(
                         social = social,
                         cardBg = cardBg,
                         cardBorder = cardBorder,
-                        onLoadFriends = { onLoadFriendsList(null, "Mutual Friends") },
-                        onLoadFollowers = { onLoadFollowList(null, true, "My Followers") },
-                        onLoadFollowing = { onLoadFollowList(null, false, "Following") },
+                        onLoadFriends = { onLoadFriendsList(null, "Mutual Friends", false) },
+                        onLoadFollowers = { onLoadFollowList(null, true, "My Followers", false) },
+                        onLoadFollowing = { onLoadFollowList(null, false, "Following", false) },
                         onLoadSpotifyFollowers = { onLoadSpotifyFollowList(true, null, "Spotify Followers") },
                         onLoadSpotifyFollowing = { onLoadSpotifyFollowList(false, null, "Spotify Following") },
                         onLookupSpotifyProfile = { uid ->
@@ -564,8 +571,8 @@ fun SocialSheet(
                         onClearSelectedProfile = onClearSelectedProfile,
                         onToggleFollow = onToggleFollow,
                         onToggleSpotifyFollow = onToggleSpotifyFollow,
-                        onLoadFriendsList = onLoadFriendsList,
-                        onLoadFollowList = onLoadFollowList,
+                        onLoadFriendsList = { h, title -> onLoadFriendsList(h, title, true) },
+                        onLoadFollowList = { h, followers, title -> onLoadFollowList(h, followers, title, true) },
                         onCloseFollowList = onCloseFollowList,
                         onSaveSharedPlaylist = onSaveSharedPlaylist,
                         onFollowAndImportSpotifyPlaylist = onFollowAndImportSpotifyPlaylist,
@@ -643,11 +650,11 @@ fun SocialSheet(
                         },
                         onOpenFriends = {
                             activeTabIdx = SocialTab.FRIENDS.ordinal
-                            onLoadFriendsList(null, "Mutual Friends")
+                            onLoadFriendsList(null, "Mutual Friends", false)
                         },
                         onOpenFollowList = { followers, title ->
                             activeTabIdx = SocialTab.FRIENDS.ordinal
-                            onLoadFollowList(null, followers, title)
+                            onLoadFollowList(null, followers, title, false)
                         },
                     )
                 }
@@ -2187,10 +2194,9 @@ private fun DiscoverAndProfilesTab(
         return
     }
 
-    // Sub-screen 2: Browsable Ferric Friends / Followers / Following list (takes priority over selectedProfile
-    // so tapping Friends/Followers/Following from inside another user's profile renders the list immediately)
+    // Sub-screen 2: Browsable Ferric Friends / Followers / Following list opened from Discover
     val isSpotifyList = social.followListKind == "sp_followers" || social.followListKind == "sp_following"
-    if (social.followListTitle != null && !isSpotifyList) {
+    if (social.followListFromDiscover && social.followListTitle != null && !isSpotifyList) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),

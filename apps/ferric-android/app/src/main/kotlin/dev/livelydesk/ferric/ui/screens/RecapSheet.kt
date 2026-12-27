@@ -221,6 +221,17 @@ fun RecapSheet(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, _ ->
+            isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
     val currentYear = remember { Calendar.getInstance().get(Calendar.YEAR) }
     val pagerState = rememberPagerState(pageCount = { TOTAL_SLIDES })
     var quizPickedTrackId by remember(selectedYear) { mutableStateOf<String?>(null) }
@@ -249,8 +260,9 @@ fun RecapSheet(
         }
     }
 
-    // Smooth Spotify-Wrapped style auto-advance story timer (pauses on Quiz before answer, hold, or manual pause)
+    // Smooth Spotify-Wrapped style auto-advance story timer (pauses in background, on Quiz before answer, hold, or manual pause)
     val autoAdvanceBlocked = !hasData ||
+        !isResumed ||
         storyPaused ||
         holdPaused ||
         pagerState.isScrollInProgress ||
@@ -276,6 +288,7 @@ fun RecapSheet(
         // Layer 0: 60-120Hz Kinetic Editorial Backdrop Canvas + Confetti Engine
         RecapKineticBackdrop(
             page = page,
+            isResumed = isResumed,
             popColor = animPop,
             secondaryColor = animSec,
             confetti = confetti,
@@ -290,6 +303,7 @@ fun RecapSheet(
         ) {
             // Story Progress Bars isolated in leaf composable so 25Hz progress ticks never recompose HorizontalPager
             RecapStoryProgressRow(
+                selectedYear = selectedYear,
                 page = page,
                 hasData = hasData,
                 autoAdvanceBlocked = autoAdvanceBlocked,
@@ -564,6 +578,7 @@ fun RecapSheet(
 
 @Composable
 private fun RecapStoryProgressRow(
+    selectedYear: Int,
     page: Int,
     hasData: Boolean,
     autoAdvanceBlocked: Boolean,
@@ -571,9 +586,9 @@ private fun RecapStoryProgressRow(
     onSelectPage: (Int) -> Unit,
     onAdvanceNext: () -> Unit,
 ) {
-    var storyProgress by remember(page, hasData) { mutableFloatStateOf(0f) }
+    var storyProgress by remember(selectedYear, page, hasData) { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(page, autoAdvanceBlocked, hasData) {
+    LaunchedEffect(selectedYear, page, autoAdvanceBlocked, hasData) {
         if (autoAdvanceBlocked) return@LaunchedEffect
         val stepMs = 40L
         while (storyProgress < 1f) {
@@ -620,23 +635,12 @@ private fun RecapStoryProgressRow(
 @Composable
 private fun RecapKineticBackdrop(
     page: Int,
+    isResumed: Boolean,
     popColor: Color,
     secondaryColor: Color,
     confetti: ConfettiPool,
     modifier: Modifier = Modifier,
 ) {
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var isResumed by remember {
-        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
-    }
-    DisposableEffect(lifecycleOwner) {
-        val obs = LifecycleEventObserver { _, _ ->
-            isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-        }
-        lifecycleOwner.lifecycle.addObserver(obs)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
-    }
-
     val frameTick = remember { mutableLongStateOf(0L) }
     val elapsedState = remember { floatArrayOf(0f) }
     val wavePath = remember { Path() }

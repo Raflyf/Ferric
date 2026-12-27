@@ -196,12 +196,6 @@ object ShareVideoRenderer {
         val clampedDurSec = durationSec.coerceIn(10, 60)
         val durationMs = clampedDurSec * 1_000L
 
-        val artBitmap = ShareCardRenderer.fetchBitmap(context, track.thumbnailUrl, maxSize = 512)
-        val customBgBitmap = if (customBackgroundUri != null) {
-            ShareCardRenderer.fetchBitmap(context, customBackgroundUri, maxSize = 1440)
-        } else {
-            null
-        }
         val boldTypeface = ShareCardRenderer.resolveCardTypeface(context, fontFamilyName, editorialMode)
         val regularTypeface = Typeface.create(boldTypeface, Typeface.NORMAL)
 
@@ -280,7 +274,15 @@ object ShareVideoRenderer {
         // Pre-render the entire static stage once per export (eliminates per-frame Gaussian & shader math).
         val staticStage = createBitmap(w, h, Bitmap.Config.ARGB_8888)
         try {
+            var artBitmap: Bitmap? = null
+            var customBgBitmap: Bitmap? = null
             try {
+                artBitmap = ShareCardRenderer.fetchBitmap(context, track.thumbnailUrl, maxSize = 512)
+                customBgBitmap = if (customBackgroundUri != null) {
+                    ShareCardRenderer.fetchBitmap(context, customBackgroundUri, maxSize = 1440)
+                } else {
+                    null
+                }
                 val staticCanvas = Canvas(staticStage)
                 val backdropBmp = if (isLiquid) createBitmap(w, h, Bitmap.Config.ARGB_8888) else null
                 try {

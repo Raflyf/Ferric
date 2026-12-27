@@ -3506,6 +3506,8 @@ pub struct FerricSeasonalOverlay {
     draw_bg: DrawSeasonalOverlay,
     #[rust]
     active: bool,
+    #[rust]
+    paused: bool,
     #[rust(1.0_f32)]
     speed: f32,
     #[rust]
@@ -3518,7 +3520,10 @@ pub struct FerricSeasonalOverlay {
 
 impl FerricSeasonalOverlay {
     fn sync_frame(&mut self, cx: &mut Cx) {
-        let want = self.active && self.draw_bg.effect_id >= 0.5 && self.draw_bg.intensity > 0.01;
+        let want = self.active
+            && !self.paused
+            && self.draw_bg.effect_id >= 0.5
+            && self.draw_bg.intensity > 0.01;
         if want && !self.frame_scheduled {
             self.frame_scheduled = true;
             self.last_anim_t = 0.0;
@@ -3536,6 +3541,7 @@ impl Widget for FerricSeasonalOverlay {
         // Passive mouse-move observer: brushes snow/petals/leaves apart along UI ledges without
         // stealing or intercepting any clicks from underlying controls.
         if self.active
+            && !self.paused
             && self.draw_bg.effect_id >= 0.5
             && let Event::MouseMove(mm) = event
         {
@@ -3561,8 +3567,10 @@ impl Widget for FerricSeasonalOverlay {
             }
         }
         if let Some(nf) = self.anim_frame.is_event(event) {
-            let want =
-                self.active && self.draw_bg.effect_id >= 0.5 && self.draw_bg.intensity > 0.01;
+            let want = self.active
+                && !self.paused
+                && self.draw_bg.effect_id >= 0.5
+                && self.draw_bg.intensity > 0.01;
             if !want {
                 self.frame_scheduled = false;
                 self.last_anim_t = 0.0;
@@ -3606,6 +3614,7 @@ impl Widget for FerricSeasonalOverlay {
 
 pub struct SeasonalOverlayParams<'a> {
     pub active: bool,
+    pub paused: bool,
     pub effect_key: &'a str,
     pub intensity: f32,
     pub speed: f32,
@@ -3640,6 +3649,7 @@ impl FerricSeasonalOverlayRef {
                 || (inner.draw_bg.accent.z - accent.z).abs() > 0.01;
             let effect_switched = (inner.draw_bg.effect_id - next_id).abs() > 0.1;
             inner.active = params.active;
+            inner.paused = params.paused;
             inner.speed = next_spd;
             inner.draw_bg.effect_id = next_id;
             inner.draw_bg.intensity = next_int;

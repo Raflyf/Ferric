@@ -22,6 +22,7 @@ use {
             //core::HRESULT,
             Win32::{
                 Foundation::{
+                    GlobalFree,
                     HWND,
                     HANDLE,
                     HGLOBAL,
@@ -39,6 +40,7 @@ use {
                         GlobalSize,
                         GlobalUnlock,
                         GLOBAL_ALLOC_FLAGS,
+                        GMEM_MOVEABLE,
                     },
                     Ole::{
                         CF_UNICODETEXT,
@@ -737,13 +739,16 @@ impl Win32Window {
                                     let clipboard_size = GlobalSize(h_global);
                                     let h_clipboard_ptr = GlobalLock(h_global) as *const u16;
                                     if !h_clipboard_ptr.is_null() {
-                                        if clipboard_size > 2 {
-                                            let mut data: Vec<u16> = vec![0; (clipboard_size >> 1) - 1];
-                                            std::ptr::copy_nonoverlapping(h_clipboard_ptr, data.as_mut_ptr(), data.len());
+                                        if clipboard_size >= 2 {
+                                            let units = (clipboard_size >> 1).min(4 * 1024 * 1024);
+                                            let mut data: Vec<u16> = vec![0; units];
+                                            std::ptr::copy_nonoverlapping(h_clipboard_ptr, data.as_mut_ptr(), units);
                                             if let Some(nul) = data.iter().position(|&c| c == 0) {
                                                 data.truncate(nul);
                                             }
-                                            utf8_out = String::from_utf16(&data).ok();
+                                            if !data.is_empty() {
+                                                utf8_out = Some(String::from_utf16_lossy(&data));
+                                            }
                                         }
                                         let _ = GlobalUnlock(h_global);
                                     }
@@ -951,15 +956,19 @@ impl Win32Window {
         if let Ok(()) = OpenClipboard(None) {
             if EmptyClipboard().is_ok() {
                 let data: Vec<u16> = OsStr::new(text).encode_wide().chain(Some(0).into_iter()).collect();
-                if let Ok(h_clipboard_data) = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_DDESHARE), 2 * data.len()) {
+                if let Ok(h_clipboard_data) = GlobalAlloc(GMEM_MOVEABLE | GLOBAL_ALLOC_FLAGS(GMEM_DDESHARE), 2 * data.len()) {
                     let h_clipboard_ptr = GlobalLock(h_clipboard_data) as *mut u16;
                     if !h_clipboard_ptr.is_null() {
                         std::ptr::copy_nonoverlapping(data.as_ptr(), h_clipboard_ptr, data.len());
                         let _ = GlobalUnlock(h_clipboard_data);
-                        let _ = SetClipboardData(
+                        if SetClipboardData(
                             CF_UNICODETEXT.0 as u32,
                             std::mem::transmute::<_, HANDLE>(h_clipboard_data),
-                        );
+                        ).is_err() {
+                            let _ = GlobalFree(h_clipboard_data);
+                        }
+                    } else {
+                        let _ = GlobalFree(h_clipboard_data);
                     }
                 }
             }

@@ -1446,8 +1446,8 @@ private fun FerricMainShell(
                 onClearSelectedProfile = { store.clearSelectedSocialProfile() },
                 onToggleFollow = { handle, follow -> store.toggleSocialFollow(handle, follow) },
                 onToggleSpotifyFollow = { uid, follow -> store.toggleSpotifyFollowUser(uid, follow) },
-                onLoadFollowList = { handle, followers, title ->
-                    store.loadSocialFollowList(handle, followers, title)
+                onLoadFollowList = { handle, followers, title, fromDiscover ->
+                    store.loadSocialFollowList(handle, followers, title, fromDiscover)
                 },
                 onCloseFollowList = { store.closeSocialFollowList() },
                 onPublishPlaylist = { pid -> store.publishPlaylistToSocial(pid) },
@@ -1469,7 +1469,9 @@ private fun FerricMainShell(
                 onCreateGroup = { name, members -> store.createSocialGroup(name, members) },
                 onAddGroupMember = { gid, handle -> store.addSocialGroupMember(gid, handle) },
                 onLeaveGroup = { gid -> store.leaveSocialGroup(gid) },
-                onLoadFriendsList = { handle, title -> store.loadSocialFriendsList(handle, title) },
+                onLoadFriendsList = { handle, title, fromDiscover ->
+                    store.loadSocialFriendsList(handle, title, fromDiscover)
+                },
                 onLoadSpotifyFollowList = { followers, targetUid, title ->
                     store.loadSpotifyFollowList(followers, targetUid, title)
                 },

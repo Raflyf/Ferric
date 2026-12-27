@@ -186,12 +186,13 @@ pub struct FerricController {
     update_download_cancel: Mutex<Option<Arc<AtomicBool>>>,
     spectrum_enabled: AtomicBool,
     cloud_sync_in_flight: AtomicBool,
-    spotify_sync_in_flight: AtomicBool,
-    ytm_sync_in_flight: AtomicBool,
+    spotify_sync_state: Mutex<(bool, bool)>,
+    ytm_sync_state: Mutex<(bool, bool)>,
     last_social_401_unix: std::sync::atomic::AtomicU64,
-    social_presence_pending: Mutex<Option<(Track, bool, u64)>>,
-    social_presence_running: AtomicBool,
+    social_presence_state: Mutex<(bool, Option<SocialPresencePending>)>,
 }
+
+type SocialPresencePending = (Track, bool, u64);
 
 struct MonitorTrackChange {
     next_track: Option<Track>,
@@ -206,7 +207,7 @@ pub(crate) fn sample_library_pool_bounded(
     recent_ids: &[String],
     target_cap: usize,
 ) -> Vec<Track> {
-    let mut lib = db.list_liked_tracks().unwrap_or_default();
+    let mut lib = db.list_liked_tracks_bounded(target_cap).unwrap_or_default();
     let reserve_hint = target_cap.max(lib.len().saturating_add(recent_ids.len()));
     lib.reserve(reserve_hint.saturating_sub(lib.len()));
     let mut seen_lib: HashSet<String> = HashSet::with_capacity(reserve_hint.max(64));
@@ -219,7 +220,13 @@ pub(crate) fn sample_library_pool_bounded(
         }
     }
     if lib.len() < target_cap {
-        for t in db.list_local_tracks().unwrap_or_default() {
+        let local_limit = target_cap
+            .saturating_sub(lib.len())
+            .saturating_add(seen_lib.len());
+        for t in db
+            .list_local_tracks_bounded(local_limit)
+            .unwrap_or_default()
+        {
             if seen_lib.insert(t.id.clone()) {
                 lib.push(t);
             }
@@ -261,7 +268,7 @@ fn should_auto_extend_queue(
     max_upcoming: usize,
     cur: Option<&Track>,
 ) -> bool {
-    if upcoming_len >= max_upcoming || repeat == RepeatMode::All {
+    if upcoming_len >= max_upcoming || repeat == RepeatMode::All || repeat == RepeatMode::One {
         return false;
     }
     let is_radio_or_single =
@@ -373,11 +380,10 @@ impl FerricController {
             update_download_cancel: Mutex::new(None),
             spectrum_enabled: AtomicBool::new(true),
             cloud_sync_in_flight: AtomicBool::new(false),
-            spotify_sync_in_flight: AtomicBool::new(false),
-            ytm_sync_in_flight: AtomicBool::new(false),
+            spotify_sync_state: Mutex::new((false, false)),
+            ytm_sync_state: Mutex::new((false, false)),
             last_social_401_unix: std::sync::atomic::AtomicU64::new(0),
-            social_presence_pending: Mutex::new(None),
-            social_presence_running: AtomicBool::new(false),
+            social_presence_state: Mutex::new((false, None)),
         });
 
         {
@@ -2591,7 +2597,7 @@ impl FerricController {
                     st.queue.repeat,
                     up_next.len(),
                     6,
-                    next_track.as_ref(),
+                    display_track.as_ref(),
                 )
             };
             self.sink.on_now_playing(display_track);

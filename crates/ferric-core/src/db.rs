@@ -1170,6 +1170,30 @@ impl LibraryDb {
         Ok(out)
     }
 
+    pub fn list_liked_tracks_bounded(&self, limit: usize) -> CoreResult<Vec<Track>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT
+                id, title, artist, album, duration_ms, file_path, source,
+                codec, sample_rate, bit_depth, bitrate_kbps, isrc,
+                spotify_id, youtube_video_id, replay_gain_db, liked, thumbnail_url
+            FROM tracks
+            WHERE liked = 1
+            ORDER BY added_at DESC, title COLLATE NOCASE ASC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit.min(i64::MAX as usize) as i64], row_to_track)?;
+        let mut out = Vec::with_capacity(limit.min(1024));
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
     pub fn list_local_tracks(&self) -> CoreResult<Vec<Track>> {
         let mut stmt = self.conn.prepare(
             r#"
@@ -1188,6 +1212,30 @@ impl LibraryDb {
             out.push(item?);
         }
         out.shrink_to_fit();
+        Ok(out)
+    }
+
+    pub fn list_local_tracks_bounded(&self, limit: usize) -> CoreResult<Vec<Track>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT
+                id, title, artist, album, duration_ms, file_path, source,
+                codec, sample_rate, bit_depth, bitrate_kbps, isrc,
+                spotify_id, youtube_video_id, replay_gain_db, liked, thumbnail_url
+            FROM tracks
+            WHERE source = 'LOCAL'
+            ORDER BY artist COLLATE NOCASE ASC, album COLLATE NOCASE ASC, title COLLATE NOCASE ASC
+            LIMIT ?1
+            "#,
+        )?;
+        let rows = stmt.query_map(params![limit.min(i64::MAX as usize) as i64], row_to_track)?;
+        let mut out = Vec::with_capacity(limit.min(1024));
+        for item in rows {
+            out.push(item?);
+        }
         Ok(out)
     }
 
@@ -2759,6 +2807,7 @@ impl LibraryDb {
         now_unix_secs: i64,
         tz_offset_secs: i64,
     ) -> CoreResult<AnnualRecap> {
+        let year = year.clamp(1970, 9998);
         let tz = tz_offset_secs.clamp(-50_400, 50_400);
         let start_days = days_from_civil(year.saturating_sub(1).max(1970), 1, 1).saturating_sub(2);
         let end_days = days_from_civil(year.saturating_add(1).min(9999), 1, 2).saturating_add(2);

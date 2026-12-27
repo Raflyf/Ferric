@@ -2098,10 +2098,6 @@ fn note_spotify_rest_429_secs(secs: u64) {
     }
 }
 
-fn note_spotify_rest_429() {
-    note_spotify_rest_429_secs(90);
-}
-
 fn cached_spotify_profile(token_fp: &str, uid: &str) -> Option<SpotifyPublicProfile> {
     let lock = SPOTIFY_PROFILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (token_fp.to_string(), uid.to_ascii_lowercase());
@@ -2446,12 +2442,6 @@ pub fn fetch_spotify_user_profile(
     if matches!(&rest_res, Err(SpotifyWebSyncError::AuthExpired)) {
         return Err(SpotifyWebSyncError::AuthExpired);
     }
-    if matches!(
-        &rest_res,
-        Err(SpotifyWebSyncError::FallbackToRest(msg)) if msg.contains("HTTP 429")
-    ) {
-        note_spotify_rest_429();
-    }
 
     if let Ok(user_val) = rest_res {
         let pl_url = format!("https://api.spotify.com/v1/users/{encoded_uid}/playlists?limit=30");
@@ -2470,9 +2460,6 @@ pub fn fetch_spotify_user_profile(
             &playlists_res,
             Err(SpotifyWebSyncError::FallbackToRest(msg)) if msg.contains("HTTP 429")
         );
-        if hit_pl_429 {
-            note_spotify_rest_429();
-        }
         let (is_following, follow_known) = if hit_pl_429 || is_spotify_rest_in_429_cooldown() {
             (false, false)
         } else {

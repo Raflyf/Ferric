@@ -26,6 +26,7 @@ $substDrive = $freeLetters[0]
 $cargoDrive = $null
 
 $prevMakepadDir = $env:MAKEPAD_PACKAGE_DIR
+$prevCcShellEscaped = $env:CC_SHELL_ESCAPED_FLAGS
 $prevCflags = $env:CFLAGS
 $prevCxxflags = $env:CXXFLAGS
 $prevRustflags = $env:CARGO_ENCODED_RUSTFLAGS
@@ -62,8 +63,17 @@ try {
     $cargoTrim = $activeCargoHome.TrimEnd('\')
     $cargoSlash = $activeCargoHome.Replace('\', '/')
     $origCargoSlash = $origCargoHome.Replace('\', '/')
-    $env:CFLAGS = "/guard:cf /d1trimfile:`"${substDrive}\`" /d1trimfile:`"$cargoTrim`" /d1trimfile:`"$origCargoHome`" /d1trimfile:`"$userProf`""
-    $env:CXXFLAGS = "/guard:cf /d1trimfile:`"${substDrive}\`" /d1trimfile:`"$cargoTrim`" /d1trimfile:`"$origCargoHome`" /d1trimfile:`"$userProf`""
+    $shQuote = { param([string]$s) "'" + $s.Replace("'", "'\''") + "'" }
+    $cFlagTokens = @(
+        '/guard:cf',
+        "/d1trimfile:${substDrive}\",
+        "/d1trimfile:$cargoTrim",
+        "/d1trimfile:$origCargoHome",
+        "/d1trimfile:$userProf"
+    ) | ForEach-Object { & $shQuote $_ }
+    $env:CC_SHELL_ESCAPED_FLAGS = '1'
+    $env:CFLAGS = $cFlagTokens -join ' '
+    $env:CXXFLAGS = $env:CFLAGS
 
     $flags = @(
         '-C', 'control-flow-guard=yes',
@@ -108,6 +118,7 @@ try {
         & subst $cargoDrive /D | Out-Null
     }
     $env:MAKEPAD_PACKAGE_DIR = $prevMakepadDir
+    $env:CC_SHELL_ESCAPED_FLAGS = $prevCcShellEscaped
     $env:CFLAGS = $prevCflags
     $env:CXXFLAGS = $prevCxxflags
     $env:CARGO_ENCODED_RUSTFLAGS = $prevRustflags

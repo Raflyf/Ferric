@@ -11986,7 +11986,6 @@ impl App {
         let month = current_local_month(now_unix, local_tz_offset_secs());
         let fx = self.theme.resolved_ambient_effect(month);
         let visible = !self.window_hidden_or_minimized
-            && !self.app_unfocused
             && !win32_is_window_hidden_or_minimized()
             && !self.video_open;
         let pal = self.adaptive_palette();
@@ -11997,6 +11996,7 @@ impl App {
                 cx,
                 SeasonalOverlayParams {
                     active: visible && fx != "off",
+                    paused: self.app_unfocused,
                     effect_key: fx,
                     intensity: self.theme.ambient_intensity,
                     speed: self.theme.ambient_speed,
@@ -18655,6 +18655,9 @@ impl App {
         let profile_dir = app_data_dir().join("spotify_web_profile");
         // Clear cookies if signed out so account switching works cleanly; keep active session otherwise.
         let clear_cookies = self.accounts.spotify_web_cookie.trim().is_empty();
+        if clear_cookies {
+            Self::remove_profile_dir_race_free(app_data_dir().join("spotify_silent_profile"));
+        }
         launch_spotify_login_window(profile_dir, clear_cookies, move |outcome| {
             let msg = match outcome {
                 SpotifyLoginOutcome::SignedIn { sp_dc, token_json } => {
@@ -22068,9 +22071,14 @@ impl App {
                         Ok(boxed) => {
                             let (sess, thread) = *boxed;
                             self.cloud_sync_session = Some(sess);
-                            self.social_thread = Some(thread);
-                            if self.social_open {
-                                self.render_social_modal(cx);
+                            let still_open = (thread.is_group
+                                && self.social_active_group_id.is_some())
+                                || (!thread.is_group && self.social_active_peer.is_some());
+                            if still_open {
+                                self.social_thread = Some(thread);
+                                if self.social_open {
+                                    self.render_social_modal(cx);
+                                }
                             }
                         }
                         Err(e) => self.handle_social_error(cx, "Could not load chat", &e),
@@ -22093,6 +22101,7 @@ impl App {
                         if status == "declined"
                             && self.social_active_peer.as_deref() == Some(&peer_handle)
                         {
+                            self.social_thread_seq = self.social_thread_seq.wrapping_add(1);
                             self.social_active_peer = None;
                             self.social_thread = None;
                         } else if self.social_active_peer.as_deref() == Some(&peer_handle) {
@@ -22159,6 +22168,7 @@ impl App {
                         if let Some(lid) = left_group_id
                             && self.social_active_group_id.as_deref() == Some(&lid)
                         {
+                            self.social_thread_seq = self.social_thread_seq.wrapping_add(1);
                             self.social_active_group_id = None;
                             self.social_thread = None;
                         } else if let Some(gid) = self.social_active_group_id.clone() {
@@ -24599,6 +24609,7 @@ impl App {
             }
         }
         if self.ui.button(id!(social_pub_share_btn)).clicked(actions) {
+            let mut matched_pub = None;
             if !self.playlists.is_empty()
                 && let Some(me) = &self.social_me
             {
@@ -24611,16 +24622,23 @@ impl App {
                         &pl.name,
                     )
                 });
-                if let Some(found) = me.published_playlists.iter().find(|p| {
-                    expected_id.as_deref() == Some(p.playlist_id.as_str())
-                        || p.title.eq_ignore_ascii_case(&pl.name)
-                }) {
-                    self.social_selected_pub_playlist = Some(found.clone());
-                }
+                matched_pub = me
+                    .published_playlists
+                    .iter()
+                    .find(|p| {
+                        expected_id.as_deref() == Some(p.playlist_id.as_str())
+                            || p.title.eq_ignore_ascii_case(&pl.name)
+                    })
+                    .cloned();
             }
-            self.social_tab = 1;
-            self.spawn_social_inbox();
-            self.render_social_modal(cx);
+            if let Some(found) = matched_pub {
+                self.social_selected_pub_playlist = Some(found);
+                self.social_tab = 1;
+                self.spawn_social_inbox();
+                self.render_social_modal(cx);
+            } else {
+                self.show_toast(cx, "Publish this playlist first before sharing in chat");
+            }
         }
         if self.ui.button(id!(recap_close_btn)).clicked(actions) {
             self.close_recap_modal(cx);
@@ -26959,8 +26977,9 @@ impl App {
                 self.accounts.spotify_liked_count = 0;
                 self.cloud_sync_session = None;
                 self.sync_connect_accounts();
-                // Rename profile dir synchronously before background removal so immediate re-login never races.
+                // Rename profile dirs synchronously before background removal so immediate re-login never races.
                 Self::remove_profile_dir_race_free(app_data_dir().join("spotify_web_profile"));
+                Self::remove_profile_dir_race_free(app_data_dir().join("spotify_silent_profile"));
                 let legacy_capture = std::env::temp_dir().join("ferric_spotify_capture.txt");
                 thread::spawn(move || {
                     let _ = std::fs::remove_file(legacy_capture);
@@ -28879,12 +28898,19 @@ impl AppMain for App {
                     return;
                 }
             }
-            if self.recap_open && ke.key_code == KeyCode::ArrowLeft {
+            let recap_shortcuts_allowed = self.recap_open
+                && !typing
+                && !self.quality_menu_open
+                && !self.track_menu_open
+                && !self.update_popup_visible
+                && !self.cmdk_open
+                && !self.social_open;
+            if recap_shortcuts_allowed && ke.key_code == KeyCode::ArrowLeft {
                 self.recap_slide = self.recap_slide.saturating_sub(1);
                 self.render_recap_slide(cx);
                 return;
             }
-            if self.recap_open && ke.key_code == KeyCode::ArrowRight {
+            if recap_shortcuts_allowed && ke.key_code == KeyCode::ArrowRight {
                 self.recap_slide = (self.recap_slide + 1).min(7);
                 self.render_recap_slide(cx);
                 return;

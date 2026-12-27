@@ -325,26 +325,28 @@ impl FerricController {
             return;
         }
         {
-            let mut slot = self
-                .social_presence_pending
+            let mut st = self
+                .social_presence_state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            *slot = Some((track, is_playing, position_ms));
-        }
-        if self
-            .social_presence_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
+            st.1 = Some((track, is_playing, position_ms));
+            if st.0 {
+                return;
+            }
+            st.0 = true;
         }
 
-        struct PresenceRunGuard(Arc<FerricController>);
+        struct PresenceRunGuard(Arc<FerricController>, bool);
         impl Drop for PresenceRunGuard {
             fn drop(&mut self) {
-                self.0
-                    .social_presence_running
-                    .store(false, Ordering::Release);
+                if !self.1 {
+                    let mut st = self
+                        .0
+                        .social_presence_state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    st.0 = false;
+                }
             }
         }
 
@@ -352,23 +354,43 @@ impl FerricController {
         let spawn_res = thread::Builder::new()
             .name("ferric-social-pres".to_string())
             .spawn(move || {
-                let _guard = PresenceRunGuard(Arc::clone(&this));
+                let mut guard = PresenceRunGuard(Arc::clone(&this), false);
                 loop {
                     let next_item = {
-                        let mut slot = this
-                            .social_presence_pending
+                        let mut st = this
+                            .social_presence_state
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());
-                        slot.take()
+                        if let Some(item) = st.1.take() {
+                            Some(item)
+                        } else {
+                            st.0 = false;
+                            guard.1 = true;
+                            None
+                        }
                     };
                     let Some((track, is_playing, position_ms)) = next_item else {
                         break;
                     };
                     let last_401 = this.last_social_401_unix.load(Ordering::Relaxed);
                     if last_401 > 0 && unix_now_secs_social().saturating_sub(last_401) < 120 {
+                        let mut st = this
+                            .social_presence_state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        st.1 = None;
+                        st.0 = false;
+                        guard.1 = true;
                         break;
                     }
                     let Ok((proof, cached)) = this.extract_social_auth() else {
+                        let mut st = this
+                            .social_presence_state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        st.1 = None;
+                        st.0 = false;
+                        guard.1 = true;
                         break;
                     };
                     match ferric_providers::social::social_update_presence(
@@ -393,7 +415,11 @@ impl FerricController {
                 }
             });
         if spawn_res.is_err() {
-            self.social_presence_running.store(false, Ordering::Release);
+            let mut st = self
+                .social_presence_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            st.0 = false;
         }
     }
 

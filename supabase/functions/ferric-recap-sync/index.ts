@@ -154,8 +154,17 @@ async function ensureSocialProfile(
     .from("ferric_profiles")
     .select("*")
     .eq("owner_account", ownerAccount)
-    .single();
-  return (fallback ?? {}) as Record<string, unknown>;
+    .maybeSingle();
+  return (fallback ?? {
+    owner_account: ownerAccount,
+    handle: baseHandle.slice(0, 24),
+    display_name: defaultName,
+    bio: "",
+    avatar_url: "",
+    spotify_user_id: ownerAccount.startsWith("spotify:") ? ownerAccount.slice(8).slice(0, 64) : "",
+    is_public: true,
+    share_activity: true,
+  }) as Record<string, unknown>;
 }
 
 async function opaquePublicAccountId(ownerAccount: string): Promise<string> {
@@ -218,9 +227,26 @@ async function hydrateProfilesBatch(
     .map((r) => String(r.owner_account ?? ""))
     .filter(Boolean);
 
-  const [{ data: inEdges }, { data: outEdges }, { data: presRows }, blockedSet] = await Promise.all([
-    admin.from("ferric_follows").select("follower_account, followee_account").in("followee_account", targetIds).limit(5000),
-    admin.from("ferric_follows").select("follower_account, followee_account").in("follower_account", targetIds).limit(5000),
+  const [
+    { data: countRows, error: countErr },
+    { data: viewerOutRows },
+    { data: viewerInRows },
+    { data: presRows },
+    blockedSet,
+  ] = await Promise.all([
+    admin.rpc("ferric_follow_counts", { p_accounts: targetIds }),
+    admin
+      .from("ferric_follows")
+      .select("followee_account")
+      .eq("follower_account", viewerAccount)
+      .in("followee_account", targetIds)
+      .limit(Math.max(targetIds.length, 1)),
+    admin
+      .from("ferric_follows")
+      .select("follower_account")
+      .eq("followee_account", viewerAccount)
+      .in("follower_account", targetIds)
+      .limit(Math.max(targetIds.length, 1)),
     shareableIds.length > 0
       ? admin.from("ferric_presence").select("*").in("owner_account", shareableIds)
       : Promise.resolve({ data: [] }),
@@ -229,21 +255,36 @@ async function hydrateProfilesBatch(
 
   const followerCounts = new Map<string, number>();
   const followingCounts = new Map<string, number>();
+  if (!countErr && Array.isArray(countRows)) {
+    for (const row of countRows as Array<Record<string, unknown>>) {
+      const acc = String(row.account_key ?? "");
+      if (!acc) continue;
+      followerCounts.set(acc, Number(row.followers_count ?? 0));
+      followingCounts.set(acc, Number(row.following_count ?? 0));
+    }
+  } else {
+    const [{ data: inEdges }, { data: outEdges }] = await Promise.all([
+      admin.from("ferric_follows").select("followee_account").in("followee_account", targetIds).limit(5000),
+      admin.from("ferric_follows").select("follower_account").in("follower_account", targetIds).limit(5000),
+    ]);
+    for (const e of (inEdges ?? []) as Array<Record<string, unknown>>) {
+      const t = String(e.followee_account ?? "");
+      if (t) followerCounts.set(t, (followerCounts.get(t) ?? 0) + 1);
+    }
+    for (const e of (outEdges ?? []) as Array<Record<string, unknown>>) {
+      const f = String(e.follower_account ?? "");
+      if (f) followingCounts.set(f, (followingCounts.get(f) ?? 0) + 1);
+    }
+  }
   const viewerFollows = new Set<string>();
   const followsViewer = new Set<string>();
-  for (const e of (inEdges ?? []) as Array<Record<string, unknown>>) {
-    const f = String(e.follower_account ?? "");
+  for (const e of (viewerOutRows ?? []) as Array<Record<string, unknown>>) {
     const t = String(e.followee_account ?? "");
-    if (!t) continue;
-    followerCounts.set(t, (followerCounts.get(t) ?? 0) + 1);
-    if (f === viewerAccount) viewerFollows.add(t);
+    if (t) viewerFollows.add(t);
   }
-  for (const e of (outEdges ?? []) as Array<Record<string, unknown>>) {
+  for (const e of (viewerInRows ?? []) as Array<Record<string, unknown>>) {
     const f = String(e.follower_account ?? "");
-    const t = String(e.followee_account ?? "");
-    if (!f) continue;
-    followingCounts.set(f, (followingCounts.get(f) ?? 0) + 1);
-    if (t === viewerAccount) followsViewer.add(f);
+    if (f) followsViewer.add(f);
   }
   const presMap = new Map<string, Record<string, unknown>>();
   for (const pr of (presRows ?? []) as Array<Record<string, unknown>>) {
@@ -307,6 +348,33 @@ async function hydrateProfileSummary(
   viewerAccount: string,
 ) {
   const [hydrated] = await hydrateProfilesBatch(admin, [row], viewerAccount);
+  if (!hydrated) {
+    const target = String(row.owner_account ?? "");
+    const isSelf = target === viewerAccount;
+    return {
+      owner_account: isSelf ? target : (target ? await opaquePublicAccountId(target) : ""),
+      handle: String(row.handle ?? ""),
+      display_name: String(row.display_name ?? ""),
+      bio: String(row.bio ?? ""),
+      avatar_url: row.avatar_url ? String(row.avatar_url) : null,
+      spotify_user_id: row.spotify_user_id ? String(row.spotify_user_id) : null,
+      is_public: row.is_public !== false,
+      share_activity: row.share_activity !== false,
+      private_session_active: false,
+      followers_count: 0,
+      following_count: 0,
+      is_following: false,
+      follows_you: false,
+      is_friend: false,
+      is_self: isSelf,
+      now_playing_title: null,
+      now_playing_artist: null,
+      now_playing_track_id: null,
+      now_playing_thumbnail_url: null,
+      now_playing_active: false,
+      presence_updated_at: 0,
+    };
+  }
   return stripInternalProfileFields(hydrated);
 }
 
@@ -757,8 +825,9 @@ Deno.serve(async (req: Request) => {
       const sapisid = typeof body.sapisid === "string" ? body.sapisid : "";
       ownerAccount = await verifyYtmIdentity(cookie, sapisid);
     } else if (provider === "guest") {
-      const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-        req.headers.get("cf-connecting-ip")?.trim() ||
+      const forwarded = req.headers.get("cf-connecting-ip")?.trim() ||
+        req.headers.get("x-real-ip")?.trim() ||
+        req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
         "unknown";
       const ipBucket = `ip:${(await sha256Hex(`ferric-guest-ip-v1:${forwarded}`)).slice(0, 24)}`;
       const { data: ipAllowed } = await admin.rpc("ferric_check_sync_rate_limit", {
@@ -1100,7 +1169,7 @@ Deno.serve(async (req: Request) => {
     const targetHandle = sanitizeHandle(body.handle);
     let targetAccount = typeof body.target_account === "string" ? body.target_account.trim().slice(0, 128) : "";
     let targetIsPublic = true;
-    if (!targetAccount && targetHandle.length >= 3) {
+    if (targetHandle.length >= 3) {
       const { data: p } = await admin
         .from("ferric_profiles")
         .select("owner_account, is_public")
@@ -1303,7 +1372,11 @@ Deno.serve(async (req: Request) => {
       .select("handle, display_name, is_public")
       .eq("owner_account", pl.owner_account)
       .maybeSingle();
-    if (pl.owner_account !== ownerAccount && ownerProf?.is_public === false) {
+    if (
+      pl.owner_account !== ownerAccount &&
+      (ownerProf?.is_public === false ||
+        (await isBlockedBetween(admin, ownerAccount, String(pl.owner_account ?? ""))))
+    ) {
       return jsonResp({ error: "Playlist not found" }, 404);
     }
     if (body.increment_save === true && pl.owner_account !== ownerAccount) {
@@ -1587,7 +1660,8 @@ Deno.serve(async (req: Request) => {
         const status = tr?.status
           ? String(tr.status)
           : (p.is_following || String(m.sender_account ?? "") === ownerAccount ? "accepted" : "pending");
-        const unread = status === "blocked" ? 0 : (peerUnread.get(peer) ?? 0);
+        const effectiveStatus = p._is_blocked ? "blocked" : status;
+        const unread = effectiveStatus === "blocked" ? 0 : (peerUnread.get(peer) ?? 0);
         return {
           peer_handle: p.handle,
           peer_display_name: p.display_name,
@@ -1597,7 +1671,7 @@ Deno.serve(async (req: Request) => {
           follows_you: p.follows_you,
           now_playing_title: p.now_playing_title,
           now_playing_active: p.now_playing_active,
-          status,
+          status: effectiveStatus,
           unread_count: unread,
           last_message_preview: formatMessagePreview(m),
           last_message_at: m.created_at ? Math.floor(new Date(String(m.created_at)).getTime() / 1000) : 0,
@@ -2073,12 +2147,22 @@ Deno.serve(async (req: Request) => {
   if (action === "social_messages_list") {
     const myProf = await ensureSocialProfile(admin, ownerAccount);
     const myHandle = String(myProf.handle ?? "");
-    const peerHandle = sanitizeHandle(body.peer_handle);
+    const rawPeerHandle = typeof body.peer_handle === "string" ? body.peer_handle.trim() : "";
+    const peerHandle = sanitizeHandle(rawPeerHandle);
     let peerAccount = typeof body.peer_account === "string" ? body.peer_account.trim().slice(0, 128) : "";
-    if (!peerAccount && peerHandle.length >= 3) {
+    if (peerHandle.length >= 3) {
       const { data: p } = await admin.from("ferric_profiles").select("owner_account").eq("handle", peerHandle).maybeSingle();
       peerAccount = p?.owner_account ? String(p.owner_account) : "";
+      if (!peerAccount) {
+        return jsonResp({ messages: [] });
+      }
+    } else if (rawPeerHandle.length > 0 && !peerAccount) {
+      return jsonResp({ messages: [] });
     }
+    if (peerAccount && (await isBlockedBetween(admin, ownerAccount, peerAccount))) {
+      return jsonResp({ messages: [] });
+    }
+    const blockedPeers = peerAccount ? new Set<string>() : await loadBlockedPeersSet(admin, ownerAccount);
     const pgQuote = (v: string) => `"${v.replace(/["\\]/g, "")}"`;
     const qMe = pgQuote(ownerAccount);
     let query = admin
@@ -2100,8 +2184,15 @@ Deno.serve(async (req: Request) => {
     }
     const { data: msgs, error } = await query;
     if (error) return jsonResp({ error: "Could not load messages" }, 502);
+    const visibleMsgs = ((msgs ?? []) as Array<Record<string, unknown>>).filter((m) => {
+      if (blockedPeers.size === 0) return true;
+      const s = String(m.sender_account ?? "");
+      const r = String(m.recipient_account ?? "");
+      const other = s === ownerAccount ? r : s;
+      return !blockedPeers.has(other);
+    });
     const accountIds = new Set<string>();
-    for (const m of (msgs ?? []) as Array<Record<string, unknown>>) {
+    for (const m of visibleMsgs) {
       accountIds.add(String(m.sender_account ?? ""));
       accountIds.add(String(m.recipient_account ?? ""));
     }
@@ -2112,7 +2203,7 @@ Deno.serve(async (req: Request) => {
     for (const p of (profs ?? []) as Array<Record<string, unknown>>) {
       pmap.set(String(p.owner_account ?? ""), p);
     }
-    const items = ((msgs ?? []) as Array<Record<string, unknown>>).map((m) => {
+    const items = visibleMsgs.map((m) => {
       const sp = pmap.get(String(m.sender_account ?? ""));
       const rp = pmap.get(String(m.recipient_account ?? ""));
       return {
@@ -2201,24 +2292,23 @@ Deno.serve(async (req: Request) => {
 
     const recipientHandle = sanitizeHandle(body.recipient_handle);
     let recipientAccount = typeof body.recipient_account === "string" ? body.recipient_account.trim().slice(0, 128) : "";
-    if (!recipientAccount && recipientHandle.length >= 3) {
+    let recipientIsPublic = true;
+    if (recipientHandle.length >= 3) {
       const { data: p } = await admin
         .from("ferric_profiles")
         .select("owner_account, is_public")
         .eq("handle", recipientHandle)
         .maybeSingle();
       recipientAccount = p?.owner_account ? String(p.owner_account) : "";
-      if (p?.is_public === false && recipientAccount !== ownerAccount) {
-        const { data: existingTr } = await admin
-          .from("ferric_dm_threads")
-          .select("status")
-          .eq("owner_account", recipientAccount)
-          .eq("peer_account", ownerAccount)
-          .maybeSingle();
-        if (!existingTr) {
-          return jsonResp({ error: "You cannot message this user" }, 403);
-        }
-      }
+      recipientIsPublic = p?.is_public !== false;
+    } else if (recipientAccount) {
+      const { data: p } = await admin
+        .from("ferric_profiles")
+        .select("owner_account, is_public")
+        .eq("owner_account", recipientAccount)
+        .maybeSingle();
+      if (!p?.owner_account) recipientAccount = "";
+      recipientIsPublic = p?.is_public !== false;
     }
     if (!recipientAccount || recipientAccount === ownerAccount) {
       return jsonResp({ error: "Valid recipient handle required" }, 400);
@@ -2245,6 +2335,9 @@ Deno.serve(async (req: Request) => {
         .maybeSingle(),
     ]);
     if (recThread?.status === "blocked" || myThread?.status === "blocked") {
+      return jsonResp({ error: "You cannot message this user" }, 403);
+    }
+    if (!recipientIsPublic && !recThread) {
       return jsonResp({ error: "You cannot message this user" }, 403);
     }
     const { error } = await admin.from("ferric_messages").insert({
@@ -2317,11 +2410,12 @@ Deno.serve(async (req: Request) => {
       }
     }
     if (!roomCode) return jsonResp({ error: "Could not allocate Jam room code" }, 502);
-    await admin.from("ferric_jam_members").upsert({
+    const { error: hostMemErr } = await admin.from("ferric_jam_members").upsert({
       room_code: roomCode,
       member_account: ownerAccount,
       last_seen_at: new Date().toISOString(),
     });
+    if (hostMemErr) return jsonResp({ error: "Could not register Jam host membership" }, 502);
     return jsonResp({
       room_code: roomCode,
       room_name: roomName,
@@ -2355,11 +2449,13 @@ Deno.serve(async (req: Request) => {
     if (room.host_account !== ownerAccount && (await isBlockedBetween(admin, ownerAccount, String(room.host_account ?? "")))) {
       return jsonResp({ error: "Jam room not found" }, 404);
     }
-    await admin.from("ferric_jam_members").upsert({
+    await ensureSocialProfile(admin, ownerAccount);
+    const { error: joinErr } = await admin.from("ferric_jam_members").upsert({
       room_code: roomCode,
       member_account: ownerAccount,
       last_seen_at: new Date().toISOString(),
     });
+    if (joinErr) return jsonResp({ error: "Could not join Jam room" }, 502);
     const [{ data: hostProf }, { count: members }] = await Promise.all([
       admin.from("ferric_profiles").select("handle, display_name").eq("owner_account", room.host_account).maybeSingle(),
       admin

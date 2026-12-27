@@ -130,3 +130,45 @@ $$;
 
 REVOKE ALL ON FUNCTION public.ferric_upsert_play_history(TEXT, JSONB) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.ferric_upsert_play_history(TEXT, JSONB) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.ferric_follow_counts(
+    p_accounts TEXT[]
+)
+RETURNS TABLE (
+    account_key TEXT,
+    followers_count BIGINT,
+    following_count BIGINT
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+    WITH targets AS (
+        SELECT DISTINCT a AS account_key
+        FROM unnest(COALESCE(p_accounts, ARRAY[]::TEXT[])) AS a
+        WHERE a IS NOT NULL AND a <> ''
+    ),
+    in_counts AS (
+        SELECT followee_account AS account_key, COUNT(*)::BIGINT AS cnt
+        FROM public.ferric_follows
+        WHERE followee_account IN (SELECT account_key FROM targets)
+        GROUP BY followee_account
+    ),
+    out_counts AS (
+        SELECT follower_account AS account_key, COUNT(*)::BIGINT AS cnt
+        FROM public.ferric_follows
+        WHERE follower_account IN (SELECT account_key FROM targets)
+        GROUP BY follower_account
+    )
+    SELECT
+        t.account_key,
+        COALESCE(i.cnt, 0)::BIGINT AS followers_count,
+        COALESCE(o.cnt, 0)::BIGINT AS following_count
+    FROM targets t
+    LEFT JOIN in_counts i ON i.account_key = t.account_key
+    LEFT JOIN out_counts o ON o.account_key = t.account_key;
+$$;
+
+REVOKE ALL ON FUNCTION public.ferric_follow_counts(TEXT[]) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ferric_follow_counts(TEXT[]) TO service_role;

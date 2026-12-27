@@ -4496,6 +4496,12 @@ live_design! {
                                             social_prof_play_np_btn = <FerricBtn> { visible: false, height: 28, padding: { left: 9, right: 9 }, text: "Play Live" }
                                         }
                                         social_prof_pl_hdr_lbl = <Label> { visible: false, draw_text: { color: #E86A2C, text_style: <THEME_FONT_BOLD> { font_size: 8.4 } }, text: "PUBLIC PLAYLISTS (1-CLICK SAVE TO LIBRARY)" }
+                                        social_prof_pl_pager_row = <View> {
+                                            visible: false, width: Fill, height: Fit, flow: Right, spacing: 5, align: { y: 0.5 },
+                                            social_prof_pl_prev_btn = <FerricBtn> { height: 22, padding: { left: 8, right: 8 }, text: "<" }
+                                            social_prof_pl_page_lbl = <Label> { width: Fill, align: { x: 0.5 }, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_MEDIUM> { font_size: 8.0 } }, text: "Page 1/1" }
+                                            social_prof_pl_next_btn = <FerricBtn> { height: 22, padding: { left: 8, right: 8 }, text: ">" }
+                                        }
                                         social_prof_pl_0 = <FerricBtn> { visible: false, width: Fill, height: 29, padding: { left: 9, right: 9 }, text: "" }
                                         social_prof_pl_1 = <FerricBtn> { visible: false, width: Fill, height: 29, padding: { left: 9, right: 9 }, text: "" }
                                         social_prof_pl_2 = <FerricBtn> { visible: false, width: Fill, height: 29, padding: { left: 9, right: 9 }, text: "" }
@@ -5351,6 +5357,8 @@ pub struct App {
     social_selected_profile: Option<ferric_providers::social::SocialProfileDetail>,
     #[rust]
     social_spotify_profile: Option<ferric_providers::spotify_web::SpotifyPublicProfile>,
+    #[rust]
+    social_prof_pl_page: usize,
     #[rust]
     social_spotify_follows_mode: bool,
     #[rust]
@@ -7651,6 +7659,8 @@ impl App {
             id!(social_prof_drop_btn),
             id!(social_prof_invite_jam_btn),
             id!(social_prof_play_np_btn),
+            id!(social_prof_pl_prev_btn),
+            id!(social_prof_pl_next_btn),
             id!(social_prof_pl_0),
             id!(social_prof_pl_1),
             id!(social_prof_pl_2),
@@ -7768,6 +7778,7 @@ impl App {
             id!(social_results_hdr_lbl),
             id!(social_res_page_lbl),
             id!(social_prof_meta_lbl),
+            id!(social_prof_pl_page_lbl),
             id!(social_blend_body_lbl),
             id!(social_jam_now_lbl),
             id!(social_jam_queue_lbl),
@@ -13442,13 +13453,25 @@ impl App {
             self.ui
                 .label(id!(social_prof_pl_hdr_lbl))
                 .set_visible(cx, !sp.playlists.is_empty());
+            let sp_total = sp.playlists.len();
+            let sp_pages = sp_total.div_ceil(3).max(1);
+            let sp_page = self.social_prof_pl_page.min(sp_pages - 1);
+            self.ui
+                .view(id!(social_prof_pl_pager_row))
+                .set_visible(cx, sp_total > 3);
+            self.ui.label(id!(social_prof_pl_page_lbl)).set_text(
+                cx,
+                &format!("Page {}/{sp_pages} ({sp_total} playlists)", sp_page + 1),
+            );
             for (i, btn_id) in pl_ids.into_iter().enumerate() {
-                if let Some(pl) = sp.playlists.get(i) {
+                if let Some(pl) = sp.playlists.get(sp_page * 3 + i) {
                     self.ui.button(btn_id).set_visible(cx, true);
-                    self.ui.button(btn_id).set_text(
-                        cx,
-                        &format!("+ Follow & Save: {} ({} songs)", pl.title, pl.track_count),
-                    );
+                    let label = if pl.track_count > 0 {
+                        format!("+ Follow & Save: {} ({} songs)", pl.title, pl.track_count)
+                    } else {
+                        format!("+ Follow & Save: {} (Public playlist)", pl.title)
+                    };
+                    self.ui.button(btn_id).set_text(cx, &label);
                 } else {
                     self.ui.button(btn_id).set_visible(cx, false);
                 }
@@ -13514,8 +13537,18 @@ impl App {
             self.ui
                 .label(id!(social_prof_pl_hdr_lbl))
                 .set_visible(cx, !det.published_playlists.is_empty());
+            let det_total = det.published_playlists.len();
+            let det_pages = det_total.div_ceil(3).max(1);
+            let det_page = self.social_prof_pl_page.min(det_pages - 1);
+            self.ui
+                .view(id!(social_prof_pl_pager_row))
+                .set_visible(cx, det_total > 3);
+            self.ui.label(id!(social_prof_pl_page_lbl)).set_text(
+                cx,
+                &format!("Page {}/{det_pages} ({det_total} playlists)", det_page + 1),
+            );
             for (i, btn_id) in pl_ids.into_iter().enumerate() {
-                if let Some(pl) = det.published_playlists.get(i) {
+                if let Some(pl) = det.published_playlists.get(det_page * 3 + i) {
                     self.ui.button(btn_id).set_visible(cx, true);
                     self.ui.button(btn_id).set_text(
                         cx,
@@ -13549,6 +13582,9 @@ impl App {
                 .set_visible(cx, false);
             self.ui
                 .label(id!(social_prof_pl_hdr_lbl))
+                .set_visible(cx, false);
+            self.ui
+                .view(id!(social_prof_pl_pager_row))
                 .set_visible(cx, false);
             for btn_id in pl_ids {
                 self.ui.button(btn_id).set_visible(cx, false);
@@ -22002,6 +22038,7 @@ impl App {
                         self.cloud_sync_session = Some(sess);
                         self.social_spotify_profile = None;
                         self.social_blend = None;
+                        self.social_prof_pl_page = 0;
                         self.social_selected_profile = Some(detail);
                         if self.social_open {
                             self.render_social_modal(cx);
@@ -22299,6 +22336,7 @@ impl App {
                     Ok(prof) => {
                         self.social_selected_profile = None;
                         self.social_blend = None;
+                        self.social_prof_pl_page = 0;
                         self.social_spotify_profile = Some(*prof);
                         if self.social_open {
                             self.render_social_modal(cx);
@@ -24179,6 +24217,32 @@ impl App {
             };
             self.play_social_track_now(cx, &shared, format!("@{}", det.profile.handle), None);
         }
+        if self
+            .ui
+            .button(id!(social_prof_pl_prev_btn))
+            .clicked(actions)
+        {
+            self.social_prof_pl_page = self.social_prof_pl_page.saturating_sub(1);
+            self.render_social_modal(cx);
+        }
+        if self
+            .ui
+            .button(id!(social_prof_pl_next_btn))
+            .clicked(actions)
+        {
+            let total = if let Some(sp) = &self.social_spotify_profile {
+                sp.playlists.len()
+            } else if let Some(det) = &self.social_selected_profile {
+                det.published_playlists.len()
+            } else {
+                0
+            };
+            let pages = total.div_ceil(3).max(1);
+            if self.social_prof_pl_page + 1 < pages {
+                self.social_prof_pl_page += 1;
+                self.render_social_modal(cx);
+            }
+        }
         for (i, btn_id) in [
             id!(social_prof_pl_0),
             id!(social_prof_pl_1),
@@ -24188,14 +24252,18 @@ impl App {
         .enumerate()
         {
             if self.ui.button(btn_id).clicked(actions) {
-                if let Some(sp) = self.social_spotify_profile.clone()
-                    && let Some(pl) = sp.playlists.get(i)
-                {
-                    self.spawn_spotify_playlist_save(pl.id.clone());
-                } else if let Some(det) = self.social_selected_profile.clone()
-                    && let Some(pl) = det.published_playlists.get(i)
-                {
-                    self.spawn_social_fetch_playlist(pl.playlist_id.clone());
+                if let Some(sp) = self.social_spotify_profile.clone() {
+                    let pages = sp.playlists.len().div_ceil(3).max(1);
+                    let page = self.social_prof_pl_page.min(pages - 1);
+                    if let Some(pl) = sp.playlists.get(page * 3 + i) {
+                        self.spawn_spotify_playlist_save(pl.id.clone());
+                    }
+                } else if let Some(det) = self.social_selected_profile.clone() {
+                    let pages = det.published_playlists.len().div_ceil(3).max(1);
+                    let page = self.social_prof_pl_page.min(pages - 1);
+                    if let Some(pl) = det.published_playlists.get(page * 3 + i) {
+                        self.spawn_social_fetch_playlist(pl.playlist_id.clone());
+                    }
                 }
             }
         }

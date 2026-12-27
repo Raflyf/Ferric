@@ -1217,7 +1217,7 @@ pub fn sync_spotify_catalog_with_snapshots(
     let mut active_playlist_ids = Vec::new();
     let mut seen_pl_ids: HashSet<String> = HashSet::new();
     if !hit_rate_limit {
-        for pl_page in 0..10_usize {
+        for pl_page in 0..20_usize {
             let pl_offset = pl_page * 50;
             let playlists_url =
                 format!("https://api.spotify.com/v1/me/playlists?limit=50&offset={pl_offset}");
@@ -1256,6 +1256,7 @@ pub fn sync_spotify_catalog_with_snapshots(
 
                 let mut bundle_tracks = Vec::new();
                 let mut partial_page_failed = false;
+                let mut skip_playlist = false;
                 for track_page in 0..20_usize {
                     let t_offset = track_page * 100;
                     let tracks_url = format!(
@@ -1280,6 +1281,18 @@ pub fn sync_spotify_catalog_with_snapshots(
                                 partial_page_failed = true;
                                 break;
                             }
+                            Err(SpotifyFetchError::Other(ProviderError::Http(ref msg)))
+                                if msg.contains("HTTP 403")
+                                    || msg.contains("HTTP 404")
+                                    || msg.contains("HTTP 400") =>
+                            {
+                                // Spotify Web API returns 404/403 for algorithmic/editorial or
+                                // restricted followed playlists; skip only this playlist instead
+                                // of aborting the entire library sync.
+                                rate_limited_skipped += 1;
+                                skip_playlist = true;
+                                break;
+                            }
                             Err(other) => return Err(other.into_provider_error()),
                         };
                     let has_next_tracks = tracks_page.next.is_some();
@@ -1298,6 +1311,9 @@ pub fn sync_spotify_catalog_with_snapshots(
                     if !has_next_tracks || batch_len < 100 {
                         break;
                     }
+                }
+                if skip_playlist {
+                    continue;
                 }
                 if pl_rate_limited && bundle_tracks.is_empty() {
                     break;
@@ -1334,7 +1350,7 @@ pub fn sync_spotify_catalog_with_snapshots(
             if pl_rate_limited || !has_more_playlists || total_items < 50 {
                 break;
             }
-            if pl_page == 9 {
+            if pl_page == 19 {
                 rate_limited_skipped += 1;
             }
         }

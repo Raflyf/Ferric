@@ -18,7 +18,7 @@ use crate::{ProviderError, ProviderResult};
 use ferric_core::models::{Playlist, Track, TrackSource};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -786,22 +786,35 @@ fn parse_library_playlists(val: &Value) -> Vec<PathfinderPlaylistStub> {
     let mut seen = HashSet::new();
     for entry in items {
         let item_wrap = entry.get("item").unwrap_or(entry);
-        let data = item_wrap.get("data").unwrap_or(item_wrap);
-        if data.get("__typename").and_then(Value::as_str) == Some("PseudoPlaylist") {
+        let raw_data = item_wrap.get("data").unwrap_or(item_wrap);
+        let data = if raw_data.get("__typename").and_then(Value::as_str)
+            == Some("PlaylistResponseWrapper")
+        {
+            raw_data.get("data").unwrap_or(raw_data)
+        } else {
+            raw_data
+        };
+        if matches!(
+            data.get("__typename").and_then(Value::as_str),
+            Some("PseudoPlaylist" | "Folder" | "NotFound" | "GenericError" | "RestrictedContent")
+        ) {
             continue;
         }
         let Some(uri) = item_wrap
             .get("_uri")
+            .or_else(|| item_wrap.get("uri"))
             .or_else(|| data.get("uri"))
+            .or_else(|| data.get("_uri"))
+            .or_else(|| entry.get("uri"))
             .and_then(Value::as_str)
             .map(str::trim)
         else {
             continue;
         };
-        let Some(pl_id) = uri.strip_prefix("spotify:playlist:").map(str::trim) else {
+        let Some(pl_id) = clean_spotify_playlist_id(uri) else {
             continue;
         };
-        if pl_id.is_empty() || !seen.insert(pl_id.to_string()) {
+        if !seen.insert(pl_id.to_string()) {
             continue;
         }
         let name = data
@@ -827,12 +840,48 @@ fn parse_library_playlists(val: &Value) -> Vec<PathfinderPlaylistStub> {
 
         out.push(PathfinderPlaylistStub {
             id: pl_id.to_string(),
-            uri: uri.to_string(),
+            uri: format!("spotify:playlist:{pl_id}"),
             name,
             description,
             revision_id,
             thumbnail_url,
         });
+    }
+    out
+}
+
+fn parse_library_folder_uris(val: &Value) -> Vec<String> {
+    let Some(items) = val
+        .pointer("/data/me/libraryV3/items")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in items {
+        let item_wrap = entry.get("item").unwrap_or(entry);
+        let data = item_wrap.get("data").unwrap_or(item_wrap);
+        let is_folder_type = data.get("__typename").and_then(Value::as_str) == Some("Folder");
+        let Some(uri) = item_wrap
+            .get("_uri")
+            .or_else(|| item_wrap.get("uri"))
+            .or_else(|| data.get("uri"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if (is_folder_type || uri.contains(":folder:"))
+            && uri.starts_with("spotify:")
+            && uri.len() <= 200
+            && !uri
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            && seen.insert(uri.to_string())
+        {
+            out.push(uri.to_string());
+        }
     }
     out
 }
@@ -991,55 +1040,68 @@ pub fn sync_spotify_web_catalog_with_prefix(
 
     let mut stubs: Vec<PathfinderPlaylistStub> = Vec::new();
     let mut seen_pl_ids: HashSet<String> = HashSet::new();
-    for page in 0..10_usize {
-        thread::sleep(Duration::from_millis(140));
-        let offset = page * 50;
-        let library_val = match call_pathfinder(
-            &agent,
-            access_token,
-            &mut client_token,
-            "libraryV3",
-            HASH_LIBRARY_V3,
-            json!({
-                "filters": ["Playlists"],
-                "order": null,
-                "textFilter": "",
-                "features": ["LIKED_SONGS", "YOUR_EPISODES_V2", "PRERELEASES", "EVENTS"],
-                "limit": 50,
-                "offset": offset,
-                "flatten": true,
-                "expandedFolders": [],
-                "folderUri": null,
-                "includeFoldersWhenFlattening": true
-            }),
-        ) {
-            Ok(v) => v,
-            Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
-            Err(err) if page == 0 => return Err(err),
-            Err(_) => {
-                // Mark sync incomplete so callers do not delete playlists beyond page 1.
+    let mut folder_queue: VecDeque<Option<String>> = VecDeque::new();
+    folder_queue.push_back(None);
+    let mut seen_folders: HashSet<String> = HashSet::new();
+    while let Some(folder_uri) = folder_queue.pop_front() {
+        let is_root = folder_uri.is_none();
+        for page in 0..20_usize {
+            thread::sleep(Duration::from_millis(140));
+            let offset = page * 50;
+            let library_val = match call_pathfinder(
+                &agent,
+                access_token,
+                &mut client_token,
+                "libraryV3",
+                HASH_LIBRARY_V3,
+                json!({
+                    "filters": ["Playlists"],
+                    "order": null,
+                    "textFilter": "",
+                    "features": ["LIKED_SONGS", "YOUR_EPISODES_V2", "PRERELEASES", "EVENTS"],
+                    "limit": 50,
+                    "offset": offset,
+                    "flatten": is_root,
+                    "expandedFolders": [],
+                    "folderUri": folder_uri,
+                    "includeFoldersWhenFlattening": false
+                }),
+            ) {
+                Ok(v) => v,
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    return Err(SpotifyWebSyncError::AuthExpired);
+                }
+                Err(err) if is_root && page == 0 => return Err(err),
+                Err(_) => {
+                    // Mark sync incomplete so callers do not delete playlists beyond this page.
+                    rate_limited_skipped += 1;
+                    break;
+                }
+            };
+            let raw_len = library_val
+                .pointer("/data/me/libraryV3/items")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let total_lib = library_val
+                .pointer("/data/me/libraryV3/totalCount")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            for stub in parse_library_playlists(&library_val) {
+                if seen_pl_ids.insert(stub.id.clone()) {
+                    stubs.push(stub);
+                }
+            }
+            for f_uri in parse_library_folder_uris(&library_val) {
+                if seen_folders.len() < 30 && seen_folders.insert(f_uri.clone()) {
+                    folder_queue.push_back(Some(f_uri));
+                }
+            }
+            if page == 19 && raw_len == 50 && total_lib.is_none_or(|tot| offset + raw_len < tot) {
                 rate_limited_skipped += 1;
+            }
+            if raw_len < 50 || total_lib.is_some_and(|tot| offset + raw_len >= tot) {
                 break;
             }
-        };
-        let raw_len = library_val
-            .pointer("/data/me/libraryV3/items")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        let total_lib = library_val
-            .pointer("/data/me/libraryV3/totalCount")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize);
-        for stub in parse_library_playlists(&library_val) {
-            if seen_pl_ids.insert(stub.id.clone()) {
-                stubs.push(stub);
-            }
-        }
-        if page == 9 && raw_len == 50 && total_lib.is_none_or(|tot| offset + raw_len < tot) {
-            rate_limited_skipped += 1;
-        }
-        if raw_len < 50 || total_lib.is_some_and(|tot| offset + raw_len >= tot) {
-            break;
         }
     }
 
@@ -1047,6 +1109,8 @@ pub fn sync_spotify_web_catalog_with_prefix(
     let mut active_playlist_ids = Vec::with_capacity(stubs.len());
     let mut etag_skipped = 0usize;
     let total_stubs = stubs.len();
+    let mut fetch_429_retries = 0usize;
+    let mut public_fallback_attempts = 0usize;
 
     for (idx, stub) in stubs.into_iter().enumerate() {
         let local_key = format!("{playlist_id_prefix}{}", stub.id);
@@ -1060,7 +1124,7 @@ pub fn sync_spotify_web_catalog_with_prefix(
             continue;
         }
         thread::sleep(Duration::from_millis(160));
-        let pl_val = match call_pathfinder(
+        let mut pl_res = call_pathfinder(
             &agent,
             access_token,
             &mut client_token,
@@ -1072,14 +1136,93 @@ pub fn sync_spotify_web_catalog_with_prefix(
                 "limit": 100,
                 "enableWatchFeedEntrypoint": false
             }),
-        ) {
-            Ok(v) => v,
+        );
+        if matches!(
+            &pl_res,
+            Err(SpotifyWebSyncError::FallbackToRest(msg)) if msg.contains("HTTP 429")
+        ) && fetch_429_retries < 3
+        {
+            fetch_429_retries += 1;
+            thread::sleep(Duration::from_millis(2200));
+            pl_res = call_pathfinder(
+                &agent,
+                access_token,
+                &mut client_token,
+                "fetchPlaylist",
+                HASH_FETCH_PLAYLIST,
+                json!({
+                    "uri": stub.uri,
+                    "offset": 0,
+                    "limit": 100,
+                    "enableWatchFeedEntrypoint": false
+                }),
+            );
+        }
+        let pl_val = match pl_res {
+            Ok(v) => {
+                let bad_node = matches!(
+                    v.pointer("/data/playlistV2/__typename")
+                        .and_then(Value::as_str),
+                    Some("NotFound" | "GenericError" | "RestrictedContent")
+                );
+                if bad_node {
+                    if public_fallback_attempts < 5 {
+                        public_fallback_attempts += 1;
+                        let pub_url = format!("https://open.spotify.com/playlist/{}", stub.id);
+                        if let Ok((mut pub_pl, pub_tracks)) =
+                            crate::public_sync::import_spotify_public_url(&pub_url)
+                            && !pub_tracks.is_empty()
+                        {
+                            pub_pl.id = local_key;
+                            if pub_pl.name.trim().is_empty() || pub_pl.name == "Spotify Playlist" {
+                                pub_pl.name = stub.name;
+                            }
+                            if pub_pl.thumbnail_url.is_none() {
+                                pub_pl.thumbnail_url = stub.thumbnail_url;
+                            }
+                            pub_pl.etag = None;
+                            pub_pl.track_count = pub_tracks.len();
+                            playlists.push(SyncedPlaylistBundle {
+                                playlist: pub_pl,
+                                tracks: pub_tracks,
+                            });
+                            continue;
+                        }
+                    }
+                    rate_limited_skipped += 1;
+                    continue;
+                }
+                v
+            }
             Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
             Err(SpotifyWebSyncError::FallbackToRest(msg)) if msg.contains("HTTP 429") => {
                 rate_limited_skipped += total_stubs.saturating_sub(idx);
                 break;
             }
             Err(_) => {
+                if public_fallback_attempts < 5 {
+                    public_fallback_attempts += 1;
+                    let pub_url = format!("https://open.spotify.com/playlist/{}", stub.id);
+                    if let Ok((mut pub_pl, pub_tracks)) =
+                        crate::public_sync::import_spotify_public_url(&pub_url)
+                        && !pub_tracks.is_empty()
+                    {
+                        pub_pl.id = local_key;
+                        if pub_pl.name.trim().is_empty() || pub_pl.name == "Spotify Playlist" {
+                            pub_pl.name = stub.name;
+                        }
+                        if pub_pl.thumbnail_url.is_none() {
+                            pub_pl.thumbnail_url = stub.thumbnail_url;
+                        }
+                        pub_pl.etag = None;
+                        pub_pl.track_count = pub_tracks.len();
+                        playlists.push(SyncedPlaylistBundle {
+                            playlist: pub_pl,
+                            tracks: pub_tracks,
+                        });
+                        continue;
+                    }
+                }
                 rate_limited_skipped += 1;
                 continue;
             }
@@ -1352,19 +1495,16 @@ pub fn fetch_spotify_recommended_stations(
     Ok(parse_home_recommended_stations(&val))
 }
 
-/// Fetch the full tracklist (~50 songs) of any Spotify Radio Station or playlist by its 22-char
-/// playlist ID via Pathfinder `fetchPlaylist`.
+/// Fetch the full tracklist (up to 2,000 songs) of any Spotify Radio Station or playlist by its
+/// playlist ID / URI via Pathfinder `fetchPlaylist`.
 pub fn fetch_spotify_playlist_by_id(
     access_token: &str,
     playlist_id: &str,
     liked_ids: &HashSet<String>,
 ) -> Result<SyncedPlaylistBundle, SpotifyWebSyncError> {
-    let pid = playlist_id.trim();
-    if pid.is_empty() || pid.len() > 64 || !pid.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(SpotifyWebSyncError::FallbackToRest(
-            "Invalid Spotify playlist ID".to_string(),
-        ));
-    }
+    let pid = clean_spotify_playlist_id(playlist_id).ok_or_else(|| {
+        SpotifyWebSyncError::FallbackToRest("Invalid Spotify playlist ID".to_string())
+    })?;
     let agent = pathfinder_agent();
     let mut client_token = fetch_client_token(&agent)?;
     let uri = format!("spotify:playlist:{pid}");
@@ -1383,32 +1523,103 @@ pub fn fetch_spotify_playlist_by_id(
     )?;
     let stub = PathfinderPlaylistStub {
         id: pid.to_string(),
-        uri,
-        name: "Spotify Radio".to_string(),
+        uri: uri.clone(),
+        name: "Spotify Playlist".to_string(),
         description: String::new(),
         revision_id: None,
         thumbnail_url: None,
     };
     let mut bundle = parse_playlist_v2_bundle(&stub, &pl_val, liked_ids);
+    let first_node = pl_val.pointer("/data/playlistV2").unwrap_or(&pl_val);
+    let first_raw_count = first_node
+        .pointer("/content/items")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let total_pl_tracks = first_node
+        .pointer("/content/totalCount")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    if first_raw_count >= 100 && total_pl_tracks.is_none_or(|tot| tot > 100) {
+        for page in 1..20_usize {
+            let offset = page * 100;
+            if total_pl_tracks.is_some_and(|tot| offset >= tot) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(140));
+            let next_val = match call_pathfinder(
+                &agent,
+                access_token,
+                &mut client_token,
+                "fetchPlaylist",
+                HASH_FETCH_PLAYLIST,
+                json!({
+                    "uri": uri,
+                    "offset": offset,
+                    "limit": 100,
+                    "enableWatchFeedEntrypoint": false
+                }),
+            ) {
+                Ok(v) => v,
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    return Err(SpotifyWebSyncError::AuthExpired);
+                }
+                Err(_) => break,
+            };
+            let next_node = next_val.pointer("/data/playlistV2").unwrap_or(&next_val);
+            let (more_tracks, _, raw_count) = parse_playlist_v2_items(next_node, liked_ids);
+            bundle.tracks.extend(more_tracks);
+            if raw_count < 100 || total_pl_tracks.is_some_and(|tot| offset + raw_count >= tot) {
+                break;
+            }
+        }
+        bundle.playlist.track_count = bundle.tracks.len();
+    }
     bundle.playlist.description = strip_html_tags(&bundle.playlist.description);
     Ok(bundle)
 }
 
 pub fn clean_spotify_playlist_id(raw: &str) -> Option<&str> {
-    let stripped = raw
-        .trim()
-        .strip_prefix("spotify:premium:playlist:")
-        .or_else(|| raw.trim().strip_prefix("spotify:playlist:"))
-        .unwrap_or(raw.trim());
-    if stripped.is_empty()
-        || stripped.len() > 64
-        || !stripped
+    let trimmed = raw.trim();
+    let candidate = if let Some(rest) = trimmed.strip_prefix("spotify:premium:playlist:") {
+        rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix("spotify:playlist:") {
+        rest.trim()
+    } else if let Some(after_user) = trimmed.strip_prefix("spotify:user:") {
+        let (owner, rest) = after_user.split_once(":playlist:")?;
+        if owner.is_empty()
+            || owner.len() > 128
+            || owner.contains("..")
+            || owner.bytes().any(|b| {
+                b.is_ascii_control() || matches!(b, b'/' | b'\\' | b'?' | b'#' | b' ' | b':')
+            })
+        {
+            return None;
+        }
+        rest.trim()
+    } else if let Some(after_host) = trimmed.strip_prefix("https://open.spotify.com/") {
+        let after_pl = if let Some(rest) = after_host.strip_prefix("playlist/") {
+            rest
+        } else {
+            let after_u = after_host.strip_prefix("user/")?;
+            let (owner, rest) = after_u.split_once("/playlist/")?;
+            if owner.is_empty() || owner.contains("..") || owner.contains('/') {
+                return None;
+            }
+            rest
+        };
+        after_pl.split(['?', '#', '/']).next().unwrap_or("").trim()
+    } else {
+        trimmed
+    };
+    if candidate.is_empty()
+        || candidate.len() > 64
+        || !candidate
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return None;
     }
-    Some(stripped)
+    Some(candidate)
 }
 
 fn clean_spotify_track_uri(raw: &str) -> Option<String> {
@@ -1999,18 +2210,26 @@ fn parse_spotify_user_profile_json(
         .unwrap_or_else(|| format!("https://open.spotify.com/user/{resolved_id}"));
 
     let mut playlists = Vec::new();
+    let mut seen_pids = HashSet::new();
     if let Some(items) = playlists_val
         .and_then(|v| v.get("items"))
         .and_then(Value::as_array)
     {
-        for item in items.iter().take(30) {
+        for item in items {
+            if playlists.len() >= 200 {
+                break;
+            }
             let Some(pid) = item
                 .get("id")
+                .or_else(|| item.get("uri"))
                 .and_then(Value::as_str)
                 .and_then(clean_spotify_playlist_id)
             else {
                 continue;
             };
+            if !seen_pids.insert(pid.to_string()) {
+                continue;
+            }
             let title = item
                 .get("name")
                 .and_then(Value::as_str)
@@ -2215,8 +2434,12 @@ fn parse_spotify_spclient_profile_json(user_id: &str, val: &Value) -> SpotifyPub
         percent_encode_query(&resolved_id)
     );
     let mut playlists = Vec::new();
+    let mut seen_pids = HashSet::new();
     if let Some(items) = val.get("public_playlists").and_then(Value::as_array) {
-        for item in items.iter().take(30) {
+        for item in items {
+            if playlists.len() >= 200 {
+                break;
+            }
             let raw_pid = item
                 .get("uri")
                 .or_else(|| item.get("id"))
@@ -2225,6 +2448,9 @@ fn parse_spotify_spclient_profile_json(user_id: &str, val: &Value) -> SpotifyPub
             let Some(pid) = clean_spotify_playlist_id(raw_pid) else {
                 continue;
             };
+            if !seen_pids.insert(pid.to_string()) {
+                continue;
+            }
             let title = item
                 .get("name")
                 .and_then(Value::as_str)
@@ -2381,7 +2607,9 @@ fn fetch_spotify_profile_spclient_fallback(
         "https://spclient.wg.spotify.com",
         "https://guc-spclient.spotify.com",
     ] {
-        let url = format!("{host}/user-profile-view/v3/profile/{encoded_uid}?market=from_token");
+        let url = format!(
+            "{host}/user-profile-view/v3/profile/{encoded_uid}?playlist_limit=200&market=from_token"
+        );
         for attempt in 0..2 {
             let mut req = agent
                 .get(&url)
@@ -2488,22 +2716,62 @@ pub fn fetch_spotify_user_profile(
     }
 
     if let Ok(user_val) = rest_res {
-        let pl_url = format!("https://api.spotify.com/v1/users/{encoded_uid}/playlists?limit=30");
-        let playlists_res = spotify_rest_json(
-            &agent,
-            "GET",
-            &pl_url,
-            access_token,
-            &mut client_token,
-            None,
-        );
-        if matches!(&playlists_res, Err(SpotifyWebSyncError::AuthExpired)) {
-            return Err(SpotifyWebSyncError::AuthExpired);
+        let mut merged_items: Vec<Value> = Vec::new();
+        let mut hit_pl_429 = false;
+        let mut rest_incomplete = false;
+        let mut rest_total: Option<usize> = None;
+        for page in 0..4_usize {
+            let offset = page * 50;
+            let pl_url = format!(
+                "https://api.spotify.com/v1/users/{encoded_uid}/playlists?limit=50&offset={offset}"
+            );
+            match spotify_rest_json(
+                &agent,
+                "GET",
+                &pl_url,
+                access_token,
+                &mut client_token,
+                None,
+            ) {
+                Ok(v) => {
+                    if let Some(tot) = v.get("total").and_then(Value::as_u64) {
+                        rest_total = Some(tot as usize);
+                    }
+                    let has_next = v
+                        .get("next")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let count = v
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            merged_items.extend(arr.iter().cloned());
+                            arr.len()
+                        })
+                        .unwrap_or(0);
+                    if !has_next || count < 50 || merged_items.len() >= 200 {
+                        break;
+                    }
+                }
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    return Err(SpotifyWebSyncError::AuthExpired);
+                }
+                Err(SpotifyWebSyncError::FallbackToRest(msg)) if msg.contains("HTTP 429") => {
+                    hit_pl_429 = true;
+                    rest_incomplete = true;
+                    break;
+                }
+                Err(_) => {
+                    rest_incomplete = true;
+                    break;
+                }
+            }
         }
-        let hit_pl_429 = matches!(
-            &playlists_res,
-            Err(SpotifyWebSyncError::FallbackToRest(msg)) if msg.contains("HTTP 429")
-        );
+        let playlists_val = if merged_items.is_empty() {
+            None
+        } else {
+            Some(json!({ "items": merged_items }))
+        };
         let (is_following, follow_known) = if hit_pl_429 || is_spotify_rest_in_429_cooldown() {
             (false, false)
         } else {
@@ -2532,13 +2800,13 @@ pub fn fetch_spotify_user_profile(
             }
         };
 
-        let mut prof = parse_spotify_user_profile_json(
-            &uid,
-            &user_val,
-            playlists_res.ok().as_ref(),
-            is_following,
-        );
-        if prof.playlists.is_empty()
+        let mut prof =
+            parse_spotify_user_profile_json(&uid, &user_val, playlists_val.as_ref(), is_following);
+        let needs_spclient_playlists = prof.playlists.is_empty()
+            || hit_pl_429
+            || rest_incomplete
+            || rest_total.is_some_and(|tot| prof.playlists.len() < tot.min(200));
+        if needs_spclient_playlists
             && let Some(sp_prof) = fetch_spotify_profile_spclient_fallback(
                 &agent,
                 access_token,
@@ -2546,9 +2814,25 @@ pub fn fetch_spotify_user_profile(
                 &uid,
             )?
         {
-            prof.playlists = sp_prof.playlists;
+            if prof.playlists.is_empty() {
+                prof.playlists = sp_prof.playlists;
+            } else {
+                let mut seen: HashSet<String> =
+                    prof.playlists.iter().map(|p| p.id.clone()).collect();
+                for pl in sp_prof.playlists {
+                    if prof.playlists.len() >= 200 {
+                        break;
+                    }
+                    if seen.insert(pl.id.clone()) {
+                        prof.playlists.push(pl);
+                    }
+                }
+            }
             if prof.followers_count == 0 {
                 prof.followers_count = sp_prof.followers_count;
+            }
+            if !follow_known {
+                prof.is_following = sp_prof.is_following;
             }
         }
         if !hit_pl_429 && follow_known {
@@ -3558,5 +3842,137 @@ mod tests {
             sp.playlists[0].cover_url.as_deref(),
             Some("https://mosaic.scdn.co/300/aabbccdd")
         );
+    }
+
+    #[test]
+    fn parses_other_user_playlist_uris_folders_and_more_than_30_profile_playlists() {
+        assert_eq!(
+            clean_spotify_playlist_id("spotify:user:spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"),
+            Some("37i9dQZF1DXcBWIGoYBM5M")
+        );
+        assert_eq!(
+            clean_spotify_playlist_id("spotify:user:alice.music:playlist:6rqhFgbbKwnb9MLmUQDhG6"),
+            Some("6rqhFgbbKwnb9MLmUQDhG6")
+        );
+        assert_eq!(
+            clean_spotify_playlist_id(
+                "https://open.spotify.com/user/alice/playlist/6rqhFgbbKwnb9MLmUQDhG6?si=abc"
+            ),
+            Some("6rqhFgbbKwnb9MLmUQDhG6")
+        );
+        assert_eq!(
+            clean_spotify_playlist_id("https://open.spotify.com/playlist/abc123_XYZ?si=1"),
+            Some("abc123_XYZ")
+        );
+        assert_eq!(
+            clean_spotify_playlist_id("spotify:user:../bad:playlist:abc123"),
+            None
+        );
+        assert_eq!(
+            clean_spotify_playlist_id("https://evil.example/playlist/abc123"),
+            None
+        );
+        assert_eq!(clean_spotify_playlist_id("spotify:folder:abc123"), None);
+
+        let library = json!({
+            "data": {
+                "me": {
+                    "libraryV3": {
+                        "items": [
+                            {
+                                "item": {
+                                    "_uri": "spotify:user:friend_owner:playlist:plLegacy123",
+                                    "data": {
+                                        "__typename": "Playlist",
+                                        "name": "Friend Collaborative"
+                                    }
+                                }
+                            },
+                            {
+                                "item": {
+                                    "uri": "spotify:playlist:plWrapped456",
+                                    "data": {
+                                        "__typename": "PlaylistResponseWrapper",
+                                        "data": {
+                                            "__typename": "Playlist",
+                                            "name": "Wrapped Playlist",
+                                            "revisionId": "rev-w1"
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                "item": {
+                                    "_uri": "spotify:user:me:folder:folder999",
+                                    "data": {
+                                        "__typename": "Folder",
+                                        "name": "Followed Mixes"
+                                    }
+                                }
+                            },
+                            {
+                                "item": {
+                                    "_uri": "spotify:playlist:plRestricted",
+                                    "data": {
+                                        "__typename": "RestrictedContent"
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let stubs = parse_library_playlists(&library);
+        assert_eq!(stubs.len(), 2);
+        assert_eq!(stubs[0].id, "plLegacy123");
+        assert_eq!(stubs[0].uri, "spotify:playlist:plLegacy123");
+        assert_eq!(stubs[1].id, "plWrapped456");
+        assert_eq!(stubs[1].name, "Wrapped Playlist");
+        assert_eq!(stubs[1].revision_id.as_deref(), Some("rev-w1"));
+
+        let folders = parse_library_folder_uris(&library);
+        assert_eq!(
+            folders,
+            vec!["spotify:user:me:folder:folder999".to_string()]
+        );
+
+        let many_sp_pls: Vec<Value> = (0..45)
+            .map(|i| {
+                json!({
+                    "uri": format!("spotify:user:friend:playlist:plId{i:02}"),
+                    "name": format!("Mix #{i}"),
+                    "tracks_count": 10 + i
+                })
+            })
+            .collect();
+        let sp_prof = parse_spotify_spclient_profile_json(
+            "friend",
+            &json!({
+                "uri": "spotify:user:friend",
+                "name": "Friend",
+                "public_playlists": many_sp_pls
+            }),
+        );
+        assert_eq!(sp_prof.playlists.len(), 45);
+        assert_eq!(sp_prof.playlists[44].id, "plId44");
+
+        let many_rest_pls: Vec<Value> = (0..45)
+            .map(|i| {
+                json!({
+                    "id": format!("restPl{i:02}"),
+                    "name": format!("REST Mix #{i}"),
+                    "tracks": { "total": 5 }
+                })
+            })
+            .collect();
+        let rest_prof = parse_spotify_user_profile_json(
+            "friend",
+            &json!({ "id": "friend", "display_name": "Friend" }),
+            Some(&json!({ "items": many_rest_pls })),
+            true,
+        );
+        assert_eq!(rest_prof.playlists.len(), 45);
+        assert_eq!(rest_prof.playlists[44].id, "restPl44");
     }
 }

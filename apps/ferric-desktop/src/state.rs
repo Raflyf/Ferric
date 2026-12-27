@@ -510,6 +510,19 @@ pub enum BgMessage {
         left_group_id: Option<String>,
         result: Result<ferric_providers::cloud_sync::CloudSyncSession, String>,
     },
+    SocialMemberPoolLoaded {
+        friends: Option<Vec<ferric_providers::social::SocialProfileSummary>>,
+        followers: Option<Vec<ferric_providers::social::SocialProfileSummary>>,
+        following: Option<Vec<ferric_providers::social::SocialProfileSummary>>,
+    },
+    SocialCrudDone {
+        notice: String,
+        refresh_me: bool,
+        refresh_thread: bool,
+        refresh_inbox: bool,
+        refresh_jam_code: Option<String>,
+        result: Result<ferric_providers::cloud_sync::CloudSyncSession, String>,
+    },
     SocialMessageSent(Result<ferric_providers::cloud_sync::CloudSyncSession, String>),
     SocialPlaylistPublished(
         Result<

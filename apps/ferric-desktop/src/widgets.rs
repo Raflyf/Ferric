@@ -537,170 +537,195 @@ live_design! {
                     let col2 = mix(mix(amber, crimson, clamp(m2.z * 0.9 + m2.y * 0.25, 0.0, 1.0)), vein_col, m2.w * 0.35);
                     col = (col1 * a1 + col2 * a2) / max(a1 + a2, 0.001);
                 } else if (eff < 4.5) {
-                    // 4: Shooting Stars (refined sparse constellation sky + 2 calm staggered chromatic meteors)
+                    // 4: Shooting Stars (rich multi-temperature constellation sky + 3 staggered chromatic meteors)
                     let mut star_a = 0.0;
                     let mut star_col = vec3(0.0, 0.0, 0.0);
-                    if (uv.y < 0.78) {
-                        let sg = vec2(uv.x * aspect, uv.y) * 9.0;
-                        let sid = floor(sg);
-                        let sf = fract(sg) - 0.5;
-                        let sr = self.h21(sid);
-                        let sr2 = self.h21(sid + vec2(3.7, 19.3));
-                        if (sr > 0.87) {
-                            let sp = sf - vec2((sr - 0.93) * 3.0, (sr2 - 0.5) * 0.44);
-                            let sd = length(sp);
-                            let tw_b = max(0.0001, 0.5 + 0.5 * sin(t * (1.0 + sr * 2.0) + sr2 * 24.0));
-                            let tw = 0.30 + 0.70 * (tw_b * tw_b);
-                            let core = exp(-sd * sd * 260.0);
-                            let cross_x = exp(-abs(sp.y) * 64.0) * exp(-abs(sp.x) * 10.0);
-                            let cross_y = exp(-abs(sp.x) * 64.0) * exp(-abs(sp.y) * 10.0);
-                            let sky_fade = smoothstep(0.78, 0.40, uv.y);
-                            let sa = clamp(core + (cross_x + cross_y) * 0.55, 0.0, 1.0) * tw * 0.48 * sky_fade;
-                            let st_tint = mix(vec3(0.76, 0.90, 1.0), vec3(1.0, 0.93, 0.78), sr2);
-                            star_a = sa;
-                            star_col = mix(st_tint, vec3(1.0, 1.0, 1.0), core) * sa;
+                    if (uv.y < 0.84) {
+                        for sl in 0..2 {
+                            let fsl = float(sl);
+                            let sg = vec2(uv.x * aspect, uv.y) * (8.5 + fsl * 6.5);
+                            let sid = floor(sg) + vec2(fsl * 37.0, fsl * 19.0);
+                            let sf = fract(sg) - 0.5;
+                            let sr = self.h21(sid);
+                            let sr2 = self.h21(sid + vec2(3.7, 19.3));
+                            if (sr > 0.85 + fsl * 0.03) {
+                                let sp = sf - vec2((sr - 0.92) * 2.6, (sr2 - 0.5) * 0.44);
+                                let sd = length(sp);
+                                let tw_b = max(0.0001, 0.5 + 0.5 * sin(t * (1.1 + sr * 2.4) + sr2 * 28.0));
+                                let tw = 0.28 + 0.72 * (tw_b * tw_b);
+                                let core = exp(-sd * sd * (240.0 + fsl * 140.0));
+                                let cross_x = exp(-abs(sp.y) * 68.0) * exp(-abs(sp.x) * 11.0);
+                                let cross_y = exp(-abs(sp.x) * 68.0) * exp(-abs(sp.y) * 11.0);
+                                let sky_fade = smoothstep(0.84, 0.42, uv.y);
+                                let sa = clamp(core + (cross_x + cross_y) * (0.62 - fsl * 0.22), 0.0, 1.0)
+                                    * tw
+                                    * (0.52 - fsl * 0.16)
+                                    * sky_fade;
+                                let st_cool = vec3(0.72, 0.89, 1.0);
+                                let st_warm = vec3(1.0, 0.90, 0.72);
+                                let st_tint = mix(st_cool, st_warm, sr2);
+                                star_a += sa;
+                                star_col += mix(st_tint, vec3(1.0, 1.0, 1.0), core) * sa;
+                            }
                         }
                     }
                     let mut meteor = 0.0;
                     let mut meteor_col = vec3(0.0, 0.0, 0.0);
-                    for i in 0..2 {
+                    for i in 0..3 {
                         let fi = float(i);
-                        let speed_m = 0.12 + fi * 0.03;
-                        let cycle = fract(t * speed_m + fi * 0.48);
-                        let period_id = floor(t * speed_m + fi * 0.48);
-                        let active_m = smoothstep(0.0, 0.04, cycle) * smoothstep(0.42, 0.18, cycle);
+                        let speed_m = 0.13 + fi * 0.032;
+                        let cycle = fract(t * speed_m + fi * 0.34);
+                        let period_id = floor(t * speed_m + fi * 0.34);
+                        let active_m = smoothstep(0.0, 0.04, cycle) * smoothstep(0.40, 0.16, cycle);
                         let start = vec2(
-                            0.24 + self.h21(vec2(fi * 3.1, period_id)) * 0.72,
-                            0.04 + fi * 0.16 + self.h21(vec2(period_id, fi * 7.3)) * 0.08
+                            0.22 + self.h21(vec2(fi * 3.1, period_id)) * 0.74,
+                            0.03 + fi * 0.12 + self.h21(vec2(period_id, fi * 7.3)) * 0.08
                         );
                         let dir = normalize(vec2(-0.82, 0.57));
-                        let head = start + dir * (cycle * 1.10);
+                        let head = start + dir * (cycle * 1.16);
                         let rel = vec2((uv.x - head.x) * aspect, uv.y - head.y);
                         let proj = dot(rel, -dir);
                         let perp = length(rel + dir * proj);
-                        let tail_len = 0.26 + fi * 0.04;
+                        let tail_len = 0.28 + fi * 0.045;
                         let tail = smoothstep(0.0, 0.012, proj) * smoothstep(tail_len, 0.0, proj);
-                        let h_core = exp(-length(rel) * length(rel) * 1900.0);
-                        let h_flare = (exp(-abs(rel.x) * 230.0) * exp(-abs(rel.y) * 24.0)
-                            + exp(-abs(rel.y) * 230.0) * exp(-abs(rel.x) * 24.0)) * 0.70;
-                        let inner_s = exp(-perp * perp * 18000.0) * tail * 0.88;
-                        let outer_s = exp(-perp * perp * 2400.0) * tail * 0.30;
+                        let h_core = exp(-length(rel) * length(rel) * 1850.0);
+                        let h_flare = (exp(-abs(rel.x) * 210.0) * exp(-abs(rel.y) * 22.0)
+                            + exp(-abs(rel.y) * 210.0) * exp(-abs(rel.x) * 22.0)) * 0.75;
+                        let inner_s = exp(-perp * perp * 18000.0) * tail * 0.90;
+                        let outer_s = exp(-perp * perp * 2200.0) * tail * 0.34;
                         let spark_n = self.h21(floor(vec2(proj * 95.0, perp * 140.0) + period_id * 11.0));
-                        let dust = smoothstep(0.88, 0.98, spark_n) * exp(-perp * perp * 3800.0) * tail * 0.40;
+                        let dust = smoothstep(0.86, 0.98, spark_n) * exp(-perp * perp * 3600.0) * tail * 0.44;
                         let m_val = (h_core + h_flare + inner_s + outer_s + dust) * active_m;
-                        let m_tint = mix(vec3(0.54, 0.84, 1.0), vec3(1.0, 1.0, 1.0), clamp((h_core + h_flare + inner_s) * 1.2, 0.0, 1.0));
+                        let tail_c = mix(vec3(0.48, 0.82, 1.0), self.accent.xyz, 0.22);
+                        let m_tint = mix(tail_c, vec3(1.0, 0.99, 0.95), clamp((h_core + h_flare + inner_s) * 1.25, 0.0, 1.0));
                         meteor += m_val;
                         meteor_col += m_tint * m_val;
                     }
-                    let total_w = star_a + meteor * 0.82;
-                    alpha = clamp(total_w, 0.0, 0.88);
-                    let dark_c = (star_col + meteor_col * 0.82) / max(total_w, 0.001);
-                    col = mix(dark_c, vec3(0.34, 0.34, 0.66), self.light_mode);
+                    let total_w = star_a + meteor * 0.86;
+                    alpha = clamp(total_w, 0.0, 0.90);
+                    let dark_c = (star_col + meteor_col * 0.86) / max(total_w, 0.001);
+                    col = mix(dark_c, vec3(0.32, 0.34, 0.68), self.light_mode);
                 } else if (eff < 5.5) {
-                    // 5: Fireflies (2 calm sparse layers, warm gold + soft chartreuse bioluminescence)
+                    // 5: Fireflies (3 luminous golden-amber & emerald-lime bioluminescent depth planes)
                     let mut fa = 0.0;
                     let mut fc = vec3(0.0, 0.0, 0.0);
-                    for i in 0..2 {
+                    for i in 0..3 {
                         let fi = float(i);
-                        let scale = 3.2 + fi * 2.0;
+                        let scale = 2.8 + fi * 1.85;
                         let gp = vec2(uv.x * aspect, uv.y) * scale;
                         let id = floor(gp) + vec2(fi * 31.0, fi * 17.0);
                         let f = fract(gp) - 0.5;
                         let r1 = self.h21(id);
                         let r2 = self.h21(id + vec2(5.1, 13.7));
-                        if (r1 > 0.74) {
-                            let wx = 0.28 + r2 * 0.24;
-                            let wy = 0.24 + r1 * 0.22;
-                            let pos = vec2(sin(t * wx + r1 * 6.28) * 0.28, cos(t * wy + r2 * 6.28) * 0.26);
-                            let prev_pos = vec2(sin((t - 0.14) * wx + r1 * 6.28) * 0.28, cos((t - 0.14) * wy + r2 * 6.28) * 0.26);
+                        if (r1 > 0.72 + fi * 0.03) {
+                            let wx = 0.26 + r2 * 0.24;
+                            let wy = 0.22 + r1 * 0.22;
+                            let pos = vec2(sin(t * wx + r1 * 6.28) * 0.30, cos(t * wy + r2 * 6.28) * 0.28);
+                            let prev_pos = vec2(sin((t - 0.16) * wx + r1 * 6.28) * 0.30, cos((t - 0.16) * wy + r2 * 6.28) * 0.28);
                             let d = length(f - pos);
                             let d_wake = self.seg_dist(f, pos, prev_pos);
-                            let sp = max(0.0, sin(t * (0.78 + r2 * 0.95) + r1 * 18.0));
-                            let pulse = sp * sp * sp;
-                            let halo = exp(-d * d * 42.0) * 0.42;
-                            let core = exp(-d * d * 480.0) * 0.85;
-                            let wake = exp(-d_wake * d_wake * 220.0) * 0.16;
-                            let w = (halo + core + wake) * pulse * (0.76 - fi * 0.18);
-                            let warm_h = vec3(1.0, 0.72, 0.18);
-                            let lime_h = vec3(0.72, 0.94, 0.30);
-                            let outer_h = mix(warm_h, lime_h, step(0.65, r2));
-                            let ff_c = mix(outer_h, vec3(1.0, 0.99, 0.90), clamp(core * 1.4, 0.0, 1.0));
+                            let sp = max(0.0, sin(t * (0.76 + r2 * 0.92) + r1 * 18.0));
+                            let pulse = 0.08 + 0.92 * sp * sp * sp;
+                            let halo = exp(-d * d * 36.0) * 0.46;
+                            let core = exp(-d * d * 460.0) * 0.92;
+                            let wake = exp(-d_wake * d_wake * 190.0) * 0.20;
+                            let w = (halo + core + wake) * pulse * (0.78 - fi * 0.18);
+                            let warm_h = vec3(1.0, 0.74, 0.20);
+                            let lime_h = vec3(0.68, 0.95, 0.34);
+                            let outer_h = mix(warm_h, lime_h, step(0.64, r2));
+                            let ff_c = mix(outer_h, vec3(1.0, 0.99, 0.92), clamp(core * 1.4, 0.0, 1.0));
                             fa += w;
                             fc += ff_c * w;
                         }
                     }
-                    alpha = clamp(fa, 0.0, 0.82);
+                    alpha = clamp(fa, 0.0, 0.86);
                     col = mix(fc / max(fa, 0.001), vec3(0.84, 0.54, 0.08), self.light_mode);
                 } else if (eff < 6.5) {
-                    // 6: Gentle Rain (2 delicate light-drizzle planes + 3 subtle bottom splash ripples)
+                    // 6: Glassy Rain (3 parallax silver-glass rain planes + concentric surface water ripples)
                     let mut ra = 0.0;
-                    for i in 0..2 {
+                    let mut rc = vec3(0.0, 0.0, 0.0);
+                    for i in 0..3 {
                         let fi = float(i);
-                        let sc = 9.0 + fi * 5.5;
-                        let rp = vec2((uv.x * aspect + uv.y * 0.20) * sc, uv.y * (sc * 0.24) - t * (3.2 - fi * 0.65));
-                        let id = floor(rp) + vec2(fi * 11.0, fi * 23.0);
+                        let sc = 8.0 + fi * 5.2;
+                        let slant = 0.17 + fi * 0.025;
+                        let rp = vec2((uv.x * aspect + uv.y * slant) * sc, uv.y * (sc * 0.21) - t * (3.7 - fi * 0.75));
+                        let id = floor(rp) + vec2(fi * 13.0, fi * 29.0);
                         let f = fract(rp);
                         let rnd = self.h21(id);
-                        if (rnd > 0.76) {
-                            let taper_w = 0.014 + 0.024 * f.y;
-                            let streak_x = smoothstep(taper_w, 0.0, abs(f.x - (0.2 + rnd * 0.6)));
-                            let streak_y = smoothstep(0.08, 0.86, f.y) * smoothstep(0.99, 0.90, f.y);
-                            ra += streak_x * streak_y * (0.30 - fi * 0.08);
+                        let rnd2 = self.h21(id + vec2(7.3, 19.1));
+                        if (rnd > 0.74 + fi * 0.03) {
+                            let cx_drop = 0.18 + rnd * 0.64;
+                            let taper_w = 0.008 + 0.017 * f.y;
+                            let streak_x = smoothstep(taper_w, 0.0, abs(f.x - cx_drop));
+                            let streak_y = smoothstep(0.10, 0.88, f.y) * smoothstep(0.995, 0.91, f.y);
+                            let tip_glint = smoothstep(0.022, 0.0, length(vec2((f.x - cx_drop) * 1.3, (f.y - 0.91) * 0.45))) * 0.55;
+                            let w_drop = (streak_x * streak_y + tip_glint * streak_x) * (0.34 - fi * 0.085);
+                            let drop_c = mix(vec3(0.76, 0.89, 1.0), vec3(0.98, 0.99, 1.0), tip_glint + rnd2 * 0.25);
+                            ra += w_drop;
+                            rc += drop_c * w_drop;
                         }
                     }
-                    if (uv.y > 0.84) {
-                        for r_i in 0..3 {
+                    // Realistic concentric double-ring water ripples near the bottom horizon
+                    if (uv.y > 0.83) {
+                        for r_i in 0..5 {
                             let fr = float(r_i);
-                            let life = fract(t * 0.72 + fr * 0.31);
-                            let pid = floor(t * 0.72 + fr * 0.31);
-                            let rx = 0.08 + self.h21(vec2(fr * 9.3, pid)) * 0.84;
-                            let ry = 0.88 + self.h21(vec2(pid, fr * 5.7)) * 0.09;
-                            let dp = vec2((uv.x - rx) * aspect, (uv.y - ry) * 3.4);
-                            let rad_r = 0.007 + life * 0.036;
-                            let ring = smoothstep(0.0045, 0.001, abs(length(dp) - rad_r));
-                            let fade = (1.0 - life) * (1.0 - life);
-                            ra += ring * fade * 0.28;
+                            let life = fract(t * (0.62 + fr * 0.07) + fr * 0.23);
+                            let pid = floor(t * (0.62 + fr * 0.07) + fr * 0.23);
+                            let rx = 0.06 + self.h21(vec2(fr * 9.3, pid)) * 0.88;
+                            let ry = 0.875 + self.h21(vec2(pid, fr * 5.7)) * 0.105;
+                            let dp = vec2((uv.x - rx) * aspect, (uv.y - ry) * 4.2);
+                            let dist = length(dp);
+                            let rad1 = 0.006 + life * 0.044;
+                            let rad2 = max(0.002, rad1 * 0.58 - 0.004);
+                            let ring1 = smoothstep(0.0028, 0.0005, abs(dist - rad1));
+                            let ring2 = smoothstep(0.0024, 0.0005, abs(dist - rad2)) * smoothstep(0.16, 0.34, life) * 0.55;
+                            let impact = exp(-dist * dist * 9500.0) * smoothstep(0.18, 0.0, life) * 0.65;
+                            let fade = (1.0 - life) * (1.0 - life) * (1.0 - life * 0.3);
+                            let rw = (ring1 + ring2 + impact) * fade * 0.34;
+                            ra += rw;
+                            rc += vec3(0.88, 0.95, 1.0) * rw;
                         }
                     }
-                    alpha = clamp(ra, 0.0, 0.65);
-                    col = mix(vec3(0.82, 0.92, 1.0), vec3(0.26, 0.38, 0.58), self.light_mode);
+                    alpha = clamp(ra, 0.0, 0.68);
+                    let dark_rain = rc / max(ra, 0.001);
+                    col = mix(dark_rain, vec3(0.24, 0.37, 0.58), self.light_mode);
                 } else {
-                    // 7: Soft Optical Lens Bokeh (2 spacious dreamy layers: circular + 7-blade aperture)
+                    // 7: Soft Optical Lens Bokeh (3 dreamy layers: circular + 7-blade aperture + rim shimmer)
                     let mut ba = 0.0;
                     let mut bc = vec3(0.0, 0.0, 0.0);
-                    for i in 0..2 {
+                    for i in 0..3 {
                         let fi = float(i);
-                        let sc = 2.0 + fi * 1.4;
+                        let sc = 1.9 + fi * 1.25;
                         let mut gp = vec2(uv.x * aspect, uv.y) * sc;
-                        gp.y -= t * (0.055 + fi * 0.025);
-                        gp.x += sin(t * 0.11 + fi * 2.1) * 0.18;
+                        gp.y -= t * (0.048 + fi * 0.022);
+                        gp.x += sin(t * 0.11 + fi * 2.1) * 0.20;
                         let id = floor(gp) + vec2(fi * 43.0, fi * 19.0);
                         let f = fract(gp) - 0.5;
                         let r1 = self.h21(id);
                         let r2 = self.h21(id + vec2(8.3, 4.9));
-                        if (r1 > 0.74) {
+                        if (r1 > 0.72 + fi * 0.03) {
                             let lp = f - vec2((r1 - 0.5) * 0.22, (r2 - 0.5) * 0.22);
                             let mut d = length(lp);
-                            if (r2 > 0.52) {
+                            if (r2 > 0.50) {
                                 let sec7 = 0.8975979;
                                 let th7 = atan(lp.y, lp.x + 0.000001) + 3.14159265 + r1 * 6.28;
                                 let f7 = abs(th7 - sec7 * floor(th7 / sec7) - sec7 * 0.5);
                                 d = d * cos(f7) / 0.9009689;
                             }
-                            let rad = 0.16 + r2 * 0.15;
-                            let breath = 0.82 + 0.18 * sin(t * 0.55 + r1 * 12.0);
-                            let disc = smoothstep(rad, rad * 0.48, d) * (0.11 - fi * 0.025);
-                            let dr = (d - rad * 0.83) / max(rad * 0.10, 0.001);
-                            let rim = exp(-(dr * dr)) * (0.12 - fi * 0.025);
+                            let rad = 0.15 + r2 * 0.15;
+                            let breath = 0.80 + 0.20 * sin(t * 0.55 + r1 * 12.0);
+                            let disc = smoothstep(rad, rad * 0.44, d) * (0.12 - fi * 0.025);
+                            let dr = (d - rad * 0.84) / max(rad * 0.09, 0.001);
+                            let rim = exp(-(dr * dr)) * (0.14 - fi * 0.028);
                             let w = (disc + rim) * smoothstep(rad * 1.06, rad * 0.92, d) * breath;
                             ba += w;
-                            let warm_c = mix(self.accent.xyz, vec3(1.0, 0.91, 0.78), r2);
-                            let cool_c = vec3(0.76, 0.89, 1.0);
-                            let tint = mix(warm_c, cool_c, step(0.72, r1) * 0.65);
+                            let warm_c = mix(self.accent.xyz, vec3(1.0, 0.92, 0.78), r2);
+                            let cool_c = vec3(0.74, 0.90, 1.0);
+                            let tint = mix(warm_c, cool_c, step(0.68, r1) * 0.62);
                             bc += tint * w;
                         }
                     }
-                    alpha = clamp(ba, 0.0, 0.52);
+                    alpha = clamp(ba, 0.0, 0.56);
                     col = bc / max(ba, 0.001);
                 }
 
@@ -925,41 +950,71 @@ live_design! {
                     let a = clamp(glow * (0.75 + 0.25 * inten), 0.0, 0.94);
                     return vec4(rgb * a, a);
                 } else if (eff < 6.5) {
-                    // 6: Gentle Rain — pooling wet rim + growing plump water beads + lively splash bounces
-                    let grow = clamp(lvl, 0.25, 1.65);
-                    let sheen = exp(-(dy * dy) / (2.4 * min(grow, 1.3))) * end_taper * 0.48;
-                    let cell_x = x_in / 18.0;
+                    // 6: Realistic Rain on Glass — razor-thin wet meniscus shimmer + optical refractive dew drops + fine mist splashes
+                    let grow = clamp(lvl, 0.20, 1.45);
+                    // Subtle optical wet meniscus hugging the glass edge (low opacity + moving specular sheen)
+                    let shimmer = 0.65 + 0.35 * sin(x_in * 0.045 - t * 1.3 + seed * 3.1);
+                    let wet_film = exp(-(dy * dy) / 1.45) * end_taper * 0.22 * shimmer * min(grow, 1.15);
+                    let under_ao = smoothstep(-2.4, -0.3, dy) * smoothstep(0.4, -0.5, dy) * end_taper * 0.14 * min(grow, 1.0);
+
+                    // Sparse transparent water droplets: dark refractive base + clear interior + bright Fresnel crescent
+                    let cell_x = x_in / 34.0;
                     let cid = floor(cell_x);
-                    let fx = (fract(cell_x) - 0.5) * 18.0;
+                    let fx = (fract(cell_x) - 0.5) * 34.0;
                     let r1 = self.h21(vec2(cid, seed * 17.3));
-                    let mut bead = 0.0;
-                    let mut spec = 0.0;
-                    if (r1 > 0.22 && grow > 0.15) {
-                        let br = (2.1 + r1 * 2.2) * clamp(grow * 0.85, 0.45, 1.38);
-                        let d_b = length(vec2(fx * 0.72, dy - br * 0.48));
-                        bead = smoothstep(br, br * 0.42, d_b) * smoothstep(-0.8, 0.3, dy) * 0.78;
-                        spec = smoothstep(br * 0.48, 0.0, length(vec2(fx + br * 0.34, dy - br * 0.68))) * 0.65;
+                    let r2 = self.h21(vec2(cid + 9.1, seed * 7.7));
+                    let mut drop_a = 0.0;
+                    let mut drop_rgb = vec3(0.0, 0.0, 0.0);
+                    if (r1 > 0.52 && grow > 0.18) {
+                        let cx_off = (r2 - 0.5) * 10.0;
+                        let br = (1.6 + (r1 - 0.52) * 3.2) * clamp(grow * 0.82, 0.55, 1.20);
+                        let dx_b = (fx - cx_off) * 0.68;
+                        let dy_b = dy - br * 0.32;
+                        let d_b = length(vec2(dx_b, dy_b));
+                        let inside = smoothstep(br, br * 0.58, d_b) * smoothstep(-0.6, 0.25, dy);
+                        let fresnel_rim = smoothstep(br * 0.42, br * 0.92, d_b) * inside;
+                        let spec_pt = smoothstep(br * 0.40, 0.0, length(vec2(dx_b + br * 0.34, dy_b - br * 0.34))) * inside;
+                        let caust_bot = smoothstep(br * 0.95, br * 0.15, length(vec2(dx_b, dy + 0.55))) * smoothstep(0.4, -1.2, dy);
+                        let clear_body = inside * 0.11;
+                        let rim_a = fresnel_rim * 0.34 + spec_pt * 0.72;
+                        let dark_c = mix(vec3(0.06, 0.12, 0.20), vec3(0.18, 0.28, 0.44), self.light_mode);
+                        let light_c = mix(vec3(0.84, 0.94, 1.0), vec3(0.98, 0.99, 1.0), clamp(spec_pt * 1.4, 0.0, 1.0));
+                        drop_a = clamp(clear_body + rim_a + caust_bot * 0.18, 0.0, 0.78);
+                        drop_rgb = mix(dark_c, light_c, clamp((clear_body + rim_a) / max(drop_a, 0.001), 0.0, 1.0));
                     }
-                    // Frequent bouncing water splash droplets springing off the top edge
-                    let s_cell = x_in / 46.0;
+
+                    // Delicate micro-mist splash crowns springing off raindrop impacts
+                    let s_cell = x_in / 64.0;
                     let sid = floor(s_cell);
-                    let sx = (fract(s_cell) - 0.5) * 46.0;
+                    let sx = (fract(s_cell) - 0.5) * 64.0;
                     let sr = self.h21(vec2(sid, seed * 29.3));
-                    let life = fract(t * (1.05 + sr * 0.55) + sr * 7.3);
+                    let life = fract(t * (1.15 + sr * 0.55) + sr * 7.3);
                     let mut splash = 0.0;
-                    if (sr > 0.40 && life < 0.48) {
-                        let u_s = life / 0.48;
-                        let arch_y = (u_s * (1.0 - u_s)) * 38.0;
-                        let spread = u_s * 14.0;
+                    if (sr > 0.54 && life < 0.38) {
+                        let u_s = life / 0.38;
+                        let arch_y = (u_s * (1.0 - u_s)) * 26.0;
+                        let spread = u_s * 11.5;
                         let d1 = length(vec2(sx - spread, dy - arch_y));
                         let d2 = length(vec2(sx + spread, dy - arch_y));
-                        let d3 = length(vec2(sx * 0.6, dy - arch_y * 1.18));
-                        splash = (smoothstep(2.0, 0.4, d1) + smoothstep(2.0, 0.4, d2) + smoothstep(1.6, 0.3, d3) * 0.7) * (1.0 - u_s) * 0.82;
+                        let d3 = length(vec2(sx * 0.45, dy - arch_y * 1.15));
+                        let fade_s = (1.0 - u_s) * (1.0 - u_s);
+                        splash = (smoothstep(1.35, 0.25, d1) + smoothstep(1.35, 0.25, d2) + smoothstep(1.1, 0.2, d3) * 0.6) * fade_s * 0.48;
                     }
-                    let a = clamp((sheen + bead + splash) * end_taper * (0.76 + 0.24 * inten), 0.0, 0.92);
-                    let base_w = mix(vec3(0.76, 0.90, 1.0), vec3(0.24, 0.40, 0.62), self.light_mode);
-                    let rgb = clamp(base_w + vec3(0.28, 0.28, 0.28) * spec, 0.0, 1.0);
-                    return vec4(rgb * a, a);
+
+                    let film_rgb = mix(vec3(0.82, 0.93, 1.0), vec3(0.32, 0.48, 0.70), self.light_mode);
+                    let ao_rgb = mix(vec3(0.04, 0.08, 0.16), vec3(0.20, 0.30, 0.46), self.light_mode);
+                    let mut out_a = clamp((wet_film + splash) * end_taper * (0.72 + 0.28 * inten), 0.0, 0.68);
+                    let mut out_c = film_rgb * out_a;
+                    if (under_ao > 0.002) {
+                        out_c = out_c + ao_rgb * under_ao * (1.0 - out_a);
+                        out_a = clamp(out_a + under_ao * (1.0 - out_a), 0.0, 0.72);
+                    }
+                    if (drop_a > 0.002) {
+                        let da = drop_a * end_taper * (0.72 + 0.28 * inten);
+                        out_c = drop_rgb * da + out_c * (1.0 - da);
+                        out_a = clamp(da + out_a * (1.0 - da), 0.0, 0.80);
+                    }
+                    return vec4(out_c, out_a);
                 } else {
                     // 7: Soft Bokeh — luminous warm optical rim-glow + perched mini bokeh pearls
                     let grow = clamp(lvl * 0.85, 0.35, 1.40);
@@ -1729,28 +1784,68 @@ live_design! {
             uniform acrylic_on: 0.0
             uniform light_mode: 0.0
 
+            fn eval_curve_pt(self, idx: float) -> float {
+                if idx < 0.5 { return self.c0.x; }
+                if idx < 1.5 { return self.c0.y; }
+                if idx < 2.5 { return self.c0.z; }
+                if idx < 3.5 { return self.c0.w; }
+                if idx < 4.5 { return self.c1.x; }
+                if idx < 5.5 { return self.c1.y; }
+                if idx < 6.5 { return self.c1.z; }
+                if idx < 7.5 { return self.c1.w; }
+                if idx < 8.5 { return self.c2.x; }
+                if idx < 9.5 { return self.c2.y; }
+                if idx < 10.5 { return self.c2.z; }
+                if idx < 11.5 { return self.c2.w; }
+                if idx < 12.5 { return self.c3.x; }
+                if idx < 13.5 { return self.c3.y; }
+                if idx < 14.5 { return self.c3.z; }
+                if idx < 15.5 { return self.c3.w; }
+                if idx < 16.5 { return self.c4.x; }
+                if idx < 17.5 { return self.c4.y; }
+                if idx < 18.5 { return self.c4.z; }
+                if idx < 19.5 { return self.c4.w; }
+                if idx < 20.5 { return self.c5.x; }
+                if idx < 21.5 { return self.c5.y; }
+                if idx < 22.5 { return self.c5.z; }
+                return self.c5.w;
+            }
+
             fn eval_band_y(self, idx: float) -> float {
-                if idx < 0.5 { return self.g0; }
-                if idx < 1.5 { return self.g1; }
-                if idx < 2.5 { return self.g2; }
-                if idx < 3.5 { return self.g3; }
-                if idx < 4.5 { return self.g4; }
-                if idx < 5.5 { return self.g5; }
-                if idx < 6.5 { return self.g6; }
-                if idx < 7.5 { return self.g7; }
-                if idx < 8.5 { return self.g8; }
-                return self.g9;
+                if idx < 0.5 { return self.gy0.x; }
+                if idx < 1.5 { return self.gy0.y; }
+                if idx < 2.5 { return self.gy0.z; }
+                if idx < 3.5 { return self.gy0.w; }
+                if idx < 4.5 { return self.gy1.x; }
+                if idx < 5.5 { return self.gy1.y; }
+                if idx < 6.5 { return self.gy1.z; }
+                if idx < 7.5 { return self.gy1.w; }
+                if idx < 8.5 { return self.gy2.x; }
+                return self.gy2.y;
+            }
+
+            fn eval_band_x(self, idx: float) -> float {
+                if idx < 0.5 { return self.gx0.x; }
+                if idx < 1.5 { return self.gx0.y; }
+                if idx < 2.5 { return self.gx0.z; }
+                if idx < 3.5 { return self.gx0.w; }
+                if idx < 4.5 { return self.gx1.x; }
+                if idx < 5.5 { return self.gx1.y; }
+                if idx < 6.5 { return self.gx1.z; }
+                if idx < 7.5 { return self.gx1.w; }
+                if idx < 8.5 { return self.gx2.x; }
+                return self.gx2.y;
             }
 
             fn sample_curve_db(self, x_norm: float) -> float {
-                // Smooth Catmull-Rom / Cosine interpolation across the 10 octave bands
-                let pos = clamp(x_norm, 0.0, 1.0) * 9.0;
+                // Smoothly sample the 24 precomputed true cascaded RBJ biquad points (20 Hz..20 kHz)
+                let pos = clamp(x_norm, 0.0, 1.0) * 23.0;
                 let idx = floor(pos);
                 let frac = pos - idx;
                 let smooth_t = (1.0 - cos(frac * 3.14159265)) * 0.5;
-                let v0 = self.eval_band_y(idx);
-                let v1 = self.eval_band_y(min(idx + 1.0, 9.0));
-                return clamp((mix(v0, v1, smooth_t) + self.preamp * 0.5) * self.enabled, -14.0, 14.0);
+                let v0 = self.eval_curve_pt(idx);
+                let v1 = self.eval_curve_pt(min(idx + 1.0, 23.0));
+                return clamp(mix(v0, v1, smooth_t) * self.enabled, -14.0, 14.0);
             }
 
             fn over_pm(self, dst: vec4, src_rgb: vec3, src_a: float) -> vec4 {
@@ -1772,10 +1867,10 @@ live_design! {
                 sdf.fill_keep(eff_bg);
                 sdf.stroke(eff_border, 1.0);
 
-                let left = 52.0;
-                let right = self.rect_size.x - 22.0;
-                let top = 20.0;
-                let bot = self.rect_size.y - 20.0;
+                let left = 36.0;
+                let right = self.rect_size.x - 20.0;
+                let top = 16.0;
+                let bot = self.rect_size.y - 16.0;
                 let h = max(bot - top, 10.0);
                 let w = max(right - left, 10.0);
                 let mid_y = (top + bot) * 0.5;
@@ -1788,11 +1883,21 @@ live_design! {
                     let fi = float(i);
                     let gy = top + h * (fi / 4.0);
                     if (p.x >= left && p.x <= right && abs(p.y - gy) < 0.6) {
-                        let mut grid_a = mix(0.11, 0.16, self.acrylic_on);
+                        let mut grid_a = mix(0.10, 0.15, self.acrylic_on);
                         if (fi > 1.5 && fi < 2.5) {
-                            grid_a = mix(0.24, 0.34, self.acrylic_on);
+                            grid_a = mix(0.26, 0.36, self.acrylic_on);
                         }
                         col = self.over_pm(col, grid_rgb, grid_a);
+                    }
+                }
+
+                // Subtle vertical octave reference guides for each band anchor
+                if (p.y >= top && p.y <= bot) {
+                    for vi in 0..10 {
+                        let vx = left + w * self.eval_band_x(float(vi));
+                        if (abs(p.x - vx) < 0.5) {
+                            col = self.over_pm(col, grid_rgb, mix(0.05, 0.08, self.acrylic_on));
+                        }
                     }
                 }
 
@@ -1801,32 +1906,40 @@ live_design! {
                     let db = self.sample_curve_db(xn);
                     let cy = mid_y - (db / 14.0) * (h * 0.5);
                     let dist = abs(p.y - cy);
+                    let clip_blend = smoothstep(0.15, 0.95, db) * self.enabled;
+                    let curve_rgb = mix(self.accent.xyz, vec3(1.0, 0.42, 0.30), clip_blend);
 
-                    // Subtle accent tint fill between curve and 0 dB axis
+                    // Subtle accent tint fill between true response curve and 0 dB axis
                     if (p.y >= min(cy, mid_y) && p.y <= max(cy, mid_y)) {
                         let fade = 1.0 - clamp(abs(p.y - cy) / (h * 0.55), 0.0, 1.0);
-                        let fill_a = (0.18 + 0.05 * self.light_mode) * fade * max(self.enabled, 0.25);
-                        col = self.over_pm(col, self.accent.xyz, fill_a);
+                        let fill_a = (0.20 + 0.05 * self.light_mode) * fade * max(self.enabled, 0.25);
+                        col = self.over_pm(col, curve_rgb, fill_a);
                     }
 
-                    // Smooth anti-aliased response curve
-                    let line_alpha = clamp(1.9 - dist, 0.0, 1.0);
-                    let line_col = mix(vec3(0.38, 0.36, 0.34), self.accent.xyz, self.enabled);
+                    // Soft luminous halo + crisp anti-aliased response curve
+                    let line_col = mix(vec3(0.42, 0.40, 0.38), curve_rgb, self.enabled);
+                    let glow_a = exp(-dist * 0.45) * 0.22 * self.enabled;
+                    if (glow_a > 0.005) {
+                        col = self.over_pm(col, line_col, glow_a);
+                    }
+                    let line_alpha = clamp(2.0 - dist, 0.0, 1.0);
                     if (line_alpha > 0.001) {
                         col = self.over_pm(col, line_col, line_alpha);
                     }
 
-                    // 10 glowing band anchor nodes
+                    // 10 anchor nodes aligned to exact log-frequency positions on the RBJ curve
                     for bi in 0..10 {
-                        let bx = left + w * (float(bi) / 9.0);
-                        let bdb = clamp((self.eval_band_y(float(bi)) + self.preamp * 0.5) * self.enabled, -14.0, 14.0);
+                        let bx = left + w * self.eval_band_x(float(bi));
+                        let bdb = clamp(self.eval_band_y(float(bi)) * self.enabled, -14.0, 14.0);
                         let by = mid_y - (bdb / 14.0) * (h * 0.5);
                         let nd = length(p - vec2(bx, by));
-                        if (nd < 4.5) {
-                            if (nd < 2.3) {
-                                col = self.over_pm(col, eff_bg.xyz, max(eff_bg.w, 0.72));
+                        if (nd < 4.4) {
+                            let node_clip = smoothstep(0.15, 0.95, bdb) * self.enabled;
+                            let node_col = mix(line_col, vec3(1.0, 0.42, 0.30), node_clip);
+                            if (nd < 2.1) {
+                                col = self.over_pm(col, eff_bg.xyz, max(eff_bg.w, 0.78));
                             } else {
-                                col = self.over_pm(col, line_col, 1.0);
+                                col = self.over_pm(col, node_col, 1.0);
                             }
                         }
                     }
@@ -1873,47 +1986,93 @@ live_design! {
                 return self.s7;
             }
 
+            fn over_pm(self, dst_rgb: vec3, dst_a: float, src_rgb: vec3, src_a: float) -> vec4 {
+                let sa = clamp(src_a, 0.0, 1.0);
+                let inv = 1.0 - sa;
+                return vec4(src_rgb * sa + dst_rgb * inv, sa + dst_a * inv);
+            }
+
             fn pixel(self) -> vec4 {
                 let p = self.pos * self.rect_size;
-                let energy = (self.s0 + self.s1 + self.s2 + self.s3) * 0.25;
+                let w = max(self.rect_size.x, 40.0);
+                let h = max(self.rect_size.y, 18.0);
+                let energy = clamp((self.s0 + self.s1 + self.s2 + self.s3) * 0.25, 0.0, 1.0);
+                let bass = clamp((self.s0 + self.s1) * 0.5, 0.0, 1.0);
 
-                // Floating translucent 24-bar centered rounded capsule spectrum (zero boxy frame)
-                let pad_x = 12.0;
-                let span_x = max(self.rect_size.x - pad_x * 2.0, 24.0);
-                let cy = self.rect_size.y * 0.5;
-                let max_half = self.rect_size.y * 0.42;
-                let bars = 24.0;
+                // Luminous 32-bar mirrored studio equalizer + soft ambient glow + peak sparks
+                let pad_x = 8.0;
+                let span_x = max(w - pad_x * 2.0, 24.0);
+                let cy = h * 0.5;
+                let max_half = h * 0.44;
+                let bars = 32.0;
                 let cell_w = span_x / bars;
-                let bar_w = max(cell_w * 0.40, 2.5);
+                let bar_w = max(cell_w * 0.44, 2.4);
 
-                if (p.x >= pad_x && p.x <= (self.rect_size.x - pad_x)) {
+                let mut col = vec4(0.0, 0.0, 0.0, 0.0);
+
+                // Subtle center harmonic ribbon glow across full width
+                let u_center = (p.x - pad_x) / span_x;
+                if (u_center >= 0.0 && u_center <= 1.0) {
+                    let edge_mask = sin(u_center * 3.14159265);
+                    let wave_y = sin(u_center * 11.0 + self.phase * 1.6) * (1.2 + 3.2 * bass) * edge_mask;
+                    let d_axis = abs((p.y - cy) - wave_y);
+                    let ribbon = exp(-d_axis * d_axis * 0.22) * edge_mask * (0.14 + 0.28 * energy);
+                    let rib_col = mix(self.accent.xyz, vec3(1.0, 1.0, 1.0), 0.38);
+                    col = self.over_pm(col.xyz, col.w, rib_col, ribbon * 0.62);
+                }
+
+                if (p.x >= pad_x && p.x <= (w - pad_x)) {
                     let norm_x = (p.x - pad_x) / span_x;
                     let slot = floor(norm_x * bars);
                     let cell_local = (norm_x * bars - slot) * cell_w;
-                    let sym_f = abs(slot - (bars * 0.5 - 0.5)) / (bars * 0.5) * 7.0;
+                    let dist_center = abs(slot - (bars * 0.5 - 0.5)) / (bars * 0.5);
+                    let sym_f = dist_center * 7.0;
                     let i0 = floor(sym_f);
                     let i1 = min(i0 + 1.0, 7.0);
                     let f = sym_f - i0;
                     let raw_bv = mix(self.bin_val(i0), self.bin_val(i1), f);
-                    let pulse = 0.08 * sin(self.phase * 1.9 + slot * 0.45) * (0.35 + energy);
-                    let bv = clamp(raw_bv * 1.15 + pulse, 0.10, 1.0);
-                    let half_h = max(max_half * bv, 2.2);
-                    let dx = abs(cell_local - cell_w * 0.5) - bar_w * 0.5;
+                    let bell = 1.0 - 0.24 * dist_center * dist_center;
+                    let harmonic = (0.09 * sin(self.phase * 2.1 + slot * 0.52)
+                        + 0.05 * cos(self.phase * 3.3 - slot * 0.85))
+                        * (0.28 + energy);
+                    let idle_breath = 0.09 + 0.06 * sin(self.phase * 1.4 + slot * 0.42);
+                    let bv = clamp(max(raw_bv * 1.32 * bell + harmonic, idle_breath), 0.08, 1.0);
+                    let half_h = max(max_half * bv, 2.4);
+
+                    let cx_cell = cell_w * 0.5;
+                    let dx = abs(cell_local - cx_cell) - bar_w * 0.5;
                     let dy = abs(p.y - cy) - half_h;
                     let r_cap = bar_w * 0.5;
                     let qx = max(dx + r_cap, 0.0);
                     let qy = max(dy + r_cap, 0.0);
                     let dist = length(vec2(qx, qy)) - r_cap;
-                    let alpha = 1.0 - smoothstep(-0.7, 0.7, dist);
+
+                    // Soft luminous bloom halo hugging energetic bars
+                    let halo = exp(-max(dist, 0.0) * 0.55) * (0.12 + 0.26 * bv * bv);
+                    let halo_col = mix(self.accent.xyz, vec3(1.0, 0.94, 0.88), 0.28);
+                    col = self.over_pm(col.xyz, col.w, halo_col, halo * 0.52);
+
+                    // Crisp gradient studio capsule bar (warm white core -> vivid theme accent tip)
+                    let alpha = 1.0 - smoothstep(-0.65, 0.65, dist);
                     if (alpha > 0.01) {
-                        let t_v = 1.0 - clamp(abs(p.y - cy) / max(half_h, 1.0), 0.0, 1.0);
-                        let bar_col = mix(vec3(1.0, 1.0, 1.0), self.accent.xyz, 0.25 * (1.0 - t_v));
-                        let out_a = alpha * (0.38 + 0.34 * bv);
-                        return vec4(bar_col * out_a, out_a);
+                        let t_v = clamp(abs(p.y - cy) / max(half_h, 1.0), 0.0, 1.0);
+                        let hot_core = mix(vec3(1.0, 1.0, 1.0), self.accent.xyz, 0.22 + 0.68 * t_v * t_v);
+                        let tip_lift = mix(hot_core, vec3(1.0, 1.0, 1.0), smoothstep(0.75, 1.0, t_v) * 0.32 * bv);
+                        let bar_a = alpha * (0.62 + 0.36 * bv);
+                        col = self.over_pm(col.xyz, col.w, tip_lift, bar_a);
+                    }
+
+                    // Floating mirrored peak-tip micro-sparks on energetic beats
+                    let peak_off = min(half_h + 2.8 + 1.4 * bv, h * 0.48);
+                    let d_top = length(vec2(cell_local - cx_cell, abs(p.y - cy) - peak_off));
+                    let spark = (1.0 - smoothstep(0.6, 1.75, d_top)) * smoothstep(0.28, 0.72, bv);
+                    if (spark > 0.01) {
+                        let spark_col = mix(self.accent.xyz, vec3(1.0, 1.0, 1.0), 0.76);
+                        col = self.over_pm(col.xyz, col.w, spark_col, spark * 0.82);
                     }
                 }
 
-                return vec4(0.0, 0.0, 0.0, 0.0);
+                return vec4(clamp(col.xyz, 0.0, 1.0), clamp(col.w, 0.0, 0.98));
             }
         }
     }
@@ -2065,8 +2224,8 @@ impl Widget for FerricBarSlider {
                 0.016
             };
             self.last_anim_t = nf.time;
-            let kh = (1.0 - (-15.0 * dt).exp()) as f32;
-            let kd = (1.0 - (-18.0 * dt).exp()) as f32;
+            let kh = (1.0 - (-8.0 * dt).exp()) as f32;
+            let kd = (1.0 - (-10.5 * dt).exp()) as f32;
             self.draw_bg.hover += (self.hover_target - self.draw_bg.hover) * kh;
             self.draw_bg.drag += (self.drag_target - self.draw_bg.drag) * kd;
             let done = (self.hover_target - self.draw_bg.hover).abs() < 0.006
@@ -2333,7 +2492,7 @@ impl Widget for FerricToggle {
                 0.016
             };
             self.last_anim_t = nf.time;
-            let k = (1.0 - (-15.0 * dt).exp()) as f32;
+            let k = (1.0 - (-8.2 * dt).exp()) as f32;
             let target_a = if self.is_on { 1.0_f32 } else { 0.0_f32 };
             let target_h = self.hover_target;
             self.visual_active += (target_a - self.visual_active) * k;
@@ -2459,8 +2618,8 @@ impl Widget for FerricWinBtn {
                 0.016
             };
             self.last_anim_t = nf.time;
-            let kh = (1.0 - (-15.0 * dt).exp()) as f32;
-            let kd = (1.0 - (-19.0 * dt).exp()) as f32;
+            let kh = (1.0 - (-8.0 * dt).exp()) as f32;
+            let kd = (1.0 - (-10.5 * dt).exp()) as f32;
             self.draw_bg.hover += (self.hover_target - self.draw_bg.hover) * kh;
             self.draw_bg.down += (self.down_target - self.draw_bg.down) * kd;
             let done = (self.hover_target - self.draw_bg.hover).abs() < 0.006
@@ -2580,9 +2739,9 @@ impl Widget for FerricPlayBtn {
                 0.016
             };
             self.last_anim_t = nf.time;
-            let kh = (1.0 - (-15.0 * dt).exp()) as f32;
-            let kd = (1.0 - (-19.0 * dt).exp()) as f32;
-            let kp = (1.0 - (-13.5 * dt).exp()) as f32;
+            let kh = (1.0 - (-8.0 * dt).exp()) as f32;
+            let kd = (1.0 - (-10.5 * dt).exp()) as f32;
+            let kp = (1.0 - (-8.2 * dt).exp()) as f32;
             self.draw_bg.hover += (self.hover_target - self.draw_bg.hover) * kh;
             self.draw_bg.down += (self.down_target - self.draw_bg.down) * kd;
             self.draw_bg.playing += (self.playing_target - self.draw_bg.playing) * kp;
@@ -2975,28 +3134,30 @@ pub struct DrawFerricEqGraph {
     draw_super: DrawQuad,
     #[live(1.0_f32)]
     enabled: f32,
-    #[live(0.0_f32)]
-    preamp: f32,
-    #[live(0.0_f32)]
-    g0: f32,
-    #[live(0.0_f32)]
-    g1: f32,
-    #[live(0.0_f32)]
-    g2: f32,
-    #[live(0.0_f32)]
-    g3: f32,
-    #[live(0.0_f32)]
-    g4: f32,
-    #[live(0.0_f32)]
-    g5: f32,
-    #[live(0.0_f32)]
-    g6: f32,
-    #[live(0.0_f32)]
-    g7: f32,
-    #[live(0.0_f32)]
-    g8: f32,
-    #[live(0.0_f32)]
-    g9: f32,
+    #[live]
+    c0: Vec4,
+    #[live]
+    c1: Vec4,
+    #[live]
+    c2: Vec4,
+    #[live]
+    c3: Vec4,
+    #[live]
+    c4: Vec4,
+    #[live]
+    c5: Vec4,
+    #[live]
+    gy0: Vec4,
+    #[live]
+    gy1: Vec4,
+    #[live]
+    gy2: Vec4,
+    #[live]
+    gx0: Vec4,
+    #[live]
+    gx1: Vec4,
+    #[live]
+    gx2: Vec4,
 }
 
 #[derive(Live, LiveHook, Widget)]
@@ -3018,21 +3179,37 @@ impl Widget for FerricEqGraph {
 }
 
 impl FerricEqGraphRef {
-    pub fn set_bands(&self, cx: &mut Cx, enabled: bool, preamp_db: f32, gains: &[f32]) {
+    pub fn set_config(&self, cx: &mut Cx, eq: &ferric_core::eq::EqConfig) {
         if let Some(mut inner) = self.borrow_mut() {
-            inner.draw_bg.enabled = if enabled { 1.0 } else { 0.0 };
-            inner.draw_bg.preamp = preamp_db;
-            let g = |i: usize| gains.get(i).copied().unwrap_or(0.0);
-            inner.draw_bg.g0 = g(0);
-            inner.draw_bg.g1 = g(1);
-            inner.draw_bg.g2 = g(2);
-            inner.draw_bg.g3 = g(3);
-            inner.draw_bg.g4 = g(4);
-            inner.draw_bg.g5 = g(5);
-            inner.draw_bg.g6 = g(6);
-            inner.draw_bg.g7 = g(7);
-            inner.draw_bg.g8 = g(8);
-            inner.draw_bg.g9 = g(9);
+            inner.draw_bg.enabled = if eq.enabled { 1.0 } else { 0.0 };
+            let samples = eq.sample_response_curve(24, 48_000);
+            let s = |i: usize| samples.get(i).copied().unwrap_or(0.0);
+            inner.draw_bg.c0 = vec4(s(0), s(1), s(2), s(3));
+            inner.draw_bg.c1 = vec4(s(4), s(5), s(6), s(7));
+            inner.draw_bg.c2 = vec4(s(8), s(9), s(10), s(11));
+            inner.draw_bg.c3 = vec4(s(12), s(13), s(14), s(15));
+            inner.draw_bg.c4 = vec4(s(16), s(17), s(18), s(19));
+            inner.draw_bg.c5 = vec4(s(20), s(21), s(22), s(23));
+
+            let min_log = 20.0_f32.log10();
+            let span_log = 20_000.0_f32.log10() - min_log;
+            let mut node_y = [0.0_f32; 10];
+            let mut node_x = [0.0_f32; 10];
+            for (i, &def_f) in ferric_core::eq::STANDARD_10_BAND_FREQS.iter().enumerate() {
+                let f = eq
+                    .bands
+                    .get(i)
+                    .map(|b| b.freq_hz.clamp(20.0, 20_000.0))
+                    .unwrap_or(def_f);
+                node_x[i] = ((f.log10() - min_log) / span_log).clamp(0.0, 1.0);
+                node_y[i] = eq.response_db_at(f, 48_000);
+            }
+            inner.draw_bg.gy0 = vec4(node_y[0], node_y[1], node_y[2], node_y[3]);
+            inner.draw_bg.gy1 = vec4(node_y[4], node_y[5], node_y[6], node_y[7]);
+            inner.draw_bg.gy2 = vec4(node_y[8], node_y[9], 0.0, 0.0);
+            inner.draw_bg.gx0 = vec4(node_x[0], node_x[1], node_x[2], node_x[3]);
+            inner.draw_bg.gx1 = vec4(node_x[4], node_x[5], node_x[6], node_x[7]);
+            inner.draw_bg.gx2 = vec4(node_x[8], node_x[9], 0.0, 0.0);
             inner.draw_bg.redraw(cx);
         }
     }
@@ -4213,8 +4390,8 @@ impl Widget for FerricLyricsView {
                 self.scroll_vel = next_v;
             }
 
-            let focus_k = (1.0 - (-8.5 * dt).exp()) as f32;
-            let hover_k = (1.0 - (-13.0 * dt).exp()) as f32;
+            let focus_k = (1.0 - (-6.8 * dt).exp()) as f32;
+            let hover_k = (1.0 - (-8.2 * dt).exp()) as f32;
             let mut max_err = 0.0_f32;
             for (i, fv) in self.focus_vals.iter_mut().enumerate() {
                 let target = if i == self.active_idx { 1.0 } else { 0.0 };

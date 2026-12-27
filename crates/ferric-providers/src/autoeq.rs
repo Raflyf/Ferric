@@ -24,7 +24,7 @@ impl AutoEqProfile {
                 gain_db: self.gains_10band[idx],
                 q: match idx {
                     0 | 9 => std::f32::consts::FRAC_1_SQRT_2,
-                    _ => 1.41,
+                    _ => std::f32::consts::SQRT_2,
                 },
                 kind: match idx {
                     0 => EqFilterKind::LowShelf,
@@ -35,12 +35,14 @@ impl AutoEqProfile {
             })
             .collect();
 
-        EqConfig {
+        let mut cfg = EqConfig {
             enabled: true,
             preamp_db: self.preamp_db,
             bands,
             preset_name: self.name.to_string(),
-        }
+        };
+        cfg.preamp_db = self.preamp_db.min(cfg.recommended_preamp_db(48_000));
+        cfg
     }
 }
 

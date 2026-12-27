@@ -19,7 +19,8 @@ pub use ferric_providers::spotify_web::{
 use ferric_providers::spotify_web::{
     SpotifyWebSyncError, clean_spotify_playlist_id, fetch_spotify_friend_activity_best_effort,
     fetch_spotify_playlist_by_id, fetch_spotify_profile_follows_best_effort,
-    fetch_spotify_user_profile, follow_spotify_playlist, set_spotify_follow_user,
+    fetch_spotify_user_profile, follow_spotify_playlist, search_spotify_users,
+    set_spotify_follow_user,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -253,6 +254,77 @@ impl FerricController {
     pub fn social_group_leave(&self, group_id: String) -> ControllerResult<()> {
         let (proof, cached) = self.extract_social_auth()?;
         let res = ferric_providers::social::social_group_leave(&proof, cached, &group_id);
+        self.finish_social_unit(&proof, res)
+    }
+
+    pub fn social_group_rename(&self, group_id: String, name: String) -> ControllerResult<()> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let res = ferric_providers::social::social_group_rename(&proof, cached, &group_id, &name);
+        self.finish_social_unit(&proof, res)
+    }
+
+    pub fn social_group_remove_member(
+        &self,
+        group_id: String,
+        member_handle: String,
+    ) -> ControllerResult<()> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let res = ferric_providers::social::social_group_remove_member(
+            &proof,
+            cached,
+            &group_id,
+            &member_handle,
+        );
+        self.finish_social_unit(&proof, res)
+    }
+
+    pub fn social_group_delete(&self, group_id: String) -> ControllerResult<()> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let res = ferric_providers::social::social_group_delete(&proof, cached, &group_id);
+        self.finish_social_unit(&proof, res)
+    }
+
+    pub fn social_message_edit(
+        &self,
+        message_id: i64,
+        is_group: bool,
+        body: String,
+    ) -> ControllerResult<()> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let res = ferric_providers::social::social_message_edit(
+            &proof, cached, message_id, is_group, &body,
+        );
+        self.finish_social_unit(&proof, res)
+    }
+
+    pub fn social_message_delete(&self, message_id: i64, is_group: bool) -> ControllerResult<()> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let res =
+            ferric_providers::social::social_message_delete(&proof, cached, message_id, is_group);
+        self.finish_social_unit(&proof, res)
+    }
+
+    pub fn social_unpublish_playlist(&self, playlist_id: String) -> ControllerResult<()> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let res = ferric_providers::social::social_unpublish_playlist(&proof, cached, &playlist_id);
+        self.finish_social_unit(&proof, res)
+    }
+
+    pub fn social_remove_follower(&self, follower_handle: String) -> ControllerResult<()> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let res =
+            ferric_providers::social::social_remove_follower(&proof, cached, &follower_handle);
+        self.finish_social_unit(&proof, res)
+    }
+
+    pub fn social_jam_queue_remove(&self, room_code: String, index: u32) -> ControllerResult<()> {
+        let (proof, cached) = self.extract_social_auth()?;
+        let res = ferric_providers::social::social_jam_queue_remove(
+            &proof,
+            cached,
+            &room_code,
+            index as usize,
+        );
         self.finish_social_unit(&proof, res)
     }
 
@@ -739,6 +811,77 @@ impl FerricController {
         }
 
         Ok(result)
+    }
+
+    /// Spotify-Native Social: search Spotify users directly by name, username, or profile URL
+    /// via Pathfinder `searchUsers`, then auto-match against Ferric Social profiles.
+    pub fn spotify_search_users(
+        &self,
+        raw_query: String,
+    ) -> ControllerResult<SpotifyFollowsResult> {
+        let tok = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            active_spotify_token(&st.accounts)
+        }
+        .ok_or_else(|| {
+            ControllerError::State("Sign in to Spotify first to search Spotify users".to_string())
+        })?;
+        let mut profiles = match search_spotify_users(&tok, &raw_query) {
+            Ok(list) => list,
+            Err(SpotifyWebSyncError::AuthExpired) => {
+                self.sink.on_spotify_auth_expired();
+                return Err(ControllerError::State(
+                    "Spotify session expired — refreshing automatically".to_string(),
+                ));
+            }
+            Err(SpotifyWebSyncError::FallbackToRest(err)) => {
+                return Err(ControllerError::State(err));
+            }
+        };
+
+        if !profiles.is_empty()
+            && let Ok((proof, cached)) = self.extract_social_auth()
+        {
+            let sp_ids: Vec<String> = profiles
+                .iter()
+                .map(|p| p.user_id.clone())
+                .take(100)
+                .collect();
+            if let Ok((session, ferric_profiles)) =
+                ferric_providers::social::social_match_spotify_users(&proof, cached, &sp_ids)
+            {
+                self.store_social_session(session);
+                let by_sp_id: HashMap<String, &SocialProfileSummary> = ferric_profiles
+                    .iter()
+                    .filter_map(|p| {
+                        p.spotify_user_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|id| (id.to_ascii_lowercase(), p))
+                    })
+                    .collect();
+                for item in &mut profiles {
+                    if let Some(fp) = by_sp_id.get(&item.user_id.to_ascii_lowercase()) {
+                        item.matched_ferric_handle = Some(fp.handle.clone());
+                        item.matched_ferric_display_name = Some(fp.display_name.clone());
+                        item.matched_ferric_is_following = fp.is_following;
+                        item.matched_ferric_is_friend = fp.is_friend;
+                    }
+                }
+                profiles.sort_by_key(|u| std::cmp::Reverse(u.matched_ferric_handle.is_some()));
+            }
+        }
+
+        let note = if profiles.is_empty() {
+            Some(format!(
+                "No Spotify users found for \"{}\". Try a display name or paste open.spotify.com/user/<id>.",
+                raw_query.trim()
+            ))
+        } else {
+            None
+        };
+        Ok(SpotifyFollowsResult { profiles, note })
     }
 
     /// Spotify-Native Social: look up any Spotify user profile + public playlists by URL/URI/ID.

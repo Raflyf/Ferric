@@ -1971,6 +1971,58 @@ impl FerricMobileCore {
         Ok(())
     }
 
+    pub fn social_group_rename(&self, group_id: String, name: String) -> Result<(), FfiError> {
+        self.controller.social_group_rename(group_id, name)?;
+        Ok(())
+    }
+
+    pub fn social_group_remove_member(
+        &self,
+        group_id: String,
+        member_handle: String,
+    ) -> Result<(), FfiError> {
+        self.controller
+            .social_group_remove_member(group_id, member_handle)?;
+        Ok(())
+    }
+
+    pub fn social_group_delete(&self, group_id: String) -> Result<(), FfiError> {
+        self.controller.social_group_delete(group_id)?;
+        Ok(())
+    }
+
+    pub fn social_message_edit(
+        &self,
+        message_id: i64,
+        is_group: bool,
+        body: String,
+    ) -> Result<(), FfiError> {
+        self.controller
+            .social_message_edit(message_id, is_group, body)?;
+        Ok(())
+    }
+
+    pub fn social_message_delete(&self, message_id: i64, is_group: bool) -> Result<(), FfiError> {
+        self.controller
+            .social_message_delete(message_id, is_group)?;
+        Ok(())
+    }
+
+    pub fn social_unpublish_playlist(&self, playlist_id: String) -> Result<(), FfiError> {
+        self.controller.social_unpublish_playlist(playlist_id)?;
+        Ok(())
+    }
+
+    pub fn social_remove_follower(&self, follower_handle: String) -> Result<(), FfiError> {
+        self.controller.social_remove_follower(follower_handle)?;
+        Ok(())
+    }
+
+    pub fn social_jam_queue_remove(&self, room_code: String, index: u32) -> Result<(), FfiError> {
+        self.controller.social_jam_queue_remove(room_code, index)?;
+        Ok(())
+    }
+
     pub fn social_feed(&self) -> Result<Vec<FfiSocialFeedItem>, FfiError> {
         Ok(self
             .controller
@@ -2073,6 +2125,10 @@ impl FerricMobileCore {
     pub fn social_jam_leave(&self, room_code: String) -> Result<(), FfiError> {
         self.controller.social_jam_leave(room_code)?;
         Ok(())
+    }
+
+    pub fn spotify_search_users(&self, query: String) -> Result<FfiSpotifyFollowsResult, FfiError> {
+        Ok(self.controller.spotify_search_users(query)?.into())
     }
 
     pub fn spotify_lookup_user_profile(

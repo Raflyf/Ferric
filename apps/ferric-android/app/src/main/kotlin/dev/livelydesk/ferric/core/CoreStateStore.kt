@@ -176,11 +176,16 @@ data class SocialUiState(
     val feed: List<FfiSocialFeedItem> = emptyList(),
     val inbox: FfiSocialInboxBundle? = null,
     val friends: List<FfiSocialProfileSummary> = emptyList(),
+    val myFollowers: List<FfiSocialProfileSummary> = emptyList(),
+    val myFollowing: List<FfiSocialProfileSummary> = emptyList(),
     val activePeerHandle: String? = null,
     val activeGroupId: String? = null,
     val activeThread: FfiSocialThreadBundle? = null,
     val searchResults: List<FfiSocialProfileSummary> = emptyList(),
     val searchLabel: String = "People on Ferric",
+    val spotifySearchResults: List<FfiSpotifyFollowUser> = emptyList(),
+    val spotifySearchActive: Boolean = false,
+    val spotifySearchNote: String? = null,
     val selectedProfile: FfiSocialProfileDetail? = null,
     val spotifyProfile: FfiSpotifyPublicProfile? = null,
     val activeBlend: FfiSocialBlendBundle? = null,
@@ -3118,10 +3123,12 @@ class CoreStateStore(private val appContext: Context) {
             val prevState = _socialState.value
             val threadSeq = socialThreadSeq.incrementAndGet()
             val inboxSeq = socialInboxSeq.incrementAndGet()
-            val (feed, inbox, friends, people, refreshedThread, refreshedJam) = coroutineScope {
+            val (feed, inbox, friends, followers, following, people, refreshedThread, refreshedJam) = coroutineScope {
                 val feedDef = async { runCatching { handle.socialFeed() }.getOrNull() }
                 val inboxDef = async { runCatching { handle.socialInbox() }.getOrNull() }
                 val friendsDef = async { runCatching { handle.socialListFriends(null) }.getOrNull() }
+                val followersDef = async { runCatching { handle.socialListFollows(null, true) }.getOrNull() }
+                val followingDef = async { runCatching { handle.socialListFollows(null, false) }.getOrNull() }
                 val peopleDef = async {
                     if (prevState.searchResults.isEmpty()) {
                         runCatching { handle.socialSearchProfiles("") }.getOrNull()
@@ -3150,6 +3157,8 @@ class CoreStateStore(private val appContext: Context) {
                     feed = feedDef.await(),
                     inbox = inboxDef.await(),
                     friends = friendsDef.await(),
+                    followers = followersDef.await(),
+                    following = followingDef.await(),
                     people = peopleDef.await(),
                     thread = threadDef.await(),
                     jam = jamDef.await(),
@@ -3165,6 +3174,8 @@ class CoreStateStore(private val appContext: Context) {
                     feed = feed ?: prev.feed,
                     inbox = if (socialInboxSeq.get() == inboxSeq) (inbox ?: prev.inbox) else prev.inbox,
                     friends = friends ?: prev.friends,
+                    myFollowers = followers ?: prev.myFollowers,
+                    myFollowing = following ?: prev.myFollowing,
                     activeThread = if (sameThread && socialThreadSeq.get() == threadSeq) {
                         refreshedThread ?: prev.activeThread
                     } else {
@@ -3178,10 +3189,35 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
+    fun ensureSocialPeopleListsLoaded() {
+        val snap = _socialState.value
+        if (snap.friends.isNotEmpty() || snap.myFollowers.isNotEmpty() || snap.myFollowing.isNotEmpty()) {
+            return
+        }
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            val (friends, followers, following) = coroutineScope {
+                val f1 = async { runCatching { handle.socialListFriends(null) }.getOrNull() }
+                val f2 = async { runCatching { handle.socialListFollows(null, true) }.getOrNull() }
+                val f3 = async { runCatching { handle.socialListFollows(null, false) }.getOrNull() }
+                Triple(f1.await(), f2.await(), f3.await())
+            }
+            _socialState.update { prev ->
+                prev.copy(
+                    friends = friends ?: prev.friends,
+                    myFollowers = followers ?: prev.myFollowers,
+                    myFollowing = following ?: prev.myFollowing,
+                )
+            }
+        }
+    }
+
     private data class SocialRefreshTuple(
         val feed: List<FfiSocialFeedItem>?,
         val inbox: FfiSocialInboxBundle?,
         val friends: List<FfiSocialProfileSummary>?,
+        val followers: List<FfiSocialProfileSummary>?,
+        val following: List<FfiSocialProfileSummary>?,
         val people: List<FfiSocialProfileSummary>?,
         val thread: FfiSocialThreadBundle?,
         val jam: FfiSocialJamRoom?,
@@ -3441,6 +3477,155 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
+    fun renameSocialGroup(groupId: String, name: String) {
+        val clean = name.trim()
+        if (clean.length < 2) {
+            postToast("Group name must be at least 2 characters")
+            return
+        }
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialGroupRename(groupId, clean) }
+                .onSuccess {
+                    postToast("Renamed group to \"$clean\"")
+                    refreshSocialInboxAndThreadSilent(force = true)
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "rename group"))
+                }
+        }
+    }
+
+    fun removeSocialGroupMember(groupId: String, memberHandle: String) {
+        val clean = memberHandle.trim().removePrefix("@").lowercase()
+        if (clean.length < 3) return
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialGroupRemoveMember(groupId, clean) }
+                .onSuccess {
+                    postToast("Removed @$clean from group")
+                    refreshSocialInboxAndThreadSilent(force = true)
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "remove member"))
+                }
+        }
+    }
+
+    fun deleteSocialGroup(groupId: String) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialGroupDelete(groupId) }
+                .onSuccess {
+                    postToast("Group deleted")
+                    if (_socialState.value.activeGroupId == groupId) {
+                        socialThreadSeq.incrementAndGet()
+                    }
+                    _socialState.update { prev ->
+                        if (prev.activeGroupId == groupId) {
+                            prev.copy(activeGroupId = null, activeThread = null)
+                        } else {
+                            prev
+                        }
+                    }
+                    refreshSocialInboxAndThreadSilent(force = true)
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "delete group"))
+                }
+        }
+    }
+
+    fun editSocialMessage(messageId: Long, isGroup: Boolean, body: String) {
+        val clean = body.trim()
+        if (clean.isEmpty()) {
+            postToast("Message cannot be empty")
+            return
+        }
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialMessageEdit(messageId, isGroup, clean) }
+                .onSuccess {
+                    postToast("Message updated")
+                    refreshSocialInboxAndThreadSilent(force = true)
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "edit message"))
+                }
+        }
+    }
+
+    fun deleteSocialMessage(messageId: Long, isGroup: Boolean) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialMessageDelete(messageId, isGroup) }
+                .onSuccess {
+                    postToast("Message deleted")
+                    refreshSocialInboxAndThreadSilent(force = true)
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "delete message"))
+                }
+        }
+    }
+
+    fun unpublishSocialPlaylist(playlistId: String) {
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            runCatching { handle.socialUnpublishPlaylist(playlistId) }
+                .onSuccess {
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast("Playlist unpublished from your public profile")
+                    refreshSocialAll()
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "unpublish playlist"))
+                }
+        }
+    }
+
+    fun removeSocialFollower(followerHandle: String) {
+        val clean = followerHandle.trim().removePrefix("@").lowercase()
+        if (clean.length < 3) return
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialRemoveFollower(clean) }
+                .onSuccess {
+                    _socialState.update { prev ->
+                        prev.copy(
+                            myFollowers = prev.myFollowers.filterNot { it.handle.equals(clean, ignoreCase = true) },
+                            followListProfiles = prev.followListProfiles.filterNot { it.handle.equals(clean, ignoreCase = true) },
+                            friends = prev.friends.filterNot { it.handle.equals(clean, ignoreCase = true) },
+                        )
+                    }
+                    postToast("Removed @$clean from followers")
+                    refreshSocialAll()
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "remove follower"))
+                }
+        }
+    }
+
+    fun removeFromSocialJamQueue(index: Int) {
+        val code = _socialState.value.activeJam?.roomCode ?: return
+        if (index < 0) return
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            runCatching { handle.socialJamQueueRemove(code, index.toUInt()) }
+                .onSuccess {
+                    postToast("Removed track from Jam queue")
+                    runCatching { handle.socialJamState(code) }
+                        .onSuccess { room -> _socialState.update { it.copy(activeJam = room) } }
+                }
+                .onFailure { err ->
+                    postToast(humanizeUiError(err.message, context = "remove from Jam queue"))
+                }
+        }
+    }
+
     fun loadSocialFriendsList(
         targetHandle: String? = null,
         title: String = "Mutual Friends",
@@ -3555,12 +3740,60 @@ class CoreStateStore(private val appContext: Context) {
                             isLoading = false,
                             searchResults = list,
                             searchLabel = if (trimmed.isEmpty()) "People on Ferric" else "Results for \"$trimmed\"",
+                            spotifySearchActive = false,
+                            spotifySearchNote = null,
                         )
                     }
                 }
                 .onFailure { err ->
                     _socialState.update { it.copy(isLoading = false) }
                     postToast(humanizeUiError(err.message, context = "search profiles"))
+                }
+        }
+    }
+
+    fun searchSpotifyUsers(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            val selfSp = _uiState.value.accountStatus.spotifyUserId.trim()
+            if (selfSp.isNotEmpty()) {
+                lookupSpotifyUserProfile(selfSp)
+            } else {
+                postToast("Enter a Spotify display name, username, or profile link")
+            }
+            return
+        }
+        if (trimmed.contains("open.spotify.com/user/", ignoreCase = true) ||
+            trimmed.startsWith("spotify:user:", ignoreCase = true)
+        ) {
+            lookupSpotifyUserProfile(trimmed)
+            return
+        }
+        scope.launch {
+            val handle = getOrCreateCore() ?: return@launch
+            _socialState.update { it.copy(isLoading = true) }
+            runCatching { handle.spotifySearchUsers(trimmed) }
+                .onSuccess { res ->
+                    _socialState.update {
+                        it.copy(
+                            isLoading = false,
+                            selectedProfile = null,
+                            spotifyProfile = null,
+                            activeBlend = null,
+                            followListTitle = null,
+                            followListKind = null,
+                            followListProfiles = emptyList(),
+                            followListFromDiscover = false,
+                            spotifySearchActive = true,
+                            spotifySearchResults = res.profiles,
+                            spotifySearchNote = res.note,
+                            searchLabel = "Spotify users for \"$trimmed\"",
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _socialState.update { it.copy(isLoading = false) }
+                    postToast(humanizeUiError(err.message, context = "search Spotify users"))
                 }
         }
     }
@@ -3669,6 +3902,8 @@ class CoreStateStore(private val appContext: Context) {
                         prev.copy(
                             selectedProfile = updatedSelected,
                             friends = patchList(prev.friends),
+                            myFollowers = patchList(prev.myFollowers),
+                            myFollowing = patchList(prev.myFollowing),
                             followListProfiles = patchList(prev.followListProfiles),
                             searchResults = patchList(prev.searchResults),
                         )

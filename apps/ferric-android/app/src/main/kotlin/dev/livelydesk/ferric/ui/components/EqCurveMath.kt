@@ -134,6 +134,55 @@ object EqCurveMath {
         }
     }
 
+    /** Peak filter response (dB) with preamp = 0 dB across the default 64-point log grid + band centers. */
+    fun peakFiltersDb(
+        bands: List<FfiEqBand>,
+        bandGainsOverride: List<Float>? = null,
+    ): Float {
+        val buf = FloatArray(DEFAULT_POINTS)
+        evaluateCurveDbInto(buf, bands, bandGainsOverride, preampDb = 0f, enabled = true)
+        var peak = 0f
+        for (v in buf) {
+            if (v > peak) peak = v
+        }
+        val activeBands = bands.mapIndexedNotNull { idx, b ->
+            if (!b.enabled) return@mapIndexedNotNull null
+            val g = bandGainsOverride?.getOrNull(idx) ?: b.gainDb
+            if (kotlin.math.abs(g) <= 0.01f) null else b.copy(gainDb = g)
+        }
+        for (b in activeBands) {
+            var sum = 0.0
+            for (other in activeBands) {
+                sum += bandMagnitudeDb(other, b.freqHz.toDouble())
+            }
+            val db = sum.coerceIn(-18.0, 18.0).toFloat()
+            if (db > peak) peak = db
+        }
+        return peak
+    }
+
+    /** Oratory1990 / AutoEQ headroom-safe negative preamp: -(peak + 0.2 dB) rounded down to 0.1 dB. */
+    fun recommendedPreampDb(
+        bands: List<FfiEqBand>,
+        bandGainsOverride: List<Float>? = null,
+    ): Float {
+        val peak = peakFiltersDb(bands, bandGainsOverride)
+        if (peak <= 0.05f) return 0f
+        val needed = -(kotlin.math.ceil(((peak + 0.2f) * 10f).toDouble()) / 10.0).toFloat()
+        return needed.coerceIn(-18f, 0f)
+    }
+
+    /** True peak response (dB) including active preamp across the evaluated curve buffer. */
+    fun peakResponseDb(
+        bands: List<FfiEqBand>,
+        bandGainsOverride: List<Float>?,
+        preampDb: Float,
+        enabled: Boolean,
+    ): Float {
+        if (!enabled) return 0f
+        return (peakFiltersDb(bands, bandGainsOverride) + preampDb).coerceIn(-18f, 18f)
+    }
+
     private fun bandMagnitudeDb(band: FfiEqBand, freqHz: Double): Double {
         val f0 = band.freqHz.toDouble().coerceIn(20.0, 20_000.0)
         val q = band.q.toDouble().coerceIn(0.1, 18.0)

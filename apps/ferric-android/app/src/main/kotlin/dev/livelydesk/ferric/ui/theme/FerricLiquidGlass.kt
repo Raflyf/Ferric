@@ -1194,6 +1194,7 @@ private fun FerricSheetWindowItem(
 
     val offsetY = remember(entry) { Animatable(initialOffsetPx) }
     val scrimAlpha = remember(entry) { Animatable(0f) }
+    val sheetScale = remember(entry) { Animatable(0.955f) }
     var sheetHeightPx by remember(entry) { mutableFloatStateOf(screenHeightPx * 0.60f) }
     var isClosing by remember(entry) { mutableStateOf(false) }
     var isDraggingSheet by remember(entry) { mutableStateOf(false) }
@@ -1203,7 +1204,7 @@ private fun FerricSheetWindowItem(
             if (!isClosing) {
                 isClosing = true
                 isDraggingSheet = false
-                val durMs = if (velocityY > 1400f) 150 else 200
+                val durMs = if (velocityY > 1400f) 200 else 280
                 scope.launch {
                     coroutineScope {
                         launch {
@@ -1211,6 +1212,12 @@ private fun FerricSheetWindowItem(
                                 targetValue = sheetHeightPx + 120f,
                                 animationSpec = tween(durMs, easing = FastOutLinearInEasing),
                                 initialVelocity = velocityY.coerceAtLeast(0f),
+                            )
+                        }
+                        launch {
+                            sheetScale.animateTo(
+                                targetValue = 0.96f,
+                                animationSpec = tween(durMs, easing = FerricEaseOut),
                             )
                         }
                         launch { scrimAlpha.animateTo(0f, tween(durMs, easing = FerricEaseOut)) }
@@ -1225,7 +1232,8 @@ private fun FerricSheetWindowItem(
     LaunchedEffect(entry) {
         coroutineScope {
             launch { offsetY.animateTo(0f, FerricSheetSpring) }
-            launch { scrimAlpha.animateTo(1f, tween(durationMillis = 240, easing = FerricEaseOut)) }
+            launch { sheetScale.animateTo(1f, FerricSheetSpring) }
+            launch { scrimAlpha.animateTo(1f, tween(durationMillis = 360, easing = FerricEaseOut)) }
         }
     }
 
@@ -1305,8 +1313,8 @@ private fun FerricSheetWindowItem(
     val legacySheetScrim = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) 0.42f else 0.26f
     val scrimMaxAlpha = if (palette.isLiquidGlass) legacySheetScrim else 0.48f
     val handleWidth by animateDpAsState(
-        targetValue = if (isDraggingSheet) 56.dp else 42.dp,
-        animationSpec = tween(durationMillis = 180, easing = FerricEaseOut),
+        targetValue = if (isDraggingSheet) 58.dp else 42.dp,
+        animationSpec = tween(durationMillis = 260, easing = FerricEaseOut),
         label = "sheet_handle_width",
     )
 
@@ -1360,7 +1368,7 @@ private fun FerricSheetWindowItem(
                         val curY = offsetY.value
                         translationY = curY
                         val dragFrac = (curY / sheetHeightPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                        val sc = 1f - dragFrac * 0.018f
+                        val sc = sheetScale.value * (1f - dragFrac * 0.022f)
                         scaleX = sc
                         scaleY = sc
                     }

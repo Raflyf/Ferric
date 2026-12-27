@@ -68,6 +68,7 @@ import dev.livelydesk.ferric.ui.components.reportSeasonalLedge
 import dev.livelydesk.ferric.ui.theme.GlassTier
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
+import dev.livelydesk.ferric.ui.theme.ferricPressableScale
 import java.util.Calendar
 import uniffi.ferric_mobile_ffi.FfiCardKind
 import uniffi.ferric_mobile_ffi.FfiShelfCard
@@ -277,6 +278,7 @@ fun HomeScreen(
                                     cornerRadius = 999.dp,
                                     fallbackColor = palette.elevated.copy(alpha = 0.72f),
                                 )
+                                .ferricPressableScale(0.94f)
                                 .clickable(onClick = onOpenSocial),
                         ) {
                             Row(
@@ -309,6 +311,7 @@ fun HomeScreen(
                                         accentGlow = palette.accent,
                                         fallbackColor = palette.accent.copy(alpha = 0.18f),
                                     )
+                                    .ferricPressableScale(0.94f)
                                     .clickable(onClick = onOpenConnect),
                             ) {
                                 Row(
@@ -364,6 +367,7 @@ fun HomeScreen(
                                             Color.White.copy(alpha = 0.08f)
                                         },
                                     )
+                                    .ferricPressableScale(0.975f)
                                     .clickable {
                                         onPlayQueue(listOf(latestTrack), 0, "Jump Back In")
                                     },
@@ -878,6 +882,7 @@ private fun QuickShortcutCard(
                 tier = GlassTier.FROSTED_PANEL,
                 fallbackColor = bg,
             )
+            .ferricPressableScale(0.965f)
             .clickable(onClick = tile.onClick),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -930,6 +935,7 @@ private fun VisualGoToCell(
     val cellRadius = palette.cornerRadiusDp
     Column(
         modifier = modifier
+            .ferricPressableScale(0.965f)
             .clickable(onClick = tile.onClick),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {

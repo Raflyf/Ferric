@@ -46,6 +46,22 @@ class EqCurveMathTest {
     }
 
     @Test
+    fun recommendedPreampAccountsForAdjacentBandOverlap() {
+        val bands = listOf(
+            FfiEqBand(31f, 4.2f, 0.7071f, FfiEqFilterKind.LOW_SHELF, true),
+            FfiEqBand(62f, 4.0f, 1.4142f, FfiEqFilterKind.PEAKING, true),
+            FfiEqBand(125f, 1.6f, 1.4142f, FfiEqFilterKind.PEAKING, true),
+            FfiEqBand(250f, -1.6f, 1.4142f, FfiEqFilterKind.PEAKING, true),
+        )
+        val recommended = EqCurveMath.recommendedPreampDb(bands)
+        // Cascaded 31 Hz LowShelf + 62 Hz Peaking sums higher than +4.2 dB alone,
+        // so auto preamp must be strictly below -4.5 dB and hold peak response <= 0.05 dB.
+        assertTrue("Expected recommended preamp < -4.5 dB, got $recommended", recommended < -4.5f)
+        val peakWithPreamp = EqCurveMath.peakResponseDb(bands, null, recommended, enabled = true)
+        assertTrue("Expected safe headroom <= 0.05 dB, got $peakWithPreamp", peakWithPreamp <= 0.05f)
+    }
+
+    @Test
     fun ensureWcagAccentProtectsReadabilityOnBlackAndCream() {
         val darkBlueOnBlack = ensureWcagAccent(Color(0xFF0A1030), Color.Black, isLightBg = false)
         assertTrue(darkBlueOnBlack.blue > 0.35f || darkBlueOnBlack.red > 0.35f)

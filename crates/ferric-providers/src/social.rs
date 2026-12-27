@@ -833,6 +833,154 @@ pub fn social_group_leave(
     Ok(session)
 }
 
+pub fn social_group_rename(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    group_id: &str,
+    name: &str,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_group_rename",
+        &json!({
+            "action": "social_group_rename",
+            "group_id": group_id.trim(),
+            "name": name.trim(),
+        }),
+    )?;
+    Ok(session)
+}
+
+pub fn social_group_remove_member(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    group_id: &str,
+    member_handle: &str,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_group_remove_member",
+        &json!({
+            "action": "social_group_remove_member",
+            "group_id": group_id.trim(),
+            "member_handle": member_handle.trim(),
+        }),
+    )?;
+    Ok(session)
+}
+
+pub fn social_group_delete(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    group_id: &str,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_group_delete",
+        &json!({
+            "action": "social_group_delete",
+            "group_id": group_id.trim(),
+        }),
+    )?;
+    Ok(session)
+}
+
+pub fn social_message_edit(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    message_id: i64,
+    is_group: bool,
+    body: &str,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_message_edit",
+        &json!({
+            "action": "social_message_edit",
+            "message_id": message_id,
+            "is_group": is_group,
+            "body": body.trim(),
+        }),
+    )?;
+    Ok(session)
+}
+
+pub fn social_message_delete(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    message_id: i64,
+    is_group: bool,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_message_delete",
+        &json!({
+            "action": "social_message_delete",
+            "message_id": message_id,
+            "is_group": is_group,
+        }),
+    )?;
+    Ok(session)
+}
+
+pub fn social_unpublish_playlist(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    playlist_id: &str,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_unpublish_playlist",
+        &json!({
+            "action": "social_unpublish_playlist",
+            "playlist_id": playlist_id.trim(),
+        }),
+    )?;
+    Ok(session)
+}
+
+pub fn social_remove_follower(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    follower_handle: &str,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_remove_follower",
+        &json!({
+            "action": "social_remove_follower",
+            "follower_handle": follower_handle.trim(),
+        }),
+    )?;
+    Ok(session)
+}
+
+pub fn social_jam_queue_remove(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    room_code: &str,
+    index: usize,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, _): (_, OkEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_jam_queue_remove",
+        &json!({
+            "action": "social_jam_queue_remove",
+            "room_code": room_code.trim(),
+            "index": index,
+        }),
+    )?;
+    Ok(session)
+}
+
 #[derive(Deserialize)]
 struct OkEnvelope {
     #[serde(default)]

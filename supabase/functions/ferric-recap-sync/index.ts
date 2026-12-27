@@ -1214,6 +1214,30 @@ Deno.serve(async (req: Request) => {
     return jsonResp({ following: follow, followers_count: Number(followers ?? 0) });
   }
 
+  if (action === "social_remove_follower") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const followerHandle = sanitizeHandle(body.follower_handle);
+    if (followerHandle.length < 3) {
+      return jsonResp({ error: "Valid follower_handle required" }, 400);
+    }
+    const { data: target } = await admin
+      .from("ferric_profiles")
+      .select("owner_account")
+      .eq("handle", followerHandle)
+      .maybeSingle();
+    if (!target?.owner_account) {
+      return jsonResp({ error: "Follower profile not found" }, 404);
+    }
+    const followerAcc = String(target.owner_account);
+    const { error } = await admin
+      .from("ferric_follows")
+      .delete()
+      .eq("follower_account", followerAcc)
+      .eq("followee_account", ownerAccount);
+    if (error) return jsonResp({ error: "Could not remove follower" }, 502);
+    return jsonResp({ ok: true });
+  }
+
   if (action === "social_update_presence") {
     const prof = await ensureSocialProfile(admin, ownerAccount);
     const privUntilMs = prof.private_session_until ? new Date(String(prof.private_session_until)).getTime() : 0;
@@ -1355,6 +1379,19 @@ Deno.serve(async (req: Request) => {
         saves_count: Number(saved.saves_count ?? 0),
       },
     });
+  }
+
+  if (action === "social_unpublish_playlist") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const playlistId = typeof body.playlist_id === "string" ? body.playlist_id.trim().slice(0, 96) : "";
+    if (!playlistId) return jsonResp({ error: "playlist_id required" }, 400);
+    const { error } = await admin
+      .from("ferric_shared_playlists")
+      .delete()
+      .eq("playlist_id", playlistId)
+      .eq("owner_account", ownerAccount);
+    if (error) return jsonResp({ error: "Could not unpublish playlist" }, 502);
+    return jsonResp({ ok: true });
   }
 
   if (action === "social_get_playlist") {
@@ -2144,6 +2181,134 @@ Deno.serve(async (req: Request) => {
     return jsonResp({ ok: true });
   }
 
+  if (action === "social_group_rename") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const groupId = typeof body.group_id === "string" ? body.group_id.trim().slice(0, 64) : "";
+    const name = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
+    if (!groupId || name.length < 2) {
+      return jsonResp({ error: "group_id and name (2+ chars) required" }, 400);
+    }
+    const { data: isMem } = await admin
+      .from("ferric_chat_group_members")
+      .select("group_id")
+      .eq("group_id", groupId)
+      .eq("member_account", ownerAccount)
+      .maybeSingle();
+    if (!isMem) return jsonResp({ error: "Not a member of this group" }, 403);
+    const { error } = await admin
+      .from("ferric_chat_groups")
+      .update({ name, updated_at: new Date().toISOString() })
+      .eq("group_id", groupId);
+    if (error) return jsonResp({ error: "Could not rename group" }, 502);
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "social_group_remove_member") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const groupId = typeof body.group_id === "string" ? body.group_id.trim().slice(0, 64) : "";
+    const handle = sanitizeHandle(body.member_handle);
+    if (!groupId || handle.length < 3) {
+      return jsonResp({ error: "group_id and member_handle required" }, 400);
+    }
+    const [{ data: grp }, { data: callerMem }, { data: target }] = await Promise.all([
+      admin.from("ferric_chat_groups").select("creator_account").eq("group_id", groupId).maybeSingle(),
+      admin.from("ferric_chat_group_members").select("group_id").eq("group_id", groupId).eq("member_account", ownerAccount).maybeSingle(),
+      admin.from("ferric_profiles").select("owner_account").eq("handle", handle).maybeSingle(),
+    ]);
+    if (!callerMem) return jsonResp({ error: "Not a member of this group" }, 403);
+    if (!grp) return jsonResp({ error: "Group not found" }, 404);
+    if (!target?.owner_account) return jsonResp({ error: "Member not found" }, 404);
+    const targetAcc = String(target.owner_account);
+    if (String(grp.creator_account) !== ownerAccount && targetAcc !== ownerAccount) {
+      return jsonResp({ error: "Only the group creator can remove other members" }, 403);
+    }
+    const { error } = await admin
+      .from("ferric_chat_group_members")
+      .delete()
+      .eq("group_id", groupId)
+      .eq("member_account", targetAcc);
+    if (error) return jsonResp({ error: "Could not remove member" }, 502);
+    const { count: remaining } = await admin
+      .from("ferric_chat_group_members")
+      .select("*", { count: "exact", head: true })
+      .eq("group_id", groupId);
+    if (Number(remaining ?? 0) === 0) {
+      await admin.from("ferric_chat_groups").delete().eq("group_id", groupId);
+    }
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "social_group_delete") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const groupId = typeof body.group_id === "string" ? body.group_id.trim().slice(0, 64) : "";
+    if (!groupId) return jsonResp({ error: "group_id required" }, 400);
+    const [{ data: grp }, { data: callerMem }] = await Promise.all([
+      admin.from("ferric_chat_groups").select("creator_account").eq("group_id", groupId).maybeSingle(),
+      admin.from("ferric_chat_group_members").select("group_id").eq("group_id", groupId).eq("member_account", ownerAccount).maybeSingle(),
+    ]);
+    if (!callerMem) return jsonResp({ error: "Not a member of this group" }, 403);
+    if (!grp) return jsonResp({ error: "Group not found" }, 404);
+    if (String(grp.creator_account) !== ownerAccount) {
+      return jsonResp({ error: "Only the group creator can delete this group" }, 403);
+    }
+    const { error } = await admin.from("ferric_chat_groups").delete().eq("group_id", groupId);
+    if (error) return jsonResp({ error: "Could not delete group" }, 502);
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "social_message_edit") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const messageId = typeof body.message_id === "number" ? body.message_id : Number(body.message_id);
+    const isGroup = body.is_group === true;
+    const nextBody = typeof body.body === "string" ? body.body.trim().slice(0, 400) : "";
+    if (!Number.isInteger(messageId) || messageId <= 0 || !nextBody) {
+      return jsonResp({ error: "Valid message_id and non-empty body required" }, 400);
+    }
+    const table = isGroup ? "ferric_group_messages" : "ferric_messages";
+    const { data: existing } = await admin
+      .from(table)
+      .select("id, sender_account")
+      .eq("id", messageId)
+      .maybeSingle();
+    if (!existing) return jsonResp({ error: "Message not found" }, 404);
+    if (String(existing.sender_account) !== ownerAccount) {
+      return jsonResp({ error: "You can only edit your own messages" }, 403);
+    }
+    const { error } = await admin
+      .from(table)
+      .update({ body: nextBody })
+      .eq("id", messageId)
+      .eq("sender_account", ownerAccount);
+    if (error) return jsonResp({ error: "Could not edit message" }, 502);
+    return jsonResp({ ok: true });
+  }
+
+  if (action === "social_message_delete") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const messageId = typeof body.message_id === "number" ? body.message_id : Number(body.message_id);
+    const isGroup = body.is_group === true;
+    if (!Number.isInteger(messageId) || messageId <= 0) {
+      return jsonResp({ error: "Valid message_id required" }, 400);
+    }
+    const table = isGroup ? "ferric_group_messages" : "ferric_messages";
+    const { data: existing } = await admin
+      .from(table)
+      .select("id, sender_account")
+      .eq("id", messageId)
+      .maybeSingle();
+    if (!existing) return jsonResp({ error: "Message not found" }, 404);
+    if (String(existing.sender_account) !== ownerAccount) {
+      return jsonResp({ error: "You can only delete your own messages" }, 403);
+    }
+    const { error } = await admin
+      .from(table)
+      .delete()
+      .eq("id", messageId)
+      .eq("sender_account", ownerAccount);
+    if (error) return jsonResp({ error: "Could not delete message" }, 502);
+    return jsonResp({ ok: true });
+  }
+
   if (action === "social_messages_list") {
     const myProf = await ensureSocialProfile(admin, ownerAccount);
     const myHandle = String(myProf.handle ?? "");
@@ -2565,6 +2730,45 @@ Deno.serve(async (req: Request) => {
       .eq("room_code", roomCode);
     if (qErr) return jsonResp({ error: "Could not update Jam queue" }, 502);
     return jsonResp({ ok: true, queue_len: trimmed.length });
+  }
+
+  if (action === "social_jam_queue_remove") {
+    await ensureSocialProfile(admin, ownerAccount);
+    const roomCode = typeof body.room_code === "string"
+      ? body.room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
+      : "";
+    const idx = typeof body.index === "number" ? body.index : -1;
+    if (roomCode.length !== 6 || !Number.isInteger(idx) || idx < 0) {
+      return jsonResp({ error: "Valid room_code and queue index required" }, 400);
+    }
+    const [{ data: room }, { data: membership }] = await Promise.all([
+      admin.from("ferric_jam_rooms").select("host_account, allow_guest_control, queue_json, updated_at").eq("room_code", roomCode).maybeSingle(),
+      admin.from("ferric_jam_members").select("room_code").eq("room_code", roomCode).eq("member_account", ownerAccount).maybeSingle(),
+    ]);
+    if (!room) return jsonResp({ error: "Jam room not found" }, 404);
+    const roomUpdatedMs = Date.parse(String(room.updated_at ?? ""));
+    if (Number.isFinite(roomUpdatedMs) && Date.now() - roomUpdatedMs > 6 * 3600_000) {
+      return jsonResp({ error: "Jam room has expired" }, 404);
+    }
+    if (room.host_account !== ownerAccount) {
+      if (!membership || !room.allow_guest_control) {
+        return jsonResp({ error: "Only the Jam host (or guests when enabled) can edit the queue" }, 403);
+      }
+      if (await isBlockedBetween(admin, ownerAccount, String(room.host_account ?? ""))) {
+        return jsonResp({ error: "Not authorized to edit this Jam room" }, 403);
+      }
+    }
+    const existingQ = Array.isArray(room.queue_json) ? [...room.queue_json] : [];
+    if (idx >= existingQ.length) {
+      return jsonResp({ error: "Queue index out of range" }, 400);
+    }
+    existingQ.splice(idx, 1);
+    const { error: qErr } = await admin
+      .from("ferric_jam_rooms")
+      .update({ queue_json: existingQ, updated_at: new Date().toISOString() })
+      .eq("room_code", roomCode);
+    if (qErr) return jsonResp({ error: "Could not remove track from Jam queue" }, 502);
+    return jsonResp({ ok: true, queue_len: existingQ.length });
   }
 
   if (action === "social_jam_leave") {

@@ -41,6 +41,7 @@ const HASH_LIBRARY_V3: &str = "390c78e5b951029bad359785e69b07b536a509c581cbcd0ad
 const HASH_FETCH_PLAYLIST: &str =
     "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
 const HASH_HOME: &str = "5fb7da7a03ee2776c0670856609cb85a189a3cecc36cc160b91cde79063b9cf1";
+const HASH_SEARCH_USERS: &str = "8f358dd82e62f61dd4ceaa9f8cd0889e644c9b707f1b724fbfb356a757cb7e5a";
 
 /// A personalized Recommended Station returned directly by Spotify's Pathfinder `home` query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +216,44 @@ fn fetch_allowlisted_spotify_get(
     None
 }
 
+fn extract_search_chunk_url_from_bundle(js: &str) -> Option<String> {
+    const ROUTE_TAG: &str = ":\"xpui-routes-search\"";
+    let tag_pos = js.find(ROUTE_TAG)?;
+    let prefix = &js[..tag_pos];
+    let id_start = prefix
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |idx| idx + 1);
+    let chunk_id = &prefix[id_start..];
+    if chunk_id.is_empty() || chunk_id.len() > 10 {
+        return None;
+    }
+    let needle = format!("{chunk_id}:\"");
+    for start in [tag_pos + ROUTE_TAG.len(), 0usize] {
+        let mut search_from = start;
+        while let Some(rel) = js[search_from..].find(&needle) {
+            let abs = search_from + rel;
+            search_from = abs + needle.len();
+            let boundary_ok = abs == 0
+                || !js.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                    && js.as_bytes()[abs - 1] != b'_';
+            if !boundary_ok {
+                continue;
+            }
+            let rest = &js[search_from..];
+            let Some(end_q) = rest.find('"') else {
+                break;
+            };
+            let hash = &rest[..end_q];
+            if (6..=16).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(format!(
+                    "https://open.spotifycdn.com/cdn/build/web-player/xpui-routes-search.{hash}.js"
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn refresh_hashes_from_web_bundle(agent: &ureq::Agent) -> Option<HashMap<String, String>> {
     let resp = fetch_allowlisted_spotify_get(agent, "https://open.spotify.com/")?;
     let html_bytes = resp
@@ -243,9 +282,24 @@ fn refresh_hashes_from_web_bundle(agent: &ureq::Agent) -> Option<HashMap<String,
         "libraryV3",
         "fetchPlaylist",
         "home",
+        "searchUsers",
     ] {
         if let Some(hash) = extract_operation_hash_from_bundle(&js, op) {
             refreshed.insert(op.to_string(), hash);
+        }
+    }
+    if !refreshed.contains_key("searchUsers")
+        && let Some(search_chunk_url) = extract_search_chunk_url_from_bundle(&js)
+        && let Some(chunk_resp) = fetch_allowlisted_spotify_get(agent, &search_chunk_url)
+        && let Ok(chunk_bytes) = chunk_resp
+            .into_body()
+            .into_with_config()
+            .limit(2 * 1024 * 1024)
+            .read_to_vec()
+    {
+        let chunk_js = String::from_utf8_lossy(&chunk_bytes);
+        if let Some(hash) = extract_operation_hash_from_bundle(&chunk_js, "searchUsers") {
+            refreshed.insert("searchUsers".to_string(), hash);
         }
     }
     if !refreshed.is_empty() {
@@ -3341,6 +3395,152 @@ pub fn fetch_spotify_profile_follows_best_effort(
     }
 }
 
+fn parse_spotify_search_users_json(val: &Value) -> Vec<SpotifyFollowUser> {
+    let Some(items) = val
+        .pointer("/data/searchV2/users/items")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in items {
+        let data = entry.get("data").unwrap_or(entry);
+        let raw_id = data
+            .get("uri")
+            .or_else(|| data.get("username"))
+            .or_else(|| data.get("id"))
+            .or_else(|| entry.get("uri"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(uid) = parse_spotify_user_id(raw_id) else {
+            continue;
+        };
+        if !seen.insert(uid.to_ascii_lowercase()) {
+            continue;
+        }
+        let display_name = data
+            .get("displayName")
+            .or_else(|| data.get("name"))
+            .or_else(|| data.get("display_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&uid)
+            .to_string();
+        let avatar_url = pick_best_cover_url(data.pointer("/avatar/sources"))
+            .or_else(|| pick_best_cover_url(data.pointer("/image/sources")))
+            .or_else(|| {
+                data.get("imageUrl")
+                    .or_else(|| data.get("image_url"))
+                    .and_then(Value::as_str)
+                    .and_then(normalize_spotify_image_uri)
+            });
+        let followers_count = data
+            .get("followersCount")
+            .or_else(|| data.get("followers_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let profile_url = format!(
+            "https://open.spotify.com/user/{}",
+            percent_encode_query(&uid)
+        );
+        out.push(SpotifyFollowUser {
+            user_id: uid,
+            display_name,
+            avatar_url,
+            followers_count,
+            profile_url,
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// Search Spotify users by display name, username, or profile URL via Pathfinder `searchUsers`.
+/// Falls back to direct profile lookup when given a Spotify profile URL/URI or exact user ID.
+pub fn search_spotify_users(
+    access_token: &str,
+    raw_query: &str,
+) -> Result<Vec<SpotifyFollowUser>, SpotifyWebSyncError> {
+    let query = raw_query.trim();
+    if query.is_empty() {
+        return Err(SpotifyWebSyncError::FallbackToRest(
+            "Enter a Spotify display name, username, or profile link".to_string(),
+        ));
+    }
+    if query.contains("open.spotify.com/user/") || query.starts_with("spotify:user:") {
+        let prof = fetch_spotify_user_profile(access_token, query)?;
+        return Ok(vec![SpotifyFollowUser {
+            user_id: prof.user_id,
+            display_name: prof.display_name,
+            avatar_url: prof.avatar_url,
+            followers_count: prof.followers_count,
+            profile_url: prof.profile_url,
+            ..Default::default()
+        }]);
+    }
+
+    let agent = pathfinder_agent();
+    let mut client_token = fetch_client_token(&agent)?;
+    let search_res = call_pathfinder(
+        &agent,
+        access_token,
+        &mut client_token,
+        "searchUsers",
+        HASH_SEARCH_USERS,
+        json!({
+            "searchTerm": query,
+            "offset": 0,
+            "limit": 20,
+            "numberOfTopResults": 20,
+            "includeAudiobooks": true,
+            "includePreReleases": false,
+            "includeAlbumPreReleases": false,
+            "includeAuthors": false,
+            "includeEpisodeContentRatingsV2": false
+        }),
+    );
+
+    match search_res {
+        Ok(val) => {
+            let mut results = parse_spotify_search_users_json(&val);
+            if results.is_empty()
+                && !query.contains(char::is_whitespace)
+                && parse_spotify_user_id(query).is_some()
+                && let Ok(prof) = fetch_spotify_user_profile(access_token, query)
+            {
+                results.push(SpotifyFollowUser {
+                    user_id: prof.user_id,
+                    display_name: prof.display_name,
+                    avatar_url: prof.avatar_url,
+                    followers_count: prof.followers_count,
+                    profile_url: prof.profile_url,
+                    ..Default::default()
+                });
+            }
+            Ok(results)
+        }
+        Err(SpotifyWebSyncError::AuthExpired) => Err(SpotifyWebSyncError::AuthExpired),
+        Err(err) => {
+            if !query.contains(char::is_whitespace)
+                && parse_spotify_user_id(query).is_some()
+                && let Ok(prof) = fetch_spotify_user_profile(access_token, query)
+            {
+                return Ok(vec![SpotifyFollowUser {
+                    user_id: prof.user_id,
+                    display_name: prof.display_name,
+                    avatar_url: prof.avatar_url,
+                    followers_count: prof.followers_count,
+                    profile_url: prof.profile_url,
+                    ..Default::default()
+                }]);
+            }
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3974,5 +4174,68 @@ mod tests {
         );
         assert_eq!(rest_prof.playlists.len(), 45);
         assert_eq!(rest_prof.playlists[44].id, "restPl44");
+    }
+
+    #[test]
+    fn parses_spotify_search_users_and_extracts_search_chunk_url() {
+        let bundle_snippet = r#"4382:"xpui-routes-country-hub-section",4406:"xpui-routes-search",4563:"xpui-routes-show"}[e]+"."+{4406:"57c7d794",4563:"aabb1122"}[e]+".js""#;
+        assert_eq!(
+            extract_search_chunk_url_from_bundle(bundle_snippet).as_deref(),
+            Some("https://open.spotifycdn.com/cdn/build/web-player/xpui-routes-search.57c7d794.js")
+        );
+
+        let payload = json!({
+            "data": {
+                "searchV2": {
+                    "users": {
+                        "totalCount": 2,
+                        "items": [
+                            {
+                                "__typename": "UserResponseWrapper",
+                                "data": {
+                                    "__typename": "User",
+                                    "id": "31abc_xyz",
+                                    "uri": "spotify:user:31abc_xyz",
+                                    "username": "31abc_xyz",
+                                    "displayName": "Rafly Music",
+                                    "avatar": {
+                                        "sources": [
+                                            { "width": 640, "height": 640, "url": "https://i.scdn.co/image/rafly640" },
+                                            { "width": 64, "height": 64, "url": "https://i.scdn.co/image/rafly64" }
+                                        ]
+                                    }
+                                }
+                            },
+                            {
+                                "__typename": "UserResponseWrapper",
+                                "data": {
+                                    "__typename": "User",
+                                    "uri": "spotify:user:31abc_xyz",
+                                    "displayName": "Duplicate"
+                                }
+                            },
+                            {
+                                "__typename": "UserResponseWrapper",
+                                "data": {
+                                    "__typename": "User",
+                                    "uri": "spotify:user:djea.id",
+                                    "displayName": "d'jea"
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let users = parse_spotify_search_users_json(&payload);
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].user_id, "31abc_xyz");
+        assert_eq!(users[0].display_name, "Rafly Music");
+        assert_eq!(
+            users[0].avatar_url.as_deref(),
+            Some("https://i.scdn.co/image/rafly640")
+        );
+        assert_eq!(users[1].user_id, "djea.id");
+        assert_eq!(users[1].display_name, "d'jea");
     }
 }

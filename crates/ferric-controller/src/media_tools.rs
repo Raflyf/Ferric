@@ -20,22 +20,7 @@ use std::io::BufReader;
 use std::sync::Arc;
 use std::thread;
 
-pub const EQ_PRESET_NAMES: &[&str] = &[
-    "Flat",
-    "Warm Copper",
-    "Deep Bass",
-    "Bass Reducer",
-    "Treble Boost",
-    "Studio Ref",
-    "Vocal Clarity",
-    "Rock",
-    "Pop",
-    "Jazz",
-    "Classical",
-    "Electronic",
-    "Acoustic",
-    "Loudness",
-];
+pub use ferric_core::eq::EQ_PRESET_NAMES;
 
 fn read_embedded_lyrics_via_content_opener(uri: &str) -> Option<String> {
     let file = ferric_audio::content::open_audio_file(std::path::Path::new(uri)).ok()?;

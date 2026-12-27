@@ -1096,35 +1096,73 @@ private fun DrawScope.drawSeasonalLedges(
                 }
             }
             "rain" -> {
-                buildCurvedRimPath(path, startX, span, left, right, top, trueCorner, 0.5f * density)
+                // Realistic thin glassy wet-meniscus rim (subtle refractive undertone + specular sheen)
+                buildCurvedRimPath(path, startX, span, left, right, top, trueCorner, 1.2f * density)
                 shadowPaint.style = AndroidPaint.Style.STROKE
                 shadowPaint.strokeCap = AndroidPaint.Cap.ROUND
-                shadowPaint.strokeWidth = 1.8f * density
+                shadowPaint.strokeWidth = 1.6f * density
                 shadowPaint.color = if (isLight) {
-                    argb(0.52f * alphaScale, 56, 94, 148)
+                    argb(0.14f * alphaScale, 32, 54, 88)
                 } else {
-                    argb(0.60f * alphaScale, 198, 232, 255)
+                    argb(0.22f * alphaScale, 8, 16, 30)
                 }
                 canvas.drawPath(path, shadowPaint)
 
-                val beads = (span / (19f * density)).toInt().coerceIn(5, 18)
-                fillPaint.style = AndroidPaint.Style.FILL
+                buildCurvedRimPath(path, startX, span, left, right, top, trueCorner, 0.1f * density)
+                shadowPaint.strokeWidth = 1.05f * density
+                val shimmer = 0.72f + 0.28f * sin(t * 1.4f + lIdx * 1.9f)
+                shadowPaint.color = if (isLight) {
+                    argb(0.28f * shimmer * alphaScale, 72, 114, 170)
+                } else {
+                    argb(0.36f * shimmer * alphaScale, 214, 238, 255)
+                }
+                canvas.drawPath(path, shadowPaint)
+
+                // Sparse physically-shaded transparent water droplets (clear body + Fresnel rim + crisp glint)
+                val beads = (span / (38f * density)).toInt().coerceIn(3, 9)
                 for (k in 0 until beads) {
-                    val u = (k + 0.45f) / beads.toFloat()
+                    val u = (k + 0.35f + 0.24f * sin(k * 2.9f + lIdx)) / beads.toFloat()
+                    if (u <= 0.08f || u >= 0.92f) continue
                     val bin = (u * (LEDGE_BINS - 1)).roundToInt().coerceIn(0, LEDGE_BINS - 1)
                     val lvl = ledge.bins[bin]
-                    if (lvl < 0.16f) continue
-                    val bx = startX + u * span + sin(k * 4.3f) * 2.5f * density
+                    if (lvl < 0.22f) continue
+                    val bx = startX + u * span
                     val surfY = ledgeSurfaceY(bx, left, right, top, trueCorner)
-                    val br = (1.8f + min(lvl, 1.3f) * 1.8f + 0.35f * sin(t * 2.2f + k)) * density
+                    val br = (1.5f + min(lvl, 1.2f) * 1.35f + 0.18f * sin(t * 1.8f + k)) * density
+                    val rx = br * 1.32f
+                    val ryTop = br * 0.76f
+                    val ryBot = br * 0.38f
+
+                    // 1) Refractive underside shadow crescent
+                    fillPaint.style = AndroidPaint.Style.FILL
                     fillPaint.color = if (isLight) {
-                        argb(0.66f * alphaScale, 68, 108, 162)
+                        argb(0.18f * alphaScale, 26, 48, 82)
                     } else {
-                        argb(0.74f * alphaScale, 186, 226, 255)
+                        argb(0.26f * alphaScale, 6, 12, 24)
                     }
-                    canvas.drawOval(bx - br * 1.25f, surfY - br * 0.95f, bx + br * 1.25f, surfY + br * 0.50f, fillPaint)
-                    fillPaint.color = argb(0.92f * alphaScale, 255, 255, 255)
-                    canvas.drawCircle(bx - br * 0.32f, surfY - br * 0.34f, br * 0.30f, fillPaint)
+                    canvas.drawOval(bx - rx * 0.96f, surfY - ryTop * 0.25f, bx + rx * 0.96f, surfY + ryBot + 1.0f * density, fillPaint)
+
+                    // 2) Nearly clear glassy water interior
+                    fillPaint.color = if (isLight) {
+                        argb(0.14f * alphaScale, 110, 154, 212)
+                    } else {
+                        argb(0.13f * alphaScale, 198, 230, 255)
+                    }
+                    canvas.drawOval(bx - rx, surfY - ryTop, bx + rx, surfY + ryBot, fillPaint)
+
+                    // 3) Thin Fresnel optical glass rim
+                    shadowPaint.style = AndroidPaint.Style.STROKE
+                    shadowPaint.strokeWidth = 0.78f * density
+                    shadowPaint.color = if (isLight) {
+                        argb(0.40f * alphaScale, 76, 118, 174)
+                    } else {
+                        argb(0.52f * alphaScale, 224, 244, 255)
+                    }
+                    canvas.drawOval(bx - rx, surfY - ryTop, bx + rx, surfY + ryBot, shadowPaint)
+
+                    // 4) Pinpoint specular highlight glint
+                    fillPaint.color = argb(0.86f * alphaScale, 255, 255, 255)
+                    canvas.drawCircle(bx - rx * 0.30f, surfY - ryTop * 0.36f, (br * 0.22f).coerceAtLeast(0.75f * density), fillPaint)
                 }
             }
             "shooting_stars" -> {
@@ -1256,11 +1294,13 @@ private fun DrawScope.drawSeasonalLedges(
                 paint = paint,
             )
         } else {
-            val br = (2.1f + registry.burstSize[i] * 2.2f) * density * (0.45f + 0.55f * frac)
-            fillPaint.color = if (isLight) argb(0.84f * frac, 62, 102, 158) else argb(0.92f * frac, 218, 240, 255)
+            // Delicate translucent micro-mist raindrop splash
+            val br = (0.95f + registry.burstSize[i] * 1.05f) * density * (0.45f + 0.55f * frac)
+            val fade = frac * frac
+            fillPaint.color = if (isLight) argb(0.34f * fade, 70, 114, 174) else argb(0.42f * fade, 214, 238, 255)
             canvas.drawCircle(bx, by, br, fillPaint)
-            fillPaint.color = argb(0.95f * frac, 255, 255, 255)
-            canvas.drawCircle(bx - br * 0.28f, by - br * 0.28f, br * 0.30f, fillPaint)
+            fillPaint.color = argb(0.76f * fade, 255, 255, 255)
+            canvas.drawCircle(bx - br * 0.22f, by - br * 0.22f, br * 0.36f, fillPaint)
         }
     }
 }
@@ -1496,36 +1536,58 @@ private fun DrawScope.drawRain(
     ripplePaint: AndroidPaint,
 ) {
     val bmp = sprites.sprites.firstOrNull() ?: return
-    val angleDeg = 12.5f
+    val angleDeg = 11.5f
     for (i in 0 until count) {
         val d = pool.depth[i]
         val px = pool.x[i] * w
         val py = pool.y[i] * h
-        val lenPx = (24f + d * 28f) * density
-        val widthPx = (2.8f + d * 2.4f) * density
+        val lenPx = (20f + d * 34f) * density
+        val widthPx = (1.45f + d * 1.65f) * density
         val scX = widthPx / bmp.width.toFloat()
         val scY = lenPx / bmp.height.toFloat()
-        val alpha = ((0.24f + d * 0.46f) * intensity).coerceIn(0f, 0.78f)
+        val alpha = ((0.20f + d * 0.44f) * intensity).coerceIn(0f, 0.72f)
         blitSprite(bmp, px, py, scX, scY, angleDeg, alpha, matrix, paint)
     }
 
-    val rippleRgb = if (isLight) 0x3E5B85 else 0xCBE4FF
-    ripplePaint.strokeWidth = 1.1f * density
+    // Realistic concentric double-ring water ripples + brief center impact spark near bottom
+    val rippleRgb = if (isLight) 0x3E5E8C else 0xD4ECFF
     val canvas = drawContext.canvas.nativeCanvas
-    for (r in 0 until 4) {
-        val raw = t * 0.85f + r * 0.27f
+    for (r in 0 until 6) {
+        val raw = t * (0.68f + (r % 3) * 0.11f) + r * 0.19f
         val life = raw % 1.0f
-        if (life > 0.72f) continue
-        val u = life / 0.72f
+        if (life > 0.78f) continue
+        val u = life / 0.78f
         val seed = raw.toInt() * 31 + r * 17
         val rx = (((seed * 73) and 0xFF) / 255f) * w * 0.88f + w * 0.06f
-        val ry = h * (0.86f + (((seed * 29) and 0x3F) / 63f) * 0.11f)
-        val radX = (4f + u * 16f) * density
-        val radY = radX * 0.28f
-        val a = ((1f - u) * (1f - u) * 0.34f * intensity * 255f).roundToInt().coerceIn(0, 255)
-        if (a <= 2) continue
-        ripplePaint.color = (a shl 24) or rippleRgb
-        canvas.drawOval(rx - radX, ry - radY, rx + radX, ry + radY, ripplePaint)
+        val ry = h * (0.87f + (((seed * 29) and 0x3F) / 63f) * 0.105f)
+        val radX = (3.5f + u * 19f) * density
+        val radY = radX * 0.24f
+        val fade = (1f - u) * (1f - u)
+        val a1 = (fade * 0.34f * intensity * 255f).roundToInt().coerceIn(0, 255)
+        if (a1 > 2) {
+            ripplePaint.strokeWidth = (1.15f - 0.50f * u) * density
+            ripplePaint.color = (a1 shl 24) or rippleRgb
+            canvas.drawOval(rx - radX, ry - radY, rx + radX, ry + radY, ripplePaint)
+        }
+        if (u > 0.18f) {
+            val rad2X = radX * 0.58f
+            val rad2Y = rad2X * 0.24f
+            val a2 = (fade * 0.20f * intensity * 255f).roundToInt().coerceIn(0, 255)
+            if (a2 > 2) {
+                ripplePaint.strokeWidth = 0.75f * density
+                ripplePaint.color = (a2 shl 24) or rippleRgb
+                canvas.drawOval(rx - rad2X, ry - rad2Y, rx + rad2X, ry + rad2Y, ripplePaint)
+            }
+        }
+        if (u < 0.16f) {
+            val sparkF = 1f - (u / 0.16f)
+            val aS = (sparkF * 0.45f * intensity * 255f).roundToInt().coerceIn(0, 255)
+            if (aS > 2) {
+                ripplePaint.strokeWidth = 1.6f * density
+                ripplePaint.color = (aS shl 24) or 0xFFFFFF
+                canvas.drawPoint(rx, ry, ripplePaint)
+            }
+        }
     }
 }
 

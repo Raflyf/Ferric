@@ -145,7 +145,9 @@ import dev.livelydesk.ferric.core.PlaybackProgress
 import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.core.UpdateCheckOutcome
 import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
+import dev.livelydesk.ferric.ui.theme.FerricDockSpring
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
+import dev.livelydesk.ferric.ui.theme.FerricTapSpring
 import dev.livelydesk.ferric.ui.theme.GlassTier
 import dev.livelydesk.ferric.ui.theme.LocalBackdropState
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
@@ -153,6 +155,7 @@ import dev.livelydesk.ferric.ui.theme.blockUnderlyingTouches
 import dev.livelydesk.ferric.ui.theme.ferricDialogContainerColor
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
 import dev.livelydesk.ferric.ui.theme.ferricLiquidGlass
+import dev.livelydesk.ferric.ui.theme.ferricPressableScale
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.min
@@ -296,6 +299,7 @@ fun TrackRow(
 
     Row(
         modifier = activeModifier
+            .ferricPressableScale(0.975f)
             .clickable(onClick = onPlay)
             .padding(
                 start = if (compact) 4.dp else 6.dp,
@@ -801,15 +805,15 @@ private fun FloatingNavPill(
     val animatedCenterPx by animateFloatAsState(
         targetValue = targetCenterPx,
         animationSpec = if (isDragging) {
-            tween(durationMillis = 28)
+            tween(durationMillis = 36)
         } else {
-            spring(dampingRatio = 0.80f, stiffness = 460f)
+            spring(dampingRatio = 0.76f, stiffness = 280f)
         },
         label = "nav_lens_center",
     )
     val dragFocus by animateFloatAsState(
         targetValue = if (isDragging) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f),
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 320f),
         label = "nav_drag_focus",
     )
 
@@ -1035,8 +1039,12 @@ private fun FloatingNavPill(
                         val activeSlot = (if (isDragging) hoveredIndex else selectedIndex) == idx
                         val selected = activeSlot && (!isDetailOpen || isDragging)
                         val iconScale by animateFloatAsState(
-                            targetValue = if (isDragging && activeSlot) 1.06f else 1.0f,
-                            animationSpec = tween(durationMillis = 160, easing = FerricEaseOut),
+                            targetValue = when {
+                                isDragging && activeSlot -> 1.09f
+                                selected -> 1.04f
+                                else -> 1.0f
+                            },
+                            animationSpec = FerricTapSpring,
                             label = "nav_tab_scale",
                         )
                         val contentColor by animateColorAsState(
@@ -1447,12 +1455,12 @@ private fun FloatingMiniPlayerPill(
     var visualDragY by remember { mutableFloatStateOf(0f) }
     val animDragX by animateFloatAsState(
         targetValue = visualDragX,
-        animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut),
+        animationSpec = FerricDockSpring,
         label = "mini_drag_x",
     )
     val animDragY by animateFloatAsState(
         targetValue = visualDragY,
-        animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut),
+        animationSpec = FerricDockSpring,
         label = "mini_drag_y",
     )
 
@@ -1512,6 +1520,7 @@ private fun FloatingMiniPlayerPill(
                     },
                 )
             }
+            .ferricPressableScale(0.985f)
             .shadow(
                 elevation = 10.dp,
                 shape = pillShape,
@@ -1609,7 +1618,9 @@ private fun FloatingMiniPlayerPill(
                 Surface(
                     shape = CircleShape,
                     color = if (palette.isLight) palette.textPrimary else Color.White,
-                    modifier = Modifier.size(38.dp),
+                    modifier = Modifier
+                        .size(38.dp)
+                        .ferricPressableScale(0.91f),
                 ) {
                     IconButton(onClick = onTogglePlayPause) {
                         Icon(

@@ -1,5 +1,8 @@
 package dev.livelydesk.ferric.ui.screens
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -60,9 +63,11 @@ import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.ui.components.ArtworkThumb
 import dev.livelydesk.ferric.ui.components.TrackRow
 import dev.livelydesk.ferric.ui.components.sourceBadgeLabel
+import dev.livelydesk.ferric.ui.theme.FerricEaseOut
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
+import dev.livelydesk.ferric.ui.theme.ferricPressableScale
 import uniffi.ferric_mobile_ffi.FfiPlaylistSort
 import uniffi.ferric_mobile_ffi.FfiPlaylistSourceFilter
 import uniffi.ferric_mobile_ffi.FfiTrack
@@ -156,6 +161,7 @@ fun LibraryScreen(
                         color = palette.accent,
                         modifier = Modifier
                             .size(40.dp)
+                            .ferricPressableScale(0.91f)
                             .clickable { showCreateMenu = true },
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -176,8 +182,19 @@ fun LibraryScreen(
             LazyRow(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                 items(LibraryTab.entries, key = { it.name }) { tab ->
                     val selected = activeTab == tab
+                    val indicatorWidth by animateDpAsState(
+                        targetValue = if (selected) 28.dp else 0.dp,
+                        animationSpec = tween(durationMillis = 320, easing = FerricEaseOut),
+                        label = "lib_tab_indicator",
+                    )
+                    val tabTextColor by animateColorAsState(
+                        targetValue = if (selected) palette.textPrimary else palette.textSecondary,
+                        animationSpec = tween(durationMillis = 280, easing = FerricEaseOut),
+                        label = "lib_tab_color",
+                    )
                     Column(
                         modifier = Modifier
+                            .ferricPressableScale(0.94f)
                             .clickable { activeTab = tab }
                             .padding(vertical = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -186,12 +203,12 @@ fun LibraryScreen(
                             text = tab.label,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) palette.textPrimary else palette.textSecondary,
+                            color = tabTextColor,
                         )
                         Spacer(Modifier.height(6.dp))
                         Box(
                             modifier = Modifier
-                                .width(if (selected) 26.dp else 0.dp)
+                                .width(indicatorWidth)
                                 .height(2.5.dp)
                                 .clip(RoundedCornerShape(2.dp))
                                 .background(palette.accent),
@@ -630,6 +647,7 @@ private fun CollectionRowItem(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(itemRadius))
+            .ferricPressableScale(0.97f)
             .clickable(onClick = onClick)
             .padding(horizontal = 4.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -680,6 +698,7 @@ private fun BorderlessPlaylistRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
+            .ferricPressableScale(0.97f)
             .clickable(onClick = onClick)
             .padding(horizontal = 4.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -718,6 +737,7 @@ private fun PlaylistGridCard(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(cardRadius))
+            .ferricPressableScale(0.965f)
             .clickable(onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -763,6 +783,7 @@ private fun CreateMenuOption(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
+            .ferricPressableScale(0.97f)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

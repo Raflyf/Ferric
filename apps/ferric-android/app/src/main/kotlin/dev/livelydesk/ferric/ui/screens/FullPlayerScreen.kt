@@ -548,10 +548,10 @@ fun FullPlayerScreen(
                                 slideInVertically(
                                     animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut),
                                 ) { it / 14 }
-                            val exit = fadeOut(tween(durationMillis = 160, easing = FerricEaseOut)) +
+                            val exit = fadeOut(tween(durationMillis = 260, easing = FerricEaseOut)) +
                                 scaleOut(
-                                    targetScale = 0.96f,
-                                    animationSpec = tween(durationMillis = 160, easing = FerricEaseOut),
+                                    targetScale = 0.95f,
+                                    animationSpec = tween(durationMillis = 260, easing = FerricEaseOut),
                                 )
                             enter togetherWith exit
                         },
@@ -1690,6 +1690,7 @@ private fun DockedVideoStage(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
+                        .reportSeasonalLedge("fp_artwork", cornerRadius = 20.dp)
                         .clip(RoundedCornerShape(20.dp))
                         .background(Color.Black.copy(alpha = if (isStandardLight) 0.10f else 0.35f)),
                     contentAlignment = Alignment.Center,
@@ -1706,6 +1707,7 @@ private fun DockedVideoStage(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
+                        .reportSeasonalLedge("fp_artwork", cornerRadius = 20.dp)
                         .clip(RoundedCornerShape(20.dp))
                         .background(Color.Black.copy(alpha = if (isStandardLight) 0.10f else 0.35f)),
                     contentAlignment = Alignment.Center,
@@ -1731,6 +1733,7 @@ private fun DockedVideoStage(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
+                        .reportSeasonalLedge("fp_artwork", cornerRadius = 20.dp)
                         .clip(RoundedCornerShape(20.dp))
                         .background(Color.Black),
                 ) {

@@ -110,6 +110,26 @@ private enum class EqStudioTab(val label: String) {
     DSP("DSP & Mix"),
 }
 
+private fun eqPresetDescription(name: String): String = when (name.trim().lowercase(Locale.US)) {
+    "flat" -> "Neutral reference (0 dB across all bands)"
+    "harman ref", "studio ref", "harman" -> "Harman OE 2018 target · clean sub-bass shelf, anti-mud 250 Hz & smooth air"
+    "bass boost", "deep bass" -> "Sub-bass & kick punch (31–62 Hz) with -1.6 dB anti-mud 250 Hz carve"
+    "bass reducer" -> "Progressive low-end attenuation to tame boomy speakers or IEMs"
+    "treble boost" -> "Airy upper-octave tilt (4–16 kHz) without 2 kHz glare"
+    "vocal clarity", "vocal" -> "Rumble & mud cut, 1–4 kHz intelligibility, -1 dB 8 kHz de-sibilance"
+    "rock" -> "Punchy kick & bass, -1.8 dB 500 Hz boxiness scoop, guitar & cymbal bite"
+    "pop" -> "Tight modern low end, vocal-forward 1–4 kHz midrange & polished air"
+    "r&b / hip-hop", "hip-hop", "r&b" -> "Deep 808 sub anchor (31–62 Hz), tight 250 Hz control & crisp hi-hat sheen"
+    "electronic", "edm", "dance" -> "Club sub-bass drop weight, clean mid scoop & shimmering synth highs"
+    "jazz" -> "Warm upright bass & brass body, relaxed 2 kHz glare, silky brush detail"
+    "classical" -> "Hall sub-bass foundation, untouched orchestral mids & delicate air"
+    "acoustic" -> "Woody 125 Hz guitar body, intimate vocal mids & string pluck clarity"
+    "loudness" -> "ISO 226 equal-loudness contour for low-volume listening (ear-safe 2–4 kHz dip)"
+    "late night", "night" -> "Fatigue-free midnight balance · warm low-end body with softened 4–8 kHz highs"
+    "warm copper" -> "Ferric signature analog warmth · plush low-mids & velvety top end"
+    else -> "Custom cascaded 10-band RBJ biquad curve"
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EqualizerSheet(
@@ -319,6 +339,21 @@ fun EqualizerSheet(
                         ) {
                             val activeEq = eqConfig
                             if (activeEq != null) {
+                                val gainsSnapshot = if (bandGains.size == activeEq.bands.size) bandGains else null
+                                val peakDb = EqCurveMath.peakResponseDb(
+                                    bands = activeEq.bands,
+                                    bandGainsOverride = gainsSnapshot,
+                                    preampDb = draftPreampDb,
+                                    enabled = draftEnabled,
+                                )
+                                val clipRisk = draftEnabled && peakDb > 0.15f
+                                val clipWarnColor = Color(0xFFFF6B4A)
+                                val curveStrokeColor = when {
+                                    !draftEnabled -> palette.textSecondary
+                                    clipRisk -> clipWarnColor
+                                    else -> palette.accent
+                                }
+
                                 // Frequency Response Plot with zero-allocation real-time draw evaluation
                                 Box(
                                     modifier = Modifier
@@ -336,10 +371,21 @@ fun EqualizerSheet(
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Text("+12 dB", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                                            Text("0 dB", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                                            Text("-12 dB", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                                            Text("+12 / 0 / -12 dB", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                                            Text(
+                                                text = if (!draftEnabled) {
+                                                    "Bypassed"
+                                                } else if (clipRisk) {
+                                                    String.format(Locale.US, "Peak %+.1f dB · Clip risk", peakDb)
+                                                } else {
+                                                    String.format(Locale.US, "Peak %+.1f dB · Safe", peakDb)
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (clipRisk) clipWarnColor else palette.accent,
+                                            )
                                         }
                                         Canvas(
                                             modifier = Modifier
@@ -357,11 +403,10 @@ fun EqualizerSheet(
                                                     strokeWidth = if (frac == 0.5f) 2f else 1f,
                                                 )
                                             }
-                                            val gains = if (bandGains.size == activeEq.bands.size) bandGains else null
                                             EqCurveMath.evaluateCurveDbInto(
                                                 outDb = curveDbBuffer,
                                                 bands = activeEq.bands,
-                                                bandGainsOverride = gains,
+                                                bandGainsOverride = gainsSnapshot,
                                                 preampDb = draftPreampDb,
                                                 enabled = draftEnabled,
                                             )
@@ -387,52 +432,61 @@ fun EqualizerSheet(
                                                 path = curveFillPath,
                                                 brush = Brush.verticalGradient(
                                                     listOf(
-                                                        palette.accent.copy(alpha = if (draftEnabled) 0.30f else 0.12f),
-                                                        palette.accent.copy(alpha = 0.02f),
+                                                        curveStrokeColor.copy(alpha = if (draftEnabled) 0.30f else 0.12f),
+                                                        curveStrokeColor.copy(alpha = 0.02f),
                                                     ),
                                                 ),
                                             )
                                             drawPath(
                                                 path = curveLinePath,
-                                                color = if (draftEnabled) palette.accent else palette.textSecondary,
+                                                color = curveStrokeColor,
                                                 style = Stroke(width = 4.5f, cap = StrokeCap.Round),
                                             )
                                         }
                                     }
                                 }
 
-                                // Symmetrical Preset Selector + Reset Flat action
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    LazyRow(
-                                        modifier = Modifier.weight(1f),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                // Symmetrical Preset Selector + Acoustic Note + Reset Flat action
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        items(eqPresets, key = { it }) { preset ->
-                                            val selected = draftPresetName.equals(preset, ignoreCase = true)
-                                            FerricChoicePill(
-                                                label = preset,
-                                                selected = selected,
-                                                onClick = { onApplyPreset(preset) },
-                                            )
+                                        LazyRow(
+                                            modifier = Modifier.weight(1f),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            items(eqPresets, key = { it }) { preset ->
+                                                val selected = draftPresetName.equals(preset, ignoreCase = true)
+                                                FerricChoicePill(
+                                                    label = preset,
+                                                    selected = selected,
+                                                    onClick = { onApplyPreset(preset) },
+                                                )
+                                            }
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                isAdjustingSlider = false
+                                                for (i in bandGains.indices) bandGains[i] = 0f
+                                                draftPreampDb = 0f
+                                                draftPresetName = "Flat"
+                                                val flatBands = activeEq.bands.map { it.copy(gainDb = 0f) }
+                                                onUpdateEq(activeEq.copy(bands = flatBands, preampDb = 0f, presetName = "Flat"))
+                                            },
+                                        ) {
+                                            Icon(Icons.Rounded.Refresh, contentDescription = "Reset Flat", tint = palette.textSecondary, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Flat", color = palette.textSecondary)
                                         }
                                     }
-                                    TextButton(
-                                        onClick = {
-                                            isAdjustingSlider = false
-                                            for (i in bandGains.indices) bandGains[i] = 0f
-                                            draftPreampDb = 0f
-                                            draftPresetName = "Flat"
-                                            val flatBands = activeEq.bands.map { it.copy(gainDb = 0f) }
-                                            onUpdateEq(activeEq.copy(bands = flatBands, preampDb = 0f, presetName = "Flat"))
-                                        },
-                                    ) {
-                                        Icon(Icons.Rounded.Refresh, contentDescription = "Reset Flat", tint = palette.textSecondary, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Flat", color = palette.textSecondary)
-                                    }
+                                    Text(
+                                        text = eqPresetDescription(draftPresetName),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
 
                                 // Balanced Symmetrical 10-Band Vertical Fader Console
@@ -526,13 +580,38 @@ fun EqualizerSheet(
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Text("Preamp Gain", color = palette.textPrimary, style = MaterialTheme.typography.titleSmall)
-                                            Text(
-                                                text = String.format(Locale.US, "%+.1f dB", draftPreampDb),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = palette.accent,
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Text(
+                                                    text = String.format(Locale.US, "%+.1f dB", draftPreampDb),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = palette.accent,
+                                                )
+                                                Surface(
+                                                    onClick = {
+                                                        val safe = EqCurveMath.recommendedPreampDb(activeEq.bands, gainsSnapshot)
+                                                        isAdjustingSlider = false
+                                                        draftPreampDb = safe
+                                                        snapshotEqConfig(preampOverride = safe)?.let(onUpdateEq)
+                                                    },
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = if (clipRisk) clipWarnColor.copy(alpha = 0.22f) else palette.accent.copy(alpha = 0.14f),
+                                                    border = BorderStroke(1.dp, if (clipRisk) clipWarnColor else palette.accent.copy(alpha = 0.45f)),
+                                                ) {
+                                                    Text(
+                                                        text = "Auto",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = if (clipRisk) clipWarnColor else palette.accent,
+                                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                                                    )
+                                                }
+                                            }
                                         }
                                         FerricSlimSlider(
                                             value = draftPreampDb.coerceIn(-12f, 12f),

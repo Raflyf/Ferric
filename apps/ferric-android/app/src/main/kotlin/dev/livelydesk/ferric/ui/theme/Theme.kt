@@ -69,11 +69,13 @@ data class FerricVisualPalette(
     val playerLayout: String = "liquid_glass",
 )
 
-val FerricEaseOut = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
-const val FERRIC_MOTION_MS = 280
-val FerricSheetSpring = spring<Float>(dampingRatio = 0.86f, stiffness = 420f)
-val FerricDockSpring = spring<Float>(dampingRatio = 0.82f, stiffness = 380f)
-val FerricTapSpring = spring<Float>(dampingRatio = 0.72f, stiffness = 560f)
+val FerricEaseOut = CubicBezierEasing(0.16f, 1.0f, 0.30f, 1.0f)
+const val FERRIC_MOTION_MS = 380
+const val FERRIC_PAGE_MS = 420
+const val FERRIC_SHEET_MS = 440
+val FerricSheetSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 260f)
+val FerricDockSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 240f)
+val FerricTapSpring = spring<Float>(dampingRatio = 0.62f, stiffness = 340f)
 
 /**
  * Tactile GPU-only spring press micro-interaction that observes presses on `Initial` pass without

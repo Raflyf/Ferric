@@ -130,6 +130,8 @@ import dev.livelydesk.ferric.ui.screens.StatsSheet
 import dev.livelydesk.ferric.ui.screens.ThemeStudioSheet
 import dev.livelydesk.ferric.ui.screens.YouScreen
 import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
+import dev.livelydesk.ferric.ui.theme.FERRIC_PAGE_MS
+import dev.livelydesk.ferric.ui.theme.FERRIC_SHEET_MS
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
 import dev.livelydesk.ferric.ui.theme.FerricSheetPortalOverlay
 import dev.livelydesk.ferric.ui.theme.FerricTheme
@@ -417,7 +419,7 @@ private fun FerricMainShell(
         tabAnimJobHolder[0] = ioScope.launch(start = CoroutineStart.UNDISPATCHED) {
             tabAnim.snapTo(0f)
             try {
-                tabAnim.animateTo(1f, tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut))
+                tabAnim.animateTo(1f, tween(durationMillis = FERRIC_PAGE_MS, easing = FerricEaseOut))
             } finally {
                 if (tabAnimGen == seq) {
                     outgoingTab = null
@@ -1027,29 +1029,41 @@ private fun FerricMainShell(
                                         !isIncoming && !isOutgoing -> {
                                             compositingStrategy = CompositingStrategy.Auto
                                             translationX = 0f
+                                            scaleX = 1f
+                                            scaleY = 1f
                                             alpha = 0f
                                         }
                                         !isTabSliding -> {
                                             compositingStrategy = CompositingStrategy.Auto
                                             translationX = 0f
+                                            scaleX = 1f
+                                            scaleY = 1f
                                             alpha = 1f
                                         }
                                         else -> {
                                             compositingStrategy = CompositingStrategy.ModulateAlpha
                                             val p = tabAnim.value
-                                            val shiftPx = 22.dp.toPx()
+                                            val shiftPx = 46.dp.toPx()
                                             when {
                                                 isIncoming -> {
+                                                    val sc = 0.965f + 0.035f * p
                                                     alpha = p.coerceIn(0f, 1f)
                                                     translationX = slideDirection * shiftPx * (1f - p)
+                                                    scaleX = sc
+                                                    scaleY = sc
                                                 }
                                                 isOutgoing -> {
+                                                    val sc = 1f - 0.025f * p
                                                     alpha = (1f - p).coerceIn(0f, 1f)
                                                     translationX = -slideDirection * shiftPx * p
+                                                    scaleX = sc
+                                                    scaleY = sc
                                                 }
                                                 else -> {
                                                     alpha = 0f
                                                     translationX = 0f
+                                                    scaleX = 1f
+                                                    scaleY = 1f
                                                 }
                                             }
                                         }
@@ -1156,10 +1170,12 @@ private fun FerricMainShell(
 
                 AnimatedVisibility(
                     visible = isDetailShowing,
-                    enter = slideInHorizontally(animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) { it / 8 } +
-                        fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
-                    exit = slideOutHorizontally(animationSpec = tween(durationMillis = 220, easing = FerricEaseOut)) { it / 10 } +
-                        fadeOut(tween(durationMillis = 220, easing = FerricEaseOut)),
+                    enter = slideInHorizontally(animationSpec = tween(durationMillis = 400, easing = FerricEaseOut)) { it / 4 } +
+                        scaleIn(initialScale = 0.96f, animationSpec = tween(durationMillis = 400, easing = FerricEaseOut)) +
+                        fadeIn(tween(durationMillis = 360, easing = FerricEaseOut)),
+                    exit = slideOutHorizontally(animationSpec = tween(durationMillis = 280, easing = FerricEaseOut)) { it / 5 } +
+                        scaleOut(targetScale = 0.97f, animationSpec = tween(durationMillis = 280, easing = FerricEaseOut)) +
+                        fadeOut(tween(durationMillis = 260, easing = FerricEaseOut)),
                 ) {
                     val detail = state.activeDetail ?: cachedDetail
                     if (detail != null) {
@@ -1224,8 +1240,11 @@ private fun FerricMainShell(
         // Layer 2: Floating Optical Liquid Glass Dock + Mini-Player Pill (unmounted while FullPlayer covers)
         AnimatedVisibility(
             visible = !showFullPlayer,
-            enter = fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
-            exit = fadeOut(tween(durationMillis = 140)),
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) { it / 2 } +
+                scaleIn(initialScale = 0.94f, animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) +
+                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 220, easing = FerricEaseOut)) { it / 3 } +
+                fadeOut(tween(durationMillis = 200, easing = FerricEaseOut)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding(),
@@ -1251,10 +1270,12 @@ private fun FerricMainShell(
         // Layer 3: Full Player rendered as sibling overlay (preserves all tab scroll positions!)
         AnimatedVisibility(
             visible = showFullPlayer,
-            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) { it / 5 } +
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) { it / 3 } +
+                scaleIn(initialScale = 0.94f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) +
                 fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
-            exit = slideOutVertically(animationSpec = tween(durationMillis = 240, easing = FerricEaseOut)) { it / 6 } +
-                fadeOut(tween(durationMillis = 240, easing = FerricEaseOut)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) { it / 4 } +
+                scaleOut(targetScale = 0.96f, animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) +
+                fadeOut(tween(durationMillis = 280, easing = FerricEaseOut)),
         ) {
             FullPlayerScreen(
                 state = state,
@@ -1306,10 +1327,12 @@ private fun FerricMainShell(
         }
         AnimatedVisibility(
             visible = showShareCardSheet && hasShareStudioContent,
-            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) { it / 5 } +
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) { it / 3 } +
+                scaleIn(initialScale = 0.94f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) +
                 fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
-            exit = slideOutVertically(animationSpec = tween(durationMillis = 220, easing = FerricEaseOut)) { it / 6 } +
-                fadeOut(tween(durationMillis = 220, easing = FerricEaseOut)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) { it / 4 } +
+                scaleOut(targetScale = 0.96f, animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) +
+                fadeOut(tween(durationMillis = 260, easing = FerricEaseOut)),
         ) {
             ShareCardSheet(
                 state = state,
@@ -1337,10 +1360,12 @@ private fun FerricMainShell(
         // Layer 3c: Full-Screen Annual Recap ("Ferric Year in Sound")
         AnimatedVisibility(
             visible = showRecapSheet,
-            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) { it / 5 } +
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) { it / 3 } +
+                scaleIn(initialScale = 0.94f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) +
                 fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
-            exit = slideOutVertically(animationSpec = tween(durationMillis = 220, easing = FerricEaseOut)) { it / 6 } +
-                fadeOut(tween(durationMillis = 220, easing = FerricEaseOut)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) { it / 4 } +
+                scaleOut(targetScale = 0.96f, animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) +
+                fadeOut(tween(durationMillis = 260, easing = FerricEaseOut)),
         ) {
             RecapSheet(
                 recap = state.annualRecap,
@@ -1399,10 +1424,12 @@ private fun FerricMainShell(
         // Layer 3d: Full-Screen Ferric Social Hub (Friend Activity, Profiles, Blend, Jam, Song Drops)
         AnimatedVisibility(
             visible = showSocialSheet,
-            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) { it / 5 } +
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) { it / 3 } +
+                scaleIn(initialScale = 0.94f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) +
                 fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
-            exit = slideOutVertically(animationSpec = tween(durationMillis = 220, easing = FerricEaseOut)) { it / 6 } +
-                fadeOut(tween(durationMillis = 220, easing = FerricEaseOut)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) { it / 4 } +
+                scaleOut(targetScale = 0.96f, animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) +
+                fadeOut(tween(durationMillis = 260, easing = FerricEaseOut)),
         ) {
             SocialSheet(
                 social = socialState,
@@ -1411,7 +1438,9 @@ private fun FerricMainShell(
                 onRefreshAll = { store.refreshSocialAll() },
                 onUpdateProfile = { req -> store.updateSocialProfile(req) },
                 onSearchProfiles = { q -> store.searchSocialProfiles(q) },
+                onSearchSpotifyUsers = { q -> store.searchSpotifyUsers(q) },
                 onLookupSpotifyProfile = { q -> store.lookupSpotifyUserProfile(q) },
+                onEnsureSocialPeopleLoaded = { store.ensureSocialPeopleListsLoaded() },
                 onOpenProfile = { handle -> store.openSocialProfile(handle) },
                 onClearSelectedProfile = { store.clearSelectedSocialProfile() },
                 onToggleFollow = { handle, follow -> store.toggleSocialFollow(handle, follow) },
@@ -1437,8 +1466,16 @@ private fun FerricMainShell(
                 onActOnThread = { handle, decision -> store.actOnSocialThread(handle, decision) },
                 onReactToMessage = { msgId, isGrp, key -> store.reactToSocialMessage(msgId, isGrp, key) },
                 onCreateGroup = { name, members -> store.createSocialGroup(name, members) },
+                onRenameGroup = { gid, name -> store.renameSocialGroup(gid, name) },
                 onAddGroupMember = { gid, handle -> store.addSocialGroupMember(gid, handle) },
+                onRemoveGroupMember = { gid, handle -> store.removeSocialGroupMember(gid, handle) },
                 onLeaveGroup = { gid -> store.leaveSocialGroup(gid) },
+                onDeleteGroup = { gid -> store.deleteSocialGroup(gid) },
+                onEditMessage = { mid, isGrp, body -> store.editSocialMessage(mid, isGrp, body) },
+                onDeleteMessage = { mid, isGrp -> store.deleteSocialMessage(mid, isGrp) },
+                onUnpublishPlaylist = { pid -> store.unpublishSocialPlaylist(pid) },
+                onRemoveFollower = { handle -> store.removeSocialFollower(handle) },
+                onRemoveFromJamQueue = { idx -> store.removeFromSocialJamQueue(idx) },
                 onLoadFriendsList = { handle, title, fromDiscover ->
                     store.loadSocialFriendsList(handle, title, fromDiscover)
                 },

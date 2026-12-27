@@ -5035,6 +5035,50 @@ pub fn search_music(session: &YtmSession, query: &str, limit: usize) -> Provider
     Ok(tracks)
 }
 
+/// Search YouTube Music's Videos tab (`params = EgWKAQIQAWoMEAMQBBAJEAoQBRAV`) as a fallback for
+/// official tracks that YouTube Music omits from the Songs tab in certain regions (e.g. geo-split
+/// label releases where only the official audio/video lives under Videos).
+fn search_music_videos(
+    session: &YtmSession,
+    query: &str,
+    limit: usize,
+) -> ProviderResult<Vec<Track>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = json!({
+        "query": q,
+        "params": "EgWKAQIQAWoMEAMQBBAJEAoQBRAV",
+        "context": web_remix_context(session),
+    });
+    let root = post_ytm_json("search", &body, session)?;
+    let mut tracks = Vec::new();
+    let mut seen = HashSet::new();
+    collect_music_items(&root, "YouTube Music", limit.max(1), &mut seen, &mut tracks);
+    Ok(tracks)
+}
+
+fn search_music_unfiltered(
+    session: &YtmSession,
+    query: &str,
+    limit: usize,
+) -> ProviderResult<Vec<Track>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = json!({
+        "query": q,
+        "context": web_remix_context(session),
+    });
+    let root = post_ytm_json("search", &body, session)?;
+    let mut tracks = Vec::new();
+    let mut seen = HashSet::new();
+    collect_music_items(&root, "YouTube Music", limit.max(1), &mut seen, &mut tracks);
+    Ok(tracks)
+}
+
 /// Normalize title/artist strings for deterministic cross-platform track matching.
 fn normalize_match_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -5066,7 +5110,7 @@ fn strip_feat_segments(raw: &str) -> String {
     normalize_match_text(base)
 }
 
-const TRACK_VARIANT_TAGS: &[&str] = &[
+const HARD_VARIANT_TAGS: &[&str] = &[
     "remix",
     "live",
     "acoustic",
@@ -5078,7 +5122,9 @@ const TRACK_VARIANT_TAGS: &[&str] = &[
     "slowed",
     "reverb",
     "nightcore",
+    "daycore",
     "8d",
+    "16d",
     "extended",
     "mashup",
     "tribute",
@@ -5087,6 +5133,8 @@ const TRACK_VARIANT_TAGS: &[&str] = &[
     "lo fi",
     "orchestral",
     "piano",
+    "violin",
+    "violino",
     "guitar cover",
     "clean",
     "censored",
@@ -5098,39 +5146,53 @@ const TRACK_VARIANT_TAGS: &[&str] = &[
     "tour",
     "performance",
     "tiktok",
-    "music video",
-    "official video",
-    "lyric video",
-    "lyrics",
+    "edit audio",
+    "male version",
+    "female version",
 ];
 
+const SOFT_VIDEO_TAGS: &[&str] = &["music video", "official video", "lyric video", "lyrics"];
+
 fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+    if haystack.is_empty() || phrase.is_empty() {
+        return false;
+    }
     let padded_h = format!(" {haystack} ");
     let padded_p = format!(" {phrase} ");
     padded_h.contains(&padded_p)
 }
 
-/// Deterministically rank YouTube Music song candidates against `(artist, title, duration_ms)` so
-/// Desktop and Android consistently pick the original studio track instead of a remix/live/cover/MV.
-#[must_use]
-pub fn select_best_matching_video_id(
+fn select_best_matching_video_id_scored(
     candidates: &[Track],
     target_artist: &str,
     target_title: &str,
     target_duration_ms: u64,
-) -> Option<String> {
+) -> Option<(i32, String)> {
     let norm_t = normalize_match_text(target_title);
     let core_t = strip_feat_segments(target_title);
+    let mut title_tokens: Vec<&str> = core_t
+        .split_whitespace()
+        .filter(|w| w.len() >= 2 && *w != "the" && *w != "and")
+        .collect();
+    if title_tokens.is_empty() {
+        title_tokens = core_t.split_whitespace().collect();
+    }
     let norm_a = normalize_match_text(target_artist);
     let primary_a = target_artist
         .split([',', '&', '×', ';'])
         .next()
         .map(normalize_match_text)
         .unwrap_or_default();
-    let artist_tokens: Vec<&str> = norm_a
+    let mut artist_tokens: Vec<&str> = primary_a
         .split_whitespace()
         .filter(|w| w.len() >= 2 && *w != "the" && *w != "and" && *w != "feat" && *w != "ft")
         .collect();
+    if artist_tokens.is_empty() {
+        artist_tokens = norm_a
+            .split_whitespace()
+            .filter(|w| w.len() >= 2 && *w != "the" && *w != "and" && *w != "feat" && *w != "ft")
+            .collect();
+    }
 
     let mut best: Option<(i32, String)> = None;
     for (rank, cand) in candidates.iter().enumerate() {
@@ -5142,6 +5204,13 @@ pub fn select_best_matching_video_id(
         else {
             continue;
         };
+        // Reject massive compilations / 1-hour loops when target is a normal song
+        if target_duration_ms > 15_000
+            && cand.duration_ms > target_duration_ms.saturating_mul(2).saturating_add(60_000)
+        {
+            continue;
+        }
+
         let c_title = normalize_match_text(&cand.title);
         let c_core = strip_feat_segments(&cand.title);
         let c_artist = normalize_match_text(&cand.artist);
@@ -5150,48 +5219,94 @@ pub fn select_best_matching_video_id(
 
         let mut score: i32 = (candidates.len().saturating_sub(rank) as i32).min(12) * 2;
 
-        // 1. Title fidelity
+        // 1. Strict Title fidelity gate: NEVER pick a completely different song title
         if !norm_t.is_empty() {
+            let mut title_matched = false;
             if c_title == norm_t {
+                score += 110;
+                title_matched = true;
+            } else if !core_t.is_empty() && !c_core.is_empty() && c_core == core_t {
                 score += 95;
-            } else if !core_t.is_empty() && c_core == core_t {
-                score += 80;
-            } else if !core_t.is_empty() && (c_title.contains(&core_t) || core_t.contains(&c_core))
+                title_matched = true;
+            } else if !core_t.is_empty()
+                && !c_core.is_empty()
+                && (contains_word_phrase(&c_title, &core_t)
+                    || (c_core.len() >= 3 && contains_word_phrase(&core_t, &c_core)))
             {
-                score += 42;
-            } else {
-                score -= 75;
+                score += 58;
+                title_matched = true;
+            } else if !title_tokens.is_empty() {
+                let matched_t = title_tokens
+                    .iter()
+                    .filter(|tok| contains_word_phrase(&c_title, tok))
+                    .count();
+                if matched_t * 100 >= title_tokens.len() * 65 {
+                    score += if matched_t == title_tokens.len() {
+                        48
+                    } else {
+                        24
+                    };
+                    title_matched = true;
+                }
+            }
+            if !title_matched {
+                continue;
             }
         }
 
-        // 2. Artist fidelity
+        // 2. Strict Artist fidelity gate (supports official channel OR "Artist - Title" video naming)
         if !primary_a.is_empty() {
-            if c_artist == primary_a
-                || c_artist.contains(&primary_a)
-                || primary_a.contains(&c_artist)
+            let mut artist_matched = false;
+            if !c_artist.is_empty()
+                && (c_artist == primary_a
+                    || contains_word_phrase(&c_artist, &primary_a)
+                    || (c_artist.len() >= 3 && contains_word_phrase(&primary_a, &c_artist)))
             {
-                score += 65;
-            } else if !artist_tokens.is_empty() {
+                score += 75;
+                artist_matched = true;
+            } else if !c_artist.is_empty() && !artist_tokens.is_empty() {
                 let matched = artist_tokens
                     .iter()
                     .filter(|tok| contains_word_phrase(&c_artist, tok))
                     .count();
                 if matched > 0 {
-                    score += (matched as i32 * 25).min(55);
-                } else {
-                    score -= 70;
+                    score += (matched as i32 * 30).min(60);
+                    artist_matched = true;
                 }
+            }
+            if !artist_matched
+                && (contains_word_phrase(&c_title, &primary_a)
+                    || (!artist_tokens.is_empty()
+                        && artist_tokens
+                            .iter()
+                            .all(|tok| contains_word_phrase(&c_title, tok))))
+            {
+                score += 36;
+                artist_matched = true;
+            }
+            if !artist_matched {
+                continue;
             }
         }
 
         // 3. Variant / remix / live / cover / slowed / sped-up guard
-        for tag in TRACK_VARIANT_TAGS {
+        for tag in HARD_VARIANT_TAGS {
             let wanted = contains_word_phrase(&norm_t, tag);
             let present = contains_word_phrase(&c_meta, tag);
             match (wanted, present) {
-                (false, true) => score -= 120,
+                (false, true) => score -= 130,
                 (true, true) => score += 45,
                 (true, false) => score -= 45,
+                (false, false) => {}
+            }
+        }
+        for tag in SOFT_VIDEO_TAGS {
+            let wanted = contains_word_phrase(&norm_t, tag);
+            let present = contains_word_phrase(&c_meta, tag);
+            match (wanted, present) {
+                (false, true) => score -= 22,
+                (true, true) => score += 30,
+                (true, false) => score -= 20,
                 (false, false) => {}
             }
         }
@@ -5204,11 +5319,11 @@ pub fn select_best_matching_video_id(
             } else if diff <= 8_000 {
                 score += 48;
             } else if diff <= 15_000 {
-                score += 15;
+                score += 18;
             } else if diff > 50_000 {
-                score -= 95;
+                score -= 105;
             } else if diff > 25_000 {
-                score -= 48;
+                score -= 55;
             }
         }
 
@@ -5216,11 +5331,32 @@ pub fn select_best_matching_video_id(
             best = Some((score, vid.to_string()));
         }
     }
-    best.map(|(_, vid)| vid)
+    best
 }
 
-/// Find the best matching YouTube Music `videoId` for a Spotify/local metadata track using exact
-/// title, artist, variant-guard, and studio duration scoring.
+/// Deterministically rank YouTube Music song candidates against `(artist, title, duration_ms)` so
+/// Desktop and Android consistently pick the original studio track instead of a remix/live/cover/MV
+/// and NEVER fall back to an unrelated track by the same artist.
+#[must_use]
+pub fn select_best_matching_video_id(
+    candidates: &[Track],
+    target_artist: &str,
+    target_title: &str,
+    target_duration_ms: u64,
+) -> Option<String> {
+    select_best_matching_video_id_scored(
+        candidates,
+        target_artist,
+        target_title,
+        target_duration_ms,
+    )
+    .map(|(_, vid)| vid)
+}
+
+/// Find the best matching YouTube Music `videoId` for a Spotify/local metadata track using strict
+/// title + artist fidelity, variant-guard, and studio duration scoring. Searches official Songs
+/// first, then automatically falls back to YTM Videos & unfiltered search when the official track
+/// is absent from the regional Songs tab.
 pub fn resolve_best_video_id_for_track_with_duration(
     session: &YtmSession,
     artist: &str,
@@ -5228,13 +5364,63 @@ pub fn resolve_best_video_id_for_track_with_duration(
     target_duration_ms: u64,
 ) -> ProviderResult<Option<String>> {
     let query = format!("{artist} {title}").trim().to_string();
-    let hits = search_music(session, &query, 10)?;
-    Ok(select_best_matching_video_id(
-        &hits,
-        artist,
-        title,
-        target_duration_ms,
-    ))
+    let song_hits = search_music(session, &query, 12)?;
+    let song_best =
+        select_best_matching_video_id_scored(&song_hits, artist, title, target_duration_ms);
+    // Clean Songs-tab studio match (title + artist matched with no hard-variant penalty) -> immediate return.
+    if let Some((score, vid)) = &song_best
+        && *score >= 120
+    {
+        return Ok(Some(vid.clone()));
+    }
+
+    // Stage 2: Regional Songs tab omitted the official track or only had remixes/covers -> check Videos tab.
+    let video_best = search_music_videos(session, &query, 12)
+        .ok()
+        .and_then(|v_hits| {
+            select_best_matching_video_id_scored(&v_hits, artist, title, target_duration_ms)
+        });
+    let combined = match (song_best, video_best) {
+        (Some((s_score, s_vid)), Some((v_score, v_vid))) => {
+            if s_score + 15 >= v_score {
+                Some((s_score, s_vid))
+            } else {
+                Some((v_score, v_vid))
+            }
+        }
+        (Some(s), None) => Some(s),
+        (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+    if let Some((score, vid)) = &combined
+        && *score >= 60
+    {
+        return Ok(Some(vid.clone()));
+    }
+
+    // Stage 3: Unfiltered YTM search using cleaned primary artist + core title
+    let primary_a = artist
+        .split([',', '&', '×', ';'])
+        .next()
+        .unwrap_or(artist)
+        .trim();
+    let core_t = strip_feat_segments(title);
+    let alt_query = format!("{primary_a} {core_t}").trim().to_string();
+    let unfilt_q = if !alt_query.is_empty() {
+        &alt_query
+    } else {
+        &query
+    };
+    let unfilt_best = search_music_unfiltered(session, unfilt_q, 12)
+        .ok()
+        .and_then(|u_hits| {
+            select_best_matching_video_id_scored(&u_hits, artist, title, target_duration_ms)
+        });
+    match (combined, unfilt_best) {
+        (Some((a_s, a_v)), Some((b_s, b_v))) => Ok(Some(if a_s >= b_s { a_v } else { b_v })),
+        (Some((_, v)), None) | (None, Some((_, v))) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Find the best matching YouTube Music `videoId` for a Spotify/local metadata track so it can stream immediately.
@@ -9270,6 +9456,80 @@ mod tests {
             )
             .as_deref(),
             Some("remix_vid")
+        );
+    }
+
+    #[test]
+    fn select_best_matching_video_id_rejects_wrong_song_and_picks_official_video_match() {
+        let mk = |vid: &str, title: &str, artist: &str, dur_ms: u64| Track {
+            id: format!("yt:video:{vid}"),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: String::new(),
+            duration_ms: dur_ms,
+            path: None,
+            source: TrackSource::YouTubeMusic,
+            codec: "OPUS".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 128,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: Some(vid.to_string()),
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+        // Exact regional YTM Songs-tab failure: wrong song by same artist + covers by other artists
+        let songs_tab_hits = vec![
+            mk(
+                "SXQOtMhDxkw",
+                "Dandelions (Instrumental - slowed to perfection)",
+                "Luke Muzzic",
+                258_000,
+            ),
+            mk(
+                "pFRE70Ulvq4",
+                "Dandelions (Piano Version)",
+                "Flying Fingers",
+                232_000,
+            ),
+            mk("rQp1IR8G7ws", "Don't Disappoint Me", "Ruth B.", 221_000),
+            mk("ECfxKx0xG6s", "Dandelion", "Gabbie Hanna", 162_000),
+        ];
+        assert_eq!(
+            select_best_matching_video_id(&songs_tab_hits, "Ruth B.", "Dandelions", 233_720),
+            None,
+            "must NEVER match a different song by the same artist or another artist's cover"
+        );
+
+        // YTM Videos tab fallback returns the exact official studio audio (3:54 = 234_000ms)
+        let videos_tab_hits = vec![
+            mk(
+                "W7zjd0_vezg",
+                "ruth b. - dandelions (cover)",
+                "alexis weng",
+                237_000,
+            ),
+            mk(
+                "93Pzqtp41Sk",
+                "Ruth B. - Dandelions (Lyrics)",
+                "MelodicVibes",
+                1_475_000,
+            ),
+            mk(
+                "O2AfK9a5cc0",
+                "「Nightcore」 Dandelions - Ruth B. ♡ (Lyrics)",
+                "Ruth B.",
+                206_000,
+            ),
+            mk("7BKi8vqiIZQ", "Dandelions", "Ruth B.", 234_000),
+            mk("5gg17XXXiNo", "Dandelions", "Ruth B.", 229_000),
+        ];
+        assert_eq!(
+            select_best_matching_video_id(&videos_tab_hits, "Ruth B.", "Dandelions", 233_720)
+                .as_deref(),
+            Some("7BKi8vqiIZQ")
         );
     }
 

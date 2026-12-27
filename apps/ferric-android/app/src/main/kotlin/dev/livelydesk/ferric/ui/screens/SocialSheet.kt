@@ -257,6 +257,8 @@ fun SocialSheet(
     currentTrack: FfiTrack?,
     myPlaylists: List<FfiPlaylist>,
     mySpotifyUserId: String = "",
+    activeTabIdx: Int = 0,
+    onSelectTab: (Int) -> Unit = {},
     onRefreshAll: () -> Unit,
     onUpdateProfile: (FfiSocialUpdateProfileRequest) -> Unit,
     onSearchProfiles: (String) -> Unit,
@@ -321,7 +323,6 @@ fun SocialSheet(
         lifecycleOwner.lifecycle.addObserver(obs)
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
-    var activeTabIdx by rememberSaveable { mutableIntStateOf(0) }
     val activeTab = SocialTab.entries[activeTabIdx.coerceIn(0, SocialTab.entries.lastIndex)]
     val unreadCount = social.inbox?.totalUnread?.toInt() ?: 0
 
@@ -485,7 +486,7 @@ fun SocialSheet(
                 Box(
                     modifier = Modifier
                         .ferricPressableScale(0.92f)
-                        .clickable { activeTabIdx = SocialTab.PROFILE.ordinal },
+                        .clickable { onSelectTab(SocialTab.PROFILE.ordinal) },
                 ) {
                     ProfileAvatarCircle(
                         displayName = me?.displayName?.ifBlank { me.handle } ?: "Ferric",
@@ -622,7 +623,7 @@ fun SocialSheet(
                                     Modifier
                                 },
                             )
-                            .clickable { activeTabIdx = idx },
+                            .clickable { onSelectTab(idx) },
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
@@ -679,21 +680,21 @@ fun SocialSheet(
                         cardBorder = cardBorder,
                         onPlaySharedTracks = onPlaySharedTracks,
                         onOpenProfile = { handle ->
-                            activeTabIdx = SocialTab.DISCOVER.ordinal
+                            onSelectTab(SocialTab.DISCOVER.ordinal)
                             onOpenProfile(handle)
                         },
                         onStartChat = { handle ->
-                            activeTabIdx = SocialTab.MESSAGES.ordinal
+                            onSelectTab(SocialTab.MESSAGES.ordinal)
                             onOpenDmThread(handle)
                         },
                         onOpenMessages = {
-                            activeTabIdx = SocialTab.MESSAGES.ordinal
+                            onSelectTab(SocialTab.MESSAGES.ordinal)
                         },
                         onOpenDiscover = {
-                            activeTabIdx = SocialTab.DISCOVER.ordinal
+                            onSelectTab(SocialTab.DISCOVER.ordinal)
                         },
                         onOpenJam = {
-                            activeTabIdx = SocialTab.JAM.ordinal
+                            onSelectTab(SocialTab.JAM.ordinal)
                         },
                     )
 
@@ -720,12 +721,12 @@ fun SocialSheet(
                         onPlaySharedTracks = onPlaySharedTracks,
                         onSaveSharedPlaylist = onSaveSharedPlaylist,
                         onOpenBlend = { handle ->
-                            activeTabIdx = SocialTab.DISCOVER.ordinal
+                            onSelectTab(SocialTab.DISCOVER.ordinal)
                             onOpenProfile(handle)
                             onCreateBlend(handle)
                         },
                         onJoinJamCode = { code ->
-                            activeTabIdx = SocialTab.JAM.ordinal
+                            onSelectTab(SocialTab.JAM.ordinal)
                             onJoinJam(code)
                         },
                         onToast = onToast,
@@ -741,19 +742,19 @@ fun SocialSheet(
                         onLoadSpotifyFollowers = { onLoadSpotifyFollowList(true, null, "Spotify Followers") },
                         onLoadSpotifyFollowing = { onLoadSpotifyFollowList(false, null, "Spotify Following") },
                         onLookupSpotifyProfile = { uid ->
-                            activeTabIdx = SocialTab.DISCOVER.ordinal
+                            onSelectTab(SocialTab.DISCOVER.ordinal)
                             onLookupSpotifyProfile(uid)
                         },
                         onOpenProfile = { handle ->
-                            activeTabIdx = SocialTab.DISCOVER.ordinal
+                            onSelectTab(SocialTab.DISCOVER.ordinal)
                             onOpenProfile(handle)
                         },
                         onChat = { handle ->
-                            activeTabIdx = SocialTab.MESSAGES.ordinal
+                            onSelectTab(SocialTab.MESSAGES.ordinal)
                             onOpenDmThread(handle)
                         },
                         onBlend = { handle ->
-                            activeTabIdx = SocialTab.DISCOVER.ordinal
+                            onSelectTab(SocialTab.DISCOVER.ordinal)
                             onOpenProfile(handle)
                             onCreateBlend(handle)
                         },
@@ -766,7 +767,7 @@ fun SocialSheet(
                                         body = "Join my Jam: ${jam.roomName}",
                                     ).copy(jamRoomCode = jam.roomCode),
                                 )
-                                activeTabIdx = SocialTab.MESSAGES.ordinal
+                                onSelectTab(SocialTab.MESSAGES.ordinal)
                                 onOpenDmThread(handle)
                             } else {
                                 onToast("Start or join a Jam room first")
@@ -808,12 +809,12 @@ fun SocialSheet(
                                     blendScore = blend.tasteMatchPct,
                                 ),
                             )
-                            activeTabIdx = SocialTab.MESSAGES.ordinal
+                            onSelectTab(SocialTab.MESSAGES.ordinal)
                             onOpenDmThread(blend.friendHandle)
                         },
                         onPlaySharedTracks = onPlaySharedTracks,
                         onMessageHandle = { handle ->
-                            activeTabIdx = SocialTab.MESSAGES.ordinal
+                            onSelectTab(SocialTab.MESSAGES.ordinal)
                             onOpenDmThread(handle)
                         },
                         onInviteJam = { handle ->
@@ -825,7 +826,7 @@ fun SocialSheet(
                                         body = "Join my Jam: ${jam.roomName}",
                                     ).copy(jamRoomCode = jam.roomCode),
                                 )
-                                activeTabIdx = SocialTab.MESSAGES.ordinal
+                                onSelectTab(SocialTab.MESSAGES.ordinal)
                                 onOpenDmThread(handle)
                             } else {
                                 onToast("Start or join a Jam room first")
@@ -867,14 +868,14 @@ fun SocialSheet(
                         onPublishPlaylist = onPublishPlaylist,
                         onUnpublishPlaylist = onUnpublishPlaylist,
                         onOpenMessages = {
-                            activeTabIdx = SocialTab.MESSAGES.ordinal
+                            onSelectTab(SocialTab.MESSAGES.ordinal)
                         },
                         onOpenFriends = {
-                            activeTabIdx = SocialTab.FRIENDS.ordinal
+                            onSelectTab(SocialTab.FRIENDS.ordinal)
                             onLoadFriendsList(null, "Mutual Friends", false)
                         },
                         onOpenFollowList = { followers, title ->
-                            activeTabIdx = SocialTab.FRIENDS.ordinal
+                            onSelectTab(SocialTab.FRIENDS.ordinal)
                             onLoadFollowList(null, followers, title, false)
                         },
                     )

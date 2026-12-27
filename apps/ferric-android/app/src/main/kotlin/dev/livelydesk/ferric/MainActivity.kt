@@ -387,6 +387,7 @@ private fun FerricMainShell(
     val libraryListState = rememberLazyListState()
     val youListState = rememberLazyListState()
     val detailListState = rememberLazyListState()
+    var socialTabIdx by rememberSaveable { mutableIntStateOf(0) }
     var pendingSocialPreviewId by rememberSaveable { mutableStateOf<String?>(null) }
 
     fun resetSearchToBrowseAll() {
@@ -1506,6 +1507,8 @@ private fun FerricMainShell(
                 mySpotifyUserId = state.accountStatus.spotifyUserId.ifBlank {
                     socialState.myProfile?.profile?.spotifyUserId.orEmpty()
                 },
+                activeTabIdx = socialTabIdx,
+                onSelectTab = { socialTabIdx = it },
                 onRefreshAll = { store.refreshSocialAll() },
                 onUpdateProfile = { req -> store.updateSocialProfile(req) },
                 onSearchProfiles = { q -> store.searchSocialProfiles(q) },
@@ -1522,14 +1525,16 @@ private fun FerricMainShell(
                 onCloseFollowList = { store.closeSocialFollowList() },
                 onPublishPlaylist = { pid -> store.publishPlaylistToSocial(pid) },
                 onPreviewSharedPlaylist = { pid ->
-                    val targetId = "social:playlist:$pid"
+                    val cleanPid = pid.removePrefix("social:playlist:")
+                    val targetId = "social:playlist:$cleanPid"
                     pendingSocialPreviewId = targetId
                     showSocialSheet = false
                     store.openBrowseDetail(targetId, FfiCardKind.PLAYLIST)
                 },
                 onSaveSharedPlaylist = { pid -> store.saveSocialSharedPlaylist(pid) },
                 onPreviewSpotifyPlaylist = { pid ->
-                    val targetId = "sp:playlist:$pid"
+                    val cleanPid = pid.removePrefix("sp:playlist:").removePrefix("spotify:playlist:")
+                    val targetId = "sp:playlist:$cleanPid"
                     pendingSocialPreviewId = targetId
                     showSocialSheet = false
                     store.openBrowseDetail(targetId, FfiCardKind.PLAYLIST)

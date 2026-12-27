@@ -395,6 +395,42 @@ impl LibraryDb {
              CREATE INDEX IF NOT EXISTS idx_playlists_created \
                  ON playlists(created_at DESC, name COLLATE NOCASE);",
         );
+        // One-time heal: clear previously cached Spotify -> YouTube video IDs resolved by the
+        // older loose matcher (which could bind to a different song by the same artist when YTM's
+        // regional Songs tab omitted the track). Offline downloads are preserved untouched.
+        let migrated: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'spotify_ytm_match_v2_migrated'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if migrated.is_none() {
+            let tx = self.conn.transaction()?;
+            tx.execute(
+                "UPDATE tracks \
+                 SET youtube_video_id = NULL \
+                 WHERE source = 'SPOTIFY' \
+                   AND youtube_video_id IS NOT NULL \
+                   AND id NOT IN (SELECT track_id FROM offline_downloads)",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE recent_track_meta \
+                 SET youtube_video_id = NULL \
+                 WHERE source = 'SPOTIFY' \
+                   AND youtube_video_id IS NOT NULL \
+                   AND id NOT IN (SELECT track_id FROM offline_downloads)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json) \
+                 VALUES ('spotify_ytm_match_v2_migrated', '1')",
+                [],
+            )?;
+            tx.commit()?;
+        }
         Ok(())
     }
 

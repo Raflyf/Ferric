@@ -5762,6 +5762,8 @@ pub struct App {
     #[rust]
     social_spotify_profile: Option<ferric_providers::spotify_web::SpotifyPublicProfile>,
     #[rust]
+    social_return_detail_id: Option<String>,
+    #[rust]
     social_prof_pl_page: usize,
     #[rust]
     social_spotify_follows_mode: bool,
@@ -7541,6 +7543,9 @@ impl App {
     }
 
     fn navigate_to(&mut self, cx: &mut Cx, target: MainPage, push_history: bool) {
+        if target != MainPage::Detail {
+            self.social_return_detail_id = None;
+        }
         if self.video_open {
             self.close_native_video_stage_inner(cx, false);
         }
@@ -7628,7 +7633,8 @@ impl App {
             );
         }
 
-        let can_b = self.nav_history.as_ref().is_some_and(NavHistory::can_back);
+        let can_b = self.nav_history.as_ref().is_some_and(NavHistory::can_back)
+            || self.can_return_to_social_from_detail();
         let can_f = self
             .nav_history
             .as_ref()
@@ -13123,7 +13129,29 @@ impl App {
         }
     }
 
+    fn can_return_to_social_from_detail(&self) -> bool {
+        self.active_page == MainPage::Detail
+            && self.social_return_detail_id.as_deref() == Some(self.detail_state.id.as_str())
+    }
+
+    fn handle_nav_back(&mut self, cx: &mut Cx) -> bool {
+        if self.can_return_to_social_from_detail() {
+            self.social_return_detail_id = None;
+            if let Some(prev) = self.nav_history.as_mut().and_then(NavHistory::go_back) {
+                self.navigate_to_entry(cx, prev);
+            }
+            self.open_social_modal(cx);
+            return true;
+        }
+        if let Some(prev) = self.nav_history.as_mut().and_then(NavHistory::go_back) {
+            self.navigate_to_entry(cx, prev);
+            return true;
+        }
+        false
+    }
+
     fn open_social_modal(&mut self, cx: &mut Cx) {
+        self.social_return_detail_id = None;
         self.social_open = true;
         self.social_reveal_t = 0.0;
         self.social_reveal_target = 1.0;
@@ -13885,7 +13913,7 @@ impl App {
             .set_text(cx, "");
         self.detail_tracks = Rc::new(Vec::new());
         self.detail_state = DetailViewState {
-            id: detail_id,
+            id: detail_id.clone(),
             title: pl.title.clone(),
             subtitle: format!("By @{} · Loading songs...", pl.owner_handle),
             description: pl.description.clone(),
@@ -13898,6 +13926,7 @@ impl App {
         };
         self.refresh_detail_hero(cx);
         self.navigate_to(cx, MainPage::Detail, true);
+        self.social_return_detail_id = Some(detail_id);
         let pid = pl.playlist_id.clone();
         let _ = thread::Builder::new()
             .name("ferric-social-prevpl".to_string())
@@ -13920,8 +13949,14 @@ impl App {
         pl: &ferric_providers::spotify_web::SpotifyPublicPlaylistSummary,
     ) {
         self.close_social_modal(cx);
+        let clean_id = pl
+            .id
+            .trim()
+            .trim_start_matches("sp:playlist:")
+            .trim_start_matches("spotify:playlist:");
+        let target_id = format!("sp:playlist:{clean_id}");
         let card = YtmShelfCard {
-            id: format!("sp:playlist:{}", pl.id),
+            id: target_id.clone(),
             title: pl.title.clone(),
             subtitle: if pl.track_count > 0 {
                 format!("{} · {} songs", pl.owner_name, pl.track_count)
@@ -13929,11 +13964,12 @@ impl App {
                 format!("Spotify Playlist · {}", pl.owner_name)
             },
             kind: YtmCardKind::Playlist,
-            browse_id: Some(format!("sp:playlist:{}", pl.id)),
+            browse_id: Some(target_id.clone()),
             video_id: None,
             thumbnail_url: pl.cover_url.clone(),
         };
         self.open_remote_card(cx, card);
+        self.social_return_detail_id = Some(target_id);
     }
 
     fn spawn_social_jam_state(&self, room_code: String) {
@@ -16953,7 +16989,8 @@ impl App {
                 },
             );
         }
-        let can_b = self.nav_history.as_ref().is_some_and(NavHistory::can_back);
+        let can_b = self.nav_history.as_ref().is_some_and(NavHistory::can_back)
+            || self.can_return_to_social_from_detail();
         let can_f = self
             .nav_history
             .as_ref()
@@ -17713,8 +17750,8 @@ impl App {
             let resolved_vid = seed_vid.or_else(|| {
                 resolve_best_video_id_for_track_with_duration(
                     &session,
-                    &seed_title,
                     &seed_artist,
+                    &seed_title,
                     seed_dur,
                 )
                 .ok()
@@ -25563,10 +25600,8 @@ impl App {
         if self.ui.button(id!(toggle_right_btn)).clicked(actions) {
             self.set_right_sidebar(cx, !self.right_sidebar_open, self.right_lyrics_tab);
         }
-        if self.ui.button(id!(nav_back_btn)).clicked(actions)
-            && let Some(prev) = self.nav_history.as_mut().and_then(NavHistory::go_back)
-        {
-            self.navigate_to_entry(cx, prev);
+        if self.ui.button(id!(nav_back_btn)).clicked(actions) {
+            self.handle_nav_back(cx);
         }
         if self.ui.button(id!(nav_fwd_btn)).clicked(actions)
             && let Some(next) = self.nav_history.as_mut().and_then(NavHistory::go_forward)
@@ -31200,12 +31235,8 @@ impl AppMain for App {
                 self.set_fullscreen(cx, !self.fullscreen_open);
                 return;
             }
-            if !modal_open
-                && ke.modifiers.alt
-                && ke.key_code == KeyCode::ArrowLeft
-                && let Some(prev) = self.nav_history.as_mut().and_then(NavHistory::go_back)
-            {
-                self.navigate_to_entry(cx, prev);
+            if !modal_open && ke.modifiers.alt && ke.key_code == KeyCode::ArrowLeft {
+                self.handle_nav_back(cx);
                 return;
             }
             if !modal_open

@@ -1,5 +1,6 @@
 package dev.livelydesk.ferric
 
+import dev.livelydesk.ferric.ui.components.SeasonalLedgeRegistry
 import dev.livelydesk.ferric.ui.components.ambientEffectLabel
 import dev.livelydesk.ferric.ui.components.effectiveAmbientEffect
 import dev.livelydesk.ferric.ui.components.formatSeasonalPreviewSubtitle
@@ -8,6 +9,7 @@ import dev.livelydesk.ferric.ui.components.resolveSeasonalAmbientEffect
 import dev.livelydesk.ferric.ui.components.seasonalEdgeTaper
 import dev.livelydesk.ferric.ui.screens.computeSocialPublishedPlaylistId
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -79,6 +81,74 @@ class SeasonalAmbientTest {
         assertEquals(500f, ledgeSurfaceY(29f, 0f, 58f, 500f, 29f), 1e-4f)
         val circleEdge = ledgeSurfaceY(10f, 0f, 58f, 500f, 29f)
         assertTrue("circle arc must stay finite and curve below apex", circleEdge.isFinite() && circleEdge > 506f && circleEdge < 512f)
+    }
+
+    @Test
+    fun hiddenOrDisallowedLedgesClearImmediatelyWithoutGhosting() {
+        val reg = SeasonalLedgeRegistry()
+        val sheetOwnerA = Any()
+        val sheetOwnerB = Any()
+        var sheetOffsetY = 0f
+        var sheetAlpha = 1f
+
+        reg.updateBounds(
+            id = "sheet_card",
+            leftRootPx = 20f,
+            topRootPx = 420f,
+            rightRootPx = 1060f,
+            heightRootPx = 1500f,
+            cornerRadiusPx = 84f,
+            isVisible = true,
+            yOffsetProvider = { sheetOffsetY },
+            alphaProvider = { sheetAlpha },
+            ownerToken = sheetOwnerA,
+        )
+        reg.stepAmbientBuildup(dt = 0.25f, allowedLedgeIds = setOf("sheet_card"))
+        val sheet = reg.ledges.first { it.id == "sheet_card" }
+        assertTrue(sheet.visible && sheet.effectiveAlpha() > 0.5f)
+
+        // Closing animation rides offsetY down and fades alpha via alphaProvider
+        sheetOffsetY = 900f
+        sheetAlpha = 0.25f
+        assertEquals(1320f, sheet.effectiveTopRootPx(), 1e-4f)
+        assertTrue(sheet.effectiveAlpha() <= 0.25f + 1e-4f)
+
+        // Disposal clears visAlpha immediately (no teleport back to rest topRootPx)
+        reg.setHidden("sheet_card", sheetOwnerA)
+        assertFalse(sheet.visible)
+        assertEquals(0f, sheet.visAlpha, 1e-6f)
+        assertEquals(0f, sheet.effectiveAlpha(), 1e-6f)
+
+        // Switching tabs clears disallowed home_recent_pill immediately on first step
+        reg.updateBounds(
+            id = "home_recent_pill",
+            leftRootPx = 40f,
+            topRootPx = 220f,
+            rightRootPx = 760f,
+            heightRootPx = 120f,
+            cornerRadiusPx = 60f,
+            isVisible = true,
+            ownerToken = Any(),
+        )
+        reg.stepAmbientBuildup(dt = 0.25f, allowedLedgeIds = setOf("home_recent_pill"))
+        val homePill = reg.ledges.first { it.id == "home_recent_pill" }
+        assertTrue(homePill.visAlpha > 0.5f)
+        reg.stepAmbientBuildup(dt = 0.016f, allowedLedgeIds = setOf("mini_player", "nav_pill"))
+        assertEquals(0f, homePill.visAlpha, 1e-6f)
+
+        // Newer stacked sheet owner cannot be hidden by an older sheet's late onDispose
+        reg.updateBounds(
+            id = "sheet_card",
+            leftRootPx = 20f,
+            topRootPx = 460f,
+            rightRootPx = 1060f,
+            heightRootPx = 1400f,
+            cornerRadiusPx = 84f,
+            isVisible = true,
+            ownerToken = sheetOwnerB,
+        )
+        reg.setHidden("sheet_card", sheetOwnerA)
+        assertTrue("newer sheet owner must remain visible", sheet.visible)
     }
 
     @Test

@@ -1342,6 +1342,7 @@ private fun FerricSheetWindowItem(
                             id = "sheet_card",
                             cornerRadius = sheetCorner,
                             yOffsetProvider = { offsetY.value },
+                            alphaProvider = { scrimAlpha.value },
                         )
                     } else {
                         Modifier

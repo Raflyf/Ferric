@@ -166,6 +166,8 @@ class SeasonalLedgeRegistry(
         var visible: Boolean = false
         var visAlpha: Float = 0f
         var yOffsetProvider: (() -> Float)? = null
+        var alphaProvider: (() -> Float)? = null
+        var ownerToken: Any? = null
         val bins = FloatArray(LEDGE_BINS) { idx ->
             val u = idx.toFloat() / (LEDGE_BINS - 1).toFloat()
             (seedFill + 0.14f * sin(u * PI.toFloat() * 3.0f + id.hashCode() * 0.7f))
@@ -173,6 +175,8 @@ class SeasonalLedgeRegistry(
         }
 
         fun effectiveTopRootPx(): Float = topRootPx + (yOffsetProvider?.invoke() ?: 0f)
+
+        fun effectiveAlpha(): Float = (visAlpha * (alphaProvider?.invoke() ?: 1f)).coerceIn(0f, 1f)
 
         fun effectiveCornerPx(): Float {
             val w = (rightRootPx - leftRootPx).coerceAtLeast(0f)
@@ -202,24 +206,39 @@ class SeasonalLedgeRegistry(
         heightRootPx: Float,
         cornerRadiusPx: Float,
         isVisible: Boolean,
-        yOffsetProvider: (() -> Float)?,
+        yOffsetProvider: (() -> Float)? = null,
+        alphaProvider: (() -> Float)? = null,
+        ownerToken: Any? = null,
     ) {
         val w = rightRootPx - leftRootPx
         val entry = findOrCreate(id)
+        val nowVisible = isVisible && w > 24f && topRootPx > 0f
         entry.leftRootPx = leftRootPx
         entry.topRootPx = topRootPx
         entry.rightRootPx = rightRootPx
         entry.heightRootPx = heightRootPx
         entry.cornerRadiusPx = cornerRadiusPx
         entry.yOffsetProvider = yOffsetProvider
-        entry.visible = isVisible && w > 24f && topRootPx > 0f
+        entry.alphaProvider = alphaProvider
+        if (ownerToken != null) {
+            entry.ownerToken = ownerToken
+        }
+        entry.visible = nowVisible
+        if (!nowVisible) {
+            entry.visAlpha = 0f
+        }
     }
 
-    internal fun setHidden(id: String) {
+    internal fun setHidden(id: String, ownerToken: Any? = null) {
         for (i in 0 until ledges.size) {
-            if (ledges[i].id == id) {
-                ledges[i].visible = false
-                ledges[i].yOffsetProvider = null
+            val l = ledges[i]
+            if (l.id == id) {
+                if (ownerToken != null && l.ownerToken !== ownerToken) return
+                l.visible = false
+                l.visAlpha = 0f
+                l.yOffsetProvider = null
+                l.alphaProvider = null
+                l.ownerToken = null
                 return
             }
         }
@@ -321,15 +340,17 @@ class SeasonalLedgeRegistry(
     internal fun stepAmbientBuildup(dt: Float, allowedLedgeIds: Set<String>?) {
         // Progressive accumulation so snowdrifts, petal beds, and autumn leaf piles grow visibly
         // thicker the longer the seasonal effect runs, and recover naturally after brushing.
+        // Hidden or disallowed ledges clear immediately so closed cards/tabs never leave ghost snow.
         val rate = dt * 0.036f
-        val fadeSpeed = (dt * 6.5f).coerceIn(0f, 1f)
+        val fadeInSpeed = (dt * 8.0f).coerceIn(0f, 1f)
         for (i in 0 until ledges.size) {
             val l = ledges[i]
             val active = l.visible && (allowedLedgeIds == null || l.id in allowedLedgeIds)
-            val targetAlpha = if (active) 1f else 0f
-            l.visAlpha += (targetAlpha - l.visAlpha) * fadeSpeed
-            if (l.visAlpha < 0.005f && !active) l.visAlpha = 0f
-            if (!active) continue
+            if (!active) {
+                l.visAlpha = 0f
+                continue
+            }
+            l.visAlpha = (l.visAlpha + (1f - l.visAlpha) * fadeInSpeed).coerceIn(0f, 1f)
             for (b in 0 until LEDGE_BINS) {
                 if (l.bins[b] < MAX_LEDGE_BIN) {
                     l.bins[b] = (l.bins[b] + rate).coerceAtMost(MAX_LEDGE_BIN)
@@ -360,22 +381,25 @@ fun Modifier.reportSeasonalLedge(
     cornerRadius: Dp = 24.dp,
     minTopDp: Dp = 0.dp,
     yOffsetProvider: (() -> Float)? = null,
+    alphaProvider: (() -> Float)? = null,
 ): Modifier = composed {
     val registry = LocalSeasonalLedges.current ?: return@composed this
     val density = LocalDensity.current
     val cornerPx = with(density) { cornerRadius.toPx() }
     val minTopPx = with(density) { minTopDp.toPx() }
     val latestOriginX = remember { floatArrayOf(0f) }
+    val ownerToken = remember { Any() }
     val latestYOffset by rememberUpdatedState(yOffsetProvider)
+    val latestAlpha by rememberUpdatedState(alphaProvider)
 
-    DisposableEffect(registry, id) {
-        onDispose { registry.setHidden(id) }
+    DisposableEffect(registry, id, ownerToken) {
+        onDispose { registry.setHidden(id, ownerToken) }
     }
 
     this
         .onGloballyPositioned { coords ->
             if (!coords.isAttached) {
-                registry.setHidden(id)
+                registry.setHidden(id, ownerToken)
                 return@onGloballyPositioned
             }
             val pos = coords.positionInRoot()
@@ -393,6 +417,8 @@ fun Modifier.reportSeasonalLedge(
                 cornerRadiusPx = cornerPx,
                 isVisible = topUnclipped,
                 yOffsetProvider = latestYOffset,
+                alphaProvider = latestAlpha,
+                ownerToken = ownerToken,
             )
         }
         .pointerInput(registry, id) {
@@ -781,6 +807,7 @@ private fun advancePool(
                     val ledge = ledges.ledges[lIdx]
                     if (!ledge.visible) continue
                     if (allowedLedgeIds != null && ledge.id !in allowedLedgeIds) continue
+                    if (ledge.effectiveAlpha() <= 0.05f) continue
                     val effCorner = ledge.effectiveCornerPx()
                     val inset = effCorner * 0.34f
                     if (curRootX < ledge.leftRootPx + inset || curRootX > ledge.rightRootPx - inset) continue
@@ -868,10 +895,10 @@ private fun DrawScope.drawSeasonalLedges(
 
     for (lIdx in 0 until registry.ledges.size) {
         val ledge = registry.ledges[lIdx]
-        val visAlpha = ledge.visAlpha
+        if (!ledge.visible) continue
+        if (allowedLedgeIds != null && ledge.id !in allowedLedgeIds) continue
+        val visAlpha = ledge.effectiveAlpha()
         if (visAlpha <= 0.01f) continue
-        if (!ledge.visible && visAlpha <= 0.02f) continue
-        if (allowedLedgeIds != null && ledge.id !in allowedLedgeIds && visAlpha <= 0.02f) continue
         val left = ledge.leftRootPx - originX
         val right = ledge.rightRootPx - originX
         val top = ledge.effectiveTopRootPx() - originY

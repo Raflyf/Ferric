@@ -2136,6 +2136,50 @@ fn store_spotify_profile_cache(token_fp: &str, uid: &str, profile: &SpotifyPubli
     );
 }
 
+fn normalize_spotify_image_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    if let Some(id) = trimmed.strip_prefix("spotify:image:") {
+        let clean = id.trim();
+        if !clean.is_empty()
+            && clean.len() <= 128
+            && clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Some(format!("https://i.scdn.co/image/{clean}"));
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("spotify:mosaic:") {
+        let parts: Vec<&str> = rest
+            .split(':')
+            .map(str::trim)
+            .filter(|p| {
+                !p.is_empty()
+                    && p.len() <= 64
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+            .collect();
+        if parts.len() >= 4 {
+            return Some(format!(
+                "https://mosaic.scdn.co/300/{}{}{}{}",
+                parts[0], parts[1], parts[2], parts[3]
+            ));
+        }
+        if let Some(first) = parts.first() {
+            return Some(format!("https://i.scdn.co/image/{first}"));
+        }
+    }
+    None
+}
+
 fn parse_spotify_spclient_profile_json(user_id: &str, val: &Value) -> SpotifyPublicProfile {
     let resolved_id = val
         .get("uri")
@@ -2155,15 +2199,17 @@ fn parse_spotify_spclient_profile_json(user_id: &str, val: &Value) -> SpotifyPub
         .get("image_url")
         .or_else(|| val.get("imageUrl"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| s.starts_with("https://"))
-        .map(ToOwned::to_owned)
+        .and_then(normalize_spotify_image_uri)
         .or_else(|| pick_best_cover_url(val.get("images")));
     let followers_count = val
         .get("followers_count")
         .and_then(Value::as_u64)
         .or_else(|| val.pointer("/followers/total").and_then(Value::as_u64))
         .unwrap_or(0);
+    let is_following = val
+        .get("is_following")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let profile_url = format!(
         "https://open.spotify.com/user/{}",
         percent_encode_query(&resolved_id)
@@ -2194,9 +2240,7 @@ fn parse_spotify_spclient_profile_json(user_id: &str, val: &Value) -> SpotifyPub
             let cover_url = item
                 .get("image_url")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| s.starts_with("https://"))
-                .map(ToOwned::to_owned)
+                .and_then(normalize_spotify_image_uri)
                 .or_else(|| pick_best_cover_url(item.get("images")));
             let track_count = item
                 .get("tracks_count")
@@ -2228,7 +2272,7 @@ fn parse_spotify_spclient_profile_json(user_id: &str, val: &Value) -> SpotifyPub
         avatar_url,
         followers_count,
         profile_url,
-        is_following: false,
+        is_following,
         playlists,
     }
 }
@@ -2532,7 +2576,74 @@ pub fn fetch_spotify_user_profile(
     }
 }
 
+fn spclient_follow_target_uris(
+    agent: &ureq::Agent,
+    access_token: &str,
+    client_token: &mut String,
+    target_uris: &[String],
+    follow: bool,
+) -> Result<bool, SpotifyWebSyncError> {
+    let payload = json!({ "target_uris": target_uris }).to_string();
+    for host in [
+        "https://spclient.wg.spotify.com",
+        "https://guc-spclient.spotify.com",
+    ] {
+        let url = format!("{host}/socialgraph/v2/following?format=json");
+        for attempt in 0..2 {
+            let res = if follow {
+                let mut req = agent
+                    .post(&url)
+                    .header("Authorization", &format!("Bearer {access_token}"))
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://open.spotify.com")
+                    .header("Referer", "https://open.spotify.com/")
+                    .header("User-Agent", SPOTIFY_WEB_UA);
+                if !client_token.is_empty() {
+                    req = req.header("client-token", client_token.as_str());
+                }
+                req.send(payload.as_bytes())
+            } else {
+                let mut req = agent
+                    .delete(&url)
+                    .header("Authorization", &format!("Bearer {access_token}"))
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://open.spotify.com")
+                    .header("Referer", "https://open.spotify.com/")
+                    .header("User-Agent", SPOTIFY_WEB_UA);
+                if !client_token.is_empty() {
+                    req = req.header("client-token", client_token.as_str());
+                }
+                req.force_send_body().send(payload.as_bytes())
+            };
+            let Ok(resp) = res else {
+                break;
+            };
+            let status = resp.status().as_u16();
+            if status == 401 {
+                return Err(SpotifyWebSyncError::AuthExpired);
+            }
+            if status == 403 && attempt == 0 {
+                invalidate_cached_client_token();
+                if let Ok(fresh) = fetch_client_token(agent) {
+                    *client_token = fresh;
+                    continue;
+                }
+                break;
+            }
+            if (200..300).contains(&status) {
+                return Ok(true);
+            }
+            break;
+        }
+    }
+    Ok(false)
+}
+
 /// Follow or unfollow another Spotify user on the signed-in Spotify account.
+/// Uses Spotify Web Player's `spclient` Social Graph v2 first to avoid aggressive HTTP 429 limits
+/// on public REST `/v1/me/following`, falling back to REST only when not in 429 cooldown.
 pub fn set_spotify_follow_user(
     access_token: &str,
     raw_user_or_url: &str,
@@ -2542,7 +2653,27 @@ pub fn set_spotify_follow_user(
         SpotifyWebSyncError::FallbackToRest("Invalid Spotify user ID".to_string())
     })?;
     let agent = pathfinder_agent();
-    let mut client_token = fetch_client_token(&agent)?;
+    let mut client_token = fetch_client_token(&agent).unwrap_or_default();
+    let target_uris = vec![format!("spotify:user:{uid}")];
+    if spclient_follow_target_uris(
+        &agent,
+        access_token,
+        &mut client_token,
+        &target_uris,
+        follow,
+    )? {
+        invalidate_spotify_profile_cache(&uid);
+        return Ok(());
+    }
+    if is_spotify_rest_in_429_cooldown() {
+        return Err(SpotifyWebSyncError::FallbackToRest(
+            "Spotify temporarily rate-limited follow actions. Wait a moment and try again."
+                .to_string(),
+        ));
+    }
+    if client_token.is_empty() {
+        client_token = fetch_client_token(&agent)?;
+    }
     let url = format!(
         "https://api.spotify.com/v1/me/following?type=user&ids={}",
         percent_encode_query(&uid)
@@ -2571,7 +2702,17 @@ pub fn follow_spotify_playlist(
         SpotifyWebSyncError::FallbackToRest("Invalid Spotify playlist ID".to_string())
     })?;
     let agent = pathfinder_agent();
-    let mut client_token = fetch_client_token(&agent)?;
+    let mut client_token = fetch_client_token(&agent).unwrap_or_default();
+    let target_uris = vec![format!("spotify:playlist:{pid}")];
+    if spclient_follow_target_uris(&agent, access_token, &mut client_token, &target_uris, true)? {
+        return Ok(());
+    }
+    if is_spotify_rest_in_429_cooldown() {
+        return Ok(());
+    }
+    if client_token.is_empty() {
+        client_token = fetch_client_token(&agent)?;
+    }
     let url = format!("https://api.spotify.com/v1/playlists/{pid}/followers");
     let _ = spotify_rest_json(
         &agent,
@@ -2742,9 +2883,7 @@ fn parse_spotify_spclient_follows_json(val: &Value) -> Vec<SpotifyFollowUser> {
             .get("image_url")
             .or_else(|| entry.get("imageUrl"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| s.starts_with("https://"))
-            .map(ToOwned::to_owned)
+            .and_then(normalize_spotify_image_uri)
             .or_else(|| pick_best_cover_url(entry.get("images")));
         let followers_count = entry
             .get("followers_count")
@@ -3379,5 +3518,45 @@ mod tests {
         assert!(cached_spotify_profile(&fp_b, "cachetestuser").is_none());
         invalidate_spotify_profile_cache("CACHETESTUSER");
         assert!(cached_spotify_profile(&fp_a, "cachetestuser").is_none());
+    }
+
+    #[test]
+    fn normalizes_spotify_image_and_mosaic_uris_in_spclient_profiles() {
+        assert_eq!(
+            normalize_spotify_image_uri("spotify:image:ab67706c0000da84123456"),
+            Some("https://i.scdn.co/image/ab67706c0000da84123456".to_string())
+        );
+        assert_eq!(
+            normalize_spotify_image_uri("spotify:mosaic:aaa1:bbb2:ccc3:ddd4"),
+            Some("https://mosaic.scdn.co/300/aaa1bbb2ccc3ddd4".to_string())
+        );
+        assert_eq!(normalize_spotify_image_uri("spotify:image:../evil"), None);
+        assert_eq!(normalize_spotify_image_uri("javascript:alert(1)"), None);
+
+        let sp = parse_spotify_spclient_profile_json(
+            "djea",
+            &json!({
+                "uri": "spotify:user:djea",
+                "name": "d'jea",
+                "image_url": "spotify:image:avatar123",
+                "followers_count": 5,
+                "is_following": true,
+                "public_playlists": [{
+                    "uri": "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M",
+                    "name": "Pembubaran",
+                    "image_url": "spotify:mosaic:aa:bb:cc:dd",
+                    "owner_name": "d'jea"
+                }]
+            }),
+        );
+        assert!(sp.is_following);
+        assert_eq!(
+            sp.avatar_url.as_deref(),
+            Some("https://i.scdn.co/image/avatar123")
+        );
+        assert_eq!(
+            sp.playlists[0].cover_url.as_deref(),
+            Some("https://mosaic.scdn.co/300/aabbccdd")
+        );
     }
 }

@@ -1,5 +1,6 @@
 package dev.livelydesk.ferric
 
+import dev.livelydesk.ferric.core.humanizeUiError
 import dev.livelydesk.ferric.ui.components.SeasonalLedgeRegistry
 import dev.livelydesk.ferric.ui.components.ambientEffectLabel
 import dev.livelydesk.ferric.ui.components.effectiveAmbientEffect
@@ -149,6 +150,18 @@ class SeasonalAmbientTest {
         )
         reg.setHidden("sheet_card", sheetOwnerA)
         assertTrue("newer sheet owner must remain visible", sheet.visible)
+    }
+
+    @Test
+    fun humanizeUiErrorStripsUniffiReasonAndControllerPrefixes() {
+        assertEquals(
+            "Too many requests right now. Wait a moment and try again.",
+            humanizeUiError("reason=Too many requests right now. Wait a moment and try again."),
+        )
+        assertEquals(
+            "Invalid Spotify user ID or profile link (expected open.spotify.com/user/<id>)",
+            humanizeUiError("reason=controller state error: Invalid Spotify user ID or profile link (expected open.spotify.com/user/<id>)"),
+        )
     }
 
     @Test

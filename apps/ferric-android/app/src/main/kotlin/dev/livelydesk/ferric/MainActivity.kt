@@ -1510,6 +1510,7 @@ private fun FerricMainShell(
             else -> 88.dp
         }
         val snackBackdrop = when {
+            showSocialSheet || showRecapSheet || showShareCardSheet -> null
             showFullPlayer && fullPlayerBackdrop.hasRecorded -> fullPlayerBackdrop
             hasActiveSheets && sheetBackdrop.hasRecorded -> sheetBackdrop
             !showFullPlayer && backdropState.hasRecorded -> backdropState

@@ -2881,7 +2881,11 @@ private fun SpotifyProfileDetailView(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "${pl.trackCount} songs · by ${pl.ownerName}",
+                            text = if (pl.trackCount > 0u) {
+                                "${pl.trackCount} songs · by ${pl.ownerName}"
+                            } else {
+                                "Public playlist · by ${pl.ownerName}"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.textSecondary,
                         )

@@ -85,16 +85,33 @@ import uniffi.ferric_mobile_ffi.FfiTrackSource
 import uniffi.ferric_mobile_ffi.FfiVideoStreamsState
 
 internal fun humanizeUiError(raw: String?, context: String? = null): String {
-    val firstLine = raw.orEmpty()
-        .trim()
-        .removePrefix("provider error:")
-        .removePrefix("network request failed:")
-        .removePrefix("io error:")
+    var cleaned = raw.orEmpty()
         .trim()
         .lineSequence()
         .firstOrNull()
         ?.trim()
         .orEmpty()
+    val prefixes = listOf(
+        "reason=",
+        "controller state error:",
+        "provider error:",
+        "network request failed:",
+        "io error:",
+        "database error:",
+        "operationfailed:",
+        "ferricerror:",
+    )
+    var stripped = true
+    while (stripped && cleaned.isNotEmpty()) {
+        stripped = false
+        for (prefix in prefixes) {
+            if (cleaned.startsWith(prefix, ignoreCase = true)) {
+                cleaned = cleaned.substring(prefix.length).trim()
+                stripped = true
+            }
+        }
+    }
+    val firstLine = cleaned
     if (firstLine.isEmpty()) {
         return if (!context.isNullOrBlank()) {
             "Couldn't $context. Please try again."
@@ -3545,10 +3562,18 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun lookupSpotifyUserProfile(rawInput: String) {
+        val trimmed = rawInput.trim()
+        val effectiveInput = trimmed.ifEmpty {
+            _uiState.value.accountStatus.spotifyUserId.trim()
+        }
+        if (effectiveInput.isEmpty()) {
+            postToast("Paste a Spotify user link (open.spotify.com/user/<id>) or username first")
+            return
+        }
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             _socialState.update { it.copy(isLoading = true) }
-            runCatching { handle.spotifyLookupUserProfile(rawInput) }
+            runCatching { handle.spotifyLookupUserProfile(effectiveInput) }
                 .onSuccess { prof ->
                     _socialState.update {
                         it.copy(

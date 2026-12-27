@@ -65,6 +65,7 @@ import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
 import dev.livelydesk.ferric.ui.theme.FerricSlimSlider
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
+import dev.livelydesk.ferric.ui.theme.ferricPressableScale
 import uniffi.ferric_mobile_ffi.FfiThemeConfig
 
 private data class ThemePresetCardSpec(
@@ -197,6 +198,7 @@ fun ThemeStudioSheet(
                     Box(
                         modifier = Modifier
                             .width(146.dp)
+                            .ferricPressableScale(0.96f)
                             .ferricGlassSurface(
                                 palette = palette,
                                 cornerRadius = palette.cornerRadiusDp,
@@ -267,7 +269,7 @@ fun ThemeStudioSheet(
                         )
                     }
                 }
-                val previewLedges = remember { SeasonalLedgeRegistry(initialFill = 1.05f) }
+                val previewLedges = remember { SeasonalLedgeRegistry(initialFill = 0.78f) }
                 androidx.compose.runtime.CompositionLocalProvider(LocalSeasonalLedges provides previewLedges) {
                     Box(
                         modifier = Modifier

@@ -1,6 +1,10 @@
 package dev.livelydesk.ferric.ui.theme
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -12,11 +16,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -58,8 +69,37 @@ data class FerricVisualPalette(
     val playerLayout: String = "liquid_glass",
 )
 
-val FerricEaseOut = CubicBezierEasing(0.25f, 0.08f, 0.18f, 1.0f)
-const val FERRIC_MOTION_MS = 300
+val FerricEaseOut = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
+const val FERRIC_MOTION_MS = 280
+val FerricSheetSpring = spring<Float>(dampingRatio = 0.86f, stiffness = 420f)
+val FerricDockSpring = spring<Float>(dampingRatio = 0.82f, stiffness = 380f)
+val FerricTapSpring = spring<Float>(dampingRatio = 0.72f, stiffness = 560f)
+
+/**
+ * Tactile GPU-only spring press micro-interaction that observes presses on `Initial` pass without
+ * consuming gestures, keeping clickable/draggable targets completely responsive.
+ */
+fun Modifier.ferricPressableScale(pressedScale: Float = 0.96f): Modifier = composed {
+    var pressed by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) pressedScale else 1f,
+        animationSpec = FerricTapSpring,
+        label = "ferric_press_scale",
+    )
+    this
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+        .pointerInput(Unit) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    pressed = event.changes.any { it.pressed }
+                }
+            }
+        }
+}
 
 val LocalFerricPalette = compositionLocalOf { FerricVisualPalette() }
 
@@ -365,8 +405,39 @@ fun FerricTheme(
     } else {
         null
     }
-    val palette = remember(themeConfig, effectiveCoverShade) {
+    val targetPalette = remember(themeConfig, effectiveCoverShade) {
         buildVisualPalette(themeConfig, effectiveCoverShade ?: CoverShadeColors())
+    }
+    val colorAnimSpec = remember { tween<Color>(durationMillis = 300, easing = FerricEaseOut) }
+    val animCanvas by animateColorAsState(targetPalette.canvas, colorAnimSpec, label = "theme_canvas")
+    val animSurface by animateColorAsState(targetPalette.surface, colorAnimSpec, label = "theme_surface")
+    val animElevated by animateColorAsState(targetPalette.elevated, colorAnimSpec, label = "theme_elevated")
+    val animBorder by animateColorAsState(targetPalette.border, colorAnimSpec, label = "theme_border")
+    val animTextPrimary by animateColorAsState(targetPalette.textPrimary, colorAnimSpec, label = "theme_text_primary")
+    val animTextSecondary by animateColorAsState(targetPalette.textSecondary, colorAnimSpec, label = "theme_text_secondary")
+    val animAccent by animateColorAsState(targetPalette.accent, colorAnimSpec, label = "theme_accent")
+    val animGlassTint by animateColorAsState(targetPalette.glassTint, colorAnimSpec, label = "theme_glass_tint")
+    val palette = remember(
+        targetPalette,
+        animCanvas,
+        animSurface,
+        animElevated,
+        animBorder,
+        animTextPrimary,
+        animTextSecondary,
+        animAccent,
+        animGlassTint,
+    ) {
+        targetPalette.copy(
+            canvas = animCanvas,
+            surface = animSurface,
+            elevated = animElevated,
+            border = animBorder,
+            textPrimary = animTextPrimary,
+            textSecondary = animTextSecondary,
+            accent = animAccent,
+            glassTint = animGlassTint,
+        )
     }
     val scheme = remember(
         palette.isLight,

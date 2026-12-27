@@ -739,53 +739,70 @@ live_design! {
                 if (width < 24.0 || ledge.z < 1.0) {
                     return vec4(0.0, 0.0, 0.0, 0.0);
                 }
-                // Distance above the top rim of the UI bar/pill (dy > 0 is above the rim)
-                let dy = ledge.z - px.y;
-                if (dy < -4.0 || dy > 28.0) {
-                    return vec4(0.0, 0.0, 0.0, 0.0);
-                }
                 let x_in = px.x - ledge.x;
                 if (x_in < -4.0 || x_in > width + 4.0) {
                     return vec4(0.0, 0.0, 0.0, 0.0);
                 }
-                let corner = max(ledge.w * 1.4, 8.0);
-                let end_taper = smoothstep(0.0, corner, x_in) * smoothstep(0.0, corner, width - x_in);
+                // Follow the rounded top corner arc so accumulated snow/petals sit flush on curved rims
+                let r = min(ledge.w, width * 0.45);
+                let dx_corner = max(max(r - x_in, x_in - (width - r)), 0.0);
+                let corner_drop = if r > 0.5 {
+                    let cd = min(dx_corner, r);
+                    r - sqrt(max(r * r - cd * cd, 0.0))
+                } else {
+                    0.0
+                };
+                // Distance above the true curved top rim (dy > 0 is above the rim)
+                let dy = (ledge.z + corner_drop) - px.y;
+                if (dy < -5.0 || dy > 22.0) {
+                    return vec4(0.0, 0.0, 0.0, 0.0);
+                }
+                let inset = r * 0.34;
+                let corner = max(r * 1.25, 10.0);
+                let end_taper = smoothstep(inset, inset + corner, x_in)
+                    * smoothstep(inset, inset + corner, width - x_in);
                 if (end_taper <= 0.005) {
                     return vec4(0.0, 0.0, 0.0, 0.0);
                 }
                 // Interactive mouse-brush dip: cursor gently parts snow/petals/leaves along the ledge
                 let b_dx = px.x - self.brush_x;
-                let b_dy = ledge.z - self.brush_y;
+                let b_dy = (ledge.z + corner_drop) - self.brush_y;
                 let brush_dip = exp(-(b_dx * b_dx) / 2200.0) * exp(-(b_dy * b_dy) / 1800.0) * self.brush_amt;
-                let lvl = clamp(self.accum * (1.0 - brush_dip * 0.94), 0.0, 1.85);
+                let lvl = clamp(self.accum * (1.0 - brush_dip * 0.94), 0.0, 1.45);
                 let inten = clamp(self.intensity, 0.20, 1.0);
 
                 if (eff < 1.5) {
-                    // 1: Snowfall — progressively growing lush pillowy snowdrift hugging the rounded rim
-                    let drift_shape = 5.4
-                        + 2.35 * sin(x_in * 0.034 + seed)
-                        + 1.45 * sin(x_in * 0.091 - seed * 2.1)
-                        + 0.78 * sin(x_in * 0.21 + seed * 3.7);
-                    let h_px = drift_shape * end_taper * lvl * (0.64 + 0.36 * inten);
-                    // Subtle icy-blue underside lip hugging just over the bar's top rim
-                    let lip = smoothstep(-2.4, 0.3, dy) * smoothstep(2.0, -0.4, dy) * end_taper * smoothstep(0.18, 0.85, lvl) * 0.42;
-                    let top_edge = smoothstep(h_px + 1.25, h_px - 0.85, dy);
-                    let bot_edge = smoothstep(-1.6, 0.7, dy);
+                    // 1: Snowfall — sculpted, softly feathered snow cap hugging the curved top rim
+                    let drift_shape = 3.2
+                        + 1.35 * sin(x_in * 0.032 + seed)
+                        + 0.78 * sin(x_in * 0.085 - seed * 2.1)
+                        + 0.40 * sin(x_in * 0.19 + seed * 3.7);
+                    let h_px = drift_shape * end_taper * lvl * (0.68 + 0.32 * inten);
+                    let drape = (1.4 + 0.9 * (0.5 + 0.5 * sin(x_in * 0.068 + seed * 1.4))) * end_taper * min(lvl, 1.2);
+                    // Subtle contact ambient occlusion tucked underneath the draping frost lip
+                    let ao = smoothstep(-drape - 2.4, -drape * 0.4, dy)
+                        * smoothstep(0.6, -drape * 0.3, dy)
+                        * end_taper
+                        * smoothstep(0.16, 0.75, lvl)
+                        * mix(0.28, 0.18, self.light_mode);
+                    let top_edge = smoothstep(h_px + 1.35, h_px - 0.95, dy);
+                    let bot_edge = smoothstep(-drape - 0.8, 0.55, dy);
                     let mask = top_edge * bot_edge;
-                    if (mask <= 0.004 && lip <= 0.004) {
+                    if (mask <= 0.004 && ao <= 0.004) {
                         return vec4(0.0, 0.0, 0.0, 0.0);
                     }
-                    let crest = clamp(dy / max(h_px, 0.9), 0.0, 1.0);
+                    let crest = clamp((dy + drape) / max(h_px + drape, 0.9), 0.0, 1.0);
                     let spark_n = self.h21(vec2(floor(x_in * 0.22), floor(seed * 10.0)));
                     let spark_w = max(0.0, sin(t * 2.4 + spark_n * 18.0));
-                    let glint = spark_w * spark_w * spark_w * spark_w * smoothstep(0.58, 1.0, crest) * step(0.76, spark_n);
-                    let dark_c = mix(vec3(0.56, 0.77, 0.98), vec3(0.98, 0.995, 1.0), smoothstep(0.0, 0.66, crest));
-                    let light_c = mix(vec3(0.38, 0.56, 0.78), vec3(0.95, 0.98, 1.0), smoothstep(0.0, 0.62, crest));
-                    let snow_rgb = clamp(mix(dark_c, light_c, self.light_mode) + vec3(0.16, 0.18, 0.22) * glint, 0.0, 1.0);
-                    let lip_rgb = mix(vec3(0.50, 0.72, 0.95), vec3(0.36, 0.52, 0.74), self.light_mode);
-                    let body_a = clamp(mask * (0.90 * inten + 0.10), 0.0, 0.96);
-                    let total_a = clamp(max(body_a, lip), 0.0, 0.96);
-                    let out_c = mix(lip_rgb, snow_rgb, clamp(body_a / max(total_a, 0.001), 0.0, 1.0));
+                    let glint = spark_w * spark_w * spark_w * spark_w * smoothstep(0.62, 1.0, crest) * step(0.80, spark_n);
+                    let dark_c = mix(vec3(0.58, 0.76, 0.95), vec3(0.99, 0.995, 1.0), smoothstep(0.08, 0.72, crest));
+                    let light_c = mix(vec3(0.54, 0.70, 0.88), vec3(0.98, 0.99, 1.0), smoothstep(0.08, 0.68, crest));
+                    let snow_rgb = clamp(mix(dark_c, light_c, self.light_mode) + vec3(0.12, 0.14, 0.18) * glint, 0.0, 1.0);
+                    let ao_rgb = mix(vec3(0.04, 0.07, 0.14), vec3(0.22, 0.30, 0.44), self.light_mode);
+                    let lip_fade = smoothstep(-drape - 0.5, 0.6, dy);
+                    let body_a = clamp(mask * (0.20 + 0.72 * lip_fade) * (0.82 * inten + 0.14), 0.0, 0.92);
+                    let total_a = clamp(max(body_a, ao), 0.0, 0.92);
+                    let out_c = mix(ao_rgb, snow_rgb, clamp(body_a / max(total_a, 0.001), 0.0, 1.0));
                     return vec4(out_c * total_a, total_a);
                 } else if (eff < 2.5) {
                     // 2: Sakura — 2-tier progressively thickening bed of cherry blossom petals along the rim

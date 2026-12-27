@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -565,12 +566,12 @@ fun FloatingLiquidGlassDock(
     val compactMode = isCollapsed
     val morphFraction by animateFloatAsState(
         targetValue = if (compactMode) 1f else 0f,
-        animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut),
+        animationSpec = dev.livelydesk.ferric.ui.theme.FerricDockSpring,
         label = "dock_morph_fraction",
     )
     val miniVisible by animateFloatAsState(
         targetValue = if (hasActiveTrack) 1f else 0f,
-        animationSpec = tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut),
+        animationSpec = dev.livelydesk.ferric.ui.theme.FerricDockSpring,
         label = "mini_player_visible",
     )
 
@@ -800,15 +801,15 @@ private fun FloatingNavPill(
     val animatedCenterPx by animateFloatAsState(
         targetValue = targetCenterPx,
         animationSpec = if (isDragging) {
-            tween(durationMillis = 32)
+            tween(durationMillis = 28)
         } else {
-            tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)
+            spring(dampingRatio = 0.80f, stiffness = 460f)
         },
         label = "nav_lens_center",
     )
     val dragFocus by animateFloatAsState(
         targetValue = if (isDragging) 1f else 0f,
-        animationSpec = tween(durationMillis = 220, easing = FerricEaseOut),
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f),
         label = "nav_drag_focus",
     )
 

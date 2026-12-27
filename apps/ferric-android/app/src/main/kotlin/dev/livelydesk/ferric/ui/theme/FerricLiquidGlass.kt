@@ -11,7 +11,11 @@ import android.os.Looper
 import androidx.compose.ui.draw.drawBehind
 import androidx.activity.compose.BackHandler
 import androidx.annotation.RequiresApi
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -92,6 +96,7 @@ import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -105,7 +110,9 @@ import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import dev.livelydesk.ferric.ui.components.reportSeasonalLedge
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import kotlinx.coroutines.CoroutineStart
@@ -1155,12 +1162,14 @@ fun FerricSheetPortalOverlay(
     )
 
     Box(modifier = Modifier.fillMaxSize()) {
-        host.entries.forEach { entry ->
+        val lastIdx = host.entries.lastIndex
+        host.entries.forEachIndexed { idx, entry ->
             key(entry) {
                 FerricSheetWindowItem(
                     entry = entry,
                     sheetBackdrop = sheetBackdrop,
                     palette = palette,
+                    isTopSheet = idx == lastIdx,
                 )
             }
         }
@@ -1172,6 +1181,7 @@ private fun FerricSheetWindowItem(
     entry: FerricSheetEntry,
     sheetBackdrop: FerricBackdropState,
     palette: FerricVisualPalette,
+    isTopSheet: Boolean,
 ) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
@@ -1179,60 +1189,82 @@ private fun FerricSheetWindowItem(
     val screenHeightPx = with(density) { config.screenHeightDp.dp.toPx() }.coerceAtLeast(1200f)
     val maxSheetHeight = (config.screenHeightDp * 0.88f).dp
     val dismissThresholdPx = with(density) { 88.dp.toPx() }
+    val maxRubberPullPx = with(density) { 14.dp.toPx() }
+    val initialOffsetPx = min(screenHeightPx * 0.44f, with(density) { 420.dp.toPx() })
 
-    val offsetY = remember(entry) { Animatable(screenHeightPx * 0.55f) }
+    val offsetY = remember(entry) { Animatable(initialOffsetPx) }
     val scrimAlpha = remember(entry) { Animatable(0f) }
     var sheetHeightPx by remember(entry) { mutableFloatStateOf(screenHeightPx * 0.60f) }
     var isClosing by remember(entry) { mutableStateOf(false) }
+    var isDraggingSheet by remember(entry) { mutableStateOf(false) }
 
-    val dismissAnimated: () -> Unit = remember(entry) {
-        {
+    val dismissAnimated: (Float) -> Unit = remember(entry) {
+        { velocityY ->
             if (!isClosing) {
                 isClosing = true
+                isDraggingSheet = false
+                val durMs = if (velocityY > 1400f) 150 else 200
                 scope.launch {
                     coroutineScope {
-                        launch { offsetY.animateTo(sheetHeightPx + 120f, tween(180, easing = FerricEaseOut)) }
-                        launch { scrimAlpha.animateTo(0f, tween(160, easing = FerricEaseOut)) }
+                        launch {
+                            offsetY.animateTo(
+                                targetValue = sheetHeightPx + 120f,
+                                animationSpec = tween(durMs, easing = FastOutLinearInEasing),
+                                initialVelocity = velocityY.coerceAtLeast(0f),
+                            )
+                        }
+                        launch { scrimAlpha.animateTo(0f, tween(durMs, easing = FerricEaseOut)) }
                     }
                     entry.onDismiss()
                 }
             }
         }
     }
-    SideEffect { entry.requestClose = dismissAnimated }
+    SideEffect { entry.requestClose = { dismissAnimated(0f) } }
 
     LaunchedEffect(entry) {
         coroutineScope {
-            launch { offsetY.animateTo(0f, tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) }
-            launch { scrimAlpha.animateTo(1f, tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)) }
+            launch { offsetY.animateTo(0f, FerricSheetSpring) }
+            launch { scrimAlpha.animateTo(1f, tween(durationMillis = 240, easing = FerricEaseOut)) }
         }
     }
 
-    val applyDragDelta: (Float) -> Float = remember(entry) {
+    val applyDragDelta: (Float) -> Float = remember(entry, maxRubberPullPx) {
         { deltaY ->
             if (isClosing) {
                 0f
             } else {
-                val next = (offsetY.value + deltaY).coerceAtLeast(0f)
-                val consumed = next - offsetY.value
+                isDraggingSheet = true
+                val cur = offsetY.value
+                val next = if (cur + deltaY < 0f) {
+                    (cur + deltaY * 0.16f).coerceIn(-maxRubberPullPx, 0f)
+                } else {
+                    cur + deltaY
+                }
+                val consumed = next - cur
                 if (consumed != 0f) {
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         offsetY.snapTo(next)
                     }
                 }
-                consumed
+                if (deltaY < 0f && cur <= 0f) deltaY else consumed
             }
         }
     }
 
     val releaseDrag: (Float) -> Unit = remember(entry) {
         { velocityY ->
-            if (!isClosing && offsetY.value > 0f) {
-                if (offsetY.value > dismissThresholdPx || velocityY > 650f) {
-                    dismissAnimated()
+            isDraggingSheet = false
+            if (!isClosing && offsetY.value != 0f) {
+                if (offsetY.value > dismissThresholdPx || (offsetY.value > 24f && velocityY > 650f)) {
+                    dismissAnimated(velocityY)
                 } else {
                     scope.launch {
-                        offsetY.animateTo(0f, tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut))
+                        offsetY.animateTo(
+                            targetValue = 0f,
+                            animationSpec = FerricSheetSpring,
+                            initialVelocity = velocityY,
+                        )
                     }
                 }
             }
@@ -1272,6 +1304,11 @@ private fun FerricSheetWindowItem(
     var sheetRestOffset by remember(entry) { mutableStateOf(Offset.Zero) }
     val legacySheetScrim = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) 0.42f else 0.26f
     val scrimMaxAlpha = if (palette.isLiquidGlass) legacySheetScrim else 0.48f
+    val handleWidth by animateDpAsState(
+        targetValue = if (isDraggingSheet) 56.dp else 42.dp,
+        animationSpec = tween(durationMillis = 180, easing = FerricEaseOut),
+        label = "sheet_handle_width",
+    )
 
     Box(modifier = Modifier.fillMaxSize()) {
         // 1. Sharp unblurred underlying screen softly dimmed behind the optical glass lens
@@ -1285,7 +1322,7 @@ private fun FerricSheetWindowItem(
                 .clickable(
                     interactionSource = dismissInteraction,
                     indication = null,
-                    onClick = dismissAnimated,
+                    onClick = { dismissAnimated(0f) },
                 ),
         )
 
@@ -1299,6 +1336,17 @@ private fun FerricSheetWindowItem(
                 .imePadding()
                 .padding(bottom = if (palette.isLiquidGlass) 8.dp else 0.dp)
                 .heightIn(max = maxSheetHeight)
+                .then(
+                    if (isTopSheet) {
+                        Modifier.reportSeasonalLedge(
+                            id = "sheet_card",
+                            cornerRadius = sheetCorner,
+                            yOffsetProvider = { offsetY.value },
+                        )
+                    } else {
+                        Modifier
+                    },
+                )
                 .onGloballyPositioned { coords ->
                     sheetRestOffset = coords.positionInRoot()
                 }
@@ -1308,7 +1356,12 @@ private fun FerricSheetWindowItem(
                 modifier = Modifier
                     .fillMaxWidth()
                     .graphicsLayer {
-                        translationY = offsetY.value.coerceAtLeast(0f)
+                        val curY = offsetY.value
+                        translationY = curY
+                        val dragFrac = (curY / sheetHeightPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        val sc = 1f - dragFrac * 0.018f
+                        scaleX = sc
+                        scaleY = sc
                     }
                     .nestedScroll(nestedScrollConnection)
                     .draggable(
@@ -1337,7 +1390,7 @@ private fun FerricSheetWindowItem(
                                     screenOffsetProvider = {
                                         Offset(
                                             x = sheetRestOffset.x,
-                                            y = sheetRestOffset.y + offsetY.value.coerceAtLeast(0f),
+                                            y = sheetRestOffset.y + offsetY.value,
                                         )
                                     },
                                 ),
@@ -1368,14 +1421,14 @@ private fun FerricSheetWindowItem(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .width(42.dp)
+                                    .width(handleWidth)
                                     .height(4.dp)
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(
                                         if (palette.isLiquidGlass) {
-                                            Color.White.copy(alpha = 0.62f)
+                                            Color.White.copy(alpha = if (isDraggingSheet) 0.86f else 0.62f)
                                         } else {
-                                            palette.textSecondary.copy(alpha = 0.45f)
+                                            palette.textSecondary.copy(alpha = if (isDraggingSheet) 0.72f else 0.45f)
                                         },
                                     ),
                             )
@@ -1552,53 +1605,56 @@ fun FerricChoicePill(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalFerricPalette.current
-    if (selected) {
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = palette.accent,
-            border = BorderStroke(1.dp, palette.accent),
-            modifier = modifier
-                .height(34.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .clickable(onClick = onClick),
-        ) {
-            Box(
-                modifier = Modifier.padding(horizontal = 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = if (palette.isLight) Color.White else Color.Black,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+    val haptic = LocalHapticFeedback.current
+    val animSpec = remember { tween<Color>(durationMillis = 200, easing = FerricEaseOut) }
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) {
+            palette.accent
+        } else if (palette.isLiquidGlass && !palette.isLight) {
+            Color.White.copy(alpha = 0.08f)
+        } else {
+            palette.elevated
+        },
+        animationSpec = animSpec,
+        label = "choice_pill_bg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) palette.accent else palette.border,
+        animationSpec = animSpec,
+        label = "choice_pill_border",
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (selected) {
+            if (palette.isLight) Color.White else Color.Black
+        } else {
+            palette.textPrimary
+        },
+        animationSpec = animSpec,
+        label = "choice_pill_text",
+    )
+    val pillShape = RoundedCornerShape(999.dp)
+    Box(
+        modifier = modifier
+            .height(34.dp)
+            .ferricPressableScale(0.95f)
+            .clip(pillShape)
+            .background(bgColor)
+            .border(1.dp, borderColor, pillShape)
+            .clickable {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
             }
-        }
-    } else {
-        Box(
-            modifier = modifier
-                .height(34.dp)
-                .ferricGlassSurface(
-                    palette = palette,
-                    cornerRadius = 999.dp,
-                    tier = GlassTier.FROSTED_PANEL,
-                    fallbackColor = palette.elevated,
-                )
-                .clickable(onClick = onClick)
-                .padding(horizontal = 14.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Medium,
-                color = palette.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1616,12 +1672,24 @@ fun FerricSlimSlider(
 ) {
     val palette = LocalFerricPalette.current
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val thumbRPx = with(density) { 7.dp.toPx() }
     val currentOnChange by rememberUpdatedState(onValueChange)
     val currentOnFinished by rememberUpdatedState(onValueChangeFinished)
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1e-5f)
     val frac = ((value - valueRange.start) / span).coerceIn(0f, 1f)
     var trackWidthPx by remember { mutableIntStateOf(1) }
+    var isDragging by remember { mutableStateOf(false) }
+    val thumbScale by animateFloatAsState(
+        targetValue = if (isDragging) 1.32f else 1.0f,
+        animationSpec = FerricTapSpring,
+        label = "slider_thumb_scale",
+    )
+    val haloAlpha by animateFloatAsState(
+        targetValue = if (isDragging) 0.24f else 0f,
+        animationSpec = tween(durationMillis = 160, easing = FerricEaseOut),
+        label = "slider_halo_alpha",
+    )
 
     fun computeForX(x: Float): Float {
         val usable = (trackWidthPx.toFloat() - thumbRPx * 2f).coerceAtLeast(1f)
@@ -1648,45 +1716,62 @@ fun FerricSlimSlider(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
+                    isDragging = true
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     var lastEmitted = computeForX(down.position.x)
                     currentOnChange(lastEmitted)
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
-                        if (change == null || !change.pressed || event.changes.none { it.pressed }) {
-                            currentOnFinished?.invoke()
-                            break
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                            if (change == null || !change.pressed || event.changes.none { it.pressed }) {
+                                currentOnFinished?.invoke()
+                                break
+                            }
+                            change.consume()
+                            val out = computeForX(change.position.x)
+                            if (lastEmitted.isNaN() || abs(out - lastEmitted) > 1e-4f) {
+                                if (steps > 0) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                lastEmitted = out
+                                currentOnChange(out)
+                            }
                         }
-                        change.consume()
-                        val out = computeForX(change.position.x)
-                        if (lastEmitted.isNaN() || abs(out - lastEmitted) > 1e-4f) {
-                            lastEmitted = out
-                            currentOnChange(out)
-                        }
+                    } finally {
+                        isDragging = false
                     }
                 }
             },
     ) {
         val midY = size.height * 0.5f
-        val thumbR = 7.dp.toPx()
-        val usableW = (size.width - thumbR * 2f).coerceAtLeast(1f)
-        val thumbX = thumbR + frac * usableW
+        val baseThumbR = 7.dp.toPx()
+        val thumbR = baseThumbR * thumbScale
+        val usableW = (size.width - baseThumbR * 2f).coerceAtLeast(1f)
+        val thumbX = baseThumbR + frac * usableW
         val strokePx = 4.dp.toPx()
 
         drawLine(
             color = inactiveTrack,
-            start = Offset(thumbR, midY),
-            end = Offset(size.width - thumbR, midY),
+            start = Offset(baseThumbR, midY),
+            end = Offset(size.width - baseThumbR, midY),
             strokeWidth = strokePx,
             cap = StrokeCap.Round,
         )
         drawLine(
             color = palette.accent,
-            start = Offset(thumbR, midY),
+            start = Offset(baseThumbR, midY),
             end = Offset(thumbX, midY),
             strokeWidth = strokePx,
             cap = StrokeCap.Round,
         )
+        if (haloAlpha > 0.01f) {
+            drawCircle(
+                color = palette.accent.copy(alpha = haloAlpha),
+                radius = thumbR * 1.65f,
+                center = Offset(thumbX, midY),
+            )
+        }
         drawCircle(
             color = Color.Black.copy(alpha = 0.28f),
             radius = thumbR + 1.5f,

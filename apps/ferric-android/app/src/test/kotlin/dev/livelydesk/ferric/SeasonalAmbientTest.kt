@@ -3,6 +3,7 @@ package dev.livelydesk.ferric
 import dev.livelydesk.ferric.ui.components.ambientEffectLabel
 import dev.livelydesk.ferric.ui.components.effectiveAmbientEffect
 import dev.livelydesk.ferric.ui.components.formatSeasonalPreviewSubtitle
+import dev.livelydesk.ferric.ui.components.ledgeSurfaceY
 import dev.livelydesk.ferric.ui.components.resolveSeasonalAmbientEffect
 import dev.livelydesk.ferric.ui.components.seasonalEdgeTaper
 import dev.livelydesk.ferric.ui.screens.computeSocialPublishedPlaylistId
@@ -63,6 +64,21 @@ class SeasonalAmbientTest {
         }
         assertEquals(0f, seasonalEdgeTaper(1.0f, 0.28f), 1e-6f)
         assertEquals(0f, seasonalEdgeTaper(0.0f, 0.28f), 1e-6f)
+    }
+
+    @Test
+    fun ledgeSurfaceYFollowsRoundedPillAndCircularArcs() {
+        // Full pill (width 240, height 48, corner radius 24): flat middle, symmetric curved shoulders
+        assertEquals(100f, ledgeSurfaceY(120f, 0f, 240f, 100f, 24f), 1e-4f)
+        val leftShoulder = ledgeSurfaceY(8f, 0f, 240f, 100f, 24f)
+        val rightShoulder = ledgeSurfaceY(232f, 0f, 240f, 100f, 24f)
+        assertTrue("shoulder must curve down below top", leftShoulder > 105f && leftShoulder < 112f)
+        assertEquals(leftShoulder, rightShoulder, 1e-4f)
+
+        // Collapsed circular dock button (width 58, height 58, corner radius 29): hugs dome cleanly
+        assertEquals(500f, ledgeSurfaceY(29f, 0f, 58f, 500f, 29f), 1e-4f)
+        val circleEdge = ledgeSurfaceY(10f, 0f, 58f, 500f, 29f)
+        assertTrue("circle arc must stay finite and curve below apex", circleEdge.isFinite() && circleEdge > 506f && circleEdge < 512f)
     }
 
     @Test

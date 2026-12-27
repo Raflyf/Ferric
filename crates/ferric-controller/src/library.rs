@@ -582,11 +582,18 @@ impl FerricController {
             let _ = thread::Builder::new()
                 .name("ferric-sp-add".to_string())
                 .spawn(move || {
-                    let uri = track.spotify_id.clone().or_else(|| {
-                        search_spotify_track_uri(&tok, &track.title, &track.artist)
-                            .ok()
-                            .flatten()
-                    });
+                    let uri = if let Some(sid) = track.spotify_id.clone() {
+                        Some(sid)
+                    } else {
+                        match search_spotify_track_uri(&tok, &track.title, &track.artist) {
+                            Ok(found) => found,
+                            Err(SpotifyWebSyncError::AuthExpired) => {
+                                this.sink.on_spotify_auth_expired();
+                                return;
+                            }
+                            Err(_) => None,
+                        }
+                    };
                     if let Some(u) = uri
                         && let Err(SpotifyWebSyncError::AuthExpired) =
                             add_tracks_to_spotify_playlist(&tok, &pid, &[u])
@@ -763,10 +770,19 @@ impl FerricController {
                     for t in &tracks {
                         if let Some(sp) = &t.spotify_id {
                             uris.push(sp.clone());
-                        } else if let Ok(Some(found)) =
-                            search_spotify_track_uri(&tok, &t.title, &t.artist)
-                        {
-                            uris.push(found);
+                        } else {
+                            match search_spotify_track_uri(&tok, &t.title, &t.artist) {
+                                Ok(Some(found)) => uris.push(found),
+                                Ok(None) => {}
+                                Err(SpotifyWebSyncError::AuthExpired) => {
+                                    this.sink.on_spotify_auth_expired();
+                                    this.sink.on_toast(
+                                        "Spotify token expired; refreshing session...".to_string(),
+                                    );
+                                    return;
+                                }
+                                Err(_) => {}
+                            }
                         }
                     }
                     match create_spotify_playlist(&tok, &pl.name, &pl.description, &uris) {
@@ -843,13 +859,8 @@ impl FerricController {
             let mut found = st.db.get_track_by_id(track_id)?;
             if found.is_none() {
                 found = st.queue.tracks().iter().find(|t| t.id == track_id).cloned();
-                if let Some(ref t) = found {
-                    let _ = st.db.upsert_tracks(std::slice::from_ref(t));
-                }
             }
-            let next_liked =
-                liked_override.unwrap_or_else(|| !found.as_ref().is_some_and(|t| t.liked));
-
+            let mut matched_tracks: Vec<Track> = Vec::new();
             let mut target_ids = vec![track_id.to_string()];
             if let Some(ref tr) = found {
                 if let Some(ref sid) = tr.spotify_id
@@ -857,8 +868,9 @@ impl FerricController {
                 {
                     for m in matches {
                         if !target_ids.contains(&m.id) {
-                            target_ids.push(m.id);
+                            target_ids.push(m.id.clone());
                         }
+                        matched_tracks.push(m);
                     }
                 }
                 if let Some(ref vid) = tr.youtube_video_id
@@ -866,14 +878,33 @@ impl FerricController {
                 {
                     for m in matches {
                         if !target_ids.contains(&m.id) {
-                            target_ids.push(m.id);
+                            target_ids.push(m.id.clone());
                         }
+                        matched_tracks.push(m);
                     }
                 }
+            }
+            let currently_liked =
+                found.as_ref().is_some_and(|t| t.liked) || matched_tracks.iter().any(|m| m.liked);
+            let next_liked = liked_override.unwrap_or(!currently_liked);
+            if next_liked
+                && matched_tracks.is_empty()
+                && let Some(ref t) = found
+                && st
+                    .db
+                    .list_tracks_by_ids(std::slice::from_ref(&t.id))?
+                    .is_empty()
+            {
+                let _ = st.db.upsert_tracks(std::slice::from_ref(t));
             }
             st.db.set_tracks_liked_batch(&target_ids, next_liked)?;
             for id in &target_ids {
                 st.queue.set_track_liked(id, next_liked);
+            }
+            if let Some(ref mut tracker) = st.play_tracker
+                && target_ids.iter().any(|id| id == &tracker.track.id)
+            {
+                tracker.track.liked = next_liked;
             }
             let cur = st.queue.current().cloned();
             let is_cur = cur
@@ -1258,7 +1289,7 @@ impl FerricController {
     {
         self.ensure_audio_started()?;
         let tel_snap = self.telemetry();
-        let (target, up_next, gen_id, library_changed) = {
+        let (target, up_next, gen_id, library_changed, recents_changed, should_extend) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let Some(next_t) = pick(&mut st.queue) else {
                 return Ok(());
@@ -1274,12 +1305,31 @@ impl FerricController {
             st.was_playing_last_tick = false;
             st.resolve_gen = st.resolve_gen.wrapping_add(1);
             let upcoming: Vec<Track> = st.queue.peek_upcoming(250).into_iter().cloned().collect();
+            let auto_ext = crate::should_auto_extend_queue(
+                st.queue.len(),
+                &st.queue_context,
+                st.queue.repeat,
+                upcoming.len(),
+                6,
+                Some(&next_t),
+            );
             st.play_tracker = Some(crate::ActivePlayTracker::new(next_t.clone()));
-            crate::FerricController::remember_current_track_locked(&mut st, &next_t);
-            (next_t, upcoming, st.resolve_gen, flushed_lib)
+            let remembered =
+                crate::FerricController::remember_current_track_locked(&mut st, &next_t);
+            (
+                next_t,
+                upcoming,
+                st.resolve_gen,
+                flushed_lib,
+                remembered,
+                auto_ext,
+            )
         };
-        if library_changed {
+        if library_changed || recents_changed {
             self.sink.on_library_changed();
+        }
+        if library_changed {
+            self.trigger_cloud_history_sync(false, false);
         }
         self.sink.on_now_playing(Some(target.clone()));
         self.sink.on_queue_changed(up_next);
@@ -1288,6 +1338,9 @@ impl FerricController {
             self.push_connect_playback_snapshot();
         } else {
             self.push_connect_playback_snapshot_override(Some(false), Some(0));
+        }
+        if should_extend {
+            let _ = self.extend_queue_up_next();
         }
         self.wake_monitor();
         Ok(())

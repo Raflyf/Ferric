@@ -941,10 +941,13 @@ impl FerricController {
         };
         let target_clean =
             ferric_providers::spotify_web::parse_spotify_user_id(&raw_user_id).unwrap_or_default();
-        if !self_sp_id.is_empty() && target_clean.eq_ignore_ascii_case(&self_sp_id) {
-            return Err(ControllerError::State(
-                "You cannot follow your own Spotify account".to_string(),
-            ));
+        let self_clean = ferric_providers::spotify_web::parse_spotify_user_id(&self_sp_id)
+            .unwrap_or_else(|| self_sp_id.clone());
+        if !self_clean.is_empty() && target_clean.eq_ignore_ascii_case(&self_clean) {
+            let verb = if follow { "follow" } else { "unfollow" };
+            return Err(ControllerError::State(format!(
+                "You cannot {verb} your own Spotify account"
+            )));
         }
         match set_spotify_follow_user(&tok, &raw_user_id, follow) {
             Ok(()) => {
@@ -987,31 +990,35 @@ impl FerricController {
             {
                 self.sink.on_spotify_auth_expired();
             }
-            if let Ok(mut bundle) = fetch_spotify_playlist_by_id(token, &clean_pid, &liked_ids)
-                && !bundle.tracks.is_empty()
-            {
-                let ids: Vec<String> = bundle.tracks.iter().map(|t| t.id.clone()).collect();
-                bundle.playlist.id = format!("spotify:playlist:{clean_pid}");
-                bundle.playlist.description = if bundle.playlist.description.trim().is_empty() {
-                    "Imported Spotify playlist".to_string()
-                } else {
-                    format!(
-                        "Imported Spotify playlist · {}",
-                        bundle.playlist.description.trim()
-                    )
-                };
-                bundle.playlist.track_count = ids.len();
-                {
-                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    st.db.upsert_tracks(&bundle.tracks)?;
-                    st.db.upsert_playlist(&bundle.playlist, &ids)?;
+            match fetch_spotify_playlist_by_id(token, &clean_pid, &liked_ids) {
+                Ok(mut bundle) if !bundle.tracks.is_empty() => {
+                    let ids: Vec<String> = bundle.tracks.iter().map(|t| t.id.clone()).collect();
+                    bundle.playlist.id = format!("spotify:playlist:{clean_pid}");
+                    bundle.playlist.description = if bundle.playlist.description.trim().is_empty() {
+                        "Imported Spotify playlist".to_string()
+                    } else {
+                        format!(
+                            "Imported Spotify playlist · {}",
+                            bundle.playlist.description.trim()
+                        )
+                    };
+                    bundle.playlist.track_count = ids.len();
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        st.db.upsert_tracks(&bundle.tracks)?;
+                        st.db.upsert_playlist(&bundle.playlist, &ids)?;
+                    }
+                    self.sink.on_library_changed();
+                    self.sink.on_toast(format!(
+                        "Saved \"{}\" ({} songs)",
+                        bundle.playlist.name, bundle.playlist.track_count
+                    ));
+                    return Ok(bundle.playlist);
                 }
-                self.sink.on_library_changed();
-                self.sink.on_toast(format!(
-                    "Saved \"{}\" ({} songs)",
-                    bundle.playlist.name, bundle.playlist.track_count
-                ));
-                return Ok(bundle.playlist);
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    self.sink.on_spotify_auth_expired();
+                }
+                _ => {}
             }
         }
 

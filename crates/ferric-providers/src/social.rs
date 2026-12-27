@@ -803,7 +803,7 @@ pub fn social_group_add_member(
     group_id: &str,
     member_handle: &str,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_group_add_member",
@@ -812,8 +812,7 @@ pub fn social_group_add_member(
             "group_id": group_id.trim(),
             "member_handle": member_handle.trim(),
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 pub fn social_group_leave(
@@ -821,7 +820,7 @@ pub fn social_group_leave(
     cached: Option<CloudSyncSession>,
     group_id: &str,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_group_leave",
@@ -829,8 +828,7 @@ pub fn social_group_leave(
             "action": "social_group_leave",
             "group_id": group_id.trim(),
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 pub fn social_group_rename(
@@ -839,7 +837,7 @@ pub fn social_group_rename(
     group_id: &str,
     name: &str,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_group_rename",
@@ -848,8 +846,7 @@ pub fn social_group_rename(
             "group_id": group_id.trim(),
             "name": name.trim(),
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 pub fn social_group_remove_member(
@@ -858,7 +855,7 @@ pub fn social_group_remove_member(
     group_id: &str,
     member_handle: &str,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_group_remove_member",
@@ -867,8 +864,7 @@ pub fn social_group_remove_member(
             "group_id": group_id.trim(),
             "member_handle": member_handle.trim(),
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 pub fn social_group_delete(
@@ -876,7 +872,7 @@ pub fn social_group_delete(
     cached: Option<CloudSyncSession>,
     group_id: &str,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_group_delete",
@@ -884,8 +880,7 @@ pub fn social_group_delete(
             "action": "social_group_delete",
             "group_id": group_id.trim(),
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 pub fn social_message_edit(
@@ -895,7 +890,7 @@ pub fn social_message_edit(
     is_group: bool,
     body: &str,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_message_edit",
@@ -905,8 +900,7 @@ pub fn social_message_edit(
             "is_group": is_group,
             "body": body.trim(),
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 pub fn social_message_delete(
@@ -915,7 +909,7 @@ pub fn social_message_delete(
     message_id: i64,
     is_group: bool,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_message_delete",
@@ -924,8 +918,7 @@ pub fn social_message_delete(
             "message_id": message_id,
             "is_group": is_group,
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 pub fn social_unpublish_playlist(
@@ -933,7 +926,7 @@ pub fn social_unpublish_playlist(
     cached: Option<CloudSyncSession>,
     playlist_id: &str,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_unpublish_playlist",
@@ -941,8 +934,7 @@ pub fn social_unpublish_playlist(
             "action": "social_unpublish_playlist",
             "playlist_id": playlist_id.trim(),
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 pub fn social_remove_follower(
@@ -950,7 +942,7 @@ pub fn social_remove_follower(
     cached: Option<CloudSyncSession>,
     follower_handle: &str,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_remove_follower",
@@ -958,8 +950,7 @@ pub fn social_remove_follower(
             "action": "social_remove_follower",
             "follower_handle": follower_handle.trim(),
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 pub fn social_jam_queue_remove(
@@ -968,7 +959,7 @@ pub fn social_jam_queue_remove(
     room_code: &str,
     index: usize,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_jam_queue_remove",
@@ -977,14 +968,28 @@ pub fn social_jam_queue_remove(
             "room_code": room_code.trim(),
             "index": index,
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 #[derive(Deserialize)]
 struct OkEnvelope {
     #[serde(default)]
-    _ok: bool,
+    ok: bool,
+}
+
+fn call_social_ok(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    action: &str,
+    payload: &Value,
+) -> ProviderResult<CloudSyncSession> {
+    let (session, env): (_, OkEnvelope) = call_social_authed(proof, cached, action, payload)?;
+    if !env.ok {
+        return Err(ProviderError::Metadata(format!(
+            "{action} was rejected by Ferric Social"
+        )));
+    }
+    Ok(session)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -999,7 +1004,7 @@ pub fn social_update_presence(
     is_playing: bool,
     position_ms: u64,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_update_presence",
@@ -1013,8 +1018,7 @@ pub fn social_update_presence(
             "is_playing": is_playing,
             "position_ms": position_ms,
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 #[derive(Deserialize)]
@@ -1126,7 +1130,7 @@ pub fn social_message_send(
     cached: Option<CloudSyncSession>,
     req: &SocialSendMessageRequest,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_message_send",
@@ -1146,8 +1150,7 @@ pub fn social_message_send(
             "blend_friend_handle": req.blend_friend_handle.as_deref().unwrap_or(""),
             "blend_score": req.blend_score.unwrap_or(0),
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1243,9 +1246,7 @@ pub fn social_jam_sync(
     if let Some(ctrl) = allow_guest_control {
         map.insert("allow_guest_control".to_string(), json!(ctrl));
     }
-    let (session, _): (_, OkEnvelope) =
-        call_social_authed(proof, cached, "social_jam_sync", &Value::Object(map))?;
-    Ok(session)
+    call_social_ok(proof, cached, "social_jam_sync", &Value::Object(map))
 }
 
 pub fn social_jam_queue_add(
@@ -1254,7 +1255,7 @@ pub fn social_jam_queue_add(
     room_code: &str,
     track: &SocialSharedTrack,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_jam_queue_add",
@@ -1268,8 +1269,7 @@ pub fn social_jam_queue_add(
             "duration_ms": track.duration_ms,
             "thumbnail_url": track.thumbnail_url.as_deref().unwrap_or(""),
         }),
-    )?;
-    Ok(session)
+    )
 }
 
 pub fn social_jam_leave(
@@ -1277,13 +1277,12 @@ pub fn social_jam_leave(
     cached: Option<CloudSyncSession>,
     room_code: &str,
 ) -> ProviderResult<CloudSyncSession> {
-    let (session, _): (_, OkEnvelope) = call_social_authed(
+    call_social_ok(
         proof,
         cached,
         "social_jam_leave",
         &json!({ "action": "social_jam_leave", "room_code": room_code.trim() }),
-    )?;
-    Ok(session)
+    )
 }
 
 #[cfg(test)]

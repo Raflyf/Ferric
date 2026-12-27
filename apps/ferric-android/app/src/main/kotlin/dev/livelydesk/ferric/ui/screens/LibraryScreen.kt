@@ -168,7 +168,7 @@ fun LibraryScreen(
                             Icon(
                                 imageVector = Icons.Rounded.Add,
                                 contentDescription = "Add or import music",
-                                tint = Color.Black,
+                                tint = palette.onAccent,
                                 modifier = Modifier.size(22.dp),
                             )
                         }

@@ -18,6 +18,20 @@ const YTM_ORIGIN = "https://music.youtube.com";
 const JAM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const ALLOWED_REACTIONS = new Set(["love", "fire", "vibe", "wow", "cry", "replay"]);
 
+class DbReadError extends Error {
+  constructor(message = "Database read failed") {
+    super(message);
+    this.name = "DbReadError";
+  }
+}
+
+function isMissingRpcError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  if (err.code === "PGRST202" || err.code === "42883") return true;
+  const msg = String(err.message ?? "").toLowerCase();
+  return msg.includes("could not find the function") || msg.includes("does not exist");
+}
+
 function generateGroupId(): string {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);
@@ -63,11 +77,104 @@ function formatMessagePreview(m: Record<string, unknown>): string {
   return "New message";
 }
 
+function isBlockedHostOrIp(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) {
+    return true;
+  }
+  if (h.includes(":")) {
+    if (
+      h === "::1" ||
+      h === "::" ||
+      h.startsWith("::") ||
+      /^f[cdef][0-9a-f]{2}:/.test(h) ||
+      h.startsWith("64:ff9b:") ||
+      h.startsWith("2001:db8:") ||
+      h.startsWith("2002:") ||
+      h.startsWith("100::")
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (!h.includes(".")) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
 function sanitizeHttpsUrl(raw: unknown, maxLen = 512): string {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
-  if (!trimmed.startsWith("https://")) return "";
-  return trimmed.slice(0, maxLen);
+  if (!trimmed.startsWith("https://") || trimmed.length > maxLen) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return "";
+    if (isBlockedHostOrIp(parsed.hostname)) return "";
+    const out = parsed.toString();
+    return out.length <= maxLen ? out : "";
+  } catch {
+    return "";
+  }
+}
+
+function clampIntMs(raw: unknown, maxMs = 86_400_000): number {
+  const n = Number(raw ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.floor(Math.min(n, maxMs));
+}
+
+async function readBoundedBodyText(req: Request, maxBytes: number): Promise<string | null> {
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return decoder.decode(merged);
+}
+
+function extractClientIp(req: Request): string {
+  const cf = req.headers.get("cf-connecting-ip")?.trim();
+  if (cf) return cf;
+  const xff = req.headers.get("x-forwarded-for");
+  if (xff) {
+    const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1];
+  }
+  return req.headers.get("x-real-ip")?.trim() || "unknown";
 }
 
 function sanitizeHandle(raw: unknown): string {
@@ -108,8 +215,11 @@ async function defaultHandleFor(ownerAccount: string): Promise<string> {
     hex += digest[i].toString(16).padStart(2, "0");
   }
   const rawBase = ownerAccount.includes(":") ? ownerAccount.split(":").slice(1).join("_") : ownerAccount;
+  if (ownerAccount.startsWith("guest:") || ownerAccount.startsWith("ytm:") || rawBase.includes("@")) {
+    return `ferric_${hex}`;
+  }
   const cleaned = rawBase.toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 14);
-  if (cleaned.length >= 3 && !ownerAccount.startsWith("guest:")) {
+  if (cleaned.length >= 3) {
     return `${cleaned}_${hex.slice(0, 4)}`.slice(0, 24);
   }
   return `ferric_${hex}`;
@@ -119,17 +229,20 @@ async function ensureSocialProfile(
   admin: ReturnType<typeof createClient>,
   ownerAccount: string,
 ): Promise<Record<string, unknown>> {
-  const { data: existing } = await admin
+  const { data: existing, error: existingErr } = await admin
     .from("ferric_profiles")
     .select("*")
     .eq("owner_account", ownerAccount)
     .maybeSingle();
+  if (existingErr) throw new DbReadError("Profile lookup failed");
   if (existing) return existing as Record<string, unknown>;
 
   const baseHandle = await defaultHandleFor(ownerAccount);
-  const defaultName = ownerAccount.startsWith("guest:")
-    ? "Ferric Listener"
-    : (ownerAccount.split(":").slice(1).join(":").split("@")[0].slice(0, 32) || "Ferric Listener");
+  const rawSuffix = ownerAccount.split(":").slice(1).join(":");
+  const defaultName =
+    ownerAccount.startsWith("guest:") || ownerAccount.startsWith("ytm:") || rawSuffix.includes("@")
+      ? "Ferric Listener"
+      : (rawSuffix.slice(0, 32) || "Ferric Listener");
 
   for (let attempt = 0; attempt < 4; attempt++) {
     const suffix = attempt === 0 ? "" : `_${Math.floor(Math.random() * 900 + 100)}`;
@@ -149,22 +262,17 @@ async function ensureSocialProfile(
       .select("*")
       .maybeSingle();
     if (!error && inserted) return inserted as Record<string, unknown>;
+    if (error && error.code !== "23505" && !String(error.message ?? "").toLowerCase().includes("unique")) {
+      throw new DbReadError("Profile creation failed");
+    }
   }
-  const { data: fallback } = await admin
+  const { data: fallback, error: fallbackErr } = await admin
     .from("ferric_profiles")
     .select("*")
     .eq("owner_account", ownerAccount)
     .maybeSingle();
-  return (fallback ?? {
-    owner_account: ownerAccount,
-    handle: baseHandle.slice(0, 24),
-    display_name: defaultName,
-    bio: "",
-    avatar_url: "",
-    spotify_user_id: ownerAccount.startsWith("spotify:") ? ownerAccount.slice(8).slice(0, 64) : "",
-    is_public: true,
-    share_activity: true,
-  }) as Record<string, unknown>;
+  if (fallbackErr || !fallback) throw new DbReadError("Profile initialization failed");
+  return fallback as Record<string, unknown>;
 }
 
 async function opaquePublicAccountId(ownerAccount: string): Promise<string> {
@@ -181,7 +289,7 @@ async function isBlockedBetween(
   const pgQuote = (v: string) => `"${v.replace(/["\\]/g, "")}"`;
   const qA = pgQuote(accountA);
   const qB = pgQuote(accountB);
-  const { data } = await admin
+  const { data, error } = await admin
     .from("ferric_dm_threads")
     .select("status")
     .eq("status", "blocked")
@@ -189,6 +297,7 @@ async function isBlockedBetween(
       `and(owner_account.eq.${qA},peer_account.eq.${qB}),and(owner_account.eq.${qB},peer_account.eq.${qA})`,
     )
     .limit(1);
+  if (error) throw new DbReadError("Block check failed");
   return Array.isArray(data) && data.length > 0;
 }
 
@@ -198,12 +307,13 @@ async function loadBlockedPeersSet(
 ): Promise<Set<string>> {
   const pgQuote = (v: string) => `"${v.replace(/["\\]/g, "")}"`;
   const qMe = pgQuote(viewerAccount);
-  const { data } = await admin
+  const { data, error } = await admin
     .from("ferric_dm_threads")
     .select("owner_account, peer_account")
     .eq("status", "blocked")
     .or(`owner_account.eq.${qMe},peer_account.eq.${qMe}`)
     .limit(500);
+  if (error) throw new DbReadError("Block list read failed");
   const set = new Set<string>();
   for (const row of (data ?? []) as Array<Record<string, unknown>>) {
     const a = String(row.owner_account ?? "");
@@ -223,15 +333,18 @@ async function hydrateProfilesBatch(
   const targetIds = [...new Set(rows.map((r) => String(r.owner_account ?? "")).filter(Boolean))];
   if (targetIds.length === 0) return [];
   const shareableIds = rows
-    .filter((r) => r.share_activity !== false)
+    .filter((r) => {
+      const acc = String(r.owner_account ?? "");
+      return (acc === viewerAccount || r.is_public !== false) && r.share_activity !== false;
+    })
     .map((r) => String(r.owner_account ?? ""))
     .filter(Boolean);
 
   const [
     { data: countRows, error: countErr },
-    { data: viewerOutRows },
-    { data: viewerInRows },
-    { data: presRows },
+    { data: viewerOutRows, error: viewerOutErr },
+    { data: viewerInRows, error: viewerInErr },
+    { data: presRows, error: presErr },
     blockedSet,
   ] = await Promise.all([
     admin.rpc("ferric_follow_counts", { p_accounts: targetIds }),
@@ -249,9 +362,12 @@ async function hydrateProfilesBatch(
       .limit(Math.max(targetIds.length, 1)),
     shareableIds.length > 0
       ? admin.from("ferric_presence").select("*").in("owner_account", shareableIds)
-      : Promise.resolve({ data: [] }),
+      : Promise.resolve({ data: [], error: null }),
     loadBlockedPeersSet(admin, viewerAccount),
   ]);
+  if (viewerOutErr || viewerInErr || presErr) {
+    throw new DbReadError("Profile hydration failed");
+  }
 
   const followerCounts = new Map<string, number>();
   const followingCounts = new Map<string, number>();
@@ -262,11 +378,12 @@ async function hydrateProfilesBatch(
       followerCounts.set(acc, Number(row.followers_count ?? 0));
       followingCounts.set(acc, Number(row.following_count ?? 0));
     }
-  } else {
-    const [{ data: inEdges }, { data: outEdges }] = await Promise.all([
+  } else if (isMissingRpcError(countErr)) {
+    const [{ data: inEdges, error: inErr }, { data: outEdges, error: outErr }] = await Promise.all([
       admin.from("ferric_follows").select("followee_account").in("followee_account", targetIds).limit(5000),
       admin.from("ferric_follows").select("follower_account").in("follower_account", targetIds).limit(5000),
     ]);
+    if (inErr || outErr) throw new DbReadError("Follow count read failed");
     for (const e of (inEdges ?? []) as Array<Record<string, unknown>>) {
       const t = String(e.followee_account ?? "");
       if (t) followerCounts.set(t, (followerCounts.get(t) ?? 0) + 1);
@@ -275,6 +392,8 @@ async function hydrateProfilesBatch(
       const f = String(e.follower_account ?? "");
       if (f) followingCounts.set(f, (followingCounts.get(f) ?? 0) + 1);
     }
+  } else {
+    throw new DbReadError("Follow count RPC failed");
   }
   const viewerFollows = new Set<string>();
   const followsViewer = new Set<string>();
@@ -300,7 +419,7 @@ async function hydrateProfilesBatch(
       const isBlocked = !isSelf && blockedSet.has(target);
       const privUntilMs = row.private_session_until ? new Date(String(row.private_session_until)).getTime() : 0;
       const inPrivateSession = privUntilMs > nowMs;
-      const presRec = !isBlocked && !inPrivateSession && row.share_activity !== false
+      const presRec = !isBlocked && !inPrivateSession && (isSelf || row.is_public !== false) && row.share_activity !== false
         ? presMap.get(target) ?? null
         : null;
       const isFollowing = !isSelf && !isBlocked && viewerFollows.has(target);
@@ -317,7 +436,7 @@ async function hydrateProfilesBatch(
         spotify_user_id: row.spotify_user_id ? String(row.spotify_user_id) : null,
         is_public: row.is_public !== false,
         share_activity: row.share_activity !== false,
-        private_session_active: inPrivateSession,
+        private_session_active: isSelf ? inPrivateSession : false,
         followers_count: followerCounts.get(target) ?? 0,
         following_count: followingCounts.get(target) ?? 0,
         is_following: isFollowing,
@@ -393,7 +512,7 @@ function sanitizePlaylistTracks(raw: unknown): Array<Record<string, unknown>> {
       title,
       artist,
       album: typeof rec.album === "string" ? rec.album.trim().slice(0, 256) : "",
-      duration_ms: Math.max(0, Math.min(Number(rec.duration_ms ?? 0) || 0, 86_400_000)),
+      duration_ms: clampIntMs(rec.duration_ms),
       thumbnail_url: sanitizeHttpsUrl(rec.thumbnail_url) || null,
       youtube_video_id: typeof rec.youtube_video_id === "string" ? rec.youtube_video_id.trim().slice(0, 32) : null,
       spotify_id: typeof rec.spotify_id === "string" ? rec.spotify_id.trim().slice(0, 64) : null,
@@ -694,40 +813,56 @@ async function verifySpotifyIdentity(accessToken: string): Promise<string | null
   }
 
   // Fallback: Spotify Pathfinder profileAttributes (exact hash & WebPlayer headers used by Ferric)
-  try {
-    const resp = await fetch("https://api-partner.spotify.com/pathfinder/v2/query", {
-      method: "POST",
-      headers: {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const headers: Record<string, string> = {
         ...baseHeaders,
         "Content-Type": "application/json;charset=UTF-8",
         "app-platform": "WebPlayer",
-      },
-      body: JSON.stringify({
-        operationName: "profileAttributes",
-        variables: {},
-        extensions: {
-          persistedQuery: {
-            version: 1,
-            sha256Hash: HASH_PROFILE_ATTRIBUTES,
+      };
+      if (attempt === 1) {
+        cachedSpotifyClientToken = null;
+        const freshCt = await fetchSpotifyClientToken();
+        if (freshCt) {
+          headers["client-token"] = freshCt;
+        } else {
+          delete headers["client-token"];
+        }
+      }
+      const resp = await fetch("https://api-partner.spotify.com/pathfinder/v2/query", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          operationName: "profileAttributes",
+          variables: {},
+          extensions: {
+            persistedQuery: {
+              version: 1,
+              sha256Hash: HASH_PROFILE_ATTRIBUTES,
+            },
           },
-        },
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
-    if (resp.ok) {
-      const data = await resp.json();
-      const username = data?.data?.me?.profile?.username;
-      if (typeof username === "string" && username.trim()) {
-        return `spotify:${username.trim().toLowerCase()}`;
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (resp.status === 403 && attempt === 0) {
+        continue;
       }
-      const uri = data?.data?.me?.profile?.uri;
-      if (typeof uri === "string" && uri.trim().startsWith("spotify:user:")) {
-        const uid = uri.trim().slice("spotify:user:".length).trim().toLowerCase();
-        if (uid) return `spotify:${uid}`;
+      if (resp.ok) {
+        const data = await resp.json();
+        const username = data?.data?.me?.profile?.username;
+        if (typeof username === "string" && username.trim()) {
+          return `spotify:${username.trim().toLowerCase()}`;
+        }
+        const uri = data?.data?.me?.profile?.uri;
+        if (typeof uri === "string" && uri.trim().startsWith("spotify:user:")) {
+          const uid = uri.trim().slice("spotify:user:".length).trim().toLowerCase();
+          if (uid) return `spotify:${uid}`;
+        }
       }
+      break;
+    } catch {
+      return null;
     }
-  } catch {
-    return null;
   }
   return null;
 }
@@ -777,6 +912,7 @@ async function verifyYtmIdentity(cookie: string, sapisid: string): Promise<strin
 }
 
 Deno.serve(async (req: Request) => {
+ try {
   if (req.method !== "POST") {
     return jsonResp({ error: "Method not allowed" }, 405);
   }
@@ -795,17 +931,21 @@ Deno.serve(async (req: Request) => {
     return jsonResp({ error: "Payload too large" }, 413);
   }
 
-  const rawText = await req.text();
-  if (encoder.encode(rawText).byteLength > MAX_BODY_BYTES) {
+  const rawText = await readBoundedBodyText(req, MAX_BODY_BYTES);
+  if (rawText === null) {
     return jsonResp({ error: "Payload too large" }, 413);
   }
 
-  let body: Record<string, unknown>;
+  let parsedBody: unknown;
   try {
-    body = JSON.parse(rawText);
+    parsedBody = JSON.parse(rawText);
   } catch {
     return jsonResp({ error: "Invalid JSON body" }, 400);
   }
+  if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+    return jsonResp({ error: "JSON object body required" }, 400);
+  }
+  const body = parsedBody as Record<string, unknown>;
 
   const action = typeof body.action === "string" ? body.action.trim() : "";
   const hmacSecret = Deno.env.get("FERRIC_SYNC_HMAC_SECRET") || serviceKey;
@@ -816,6 +956,23 @@ Deno.serve(async (req: Request) => {
 
   if (action === "auth") {
     const provider = typeof body.provider === "string" ? body.provider.trim() : "";
+    if (provider !== "spotify" && provider !== "ytm" && provider !== "guest") {
+      return jsonResp({ error: "Unsupported provider" }, 400);
+    }
+    const clientIp = extractClientIp(req);
+    const ipLimit = provider === "guest" ? 40 : 120;
+    const ipBucket = `auth-ip:${(await sha256Hex(`ferric-auth-ip-v1:${provider}:${clientIp}`)).slice(0, 24)}`;
+    const { data: ipAllowed, error: ipRlErr } = await admin.rpc("ferric_check_sync_rate_limit", {
+      p_owner_account: ipBucket,
+      p_max_per_hour: ipLimit,
+    });
+    if (ipRlErr) {
+      return jsonResp({ error: "Database rate-limit check failed" }, 503);
+    }
+    if (ipAllowed !== true) {
+      return jsonResp({ error: "Rate limit exceeded" }, 429);
+    }
+
     let ownerAccount: string | null = null;
     if (provider === "spotify") {
       const accessToken = typeof body.access_token === "string" ? body.access_token : "";
@@ -824,23 +981,9 @@ Deno.serve(async (req: Request) => {
       const cookie = typeof body.cookie === "string" ? body.cookie : "";
       const sapisid = typeof body.sapisid === "string" ? body.sapisid : "";
       ownerAccount = await verifyYtmIdentity(cookie, sapisid);
-    } else if (provider === "guest") {
-      const forwarded = req.headers.get("cf-connecting-ip")?.trim() ||
-        req.headers.get("x-real-ip")?.trim() ||
-        req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-        "unknown";
-      const ipBucket = `ip:${(await sha256Hex(`ferric-guest-ip-v1:${forwarded}`)).slice(0, 24)}`;
-      const { data: ipAllowed } = await admin.rpc("ferric_check_sync_rate_limit", {
-        p_owner_account: ipBucket,
-        p_max_per_hour: 40,
-      });
-      if (ipAllowed !== true) {
-        return jsonResp({ error: "Rate limit exceeded" }, 429);
-      }
+    } else {
       const guestSecret = typeof body.guest_secret === "string" ? body.guest_secret : "";
       ownerAccount = await deriveGuestOwnerAccount(guestSecret);
-    } else {
-      return jsonResp({ error: "Unsupported provider" }, 400);
     }
 
     if (!ownerAccount) {
@@ -848,7 +991,7 @@ Deno.serve(async (req: Request) => {
     }
 
     const { data: allowed, error: rlErr } = await admin.rpc("ferric_check_sync_rate_limit", {
-      p_owner_account: ownerAccount,
+      p_owner_account: `auth:${ownerAccount}`,
       p_max_per_hour: 240,
     });
     if (rlErr) {
@@ -907,13 +1050,21 @@ Deno.serve(async (req: Request) => {
   }
 
   if (action === "push") {
-    const events = Array.isArray(body.events) ? body.events.slice(0, MAX_PUSH_BATCH) : null;
-    if (!events) {
+    const rawEvents = Array.isArray(body.events) ? body.events.slice(0, MAX_PUSH_BATCH) : null;
+    if (!rawEvents) {
       return jsonResp({ error: "events array required" }, 400);
     }
-    if (events.length === 0) {
+    if (rawEvents.length === 0) {
       return jsonResp({ upserted: 0 });
     }
+    const events = rawEvents.map((ev) => {
+      if (!ev || typeof ev !== "object" || Array.isArray(ev)) return ev;
+      const rec = ev as Record<string, unknown>;
+      return {
+        ...rec,
+        thumbnail_url: sanitizeHttpsUrl(rec.thumbnail_url) || null,
+      };
+    });
     const { data: upserted, error } = await admin.rpc("ferric_upsert_play_history", {
       p_owner_account: ownerAccount,
       p_events: events,
@@ -925,9 +1076,13 @@ Deno.serve(async (req: Request) => {
   }
 
   if (action === "pull") {
-    const sincePlayedAt = Math.max(0, Math.floor(Number(body.since_played_at ?? 0) || 0));
+    const rawSince = Number(body.since_played_at ?? 0);
+    const sincePlayedAt = Number.isFinite(rawSince) && rawSince > 0
+      ? Math.min(Math.floor(rawSince), Number.MAX_SAFE_INTEGER)
+      : 0;
     const sinceUid = typeof body.since_uid === "string" ? body.since_uid.trim().slice(0, 128) : "";
-    const reqLimit = Math.floor(Number(body.limit ?? 300) || 300);
+    const rawLimit = Number(body.limit ?? 300);
+    const reqLimit = Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 300;
     const limit = Math.max(1, Math.min(reqLimit, MAX_PULL_LIMIT));
 
     const { data, error } = await admin.rpc("ferric_pull_play_history", {
@@ -953,7 +1108,7 @@ Deno.serve(async (req: Request) => {
       album: String(r.album ?? ""),
       duration_ms: Number(r.duration_ms ?? 0),
       source: String(r.source ?? ""),
-      thumbnail_url: r.thumbnail_url ? String(r.thumbnail_url) : null,
+      thumbnail_url: sanitizeHttpsUrl(r.thumbnail_url) || null,
       played_at: Number(r.played_at ?? 0),
       listened_ms: Number(r.listened_ms ?? 0),
     }));
@@ -972,12 +1127,13 @@ Deno.serve(async (req: Request) => {
   if (action === "social_me") {
     const row = await ensureSocialProfile(admin, ownerAccount);
     const profile = await hydrateProfileSummary(admin, row, ownerAccount);
-    const { data: pls } = await admin
+    const { data: pls, error: plsErr } = await admin
       .from("ferric_shared_playlists")
       .select("playlist_id, owner_account, title, description, cover_url, track_count, saves_count, updated_at")
       .eq("owner_account", ownerAccount)
       .order("updated_at", { ascending: false })
       .limit(30);
+    if (plsErr) return jsonResp({ error: "Could not load published playlists" }, 502);
     return jsonResp({
       profile,
       published_playlists: (pls ?? []).map((p: Record<string, unknown>) => ({
@@ -1008,11 +1164,25 @@ Deno.serve(async (req: Request) => {
     const verifiedSpotifyId = ownerAccount.startsWith("spotify:")
       ? sanitizeSpotifyUserId(ownerAccount.slice("spotify:".length))
       : "";
-    const spotifyUid = typeof body.spotify_user_id === "string"
-      ? (body.spotify_user_id.trim().length === 0
-        ? ""
-        : (verifiedSpotifyId || sanitizeSpotifyUserId(existing.spotify_user_id ?? "")))
-      : String(existing.spotify_user_id ?? "");
+    let spotifyUid = String(existing.spotify_user_id ?? "");
+    if (typeof body.spotify_user_id === "string") {
+      const requestedSp = sanitizeSpotifyUserId(body.spotify_user_id);
+      if (body.spotify_user_id.trim().length === 0) {
+        spotifyUid = "";
+      } else if (verifiedSpotifyId && requestedSp.toLowerCase() === verifiedSpotifyId.toLowerCase()) {
+        spotifyUid = verifiedSpotifyId;
+      } else if (
+        spotifyUid &&
+        requestedSp.toLowerCase() === sanitizeSpotifyUserId(spotifyUid).toLowerCase()
+      ) {
+        // Keep existing verified link unchanged
+      } else {
+        return jsonResp(
+          { error: "Sign in with Spotify to link your verified Spotify user ID" },
+          400,
+        );
+      }
+    }
     const isPublic = typeof body.is_public === "boolean" ? body.is_public : existing.is_public !== false;
     const shareActivity = typeof body.share_activity === "boolean"
       ? body.share_activity
@@ -1073,7 +1243,7 @@ Deno.serve(async (req: Request) => {
       return jsonResp({ profiles });
     }
     const rawQ = typeof body.query === "string" ? body.query.trim().replace(/^@+/, "").slice(0, 64) : "";
-    const escaped = rawQ.replace(/[%_\\,()"']/g, "");
+    const escaped = rawQ.replace(/[^a-zA-Z0-9_ -]/g, "").trim();
     let queryBuilder = admin
       .from("ferric_profiles")
       .select("*")
@@ -1100,16 +1270,15 @@ Deno.serve(async (req: Request) => {
 
   if (action === "social_get_profile") {
     const targetHandle = sanitizeHandle(body.handle);
-    const targetAccount = typeof body.owner_account === "string" ? body.owner_account.trim().slice(0, 128) : "";
-    let q = admin.from("ferric_profiles").select("*");
-    if (targetHandle.length >= 3) {
-      q = q.eq("handle", targetHandle);
-    } else if (targetAccount) {
-      q = q.eq("owner_account", targetAccount);
-    } else {
-      return jsonResp({ error: "handle or owner_account required" }, 400);
+    if (targetHandle.length < 3) {
+      return jsonResp({ error: "Valid handle required" }, 400);
     }
-    const { data: row } = await q.maybeSingle();
+    const { data: row, error: rowErr } = await admin
+      .from("ferric_profiles")
+      .select("*")
+      .eq("handle", targetHandle)
+      .maybeSingle();
+    if (rowErr) return jsonResp({ error: "Profile lookup failed" }, 502);
     if (!row || (row.is_public === false && row.owner_account !== ownerAccount)) {
       return jsonResp({ error: "Profile not found" }, 404);
     }
@@ -1118,9 +1287,11 @@ Deno.serve(async (req: Request) => {
       return jsonResp({ error: "Profile not found" }, 404);
     }
     const profile = await hydrateProfileSummary(admin, row as Record<string, unknown>, ownerAccount);
+    const rowPrivMs = row.private_session_until ? new Date(String(row.private_session_until)).getTime() : 0;
+    const inPrivateSession = Number.isFinite(rowPrivMs) && rowPrivMs > Date.now();
     const canSeeActivity = Boolean(profile.is_self) ||
-      (profile.share_activity !== false && !profile.private_session_active);
-    const [{ data: pls }, { data: recentPlays }] = await Promise.all([
+      (profile.share_activity !== false && !inPrivateSession);
+    const [{ data: pls, error: plsErr }, { data: recentPlays, error: playsErr }] = await Promise.all([
       admin
         .from("ferric_shared_playlists")
         .select("playlist_id, owner_account, title, description, cover_url, track_count, saves_count, updated_at")
@@ -1134,8 +1305,9 @@ Deno.serve(async (req: Request) => {
             .eq("owner_account", realTargetAccount)
             .order("played_at", { ascending: false })
             .limit(250)
-        : Promise.resolve({ data: [] }),
+        : Promise.resolve({ data: [], error: null }),
     ]);
+    if (plsErr || playsErr) return jsonResp({ error: "Could not load profile details" }, 502);
     const artistCounts = new Map<string, number>();
     for (const r of (recentPlays ?? []) as Array<Record<string, unknown>>) {
       const a = String(r.artist ?? "").trim();
@@ -1167,32 +1339,28 @@ Deno.serve(async (req: Request) => {
   if (action === "social_follow") {
     await ensureSocialProfile(admin, ownerAccount);
     const targetHandle = sanitizeHandle(body.handle);
-    let targetAccount = typeof body.target_account === "string" ? body.target_account.trim().slice(0, 128) : "";
-    let targetIsPublic = true;
-    if (targetHandle.length >= 3) {
-      const { data: p } = await admin
-        .from("ferric_profiles")
-        .select("owner_account, is_public")
-        .eq("handle", targetHandle)
-        .maybeSingle();
-      targetAccount = p?.owner_account ? String(p.owner_account) : "";
-      targetIsPublic = p?.is_public !== false;
-    } else if (targetAccount) {
-      const { data: p } = await admin
-        .from("ferric_profiles")
-        .select("owner_account, is_public")
-        .eq("owner_account", targetAccount)
-        .maybeSingle();
-      if (!p?.owner_account) targetAccount = "";
-      targetIsPublic = p?.is_public !== false;
+    if (targetHandle.length < 3) {
+      return jsonResp({ error: "Valid handle required" }, 400);
     }
-    if (!targetAccount || targetAccount === ownerAccount) {
-      return jsonResp({ error: "Invalid follow target" }, 400);
+    const { data: p, error: pErr } = await admin
+      .from("ferric_profiles")
+      .select("owner_account, is_public")
+      .eq("handle", targetHandle)
+      .maybeSingle();
+    if (pErr) return jsonResp({ error: "Profile lookup failed" }, 502);
+    const targetAccount = p?.owner_account ? String(p.owner_account) : "";
+    const targetIsPublic = p?.is_public !== false;
+    if (!targetAccount) {
+      return jsonResp({ error: "Profile not found" }, 404);
     }
+    if (targetAccount === ownerAccount) {
+      return jsonResp({ error: "Cannot follow yourself" }, 400);
+    }
+    const blocked = await isBlockedBetween(admin, ownerAccount, targetAccount);
     const follow = body.follow !== false;
     if (follow) {
-      if (!targetIsPublic || (await isBlockedBetween(admin, ownerAccount, targetAccount))) {
-        return jsonResp({ error: "Cannot follow this profile" }, 403);
+      if (!targetIsPublic || blocked) {
+        return jsonResp({ error: "Profile not found" }, 404);
       }
       const { error } = await admin.from("ferric_follows").upsert({
         follower_account: ownerAccount,
@@ -1200,17 +1368,25 @@ Deno.serve(async (req: Request) => {
       });
       if (error) return jsonResp({ error: "Follow update failed" }, 502);
     } else {
-      const { error } = await admin
+      const { data: deletedRows, error } = await admin
         .from("ferric_follows")
         .delete()
         .eq("follower_account", ownerAccount)
-        .eq("followee_account", targetAccount);
+        .eq("followee_account", targetAccount)
+        .select("followee_account");
       if (error) return jsonResp({ error: "Unfollow update failed" }, 502);
+      if ((!targetIsPublic || blocked) && (!Array.isArray(deletedRows) || deletedRows.length === 0)) {
+        return jsonResp({ error: "Profile not found" }, 404);
+      }
+      if (!targetIsPublic || blocked) {
+        return jsonResp({ following: false, followers_count: 0 });
+      }
     }
-    const { count: followers } = await admin
+    const { count: followers, error: countErr } = await admin
       .from("ferric_follows")
       .select("*", { count: "exact", head: true })
       .eq("followee_account", targetAccount);
+    if (countErr) return jsonResp({ error: "Follow count failed" }, 502);
     return jsonResp({ following: follow, followers_count: Number(followers ?? 0) });
   }
 
@@ -1220,21 +1396,26 @@ Deno.serve(async (req: Request) => {
     if (followerHandle.length < 3) {
       return jsonResp({ error: "Valid follower_handle required" }, 400);
     }
-    const { data: target } = await admin
+    const { data: target, error: targetErr } = await admin
       .from("ferric_profiles")
       .select("owner_account")
       .eq("handle", followerHandle)
       .maybeSingle();
+    if (targetErr) return jsonResp({ error: "Profile lookup failed" }, 502);
     if (!target?.owner_account) {
-      return jsonResp({ error: "Follower profile not found" }, 404);
+      return jsonResp({ error: "Follower not found" }, 404);
     }
     const followerAcc = String(target.owner_account);
-    const { error } = await admin
+    const { data: deletedRows, error } = await admin
       .from("ferric_follows")
       .delete()
       .eq("follower_account", followerAcc)
-      .eq("followee_account", ownerAccount);
+      .eq("followee_account", ownerAccount)
+      .select("follower_account");
     if (error) return jsonResp({ error: "Could not remove follower" }, 502);
+    if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+      return jsonResp({ error: "Follower not found" }, 404);
+    }
     return jsonResp({ ok: true });
   }
 
@@ -1254,9 +1435,9 @@ Deno.serve(async (req: Request) => {
     const album = typeof body.album === "string" ? body.album.trim().slice(0, 256) : "";
     const thumb = sanitizeHttpsUrl(body.thumbnail_url);
     const isPlaying = Boolean(body.is_playing);
-    const posMs = Math.max(0, Math.min(Number(body.position_ms ?? 0) || 0, 86_400_000));
+    const posMs = clampIntMs(body.position_ms);
     if (trackId && title) {
-      await admin.from("ferric_presence").upsert({
+      const { error: presErr } = await admin.from("ferric_presence").upsert({
         owner_account: ownerAccount,
         track_id: trackId,
         title,
@@ -1267,17 +1448,19 @@ Deno.serve(async (req: Request) => {
         position_ms: posMs,
         updated_at: new Date().toISOString(),
       });
+      if (presErr) return jsonResp({ error: "Presence update failed" }, 502);
     } else if (!isPlaying) {
-      await admin
+      const { error: presErr } = await admin
         .from("ferric_presence")
         .update({ is_playing: false, updated_at: new Date().toISOString() })
         .eq("owner_account", ownerAccount);
+      if (presErr) return jsonResp({ error: "Presence update failed" }, 502);
     }
     return jsonResp({ ok: true, shared: true });
   }
 
   if (action === "social_feed") {
-    const [{ data: followRows }, blockedSet] = await Promise.all([
+    const [{ data: followRows, error: followErr }, blockedSet] = await Promise.all([
       admin
         .from("ferric_follows")
         .select("followee_account")
@@ -1285,13 +1468,14 @@ Deno.serve(async (req: Request) => {
         .limit(100),
       loadBlockedPeersSet(admin, ownerAccount),
     ]);
+    if (followErr) return jsonResp({ error: "Could not load friend feed" }, 502);
     const followIds = (followRows ?? [])
       .map((r: Record<string, unknown>) => String(r.followee_account ?? ""))
       .filter((id) => id && !blockedSet.has(id));
     if (followIds.length === 0) {
       return jsonResp({ items: [] });
     }
-    const [{ data: profs }, { data: presRows }] = await Promise.all([
+    const [{ data: profs, error: profsErr }, { data: presRows, error: presErr }] = await Promise.all([
       admin
         .from("ferric_profiles")
         .select("*")
@@ -1300,6 +1484,7 @@ Deno.serve(async (req: Request) => {
         .eq("share_activity", true),
       admin.from("ferric_presence").select("*").in("owner_account", followIds).order("updated_at", { ascending: false }),
     ]);
+    if (profsErr || presErr) return jsonResp({ error: "Could not load friend activity" }, 502);
     const profMap = new Map<string, Record<string, unknown>>();
     const nowMs = Date.now();
     for (const p of (profs ?? []) as Array<Record<string, unknown>>) {
@@ -1398,17 +1583,19 @@ Deno.serve(async (req: Request) => {
     await ensureSocialProfile(admin, ownerAccount);
     const playlistId = typeof body.playlist_id === "string" ? body.playlist_id.trim().slice(0, 96) : "";
     if (!playlistId) return jsonResp({ error: "playlist_id required" }, 400);
-    const { data: pl } = await admin
+    const { data: pl, error: plErr } = await admin
       .from("ferric_shared_playlists")
       .select("*")
       .eq("playlist_id", playlistId)
       .maybeSingle();
+    if (plErr) return jsonResp({ error: "Could not load playlist" }, 502);
     if (!pl) return jsonResp({ error: "Playlist not found" }, 404);
-    const { data: ownerProf } = await admin
+    const { data: ownerProf, error: ownerProfErr } = await admin
       .from("ferric_profiles")
       .select("handle, display_name, is_public")
       .eq("owner_account", pl.owner_account)
       .maybeSingle();
+    if (ownerProfErr) return jsonResp({ error: "Could not load playlist owner" }, 502);
     if (
       pl.owner_account !== ownerAccount &&
       (ownerProf?.is_public === false ||
@@ -1416,11 +1603,31 @@ Deno.serve(async (req: Request) => {
     ) {
       return jsonResp({ error: "Playlist not found" }, 404);
     }
+    let savesCount = Number(pl.saves_count ?? 0);
     if (body.increment_save === true && pl.owner_account !== ownerAccount) {
-      await admin
-        .from("ferric_shared_playlists")
-        .update({ saves_count: Number(pl.saves_count ?? 0) + 1 })
-        .eq("playlist_id", playlistId);
+      const { data: nextSaves, error: saveRpcErr } = await admin.rpc("ferric_record_playlist_save", {
+        p_playlist_id: playlistId,
+        p_saver_account: ownerAccount,
+      });
+      if (!saveRpcErr) {
+        if (typeof nextSaves === "number" && nextSaves === -1) {
+          return jsonResp({ error: "Playlist not found" }, 404);
+        }
+        if (typeof nextSaves !== "number" || nextSaves < 0) {
+          return jsonResp({ error: "Could not record playlist save" }, 502);
+        }
+        savesCount = nextSaves;
+      } else if (isMissingRpcError(saveRpcErr)) {
+        // Backwards-compatible fallback only when migration 05 has not been applied yet
+        const { error: fbErr } = await admin
+          .from("ferric_shared_playlists")
+          .update({ saves_count: savesCount + 1 })
+          .eq("playlist_id", playlistId);
+        if (fbErr) return jsonResp({ error: "Could not record playlist save" }, 502);
+        savesCount += 1;
+      } else {
+        return jsonResp({ error: "Could not record playlist save" }, 502);
+      }
     }
     const publicPlOwner = pl.owner_account === ownerAccount
       ? ownerAccount
@@ -1435,7 +1642,7 @@ Deno.serve(async (req: Request) => {
         description: String(pl.description ?? ""),
         cover_url: pl.cover_url ? String(pl.cover_url) : null,
         track_count: Number(pl.track_count ?? 0),
-        saves_count: Number(pl.saves_count ?? 0) + (body.increment_save === true && pl.owner_account !== ownerAccount ? 1 : 0),
+        saves_count: savesCount,
       },
       tracks: Array.isArray(pl.tracks_json) ? pl.tracks_json : [],
     });
@@ -1444,16 +1651,17 @@ Deno.serve(async (req: Request) => {
   if (action === "social_blend") {
     const myProf = await ensureSocialProfile(admin, ownerAccount);
     const targetHandle = sanitizeHandle(body.handle);
-    let targetAccount = typeof body.target_account === "string" ? body.target_account.trim().slice(0, 128) : "";
-    let targetProf: Record<string, unknown> | null = null;
-    if (targetHandle.length >= 3) {
-      const { data } = await admin.from("ferric_profiles").select("*").eq("handle", targetHandle).maybeSingle();
-      targetProf = data as Record<string, unknown> | null;
-      targetAccount = targetProf?.owner_account ? String(targetProf.owner_account) : "";
-    } else if (targetAccount) {
-      const { data } = await admin.from("ferric_profiles").select("*").eq("owner_account", targetAccount).maybeSingle();
-      targetProf = data as Record<string, unknown> | null;
+    if (targetHandle.length < 3) {
+      return jsonResp({ error: "Valid friend handle required for Blend" }, 400);
     }
+    const { data: targetData, error: targetErr } = await admin
+      .from("ferric_profiles")
+      .select("*")
+      .eq("handle", targetHandle)
+      .maybeSingle();
+    if (targetErr) return jsonResp({ error: "Could not load Blend profile" }, 502);
+    const targetProf = targetData as Record<string, unknown> | null;
+    const targetAccount = targetProf?.owner_account ? String(targetProf.owner_account) : "";
     if (!targetProf || !targetAccount || targetAccount === ownerAccount) {
       return jsonResp({ error: "Friend profile not found for Blend" }, 404);
     }
@@ -1463,14 +1671,13 @@ Deno.serve(async (req: Request) => {
     const targetPrivUntilMs = targetProf.private_session_until
       ? new Date(String(targetProf.private_session_until)).getTime()
       : 0;
-    if (
-      targetProf.is_public === false ||
-      targetProf.share_activity === false ||
-      targetPrivUntilMs > Date.now()
-    ) {
+    if (targetProf.is_public === false) {
+      return jsonResp({ error: "Friend profile not found for Blend" }, 404);
+    }
+    if (targetProf.share_activity === false || targetPrivUntilMs > Date.now()) {
       return jsonResp({ error: "This user's listening activity is private" }, 403);
     }
-    const [{ data: myRows }, { data: friendRows }] = await Promise.all([
+    const [{ data: myRows, error: myErr }, { data: friendRows, error: friendErr }] = await Promise.all([
       admin
         .from("ferric_play_history")
         .select("track_id, title, artist, album, duration_ms, thumbnail_url")
@@ -1484,6 +1691,7 @@ Deno.serve(async (req: Request) => {
         .order("played_at", { ascending: false })
         .limit(300),
     ]);
+    if (myErr || friendErr) return jsonResp({ error: "Could not compute Blend history" }, 502);
     type RowRec = Record<string, unknown>;
     const aggregate = (rows: RowRec[]) => {
       const artists = new Map<string, number>();
@@ -1528,7 +1736,7 @@ Deno.serve(async (req: Request) => {
         artist: String(r.artist ?? ""),
         album: String(r.album ?? ""),
         duration_ms: Number(r.duration_ms ?? 0),
-        thumbnail_url: r.thumbnail_url ? String(r.thumbnail_url) : null,
+        thumbnail_url: sanitizeHttpsUrl(r.thumbnail_url) || null,
         picked_by: pickedBy,
       });
     };
@@ -1577,36 +1785,27 @@ Deno.serve(async (req: Request) => {
     const rawKind = typeof body.kind === "string" ? body.kind.trim().toLowerCase() : "following";
     const kind = rawKind === "followers" ? "followers" : rawKind === "friends" ? "friends" : "following";
     const targetHandle = sanitizeHandle(body.handle);
-    let targetAccount = typeof body.owner_account === "string" && body.owner_account.trim()
-      ? body.owner_account.trim().slice(0, 128)
-      : ownerAccount;
+    let targetAccount = ownerAccount;
     if (targetHandle.length >= 3) {
-      const { data: p } = await admin
+      const { data: p, error: pErr } = await admin
         .from("ferric_profiles")
         .select("owner_account, is_public")
         .eq("handle", targetHandle)
         .maybeSingle();
+      if (pErr) return jsonResp({ error: "Could not look up profile" }, 502);
       if (!p?.owner_account) return jsonResp({ error: "Profile not found" }, 404);
       targetAccount = String(p.owner_account);
       if (targetAccount !== ownerAccount && (p.is_public === false || (await isBlockedBetween(admin, ownerAccount, targetAccount)))) {
         return jsonResp({ error: "Profile not found" }, 404);
       }
-    } else if (targetAccount !== ownerAccount) {
-      const { data: p } = await admin
-        .from("ferric_profiles")
-        .select("is_public")
-        .eq("owner_account", targetAccount)
-        .maybeSingle();
-      if (!p || p.is_public === false || (await isBlockedBetween(admin, ownerAccount, targetAccount))) {
-        return jsonResp({ error: "Profile not found" }, 404);
-      }
     }
     let ids: string[] = [];
     if (kind === "friends") {
-      const [{ data: outEdges }, { data: inEdges }] = await Promise.all([
+      const [{ data: outEdges, error: outErr }, { data: inEdges, error: inErr }] = await Promise.all([
         admin.from("ferric_follows").select("followee_account").eq("follower_account", targetAccount).limit(500),
         admin.from("ferric_follows").select("follower_account").eq("followee_account", targetAccount).limit(500),
       ]);
+      if (outErr || inErr) return jsonResp({ error: "Could not load friends list" }, 502);
       const inSet = new Set(
         (inEdges ?? []).map((e: Record<string, unknown>) => String(e.follower_account ?? "")).filter(Boolean),
       );
@@ -1615,15 +1814,17 @@ Deno.serve(async (req: Request) => {
         .filter((id) => id && inSet.has(id))
         .slice(0, 120);
     } else {
-      const { data: edges } = kind === "followers"
+      const { data: edges, error: edgesErr } = kind === "followers"
         ? await admin.from("ferric_follows").select("follower_account").eq("followee_account", targetAccount).limit(120)
         : await admin.from("ferric_follows").select("followee_account").eq("follower_account", targetAccount).limit(120);
+      if (edgesErr) return jsonResp({ error: "Could not load follows list" }, 502);
       ids = (edges ?? []).map((e: Record<string, unknown>) =>
         String(kind === "followers" ? e.follower_account ?? "" : e.followee_account ?? ""),
       ).filter(Boolean);
     }
     if (ids.length === 0) return jsonResp({ profiles: [] });
-    const { data: rows } = await admin.from("ferric_profiles").select("*").in("owner_account", ids);
+    const { data: rows, error: rowsErr } = await admin.from("ferric_profiles").select("*").in("owner_account", ids);
+    if (rowsErr) return jsonResp({ error: "Could not load follow profiles" }, 502);
     const hydrated = await hydrateProfilesBatch(admin, (rows ?? []) as Array<Record<string, unknown>>, ownerAccount);
     const profiles = hydrated
       .filter((p) => !p._is_blocked && (p.is_self || p.is_public))
@@ -1636,17 +1837,41 @@ Deno.serve(async (req: Request) => {
     await ensureSocialProfile(admin, ownerAccount);
     const pgQuote = (v: string) => `"${v.replace(/["\\]/g, "")}"`;
     const qMe = pgQuote(ownerAccount);
-    const [{ data: msgs }, { data: threadRows }, { data: myGroups }] = await Promise.all([
+    const [
+      { data: msgs, error: msgsErr },
+      { data: threadRows, error: threadErr },
+      { data: blockedByPeerRows, error: blockedByPeerErr },
+      { data: myGroups, error: myGroupsErr },
+    ] = await Promise.all([
       admin
         .from("ferric_messages")
         .select("*")
         .or(`sender_account.eq.${qMe},recipient_account.eq.${qMe}`)
         .order("created_at", { ascending: false })
         .limit(250),
-      admin.from("ferric_dm_threads").select("*").eq("owner_account", ownerAccount),
+      admin
+        .from("ferric_dm_threads")
+        .select("*")
+        .eq("owner_account", ownerAccount)
+        .order("updated_at", { ascending: false })
+        .limit(250),
+      admin
+        .from("ferric_dm_threads")
+        .select("owner_account")
+        .eq("peer_account", ownerAccount)
+        .eq("status", "blocked")
+        .limit(250),
       admin.from("ferric_chat_group_members").select("group_id, last_read_at").eq("member_account", ownerAccount).limit(30),
     ]);
+    if (msgsErr || threadErr || blockedByPeerErr || myGroupsErr) {
+      return jsonResp({ error: "Could not load inbox" }, 502);
+    }
 
+    const blockedByPeerSet = new Set<string>(
+      ((blockedByPeerRows ?? []) as Array<Record<string, unknown>>)
+        .map((r) => String(r.owner_account ?? ""))
+        .filter(Boolean),
+    );
     const threadMap = new Map<string, Record<string, unknown>>();
     for (const tr of (threadRows ?? []) as Array<Record<string, unknown>>) {
       threadMap.set(String(tr.peer_account ?? ""), tr);
@@ -1673,11 +1898,14 @@ Deno.serve(async (req: Request) => {
 
     const peerIds = [...peerLastMsg.keys()].filter((peer) => {
       const st = String(threadMap.get(peer)?.status ?? "accepted");
-      return st !== "declined";
+      if (st === "declined") return false;
+      if (blockedByPeerSet.has(peer) && st !== "blocked") return false;
+      return true;
     });
-    const { data: peerProfs } = peerIds.length > 0
+    const { data: peerProfs, error: peerProfsErr } = peerIds.length > 0
       ? await admin.from("ferric_profiles").select("*").in("owner_account", peerIds)
-      : { data: [] };
+      : { data: [], error: null };
+    if (peerProfsErr) return jsonResp({ error: "Could not load inbox profiles" }, 502);
     const hydratedList = await hydrateProfilesBatch(
       admin,
       (peerProfs ?? []) as Array<Record<string, unknown>>,
@@ -1697,7 +1925,9 @@ Deno.serve(async (req: Request) => {
         const status = tr?.status
           ? String(tr.status)
           : (p.is_following || String(m.sender_account ?? "") === ownerAccount ? "accepted" : "pending");
-        const effectiveStatus = p._is_blocked ? "blocked" : status;
+        const blockedByMe = tr?.status === "blocked";
+        if (blockedByPeerSet.has(peer) && !blockedByMe) return null;
+        const effectiveStatus = blockedByMe ? "blocked" : status;
         const unread = effectiveStatus === "blocked" ? 0 : (peerUnread.get(peer) ?? 0);
         return {
           peer_handle: p.handle,
@@ -1731,11 +1961,18 @@ Deno.serve(async (req: Request) => {
 
     const groups: Array<Record<string, unknown>> = [];
     if (groupIds.length > 0) {
-      const [{ data: grpRows }, { data: grpMembers }, { data: grpMsgs }] = await Promise.all([
+      const [
+        { data: grpRows, error: grpRowsErr },
+        { data: grpMembers, error: grpMembersErr },
+        { data: grpMsgs, error: grpMsgsErr },
+      ] = await Promise.all([
         admin.from("ferric_chat_groups").select("*").in("group_id", groupIds),
         admin.from("ferric_chat_group_members").select("group_id, member_account").in("group_id", groupIds),
         admin.from("ferric_group_messages").select("*").in("group_id", groupIds).order("created_at", { ascending: false }).limit(200),
       ]);
+      if (grpRowsErr || grpMembersErr || grpMsgsErr) {
+        return jsonResp({ error: "Could not load group inbox" }, 502);
+      }
       const memIds = new Set<string>();
       const grpMemAccounts = new Map<string, string[]>();
       for (const gm of (grpMembers ?? []) as Array<Record<string, unknown>>) {
@@ -1747,9 +1984,10 @@ Deno.serve(async (req: Request) => {
         list.push(ma);
         grpMemAccounts.set(gid, list);
       }
-      const { data: memProfs } = memIds.size > 0
+      const { data: memProfs, error: memProfsErr } = memIds.size > 0
         ? await admin.from("ferric_profiles").select("owner_account, handle").in("owner_account", [...memIds])
-        : { data: [] };
+        : { data: [], error: null };
+      if (memProfsErr) return jsonResp({ error: "Could not load group members" }, 502);
       const handleByAcc = new Map<string, string>();
       for (const mp of (memProfs ?? []) as Array<Record<string, unknown>>) {
         handleByAcc.set(String(mp.owner_account ?? ""), String(mp.handle ?? ""));
@@ -1807,12 +2045,13 @@ Deno.serve(async (req: Request) => {
     const markRead = body.mark_read !== false;
 
     if (groupId) {
-      const { data: mem } = await admin
+      const { data: mem, error: memErr } = await admin
         .from("ferric_chat_group_members")
         .select("group_id")
         .eq("group_id", groupId)
         .eq("member_account", ownerAccount)
         .maybeSingle();
+      if (memErr) return jsonResp({ error: "Could not verify group membership" }, 502);
       if (!mem) return jsonResp({ error: "Not a member of this group" }, 403);
       if (markRead) {
         await admin
@@ -1821,17 +2060,23 @@ Deno.serve(async (req: Request) => {
           .eq("group_id", groupId)
           .eq("member_account", ownerAccount);
       }
-      const [{ data: grp }, { data: mems }, { data: msgs }] = await Promise.all([
+      const [
+        { data: grp, error: grpErr },
+        { data: mems, error: memsErr },
+        { data: msgs, error: msgsErr },
+      ] = await Promise.all([
         admin.from("ferric_chat_groups").select("name").eq("group_id", groupId).single(),
         admin.from("ferric_chat_group_members").select("member_account").eq("group_id", groupId),
         admin.from("ferric_group_messages").select("*").eq("group_id", groupId).order("created_at", { ascending: false }).limit(80),
       ]);
+      if (grpErr || memsErr || msgsErr) return jsonResp({ error: "Could not load group messages" }, 502);
       const accIds = new Set<string>();
       for (const m of (mems ?? []) as Array<Record<string, unknown>>) accIds.add(String(m.member_account ?? ""));
       for (const m of (msgs ?? []) as Array<Record<string, unknown>>) accIds.add(String(m.sender_account ?? ""));
-      const { data: profs } = accIds.size > 0
+      const { data: profs, error: profsErr } = accIds.size > 0
         ? await admin.from("ferric_profiles").select("owner_account, handle, display_name").in("owner_account", [...accIds])
-        : { data: [] };
+        : { data: [], error: null };
+      if (profsErr) return jsonResp({ error: "Could not load group member profiles" }, 502);
       const pmap = new Map<string, Record<string, unknown>>();
       for (const p of (profs ?? []) as Array<Record<string, unknown>>) pmap.set(String(p.owner_account ?? ""), p);
       const memHandles = ((mems ?? []) as Array<Record<string, unknown>>)
@@ -1875,7 +2120,8 @@ Deno.serve(async (req: Request) => {
 
     const peerHandle = sanitizeHandle(body.peer_handle);
     if (peerHandle.length < 3) return jsonResp({ error: "peer_handle or group_id required" }, 400);
-    const { data: peerRow } = await admin.from("ferric_profiles").select("*").eq("handle", peerHandle).maybeSingle();
+    const { data: peerRow, error: peerErr } = await admin.from("ferric_profiles").select("*").eq("handle", peerHandle).maybeSingle();
+    if (peerErr) return jsonResp({ error: "Could not load conversation" }, 502);
     if (!peerRow) return jsonResp({ error: "User not found" }, 404);
     const peerAccount = String(peerRow.owner_account ?? "");
     if (!peerAccount || peerAccount === ownerAccount) {
@@ -1885,7 +2131,11 @@ Deno.serve(async (req: Request) => {
     const pgQuote = (v: string) => `"${v.replace(/["\\]/g, "")}"`;
     const qMe = pgQuote(ownerAccount);
     const qPeer = pgQuote(peerAccount);
-    const [{ data: tr }, { data: peerTr }, { data: msgs, error }] = await Promise.all([
+    const [
+      { data: tr, error: trErr },
+      { data: peerTr, error: peerTrErr },
+      { data: msgs, error },
+    ] = await Promise.all([
       admin
         .from("ferric_dm_threads")
         .select("status")
@@ -1907,9 +2157,9 @@ Deno.serve(async (req: Request) => {
         .order("created_at", { ascending: false })
         .limit(80),
     ]);
-    if (error) return jsonResp({ error: "Could not load conversation" }, 502);
+    if (error || trErr || peerTrErr) return jsonResp({ error: "Could not load conversation" }, 502);
     const rawMsgs = (msgs ?? []) as Array<Record<string, unknown>>;
-    if (peerRow.is_public === false && rawMsgs.length === 0 && !tr?.status) {
+    if (peerRow.is_public === false && rawMsgs.length === 0) {
       return jsonResp({ error: "User not found" }, 404);
     }
     const blockedByPeer = peerTr?.status === "blocked";
@@ -1977,11 +2227,94 @@ Deno.serve(async (req: Request) => {
     if (peerHandle.length < 3 || !["accept", "decline", "block", "unblock"].includes(decision)) {
       return jsonResp({ error: "Valid peer_handle and decision (accept/decline/block/unblock) required" }, 400);
     }
-    const { data: peerRow } = await admin.from("ferric_profiles").select("owner_account").eq("handle", peerHandle).maybeSingle();
+    const { data: peerRow, error: peerErr } = await admin
+      .from("ferric_profiles")
+      .select("owner_account, is_public")
+      .eq("handle", peerHandle)
+      .maybeSingle();
+    if (peerErr) return jsonResp({ error: "Could not resolve peer profile" }, 502);
     if (!peerRow?.owner_account) return jsonResp({ error: "User not found" }, 404);
     const peerAccount = String(peerRow.owner_account);
     if (peerAccount === ownerAccount) {
       return jsonResp({ error: "Cannot update thread state with yourself" }, 400);
+    }
+    if (peerRow.is_public === false) {
+      const pgQuote = (v: string) => `"${v.replace(/["\\]/g, "")}"`;
+      const qMe = pgQuote(ownerAccount);
+      const qPeer = pgQuote(peerAccount);
+      const [{ data: existingTr, error: trErr }, { data: existingMsg, error: msgErr }] = await Promise.all([
+        admin
+          .from("ferric_dm_threads")
+          .select("status")
+          .eq("owner_account", ownerAccount)
+          .eq("peer_account", peerAccount)
+          .maybeSingle(),
+        admin
+          .from("ferric_messages")
+          .select("id")
+          .or(
+            `and(sender_account.eq.${qMe},recipient_account.eq.${qPeer}),and(sender_account.eq.${qPeer},recipient_account.eq.${qMe})`,
+          )
+          .limit(1),
+      ]);
+      if (trErr || msgErr) {
+        return jsonResp({ error: "Failed to verify thread relationship" }, 502);
+      }
+      let hasPriorRelationship =
+        Boolean(existingTr?.status) || (Array.isArray(existingMsg) && existingMsg.length > 0);
+      if (!hasPriorRelationship && decision === "block") {
+        const [
+          { data: followEdge, error: followErr },
+          { data: myGroupRows, error: myGrpErr },
+          { data: myJamRows, error: myJamErr },
+        ] = await Promise.all([
+          admin
+            .from("ferric_follows")
+            .select("follower_account")
+            .eq("follower_account", ownerAccount)
+            .eq("followee_account", peerAccount)
+            .limit(1),
+          admin.from("ferric_chat_group_members").select("group_id").eq("member_account", ownerAccount).limit(50),
+          admin.from("ferric_jam_members").select("room_code").eq("member_account", ownerAccount).limit(20),
+        ]);
+        if (followErr || myGrpErr || myJamErr) {
+          return jsonResp({ error: "Failed to verify thread relationship" }, 502);
+        }
+        hasPriorRelationship = Array.isArray(followEdge) && followEdge.length > 0;
+        if (!hasPriorRelationship) {
+          const grpIds = ((myGroupRows ?? []) as Array<Record<string, unknown>>)
+            .map((r) => String(r.group_id ?? ""))
+            .filter(Boolean);
+          const jamCodes = ((myJamRows ?? []) as Array<Record<string, unknown>>)
+            .map((r) => String(r.room_code ?? ""))
+            .filter(Boolean);
+          const [{ data: sharedGrp, error: sgErr }, { data: hostedJam, error: sjErr }] = await Promise.all([
+            grpIds.length > 0
+              ? admin
+                  .from("ferric_chat_group_members")
+                  .select("group_id")
+                  .eq("member_account", peerAccount)
+                  .in("group_id", grpIds)
+                  .limit(1)
+              : Promise.resolve({ data: [], error: null }),
+            jamCodes.length > 0
+              ? admin
+                  .from("ferric_jam_rooms")
+                  .select("room_code")
+                  .eq("host_account", peerAccount)
+                  .in("room_code", jamCodes)
+                  .limit(1)
+              : Promise.resolve({ data: [], error: null }),
+          ]);
+          if (sgErr || sjErr) return jsonResp({ error: "Failed to verify thread relationship" }, 502);
+          hasPriorRelationship =
+            (Array.isArray(sharedGrp) && sharedGrp.length > 0) ||
+            (Array.isArray(hostedJam) && hostedJam.length > 0);
+        }
+      }
+      if (!hasPriorRelationship) {
+        return jsonResp({ error: "User not found" }, 404);
+      }
     }
     const nextStatus = decision === "accept" || decision === "unblock"
       ? "accepted"
@@ -1996,28 +2329,62 @@ Deno.serve(async (req: Request) => {
       updated_at: new Date().toISOString(),
     });
     if (error) return jsonResp({ error: "Failed to update thread state" }, 502);
+    if (decision === "block") {
+      await Promise.all([
+        admin
+          .from("ferric_follows")
+          .delete()
+          .eq("follower_account", ownerAccount)
+          .eq("followee_account", peerAccount),
+        admin
+          .from("ferric_follows")
+          .delete()
+          .eq("follower_account", peerAccount)
+          .eq("followee_account", ownerAccount),
+      ]);
+    }
     return jsonResp({ ok: true, status: nextStatus });
   }
 
   if (action === "social_message_react") {
     const myProf = await ensureSocialProfile(admin, ownerAccount);
     const myHandle = String(myProf.handle ?? "");
-    const messageId = Math.floor(Number(body.message_id ?? 0));
+    const messageId = Number(body.message_id ?? 0);
     const isGroup = Boolean(body.is_group);
     const key = typeof body.reaction_key === "string" ? body.reaction_key.trim().toLowerCase() : "";
-    if (messageId <= 0 || !ALLOWED_REACTIONS.has(key)) {
+    if (!Number.isSafeInteger(messageId) || messageId <= 0 || !ALLOWED_REACTIONS.has(key)) {
       return jsonResp({ error: "Valid message_id and reaction_key required" }, 400);
     }
     if (isGroup) {
-      const { data: row } = await admin.from("ferric_group_messages").select("group_id, reactions_json").eq("id", messageId).maybeSingle();
+      const { data: row, error: rowErr } = await admin
+        .from("ferric_group_messages")
+        .select("group_id, reactions_json")
+        .eq("id", messageId)
+        .maybeSingle();
+      if (rowErr) return jsonResp({ error: "Could not load message" }, 502);
       if (!row) return jsonResp({ error: "Message not found" }, 404);
-      const { data: mem } = await admin
+      const { data: mem, error: memErr } = await admin
         .from("ferric_chat_group_members")
         .select("group_id")
         .eq("group_id", row.group_id)
         .eq("member_account", ownerAccount)
         .maybeSingle();
+      if (memErr) return jsonResp({ error: "Could not verify group membership" }, 502);
       if (!mem) return jsonResp({ error: "Not a member of this group" }, 403);
+      const { data: rpcReactions, error: rpcErr } = await admin.rpc("ferric_toggle_message_reaction", {
+        p_is_group: true,
+        p_message_id: messageId,
+        p_reaction_key: key,
+        p_actor_account: ownerAccount,
+        p_actor_handle: myHandle,
+      });
+      if (!rpcErr) {
+        if (rpcReactions === null) return jsonResp({ error: "Message not found" }, 404);
+        return jsonResp({ ok: true, reactions: formatReactions(rpcReactions, ownerAccount, myHandle) });
+      }
+      if (!isMissingRpcError(rpcErr)) {
+        return jsonResp({ error: "Failed to save reaction" }, 502);
+      }
       const nextMap: Record<string, string[]> = {};
       if (row.reactions_json && typeof row.reactions_json === "object" && !Array.isArray(row.reactions_json)) {
         for (const [k, v] of Object.entries(row.reactions_json as Record<string, unknown>)) {
@@ -2034,14 +2401,16 @@ Deno.serve(async (req: Request) => {
       } else {
         nextMap[key] = [...list.slice(-30), ownerAccount];
       }
-      await admin.from("ferric_group_messages").update({ reactions_json: nextMap }).eq("id", messageId);
+      const { error: updErr } = await admin.from("ferric_group_messages").update({ reactions_json: nextMap }).eq("id", messageId);
+      if (updErr) return jsonResp({ error: "Failed to save reaction" }, 502);
       return jsonResp({ ok: true, reactions: formatReactions(nextMap, ownerAccount, myHandle) });
     } else {
-      const { data: row } = await admin
+      const { data: row, error: rowErr } = await admin
         .from("ferric_messages")
         .select("sender_account, recipient_account, reactions_json")
         .eq("id", messageId)
         .maybeSingle();
+      if (rowErr) return jsonResp({ error: "Could not load message" }, 502);
       if (!row) return jsonResp({ error: "Message not found" }, 404);
       if (row.sender_account !== ownerAccount && row.recipient_account !== ownerAccount) {
         return jsonResp({ error: "Not authorized to react to this message" }, 403);
@@ -2049,8 +2418,32 @@ Deno.serve(async (req: Request) => {
       const otherAccount = row.sender_account === ownerAccount
         ? String(row.recipient_account ?? "")
         : String(row.sender_account ?? "");
-      if (await isBlockedBetween(admin, ownerAccount, otherAccount)) {
+      const [blocked, { data: otherTr, error: otherTrErr }] = await Promise.all([
+        isBlockedBetween(admin, ownerAccount, otherAccount),
+        admin
+          .from("ferric_dm_threads")
+          .select("status")
+          .eq("owner_account", otherAccount)
+          .eq("peer_account", ownerAccount)
+          .maybeSingle(),
+      ]);
+      if (otherTrErr) return jsonResp({ error: "Could not verify conversation state" }, 502);
+      if (blocked || otherTr?.status === "declined") {
         return jsonResp({ error: "Not authorized to react to this message" }, 403);
+      }
+      const { data: rpcReactions, error: rpcErr } = await admin.rpc("ferric_toggle_message_reaction", {
+        p_is_group: false,
+        p_message_id: messageId,
+        p_reaction_key: key,
+        p_actor_account: ownerAccount,
+        p_actor_handle: myHandle,
+      });
+      if (!rpcErr) {
+        if (rpcReactions === null) return jsonResp({ error: "Message not found" }, 404);
+        return jsonResp({ ok: true, reactions: formatReactions(rpcReactions, ownerAccount, myHandle) });
+      }
+      if (!isMissingRpcError(rpcErr)) {
+        return jsonResp({ error: "Failed to save reaction" }, 502);
       }
       const nextMap: Record<string, string[]> = {};
       if (row.reactions_json && typeof row.reactions_json === "object" && !Array.isArray(row.reactions_json)) {
@@ -2068,7 +2461,8 @@ Deno.serve(async (req: Request) => {
       } else {
         nextMap[key] = [...list.slice(-30), ownerAccount];
       }
-      await admin.from("ferric_messages").update({ reactions_json: nextMap }).eq("id", messageId);
+      const { error: updErr } = await admin.from("ferric_messages").update({ reactions_json: nextMap }).eq("id", messageId);
+      if (updErr) return jsonResp({ error: "Failed to save reaction" }, 502);
       return jsonResp({ ok: true, reactions: formatReactions(nextMap, ownerAccount, myHandle) });
     }
   }
@@ -2079,18 +2473,54 @@ Deno.serve(async (req: Request) => {
     if (!name) return jsonResp({ error: "Group name required" }, 400);
     const rawHandles = Array.isArray(body.member_handles) ? body.member_handles : [];
     const cleanHandles = [...new Set(rawHandles.map((h) => sanitizeHandle(h)).filter((h) => h.length >= 3))].slice(0, 11);
-    const { data: memberRows } = cleanHandles.length > 0
+    const { data: memberRows, error: memberRowsErr } = cleanHandles.length > 0
       ? await admin.from("ferric_profiles").select("owner_account, handle, is_public").in("handle", cleanHandles)
-      : { data: [] };
-    const blockedSet = await loadBlockedPeersSet(admin, ownerAccount);
+      : { data: [], error: null };
+    if (memberRowsErr) return jsonResp({ error: "Could not resolve group members" }, 502);
+    const candidateAccs = [...new Set(
+      ((memberRows ?? []) as Array<Record<string, unknown>>)
+        .map((r) => String(r.owner_account ?? ""))
+        .filter((acc) => acc && acc !== ownerAccount),
+    )];
+    const [{ data: myFollowers, error: followersErr }, blockedSet] = await Promise.all([
+      candidateAccs.length > 0
+        ? admin
+            .from("ferric_follows")
+            .select("follower_account")
+            .eq("followee_account", ownerAccount)
+            .in("follower_account", candidateAccs)
+        : Promise.resolve({ data: [], error: null }),
+      loadBlockedPeersSet(admin, ownerAccount),
+    ]);
+    if (followersErr) return jsonResp({ error: "Could not verify group member permissions" }, 502);
+    const followerSet = new Set<string>(
+      ((myFollowers ?? []) as Array<Record<string, unknown>>)
+        .map((r) => String(r.follower_account ?? ""))
+        .filter(Boolean),
+    );
     const memberAccounts = new Set<string>([ownerAccount]);
     const memberHandles: string[] = [String(myProf.handle ?? "")];
     for (const r of (memberRows ?? []) as Array<Record<string, unknown>>) {
       const acc = String(r.owner_account ?? "");
       const h = String(r.handle ?? "");
-      if (acc && r.is_public !== false && !blockedSet.has(acc) && !memberAccounts.has(acc)) {
-        memberAccounts.add(acc);
-        if (h) memberHandles.push(h);
+      if (
+        acc &&
+        r.is_public !== false &&
+        !blockedSet.has(acc) &&
+        followerSet.has(acc) &&
+        !memberAccounts.has(acc)
+      ) {
+        let crossBlocked = false;
+        for (const existingAcc of memberAccounts) {
+          if (existingAcc !== ownerAccount && (await isBlockedBetween(admin, existingAcc, acc))) {
+            crossBlocked = true;
+            break;
+          }
+        }
+        if (!crossBlocked) {
+          memberAccounts.add(acc);
+          if (h) memberHandles.push(h);
+        }
       }
     }
     const groupId = generateGroupId();
@@ -2132,27 +2562,49 @@ Deno.serve(async (req: Request) => {
     const groupId = typeof body.group_id === "string" ? body.group_id.trim().slice(0, 64) : "";
     const handle = sanitizeHandle(body.member_handle);
     if (!groupId || handle.length < 3) return jsonResp({ error: "group_id and member_handle required" }, 400);
-    const { data: isMem } = await admin
-      .from("ferric_chat_group_members")
-      .select("group_id")
-      .eq("group_id", groupId)
-      .eq("member_account", ownerAccount)
-      .maybeSingle();
+    const [{ data: isMem, error: isMemErr }, { data: existingMems, error: existingMemsErr }] = await Promise.all([
+      admin
+        .from("ferric_chat_group_members")
+        .select("group_id")
+        .eq("group_id", groupId)
+        .eq("member_account", ownerAccount)
+        .maybeSingle(),
+      admin
+        .from("ferric_chat_group_members")
+        .select("member_account")
+        .eq("group_id", groupId)
+        .limit(16),
+    ]);
+    if (isMemErr || existingMemsErr) return jsonResp({ error: "Could not verify group state" }, 502);
     if (!isMem) return jsonResp({ error: "Not a member of this group" }, 403);
-    const { count: currentCount } = await admin
-      .from("ferric_chat_group_members")
-      .select("*", { count: "exact", head: true })
-      .eq("group_id", groupId);
-    if (Number(currentCount ?? 0) >= 12) return jsonResp({ error: "Group limit (12 members) reached" }, 400);
-    const { data: target } = await admin
+    const curMembers = ((existingMems ?? []) as Array<Record<string, unknown>>)
+      .map((m) => String(m.member_account ?? ""))
+      .filter(Boolean);
+    if (curMembers.length >= 12) return jsonResp({ error: "Group limit (12 members) reached" }, 400);
+    const { data: target, error: targetErr } = await admin
       .from("ferric_profiles")
       .select("owner_account, is_public")
       .eq("handle", handle)
       .maybeSingle();
-    if (!target?.owner_account) return jsonResp({ error: "User handle not found" }, 404);
+    if (targetErr) return jsonResp({ error: "Could not look up user" }, 502);
+    if (!target?.owner_account || target.is_public === false) {
+      return jsonResp({ error: "User handle not found" }, 404);
+    }
     const targetAcc = String(target.owner_account);
-    if (target.is_public === false || (await isBlockedBetween(admin, ownerAccount, targetAcc))) {
-      return jsonResp({ error: "Cannot add this user to the group" }, 403);
+    const { data: targetFollowsCaller, error: followErr } = await admin
+      .from("ferric_follows")
+      .select("follower_account")
+      .eq("follower_account", targetAcc)
+      .eq("followee_account", ownerAccount)
+      .maybeSingle();
+    if (followErr) return jsonResp({ error: "Could not verify follower status" }, 502);
+    if (!targetFollowsCaller) {
+      return jsonResp({ error: "User must follow you before you can add them to a group" }, 403);
+    }
+    for (const memAcc of curMembers) {
+      if (await isBlockedBetween(admin, memAcc, targetAcc)) {
+        return jsonResp({ error: "User handle not found" }, 404);
+      }
     }
     const { error: addErr } = await admin.from("ferric_chat_group_members").upsert({
       group_id: groupId,
@@ -2164,19 +2616,47 @@ Deno.serve(async (req: Request) => {
 
   if (action === "social_group_leave") {
     const groupId = typeof body.group_id === "string" ? body.group_id.trim().slice(0, 64) : "";
-    if (groupId) {
-      await admin
+    if (!groupId) return jsonResp({ error: "group_id required" }, 400);
+    const [{ data: callerMem, error: callerMemErr }, { data: grp, error: grpErr }] = await Promise.all([
+      admin
         .from("ferric_chat_group_members")
-        .delete()
+        .select("group_id")
         .eq("group_id", groupId)
-        .eq("member_account", ownerAccount);
-      const { count: remaining } = await admin
-        .from("ferric_chat_group_members")
-        .select("*", { count: "exact", head: true })
+        .eq("member_account", ownerAccount)
+        .maybeSingle(),
+      admin
+        .from("ferric_chat_groups")
+        .select("creator_account")
+        .eq("group_id", groupId)
+        .maybeSingle(),
+    ]);
+    if (callerMemErr || grpErr) return jsonResp({ error: "Could not verify group membership" }, 502);
+    if (!callerMem) return jsonResp({ error: "Not a member of this group" }, 403);
+    const { error: delErr } = await admin
+      .from("ferric_chat_group_members")
+      .delete()
+      .eq("group_id", groupId)
+      .eq("member_account", ownerAccount);
+    if (delErr) return jsonResp({ error: "Could not leave group" }, 502);
+    const { data: remRows, error: remErr } = await admin
+      .from("ferric_chat_group_members")
+      .select("member_account")
+      .eq("group_id", groupId)
+      .order("joined_at", { ascending: true })
+      .limit(1);
+    if (remErr) return jsonResp({ error: "Could not check remaining group members" }, 502);
+    const nextCreator = Array.isArray(remRows) && remRows.length > 0
+      ? String((remRows[0] as Record<string, unknown>).member_account ?? "")
+      : "";
+    if (!nextCreator) {
+      const { error: delGrpErr } = await admin.from("ferric_chat_groups").delete().eq("group_id", groupId);
+      if (delGrpErr) return jsonResp({ error: "Could not delete empty group" }, 502);
+    } else if (grp && String(grp.creator_account ?? "") === ownerAccount) {
+      const { error: transferErr } = await admin
+        .from("ferric_chat_groups")
+        .update({ creator_account: nextCreator, updated_at: new Date().toISOString() })
         .eq("group_id", groupId);
-      if (Number(remaining ?? 0) === 0) {
-        await admin.from("ferric_chat_groups").delete().eq("group_id", groupId);
-      }
+      if (transferErr) return jsonResp({ error: "Could not transfer group ownership" }, 502);
     }
     return jsonResp({ ok: true });
   }
@@ -2188,12 +2668,13 @@ Deno.serve(async (req: Request) => {
     if (!groupId || name.length < 2) {
       return jsonResp({ error: "group_id and name (2+ chars) required" }, 400);
     }
-    const { data: isMem } = await admin
+    const { data: isMem, error: isMemErr } = await admin
       .from("ferric_chat_group_members")
       .select("group_id")
       .eq("group_id", groupId)
       .eq("member_account", ownerAccount)
       .maybeSingle();
+    if (isMemErr) return jsonResp({ error: "Could not verify group membership" }, 502);
     if (!isMem) return jsonResp({ error: "Not a member of this group" }, 403);
     const { error } = await admin
       .from("ferric_chat_groups")
@@ -2210,15 +2691,28 @@ Deno.serve(async (req: Request) => {
     if (!groupId || handle.length < 3) {
       return jsonResp({ error: "group_id and member_handle required" }, 400);
     }
-    const [{ data: grp }, { data: callerMem }, { data: target }] = await Promise.all([
+    const [
+      { data: grp, error: grpErr },
+      { data: callerMem, error: callerErr },
+      { data: target, error: targetErr },
+    ] = await Promise.all([
       admin.from("ferric_chat_groups").select("creator_account").eq("group_id", groupId).maybeSingle(),
       admin.from("ferric_chat_group_members").select("group_id").eq("group_id", groupId).eq("member_account", ownerAccount).maybeSingle(),
       admin.from("ferric_profiles").select("owner_account").eq("handle", handle).maybeSingle(),
     ]);
+    if (grpErr || callerErr || targetErr) return jsonResp({ error: "Could not verify group state" }, 502);
     if (!callerMem) return jsonResp({ error: "Not a member of this group" }, 403);
     if (!grp) return jsonResp({ error: "Group not found" }, 404);
     if (!target?.owner_account) return jsonResp({ error: "Member not found" }, 404);
     const targetAcc = String(target.owner_account);
+    const { data: targetMem, error: targetMemErr } = await admin
+      .from("ferric_chat_group_members")
+      .select("member_account")
+      .eq("group_id", groupId)
+      .eq("member_account", targetAcc)
+      .maybeSingle();
+    if (targetMemErr) return jsonResp({ error: "Could not verify target membership" }, 502);
+    if (!targetMem) return jsonResp({ error: "Member not found" }, 404);
     if (String(grp.creator_account) !== ownerAccount && targetAcc !== ownerAccount) {
       return jsonResp({ error: "Only the group creator can remove other members" }, 403);
     }
@@ -2228,12 +2722,25 @@ Deno.serve(async (req: Request) => {
       .eq("group_id", groupId)
       .eq("member_account", targetAcc);
     if (error) return jsonResp({ error: "Could not remove member" }, 502);
-    const { count: remaining } = await admin
+    const { data: remRows, error: remErr } = await admin
       .from("ferric_chat_group_members")
-      .select("*", { count: "exact", head: true })
-      .eq("group_id", groupId);
-    if (Number(remaining ?? 0) === 0) {
-      await admin.from("ferric_chat_groups").delete().eq("group_id", groupId);
+      .select("member_account")
+      .eq("group_id", groupId)
+      .order("joined_at", { ascending: true })
+      .limit(1);
+    if (remErr) return jsonResp({ error: "Could not check remaining group members" }, 502);
+    const nextCreator = Array.isArray(remRows) && remRows.length > 0
+      ? String((remRows[0] as Record<string, unknown>).member_account ?? "")
+      : "";
+    if (!nextCreator) {
+      const { error: delGrpErr } = await admin.from("ferric_chat_groups").delete().eq("group_id", groupId);
+      if (delGrpErr) return jsonResp({ error: "Could not delete empty group" }, 502);
+    } else if (String(grp.creator_account) === targetAcc) {
+      const { error: transferErr } = await admin
+        .from("ferric_chat_groups")
+        .update({ creator_account: nextCreator, updated_at: new Date().toISOString() })
+        .eq("group_id", groupId);
+      if (transferErr) return jsonResp({ error: "Could not transfer group ownership" }, 502);
     }
     return jsonResp({ ok: true });
   }
@@ -2242,10 +2749,11 @@ Deno.serve(async (req: Request) => {
     await ensureSocialProfile(admin, ownerAccount);
     const groupId = typeof body.group_id === "string" ? body.group_id.trim().slice(0, 64) : "";
     if (!groupId) return jsonResp({ error: "group_id required" }, 400);
-    const [{ data: grp }, { data: callerMem }] = await Promise.all([
+    const [{ data: grp, error: grpErr }, { data: callerMem, error: callerErr }] = await Promise.all([
       admin.from("ferric_chat_groups").select("creator_account").eq("group_id", groupId).maybeSingle(),
       admin.from("ferric_chat_group_members").select("group_id").eq("group_id", groupId).eq("member_account", ownerAccount).maybeSingle(),
     ]);
+    if (grpErr || callerErr) return jsonResp({ error: "Could not verify group state" }, 502);
     if (!callerMem) return jsonResp({ error: "Not a member of this group" }, 403);
     if (!grp) return jsonResp({ error: "Group not found" }, 404);
     if (String(grp.creator_account) !== ownerAccount) {
@@ -2261,18 +2769,46 @@ Deno.serve(async (req: Request) => {
     const messageId = typeof body.message_id === "number" ? body.message_id : Number(body.message_id);
     const isGroup = body.is_group === true;
     const nextBody = typeof body.body === "string" ? body.body.trim().slice(0, 400) : "";
-    if (!Number.isInteger(messageId) || messageId <= 0 || !nextBody) {
+    if (!Number.isSafeInteger(messageId) || messageId <= 0 || !nextBody) {
       return jsonResp({ error: "Valid message_id and non-empty body required" }, 400);
     }
     const table = isGroup ? "ferric_group_messages" : "ferric_messages";
-    const { data: existing } = await admin
+    const selectCols = isGroup ? "id, sender_account, group_id" : "id, sender_account, recipient_account";
+    const { data: existing, error: existingErr } = await admin
       .from(table)
-      .select("id, sender_account")
+      .select(selectCols)
       .eq("id", messageId)
       .maybeSingle();
+    if (existingErr) return jsonResp({ error: "Could not load message" }, 502);
     if (!existing) return jsonResp({ error: "Message not found" }, 404);
-    if (String(existing.sender_account) !== ownerAccount) {
+    const existingRec = existing as Record<string, unknown>;
+    if (String(existingRec.sender_account) !== ownerAccount) {
       return jsonResp({ error: "You can only edit your own messages" }, 403);
+    }
+    if (isGroup) {
+      const { data: mem, error: memErr } = await admin
+        .from("ferric_chat_group_members")
+        .select("group_id")
+        .eq("group_id", String(existingRec.group_id ?? ""))
+        .eq("member_account", ownerAccount)
+        .maybeSingle();
+      if (memErr) return jsonResp({ error: "Could not verify group membership" }, 502);
+      if (!mem) return jsonResp({ error: "Not a member of this group" }, 403);
+    } else {
+      const recipientAcc = String(existingRec.recipient_account ?? "");
+      const [blocked, { data: recTr, error: recTrErr }] = await Promise.all([
+        isBlockedBetween(admin, ownerAccount, recipientAcc),
+        admin
+          .from("ferric_dm_threads")
+          .select("status")
+          .eq("owner_account", recipientAcc)
+          .eq("peer_account", ownerAccount)
+          .maybeSingle(),
+      ]);
+      if (recTrErr) return jsonResp({ error: "Could not verify conversation state" }, 502);
+      if (blocked || recTr?.status === "declined") {
+        return jsonResp({ error: "You cannot edit messages in this conversation" }, 403);
+      }
     }
     const { error } = await admin
       .from(table)
@@ -2287,18 +2823,46 @@ Deno.serve(async (req: Request) => {
     await ensureSocialProfile(admin, ownerAccount);
     const messageId = typeof body.message_id === "number" ? body.message_id : Number(body.message_id);
     const isGroup = body.is_group === true;
-    if (!Number.isInteger(messageId) || messageId <= 0) {
+    if (!Number.isSafeInteger(messageId) || messageId <= 0) {
       return jsonResp({ error: "Valid message_id required" }, 400);
     }
     const table = isGroup ? "ferric_group_messages" : "ferric_messages";
-    const { data: existing } = await admin
+    const selectCols = isGroup ? "id, sender_account, group_id" : "id, sender_account, recipient_account";
+    const { data: existing, error: existingErr } = await admin
       .from(table)
-      .select("id, sender_account")
+      .select(selectCols)
       .eq("id", messageId)
       .maybeSingle();
+    if (existingErr) return jsonResp({ error: "Could not load message" }, 502);
     if (!existing) return jsonResp({ error: "Message not found" }, 404);
-    if (String(existing.sender_account) !== ownerAccount) {
+    const existingRec = existing as Record<string, unknown>;
+    if (String(existingRec.sender_account) !== ownerAccount) {
       return jsonResp({ error: "You can only delete your own messages" }, 403);
+    }
+    if (isGroup) {
+      const { data: mem, error: memErr } = await admin
+        .from("ferric_chat_group_members")
+        .select("group_id")
+        .eq("group_id", String(existingRec.group_id ?? ""))
+        .eq("member_account", ownerAccount)
+        .maybeSingle();
+      if (memErr) return jsonResp({ error: "Could not verify group membership" }, 502);
+      if (!mem) return jsonResp({ error: "Not a member of this group" }, 403);
+    } else {
+      const recipientAcc = String(existingRec.recipient_account ?? "");
+      const [blocked, { data: recTr, error: recTrErr }] = await Promise.all([
+        isBlockedBetween(admin, ownerAccount, recipientAcc),
+        admin
+          .from("ferric_dm_threads")
+          .select("status")
+          .eq("owner_account", recipientAcc)
+          .eq("peer_account", ownerAccount)
+          .maybeSingle(),
+      ]);
+      if (recTrErr) return jsonResp({ error: "Could not verify conversation state" }, 502);
+      if (blocked || recTr?.status === "declined") {
+        return jsonResp({ error: "You cannot delete messages in this conversation" }, 403);
+      }
     }
     const { error } = await admin
       .from(table)
@@ -2314,14 +2878,15 @@ Deno.serve(async (req: Request) => {
     const myHandle = String(myProf.handle ?? "");
     const rawPeerHandle = typeof body.peer_handle === "string" ? body.peer_handle.trim() : "";
     const peerHandle = sanitizeHandle(rawPeerHandle);
-    let peerAccount = typeof body.peer_account === "string" ? body.peer_account.trim().slice(0, 128) : "";
+    let peerAccount = "";
     if (peerHandle.length >= 3) {
-      const { data: p } = await admin.from("ferric_profiles").select("owner_account").eq("handle", peerHandle).maybeSingle();
+      const { data: p, error: pErr } = await admin.from("ferric_profiles").select("owner_account").eq("handle", peerHandle).maybeSingle();
+      if (pErr) return jsonResp({ error: "Could not load messages" }, 502);
       peerAccount = p?.owner_account ? String(p.owner_account) : "";
       if (!peerAccount) {
         return jsonResp({ messages: [] });
       }
-    } else if (rawPeerHandle.length > 0 && !peerAccount) {
+    } else if (rawPeerHandle.length > 0) {
       return jsonResp({ messages: [] });
     }
     if (peerAccount && (await isBlockedBetween(admin, ownerAccount, peerAccount))) {
@@ -2361,9 +2926,10 @@ Deno.serve(async (req: Request) => {
       accountIds.add(String(m.sender_account ?? ""));
       accountIds.add(String(m.recipient_account ?? ""));
     }
-    const { data: profs } = accountIds.size > 0
+    const { data: profs, error: profsErr } = accountIds.size > 0
       ? await admin.from("ferric_profiles").select("owner_account, handle, display_name, avatar_url").in("owner_account", [...accountIds])
-      : { data: [] };
+      : { data: [], error: null };
+    if (profsErr) return jsonResp({ error: "Could not load message profiles" }, 502);
     const pmap = new Map<string, Record<string, unknown>>();
     for (const p of (profs ?? []) as Array<Record<string, unknown>>) {
       pmap.set(String(p.owner_account ?? ""), p);
@@ -2421,12 +2987,13 @@ Deno.serve(async (req: Request) => {
 
     const nowIso = new Date().toISOString();
     if (groupId) {
-      const { data: mem } = await admin
+      const { data: mem, error: memErr } = await admin
         .from("ferric_chat_group_members")
         .select("group_id")
         .eq("group_id", groupId)
         .eq("member_account", ownerAccount)
         .maybeSingle();
+      if (memErr) return jsonResp({ error: "Could not verify group membership" }, 502);
       if (!mem) return jsonResp({ error: "Not a member of this group" }, 403);
       const { error } = await admin.from("ferric_group_messages").insert({
         group_id: groupId,
@@ -2456,30 +3023,29 @@ Deno.serve(async (req: Request) => {
     }
 
     const recipientHandle = sanitizeHandle(body.recipient_handle);
-    let recipientAccount = typeof body.recipient_account === "string" ? body.recipient_account.trim().slice(0, 128) : "";
-    let recipientIsPublic = true;
-    if (recipientHandle.length >= 3) {
-      const { data: p } = await admin
-        .from("ferric_profiles")
-        .select("owner_account, is_public")
-        .eq("handle", recipientHandle)
-        .maybeSingle();
-      recipientAccount = p?.owner_account ? String(p.owner_account) : "";
-      recipientIsPublic = p?.is_public !== false;
-    } else if (recipientAccount) {
-      const { data: p } = await admin
-        .from("ferric_profiles")
-        .select("owner_account, is_public")
-        .eq("owner_account", recipientAccount)
-        .maybeSingle();
-      if (!p?.owner_account) recipientAccount = "";
-      recipientIsPublic = p?.is_public !== false;
-    }
-    if (!recipientAccount || recipientAccount === ownerAccount) {
+    if (recipientHandle.length < 3) {
       return jsonResp({ error: "Valid recipient handle required" }, 400);
     }
+    const { data: p, error: pErr } = await admin
+      .from("ferric_profiles")
+      .select("owner_account, is_public")
+      .eq("handle", recipientHandle)
+      .maybeSingle();
+    if (pErr) return jsonResp({ error: "Could not look up recipient" }, 502);
+    const recipientAccount = p?.owner_account ? String(p.owner_account) : "";
+    const recipientIsPublic = p?.is_public !== false;
+    if (!recipientAccount) {
+      return jsonResp({ error: "Recipient not found" }, 404);
+    }
+    if (recipientAccount === ownerAccount) {
+      return jsonResp({ error: "Cannot message yourself" }, 400);
+    }
 
-    const [{ data: recThread }, { data: myThread }, { data: recFollowsSender }] = await Promise.all([
+    const [
+      { data: recThread, error: recThreadErr },
+      { data: myThread, error: myThreadErr },
+      { data: recFollowsSender, error: recFollowsErr },
+    ] = await Promise.all([
       admin
         .from("ferric_dm_threads")
         .select("status")
@@ -2499,11 +3065,17 @@ Deno.serve(async (req: Request) => {
         .eq("followee_account", ownerAccount)
         .maybeSingle(),
     ]);
-    if (recThread?.status === "blocked" || myThread?.status === "blocked") {
-      return jsonResp({ error: "You cannot message this user" }, 403);
+    if (recThreadErr || myThreadErr || recFollowsErr) {
+      return jsonResp({ error: "Could not verify message permissions" }, 502);
     }
-    if (!recipientIsPublic && !recThread) {
-      return jsonResp({ error: "You cannot message this user" }, 403);
+    if (recThread?.status === "blocked" || myThread?.status === "blocked") {
+      return jsonResp({ error: "Recipient not found" }, 404);
+    }
+    if (!recipientIsPublic && recThread?.status !== "accepted") {
+      return jsonResp({ error: "Recipient not found" }, 404);
+    }
+    if (recThread?.status === "declined") {
+      return jsonResp({ error: "Message request was declined" }, 403);
     }
     const { error } = await admin.from("ferric_messages").insert({
       sender_account: ownerAccount,
@@ -2522,9 +3094,9 @@ Deno.serve(async (req: Request) => {
     });
     if (error) return jsonResp({ error: "Failed to send message" }, 502);
 
-    const recipientStatus = recThread?.status === "declined"
-      ? "declined"
-      : (recThread?.status === "accepted" || Boolean(recFollowsSender) ? "accepted" : "pending");
+    const recipientStatus = recThread?.status === "accepted" || Boolean(recFollowsSender)
+      ? "accepted"
+      : "pending";
     await Promise.all([
       admin.from("ferric_dm_threads").upsert({
         owner_account: ownerAccount,
@@ -2533,15 +3105,23 @@ Deno.serve(async (req: Request) => {
         last_read_at: nowIso,
         updated_at: nowIso,
       }),
-      admin.from("ferric_dm_threads").upsert(
-        {
-          owner_account: recipientAccount,
-          peer_account: ownerAccount,
-          status: recipientStatus,
-          updated_at: nowIso,
-        },
-        { onConflict: "owner_account,peer_account" },
-      ),
+      recThread
+        ? admin
+            .from("ferric_dm_threads")
+            .update({ status: recipientStatus, updated_at: nowIso })
+            .eq("owner_account", recipientAccount)
+            .eq("peer_account", ownerAccount)
+            .neq("status", "blocked")
+            .neq("status", "declined")
+        : admin.from("ferric_dm_threads").upsert(
+            {
+              owner_account: recipientAccount,
+              peer_account: ownerAccount,
+              status: recipientStatus,
+              updated_at: nowIso,
+            },
+            { onConflict: "owner_account,peer_account", ignoreDuplicates: true },
+          ),
     ]);
     return jsonResp({ ok: true });
   }
@@ -2551,6 +3131,35 @@ Deno.serve(async (req: Request) => {
     const roomName = typeof body.room_name === "string" && body.room_name.trim()
       ? body.room_name.trim().slice(0, 80)
       : `${String(prof.display_name || prof.handle)}'s Jam`;
+    // Prune expired rooms for this host and cap active rooms to 3 per host
+    const expiryIso = new Date(Date.now() - 6 * 3600_000).toISOString();
+    await admin
+      .from("ferric_jam_rooms")
+      .delete()
+      .eq("host_account", ownerAccount)
+      .lt("updated_at", expiryIso);
+    const { data: hostRooms, error: hostRoomsErr } = await admin
+      .from("ferric_jam_rooms")
+      .select("room_code")
+      .eq("host_account", ownerAccount)
+      .order("updated_at", { ascending: true })
+      .limit(10);
+    if (hostRoomsErr) return jsonResp({ error: "Could not check existing Jam rooms" }, 502);
+    if (Array.isArray(hostRooms) && hostRooms.length >= 3) {
+      const oldestCodes = hostRooms
+        .slice(0, hostRooms.length - 2)
+        .map((r) => String((r as Record<string, unknown>).room_code ?? ""))
+        .filter(Boolean);
+      if (oldestCodes.length > 0) {
+        await admin.from("ferric_jam_rooms").delete().in("room_code", oldestCodes);
+      }
+    }
+    const cleanTrackId = typeof body.track_id === "string" ? body.track_id.trim().slice(0, 256) : "";
+    const cleanTitle = typeof body.title === "string" ? body.title.trim().slice(0, 256) : "";
+    const cleanArtist = typeof body.artist === "string" ? body.artist.trim().slice(0, 256) : "";
+    const cleanAlbum = typeof body.album === "string" ? body.album.trim().slice(0, 256) : "";
+    const cleanThumb = sanitizeHttpsUrl(body.thumbnail_url);
+    const cleanPosMs = clampIntMs(body.position_ms);
     let roomCode = "";
     for (let i = 0; i < 5; i++) {
       const candidate = generateJamCode();
@@ -2558,13 +3167,13 @@ Deno.serve(async (req: Request) => {
         room_code: candidate,
         host_account: ownerAccount,
         room_name: roomName,
-        track_id: typeof body.track_id === "string" ? body.track_id.trim().slice(0, 256) : "",
-        title: typeof body.title === "string" ? body.title.trim().slice(0, 256) : "",
-        artist: typeof body.artist === "string" ? body.artist.trim().slice(0, 256) : "",
-        album: typeof body.album === "string" ? body.album.trim().slice(0, 256) : "",
-        thumbnail_url: sanitizeHttpsUrl(body.thumbnail_url),
+        track_id: cleanTrackId,
+        title: cleanTitle,
+        artist: cleanArtist,
+        album: cleanAlbum,
+        thumbnail_url: cleanThumb,
         is_playing: Boolean(body.is_playing),
-        position_ms: Math.max(0, Math.min(Number(body.position_ms ?? 0) || 0, 86_400_000)),
+        position_ms: cleanPosMs,
         allow_guest_control: Boolean(body.allow_guest_control),
         position_updated_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
@@ -2580,7 +3189,10 @@ Deno.serve(async (req: Request) => {
       member_account: ownerAccount,
       last_seen_at: new Date().toISOString(),
     });
-    if (hostMemErr) return jsonResp({ error: "Could not register Jam host membership" }, 502);
+    if (hostMemErr) {
+      await admin.from("ferric_jam_rooms").delete().eq("room_code", roomCode);
+      return jsonResp({ error: "Could not register Jam host membership" }, 502);
+    }
     return jsonResp({
       room_code: roomCode,
       room_name: roomName,
@@ -2589,13 +3201,13 @@ Deno.serve(async (req: Request) => {
       is_host: true,
       allow_guest_control: Boolean(body.allow_guest_control),
       participant_count: 1,
-      track_id: typeof body.track_id === "string" ? body.track_id.trim() : "",
-      title: typeof body.title === "string" ? body.title.trim() : "",
-      artist: typeof body.artist === "string" ? body.artist.trim() : "",
-      album: typeof body.album === "string" ? body.album.trim() : "",
-      thumbnail_url: sanitizeHttpsUrl(body.thumbnail_url) || null,
+      track_id: cleanTrackId,
+      title: cleanTitle,
+      artist: cleanArtist,
+      album: cleanAlbum,
+      thumbnail_url: cleanThumb || null,
       is_playing: Boolean(body.is_playing),
-      position_ms: Math.max(0, Number(body.position_ms ?? 0) || 0),
+      position_ms: cleanPosMs,
       queue: [],
     });
   }
@@ -2605,7 +3217,8 @@ Deno.serve(async (req: Request) => {
       ? body.room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
       : "";
     if (roomCode.length !== 6) return jsonResp({ error: "6-character Jam room code required" }, 400);
-    const { data: room } = await admin.from("ferric_jam_rooms").select("*").eq("room_code", roomCode).maybeSingle();
+    const { data: room, error: roomErr } = await admin.from("ferric_jam_rooms").select("*").eq("room_code", roomCode).maybeSingle();
+    if (roomErr) return jsonResp({ error: "Could not load Jam room" }, 502);
     if (!room) return jsonResp({ error: "Jam room not found" }, 404);
     const roomUpdatedMs = room.updated_at ? new Date(String(room.updated_at)).getTime() : 0;
     if (roomUpdatedMs > 0 && Date.now() - roomUpdatedMs > 6 * 3600_000) {
@@ -2615,13 +3228,35 @@ Deno.serve(async (req: Request) => {
       return jsonResp({ error: "Jam room not found" }, 404);
     }
     await ensureSocialProfile(admin, ownerAccount);
-    const { error: joinErr } = await admin.from("ferric_jam_members").upsert({
-      room_code: roomCode,
-      member_account: ownerAccount,
-      last_seen_at: new Date().toISOString(),
-    });
-    if (joinErr) return jsonResp({ error: "Could not join Jam room" }, 502);
-    const [{ data: hostProf }, { count: members }] = await Promise.all([
+    if (action === "social_jam_join") {
+      const { error: joinErr } = await admin.from("ferric_jam_members").upsert({
+        room_code: roomCode,
+        member_account: ownerAccount,
+        last_seen_at: new Date().toISOString(),
+      });
+      if (joinErr) return jsonResp({ error: "Could not join Jam room" }, 502);
+    } else {
+      const { data: existingMem, error: memErr } = await admin
+        .from("ferric_jam_members")
+        .select("room_code")
+        .eq("room_code", roomCode)
+        .eq("member_account", ownerAccount)
+        .maybeSingle();
+      if (memErr) return jsonResp({ error: "Could not verify Jam membership" }, 502);
+      if (!existingMem) {
+        return jsonResp({ error: "Not a member of this Jam room" }, 403);
+      }
+      const { error: seenErr } = await admin
+        .from("ferric_jam_members")
+        .update({ last_seen_at: new Date().toISOString() })
+        .eq("room_code", roomCode)
+        .eq("member_account", ownerAccount);
+      if (seenErr) return jsonResp({ error: "Could not refresh Jam state" }, 502);
+    }
+    const [
+      { data: hostProf, error: hostProfErr },
+      { count: members, error: membersErr },
+    ] = await Promise.all([
       admin.from("ferric_profiles").select("handle, display_name").eq("owner_account", room.host_account).maybeSingle(),
       admin
         .from("ferric_jam_members")
@@ -2629,7 +3264,8 @@ Deno.serve(async (req: Request) => {
         .eq("room_code", roomCode)
         .gte("last_seen_at", new Date(Date.now() - 5 * 60_000).toISOString()),
     ]);
-    const basePos = Number(room.position_ms ?? 0);
+    if (hostProfErr || membersErr) return jsonResp({ error: "Could not load Jam room metadata" }, 502);
+    const basePos = clampIntMs(room.position_ms);
     const updatedMs = room.position_updated_at ? new Date(String(room.position_updated_at)).getTime() : Date.now();
     const elapsed = room.is_playing ? Math.max(0, Date.now() - updatedMs) : 0;
     return jsonResp({
@@ -2646,7 +3282,7 @@ Deno.serve(async (req: Request) => {
       album: String(room.album ?? ""),
       thumbnail_url: room.thumbnail_url ? String(room.thumbnail_url) : null,
       is_playing: Boolean(room.is_playing),
-      position_ms: Math.min(basePos + elapsed, 86_400_000),
+      position_ms: clampIntMs(basePos + elapsed),
       queue: Array.isArray(room.queue_json) ? room.queue_json : [],
     });
   }
@@ -2656,10 +3292,11 @@ Deno.serve(async (req: Request) => {
       ? body.room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
       : "";
     if (roomCode.length !== 6) return jsonResp({ error: "6-character Jam room code required" }, 400);
-    const [{ data: room }, { data: membership }] = await Promise.all([
+    const [{ data: room, error: roomErr }, { data: membership, error: memErr }] = await Promise.all([
       admin.from("ferric_jam_rooms").select("host_account, allow_guest_control, updated_at").eq("room_code", roomCode).maybeSingle(),
       admin.from("ferric_jam_members").select("room_code").eq("room_code", roomCode).eq("member_account", ownerAccount).maybeSingle(),
     ]);
+    if (roomErr || memErr) return jsonResp({ error: "Could not verify Jam room state" }, 502);
     if (!room) return jsonResp({ error: "Jam room not found" }, 404);
     const roomUpdatedMs = room.updated_at ? new Date(String(room.updated_at)).getTime() : 0;
     if (roomUpdatedMs > 0 && Date.now() - roomUpdatedMs > 6 * 3600_000) {
@@ -2677,7 +3314,7 @@ Deno.serve(async (req: Request) => {
       album: typeof body.album === "string" ? body.album.trim().slice(0, 256) : "",
       thumbnail_url: sanitizeHttpsUrl(body.thumbnail_url),
       is_playing: Boolean(body.is_playing),
-      position_ms: Math.max(0, Math.min(Number(body.position_ms ?? 0) || 0, 86_400_000)),
+      position_ms: clampIntMs(body.position_ms),
       position_updated_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
@@ -2699,10 +3336,11 @@ Deno.serve(async (req: Request) => {
     const title = typeof body.title === "string" ? body.title.trim().slice(0, 256) : "";
     const artist = typeof body.artist === "string" ? body.artist.trim().slice(0, 256) : "";
     if (!trackId || !title) return jsonResp({ error: "track_id and title required" }, 400);
-    const [{ data: room }, { data: membership }] = await Promise.all([
+    const [{ data: room, error: roomErr }, { data: membership, error: memErr }] = await Promise.all([
       admin.from("ferric_jam_rooms").select("host_account, allow_guest_control, queue_json, updated_at").eq("room_code", roomCode).maybeSingle(),
       admin.from("ferric_jam_members").select("room_code").eq("room_code", roomCode).eq("member_account", ownerAccount).maybeSingle(),
     ]);
+    if (roomErr || memErr) return jsonResp({ error: "Could not verify Jam room state" }, 502);
     if (!room) return jsonResp({ error: "Jam room not found" }, 404);
     const roomUpdatedMs = room.updated_at ? new Date(String(room.updated_at)).getTime() : 0;
     if (roomUpdatedMs > 0 && Date.now() - roomUpdatedMs > 6 * 3600_000) {
@@ -2713,16 +3351,32 @@ Deno.serve(async (req: Request) => {
         return jsonResp({ error: "Join the Jam room (with Guest Control enabled) to add songs" }, 403);
       }
     }
-    const existingQ = Array.isArray(room.queue_json) ? [...room.queue_json] : [];
-    existingQ.push({
+    const queueEntry = {
       track_id: trackId,
       title,
       artist,
       album: typeof body.album === "string" ? body.album.trim().slice(0, 256) : "",
-      duration_ms: Math.max(0, Math.min(Number(body.duration_ms ?? 0) || 0, 86_400_000)),
+      duration_ms: clampIntMs(body.duration_ms),
       thumbnail_url: sanitizeHttpsUrl(body.thumbnail_url) || null,
       picked_by: `@${String(prof.handle ?? "guest")}`,
+    };
+    const { data: rpcLen, error: rpcErr } = await admin.rpc("ferric_jam_queue_mutate", {
+      p_room_code: roomCode,
+      p_op: "add",
+      p_item: queueEntry,
+      p_remove_index: -1,
     });
+    if (!rpcErr) {
+      if (rpcLen === -1) return jsonResp({ error: "Jam room not found" }, 404);
+      if (rpcLen === -2) return jsonResp({ error: "Invalid Jam queue entry" }, 400);
+      if (typeof rpcLen !== "number" || rpcLen < 0) return jsonResp({ error: "Could not update Jam queue" }, 502);
+      return jsonResp({ ok: true, queue_len: rpcLen });
+    }
+    if (!isMissingRpcError(rpcErr)) {
+      return jsonResp({ error: "Could not update Jam queue" }, 502);
+    }
+    const existingQ = Array.isArray(room.queue_json) ? [...room.queue_json] : [];
+    existingQ.push(queueEntry);
     const trimmed = existingQ.slice(-40);
     const { error: qErr } = await admin
       .from("ferric_jam_rooms")
@@ -2738,13 +3392,14 @@ Deno.serve(async (req: Request) => {
       ? body.room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
       : "";
     const idx = typeof body.index === "number" ? body.index : -1;
-    if (roomCode.length !== 6 || !Number.isInteger(idx) || idx < 0) {
+    if (roomCode.length !== 6 || !Number.isSafeInteger(idx) || idx < 0 || idx > 2_147_483_647) {
       return jsonResp({ error: "Valid room_code and queue index required" }, 400);
     }
-    const [{ data: room }, { data: membership }] = await Promise.all([
+    const [{ data: room, error: roomErr }, { data: membership, error: memErr }] = await Promise.all([
       admin.from("ferric_jam_rooms").select("host_account, allow_guest_control, queue_json, updated_at").eq("room_code", roomCode).maybeSingle(),
       admin.from("ferric_jam_members").select("room_code").eq("room_code", roomCode).eq("member_account", ownerAccount).maybeSingle(),
     ]);
+    if (roomErr || memErr) return jsonResp({ error: "Could not verify Jam room state" }, 502);
     if (!room) return jsonResp({ error: "Jam room not found" }, 404);
     const roomUpdatedMs = Date.parse(String(room.updated_at ?? ""));
     if (Number.isFinite(roomUpdatedMs) && Date.now() - roomUpdatedMs > 6 * 3600_000) {
@@ -2757,6 +3412,21 @@ Deno.serve(async (req: Request) => {
       if (await isBlockedBetween(admin, ownerAccount, String(room.host_account ?? ""))) {
         return jsonResp({ error: "Not authorized to edit this Jam room" }, 403);
       }
+    }
+    const { data: rpcLen, error: rpcErr } = await admin.rpc("ferric_jam_queue_mutate", {
+      p_room_code: roomCode,
+      p_op: "remove",
+      p_item: null,
+      p_remove_index: idx,
+    });
+    if (!rpcErr) {
+      if (rpcLen === -1) return jsonResp({ error: "Jam room not found" }, 404);
+      if (rpcLen === -2) return jsonResp({ error: "Queue index out of range" }, 400);
+      if (typeof rpcLen !== "number" || rpcLen < 0) return jsonResp({ error: "Could not remove track from Jam queue" }, 502);
+      return jsonResp({ ok: true, queue_len: rpcLen });
+    }
+    if (!isMissingRpcError(rpcErr)) {
+      return jsonResp({ error: "Could not remove track from Jam queue" }, 502);
     }
     const existingQ = Array.isArray(room.queue_json) ? [...room.queue_json] : [];
     if (idx >= existingQ.length) {
@@ -2775,15 +3445,45 @@ Deno.serve(async (req: Request) => {
     const roomCode = typeof body.room_code === "string"
       ? body.room_code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6)
       : "";
-    if (roomCode.length === 6) {
-      await admin
+    if (roomCode.length !== 6) return jsonResp({ error: "6-character Jam room code required" }, 400);
+    const [{ data: room, error: roomErr }, { data: membership, error: memErr }] = await Promise.all([
+      admin.from("ferric_jam_rooms").select("host_account").eq("room_code", roomCode).maybeSingle(),
+      admin
         .from("ferric_jam_members")
-        .delete()
+        .select("room_code")
         .eq("room_code", roomCode)
-        .eq("member_account", ownerAccount);
+        .eq("member_account", ownerAccount)
+        .maybeSingle(),
+    ]);
+    if (roomErr || memErr) return jsonResp({ error: "Could not verify Jam room membership" }, 502);
+    if (!room) return jsonResp({ ok: true });
+    if (room.host_account !== ownerAccount && !membership) {
+      return jsonResp({ error: "Not a member of this Jam room" }, 403);
+    }
+    const { error: delErr } = await admin
+      .from("ferric_jam_members")
+      .delete()
+      .eq("room_code", roomCode)
+      .eq("member_account", ownerAccount);
+    if (delErr) return jsonResp({ error: "Could not leave Jam room" }, 502);
+    const { count: remMembers, error: remErr } = await admin
+      .from("ferric_jam_members")
+      .select("*", { count: "exact", head: true })
+      .eq("room_code", roomCode);
+    if (remErr || remMembers === null) {
+      return jsonResp({ error: "Could not check remaining Jam members" }, 502);
+    }
+    if (room.host_account === ownerAccount || remMembers === 0) {
+      await admin.from("ferric_jam_rooms").delete().eq("room_code", roomCode);
     }
     return jsonResp({ ok: true });
   }
 
   return jsonResp({ error: "Unknown action" }, 400);
+ } catch (err) {
+  if (err instanceof DbReadError) {
+    return jsonResp({ error: err.message || "Database read failed" }, 503);
+  }
+  return jsonResp({ error: "Internal server error" }, 500);
+ }
 });

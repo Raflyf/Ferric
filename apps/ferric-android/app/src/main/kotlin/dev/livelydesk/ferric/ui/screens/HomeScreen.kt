@@ -221,10 +221,24 @@ fun HomeScreen(
                             title = card.title,
                             thumbnailUrl = card.thumbnailUrl,
                             onClick = {
+                                val bid = card.browseId?.trim().orEmpty()
+                                val spId = when {
+                                    bid.startsWith("spotify:track:") ->
+                                        bid.removePrefix("spotify:track:").takeIf { it.isNotBlank() && !it.contains(':') }
+                                    bid.startsWith("spotify:") ->
+                                        bid.removePrefix("spotify:").takeIf { it.isNotBlank() && !it.contains(':') }
+                                    else -> null
+                                }
                                 if (card.kind == FfiCardKind.SONG && !card.videoId.isNullOrBlank()) {
                                     val vid = card.videoId!!
                                     onPlayQueue(
                                         listOf(cardToPlayableTrack(card, vid, "Go-tos")),
+                                        0,
+                                        "Your go-tos",
+                                    )
+                                } else if (spId != null) {
+                                    onPlayQueue(
+                                        listOf(spotifyCardToPlayableTrack(card, spId)),
                                         0,
                                         "Your go-tos",
                                     )
@@ -749,10 +763,24 @@ fun HomeScreen(
                             ShelfShowcaseCard(
                                 card = card,
                                 onClick = {
+                                    val bid = card.browseId?.trim().orEmpty()
+                                    val spId = when {
+                                        bid.startsWith("spotify:track:") ->
+                                            bid.removePrefix("spotify:track:").takeIf { it.isNotBlank() && !it.contains(':') }
+                                        bid.startsWith("spotify:") ->
+                                            bid.removePrefix("spotify:").takeIf { it.isNotBlank() && !it.contains(':') }
+                                        else -> null
+                                    }
                                     if (card.kind == FfiCardKind.SONG && !card.videoId.isNullOrBlank()) {
                                         val vid = card.videoId!!
                                         onPlayQueue(
                                             listOf(cardToPlayableTrack(card, vid, shelf.title)),
+                                            0,
+                                            shelf.title,
+                                        )
+                                    } else if (spId != null) {
+                                        onPlayQueue(
+                                            listOf(spotifyCardToPlayableTrack(card, spId)),
                                             0,
                                             shelf.title,
                                         )
@@ -813,6 +841,26 @@ private fun cardToPlayableTrack(card: FfiShelfCard, videoId: String, albumTitle:
         liked = false,
     )
 
+private fun spotifyCardToPlayableTrack(card: FfiShelfCard, spotifyId: String): FfiTrack =
+    FfiTrack(
+        id = "spotify:$spotifyId",
+        title = card.title.ifBlank { "Spotify Track" },
+        artist = card.subtitle.ifBlank { "Spotify" },
+        album = "",
+        durationMs = 0uL,
+        path = null,
+        source = FfiTrackSource.SPOTIFY,
+        codec = "SPOTIFY",
+        sampleRate = 44_100u,
+        bitDepth = 16u,
+        bitrateKbps = 160u,
+        spotifyId = spotifyId,
+        youtubeVideoId = null,
+        thumbnailUrl = card.thumbnailUrl,
+        replayGainDb = 0,
+        liked = false,
+    )
+
 @Composable
 private fun MoodPillChip(
     label: String,
@@ -821,7 +869,7 @@ private fun MoodPillChip(
 ) {
     val palette = LocalFerricPalette.current
     val fg = when {
-        selected -> Color.Black
+        selected -> palette.onAccent
         else -> palette.textPrimary
     }
     if (selected) {

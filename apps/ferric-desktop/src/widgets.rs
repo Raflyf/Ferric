@@ -3304,6 +3304,8 @@ pub struct DrawFerricCoverArt {
 
 #[derive(Live, LiveHook, Widget)]
 pub struct FerricCoverArt {
+    #[live(true)]
+    visible: bool,
     #[walk]
     walk: Walk,
     #[redraw]
@@ -3325,6 +3327,9 @@ pub struct FerricCoverArt {
 
 impl Widget for FerricCoverArt {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if !self.visible {
+            return;
+        }
         if let Some(nf) = self.anim_frame.is_event(event) {
             let dt = if self.last_anim_t > 0.0 {
                 (nf.time - self.last_anim_t).clamp(0.004, 0.045)
@@ -3375,6 +3380,9 @@ impl Widget for FerricCoverArt {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        if !self.visible {
+            return DrawStep::done();
+        }
         if let Some(tex) = &self.texture {
             self.draw_bg.draw_vars.set_texture(0, tex);
             self.draw_bg.has_image = 1.0;
@@ -3388,6 +3396,15 @@ impl Widget for FerricCoverArt {
 }
 
 impl FerricCoverArtRef {
+    pub fn set_visible(&self, cx: &mut Cx, visible: bool) {
+        if let Some(mut inner) = self.borrow_mut()
+            && inner.visible != visible
+        {
+            inner.visible = visible;
+            inner.draw_bg.redraw(cx);
+        }
+    }
+
     pub fn clicked(&self, actions: &Actions) -> bool {
         matches!(
             actions.find_widget_action(self.widget_uid()).cast(),

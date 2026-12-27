@@ -67,7 +67,10 @@ data class FerricVisualPalette(
     val editorialMode: Boolean = false,
     val fontFamilyName: String = "DM Sans",
     val playerLayout: String = "liquid_glass",
-)
+) {
+    val onAccent: Color
+        get() = if (accent.luminance() > 0.179f) Color.Black else Color.White
+}
 
 val FerricEaseOut = CubicBezierEasing(0.16f, 1.0f, 0.30f, 1.0f)
 const val FERRIC_MOTION_MS = 380
@@ -369,25 +372,41 @@ fun Modifier.ferricGlassSurface(
     tier: GlassTier = GlassTier.FROSTED_PANEL,
     accentGlow: Color = Color.Unspecified,
     fallbackColor: Color = palette.surface,
+    shapeOverride: androidx.compose.ui.graphics.Shape? = null,
+    borderColorOverride: Color? = null,
 ): Modifier {
+    val effShape = shapeOverride ?: RoundedCornerShape(cornerRadius)
+    val roundedOverride = shapeOverride as? RoundedCornerShape
+    val effBorder = borderColorOverride ?: palette.border
     return if (palette.isLiquidGlass) {
-        this.ferricLiquidGlass(
-            cornerRadius = cornerRadius,
-            blurRadius = 9.5.dp,
-            refractionHeight = 18.dp,
-            refractionAmount = if (tier == GlassTier.HERO_LENS) 20.dp else 0.dp,
-            chromaticDispersion = if (tier == GlassTier.HERO_LENS) 0.85f else 0f,
-            saturation = 1.55f,
-            veilScale = 0.38f,
-            tier = tier,
-            accentGlow = accentGlow,
-        )
-    } else {
-        val shape = RoundedCornerShape(cornerRadius)
         this
-            .clip(shape)
+            .then(
+                if (shapeOverride != null && roundedOverride == null) Modifier.clip(effShape) else Modifier,
+            )
+            .ferricLiquidGlass(
+                cornerRadius = cornerRadius,
+                blurRadius = 9.5.dp,
+                refractionHeight = 18.dp,
+                refractionAmount = if (tier == GlassTier.HERO_LENS) 20.dp else 0.dp,
+                chromaticDispersion = if (tier == GlassTier.HERO_LENS) 0.85f else 0f,
+                saturation = 1.55f,
+                veilScale = 0.38f,
+                tier = tier,
+                accentGlow = accentGlow,
+                shapeOverride = roundedOverride,
+            )
+            .then(
+                if (borderColorOverride != null) {
+                    Modifier.border(width = 1.dp, color = borderColorOverride, shape = effShape)
+                } else {
+                    Modifier
+                },
+            )
+    } else {
+        this
+            .clip(effShape)
             .background(fallbackColor)
-            .border(width = 1.dp, color = palette.border, shape = shape)
+            .border(width = 1.dp, color = effBorder, shape = effShape)
     }
 }
 
@@ -454,9 +473,9 @@ fun FerricTheme(
         if (palette.isLight) {
             lightColorScheme(
                 primary = palette.accent,
-                onPrimary = Color.White,
+                onPrimary = palette.onAccent,
                 secondary = palette.accent,
-                onSecondary = Color.White,
+                onSecondary = palette.onAccent,
                 background = palette.canvas,
                 onBackground = palette.textPrimary,
                 surface = palette.surface,
@@ -468,7 +487,7 @@ fun FerricTheme(
         } else {
             darkColorScheme(
                 primary = palette.accent,
-                onPrimary = AmoledBlack,
+                onPrimary = palette.onAccent,
                 secondary = FerricOrangeDark,
                 onSecondary = palette.textPrimary,
                 background = palette.canvas,

@@ -417,11 +417,10 @@ fun FullPlayerScreen(
                             .clickable(onClick = onCollapse),
                         contentAlignment = Alignment.Center,
                     ) {
-                        val topBarTint = if (isStandardLayout && palette.isLight) palette.textPrimary else Color.White
                         Icon(
                             imageVector = Icons.Rounded.KeyboardArrowDown,
                             contentDescription = "Minimize player",
-                            tint = topBarTint,
+                            tint = onCanvasPrimary,
                             modifier = Modifier.size(26.dp),
                         )
                     }
@@ -446,7 +445,7 @@ fun FullPlayerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        val topBarTextTint = if (isStandardLayout && palette.isLight) palette.textPrimary else Color.White
+                        val topBarTextTint = onCanvasPrimary
                         MediaMode.entries.forEach { mode ->
                             val selected = mediaMode == mode && !showLyrics
                             val pillBg by animateColorAsState(
@@ -499,7 +498,7 @@ fun FullPlayerScreen(
                         Icon(
                             imageVector = Icons.Rounded.Palette,
                             contentDescription = "Theme Studio",
-                            tint = if (isStandardLayout && palette.isLight) palette.textPrimary else Color.White,
+                            tint = onCanvasPrimary,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -796,7 +795,7 @@ fun FullPlayerScreen(
                             )
                         }
                         val playBgColor = if (isStandardLayout || palette.isLight) palette.accent else Color.White
-                        val playIconTint = if (playBgColor.luminance() > 0.45f) Color.Black else Color.White
+                        val playIconTint = if (playBgColor.luminance() > 0.179f) Color.Black else Color.White
                         Surface(
                             shape = CircleShape,
                             color = playBgColor,
@@ -1211,7 +1210,7 @@ private fun SyncedLyricsStage(
     val lyrics = state.lyricsState
     val listState = rememberLazyListState()
 
-    val lyricsTextColor = if (palette.isLight && palette.playerLayout == "standard") palette.textPrimary else Color.White
+    val lyricsTextColor = if (palette.isLight) palette.textPrimary else Color.White
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -1519,6 +1518,7 @@ private fun DockedVideoStage(
     val latestSelectedOption by rememberUpdatedState(selectedOption)
     val latestTrackId by rememberUpdatedState(video.trackId)
     val latestSeekSyncNonce by rememberUpdatedState(state.seekSyncNonce)
+    val latestVideoError by rememberUpdatedState(videoPlaybackError)
     val latestOnRetryVideo by rememberUpdatedState(onRetryVideo)
 
     val exoPlayer = remember(context) {
@@ -1563,6 +1563,12 @@ private fun DockedVideoStage(
                             lastSyncSeekUptimeMs = SystemClock.uptimeMillis()
                             exoPlayer.seekTo(targetPos)
                         }
+                        exoPlayer.playWhenReady = latestPlaying && latestStarted
+                    } else if (latestSeekSyncNonce != lastHandledSeekNonce) {
+                        lastHandledSeekNonce = latestSeekSyncNonce
+                        lastSyncSeekUptimeMs = SystemClock.uptimeMillis()
+                        appliedRateMultiplier = 1.0f
+                        exoPlayer.seekTo(progressFlow.value.positionMs.coerceAtLeast(0L))
                         exoPlayer.playWhenReady = latestPlaying && latestStarted
                     }
                 }
@@ -1637,19 +1643,37 @@ private fun DockedVideoStage(
         }
     }
 
+    // Handle explicit seeks immediately (including while paused or buffering when progressFlow stops ticking).
+    LaunchedEffect(state.seekSyncNonce, selectedOption?.url) {
+        if (selectedOption == null || pendingInitialSeek || !latestStarted || latestVideoError != null) {
+            return@LaunchedEffect
+        }
+        val pState = exoPlayer.playbackState
+        if (pState != Player.STATE_IDLE && state.seekSyncNonce != lastHandledSeekNonce) {
+            lastHandledSeekNonce = state.seekSyncNonce
+            lastSyncSeekUptimeMs = SystemClock.uptimeMillis()
+            appliedRateMultiplier = 1.0f
+            exoPlayer.seekTo(progressFlow.value.positionMs.coerceAtLeast(0L))
+            exoPlayer.playWhenReady = latestPlaying && latestStarted
+        }
+    }
+
     // Lock ExoPlayer video clock smoothly to active audio clock without recomposing the video stage.
-    LaunchedEffect(progressFlow, state.seekSyncNonce, selectedOption?.url) {
+    LaunchedEffect(progressFlow, selectedOption?.url) {
         if (selectedOption == null) return@LaunchedEffect
         progressFlow.collect { progress ->
-            val playingNow = latestPlaying && isStarted
-            if (videoPlaybackError == null) {
+            val startedNow = latestStarted
+            val videoErrNow = latestVideoError
+            val playingNow = latestPlaying && startedNow
+            if (videoErrNow == null) {
                 exoPlayer.playWhenReady = playingNow
             }
-            if (!isStarted || videoPlaybackError != null) return@collect
+            if (!startedNow || videoErrNow != null) return@collect
             val pState = exoPlayer.playbackState
             if ((pState == Player.STATE_READY || pState == Player.STATE_ENDED) && !pendingInitialSeek) {
                 val now = SystemClock.uptimeMillis()
-                val explicitSeek = state.seekSyncNonce != lastHandledSeekNonce
+                val curSeekNonce = latestSeekSyncNonce
+                val explicitSeek = curSeekNonce != lastHandledSeekNonce
                 val targetPos = progress.positionMs.coerceAtLeast(0L)
                 val signedDrift = targetPos - exoPlayer.currentPosition
                 val absDrift = abs(signedDrift)
@@ -1659,7 +1683,7 @@ private fun DockedVideoStage(
                     explicitSeek ||
                     (pState == Player.STATE_READY && absDrift > 1_800L && (now - lastSyncSeekUptimeMs) > 4_500L)
                 ) {
-                    lastHandledSeekNonce = state.seekSyncNonce
+                    lastHandledSeekNonce = curSeekNonce
                     lastSyncSeekUptimeMs = now
                     appliedRateMultiplier = 1.0f
                     exoPlayer.seekTo(targetPos)
@@ -1777,11 +1801,7 @@ private fun DockedVideoStage(
                                 Text(
                                     text = opt.label,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (sel) {
-                                        if (palette.accent.luminance() > 0.45f) Color.Black else Color.White
-                                    } else {
-                                        videoTextColor
-                                    },
+                                    color = if (sel) palette.onAccent else videoTextColor,
                                 )
                             }
                         }

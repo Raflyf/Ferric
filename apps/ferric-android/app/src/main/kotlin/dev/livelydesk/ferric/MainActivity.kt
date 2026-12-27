@@ -387,6 +387,7 @@ private fun FerricMainShell(
     val libraryListState = rememberLazyListState()
     val youListState = rememberLazyListState()
     val detailListState = rememberLazyListState()
+    var pendingSocialPreviewId by rememberSaveable { mutableStateOf<String?>(null) }
 
     fun resetSearchToBrowseAll() {
         dismissSoftKeyboard()
@@ -398,6 +399,7 @@ private fun FerricMainShell(
 
     fun selectTab(nextTab: FerricTab) {
         dismissSoftKeyboard()
+        pendingSocialPreviewId = null
         store.closeDetail()
         dockCollapsed = false
         mountedTabs[nextTab] = true
@@ -463,13 +465,25 @@ private fun FerricMainShell(
     // Track scroll direction to morph the 4-tab Liquid Glass dock cleanly into a compact orb on scroll-down.
     LaunchedEffect(state.activeDetail?.id) {
         dockCollapsed = false
-        if (state.activeDetail != null) {
+        val detId = state.activeDetail?.id
+        if (detId != null) {
             detailListState.scrollToItem(0)
+            if (detId != pendingSocialPreviewId) {
+                pendingSocialPreviewId = null
+            }
         }
     }
 
-    LaunchedEffect(activeTab, outgoingTab, state.activeDetail?.id, showFullPlayer, state.currentTrack?.id, palette.isLiquidGlass) {
-        if (palette.isLiquidGlass && !showFullPlayer) {
+    LaunchedEffect(showSocialSheet) {
+        if (showSocialSheet) {
+            pendingSocialPreviewId = null
+        }
+    }
+
+    val hasFullScreenOverlay = showFullPlayer || showSocialSheet || showShareCardSheet || showRecapSheet
+
+    LaunchedEffect(activeTab, outgoingTab, state.activeDetail?.id, hasFullScreenOverlay, state.currentTrack?.id, palette.isLiquidGlass) {
+        if (palette.isLiquidGlass && !hasFullScreenOverlay) {
             backdropState.requestRefresh()
             withFrameNanos { }
             backdropState.requestRefresh()
@@ -480,8 +494,8 @@ private fun FerricMainShell(
         }
     }
 
-    LaunchedEffect(outgoingTab, showFullPlayer, palette.isLiquidGlass) {
-        if (palette.isLiquidGlass && outgoingTab != null && !showFullPlayer) {
+    LaunchedEffect(outgoingTab, hasFullScreenOverlay, palette.isLiquidGlass) {
+        if (palette.isLiquidGlass && outgoingTab != null && !hasFullScreenOverlay) {
             snapshotFlow { tabAnim.value }.collect {
                 backdropState.requestRefresh()
             }
@@ -491,7 +505,7 @@ private fun FerricMainShell(
     LegacyStaticBackdropBlurEffect(
         backdrop = backdropState,
         enabled = palette.isLiquidGlass,
-        paused = hasActiveSheets || showFullPlayer || (!showLaunchSplash && state.startupUpdatePopup != null),
+        paused = hasActiveSheets || hasFullScreenOverlay || (!showLaunchSplash && state.startupUpdatePopup != null),
         // API 28-30 toImageBitmap() is a blocking full-screen Picture render; keep transition and
         // scroll captures bounded so Mali/PowerVR/low-RAM devices stay smooth without jitter.
         throttleMs = if (outgoingTab != null) 64L else 100L,
@@ -500,13 +514,13 @@ private fun FerricMainShell(
         maxDim = 144,
     )
 
-    LaunchedEffect(currentListState, activeTab, state.activeDetail?.id, palette.isLiquidGlass) {
+    LaunchedEffect(currentListState, activeTab, state.activeDetail?.id, hasFullScreenOverlay, palette.isLiquidGlass) {
         var prevIndex = currentListState.firstVisibleItemIndex
         var prevOffset = currentListState.firstVisibleItemScrollOffset
         snapshotFlow { currentListState.firstVisibleItemIndex to currentListState.firstVisibleItemScrollOffset }
             .distinctUntilChanged()
             .collect { (index, offset) ->
-                if (palette.isLiquidGlass) {
+                if (palette.isLiquidGlass && !hasFullScreenOverlay) {
                     backdropState.requestRefresh()
                 }
                 if (index == 0 && offset < 48) {
@@ -814,7 +828,14 @@ private fun FerricMainShell(
             showRecapSheet -> showRecapSheet = false
             showShareCardSheet -> showShareCardSheet = false
             showFullPlayer -> showFullPlayer = false
-            state.activeDetail != null -> store.closeDetail()
+            state.activeDetail != null -> {
+                val closingId = state.activeDetail?.id
+                store.closeDetail()
+                if (closingId != null && closingId == pendingSocialPreviewId) {
+                    pendingSocialPreviewId = null
+                    showSocialSheet = true
+                }
+            }
             else -> resetSearchToBrowseAll()
         }
     }
@@ -845,7 +866,7 @@ private fun FerricMainShell(
                         .fillMaxSize()
                         .ferricBackdropSource(
                             backdrop = backdropState,
-                            enabled = palette.isLiquidGlass && !showFullPlayer,
+                            enabled = palette.isLiquidGlass && !hasFullScreenOverlay,
                             freezeCapture = hasActiveSheets,
                         ),
                 ) {
@@ -909,8 +930,35 @@ private fun FerricMainShell(
                     val openStationCb: (String) -> Unit = remember(store) { { id -> store.openStation(id) } }
                     val openShelfCardCb: (uniffi.ferric_mobile_ffi.FfiShelfCard) -> Unit = remember(store) {
                         { card ->
-                            val bid = card.browseId
-                            if (!bid.isNullOrBlank()) {
+                            val bid = card.browseId?.trim().orEmpty()
+                            val spTrackId = when {
+                                bid.startsWith("spotify:track:") ->
+                                    bid.removePrefix("spotify:track:").takeIf { it.isNotBlank() && !it.contains(':') }
+                                bid.startsWith("spotify:") ->
+                                    bid.removePrefix("spotify:").takeIf { it.isNotBlank() && !it.contains(':') }
+                                else -> null
+                            }
+                            if (spTrackId != null) {
+                                val track = FfiTrack(
+                                    id = "spotify:$spTrackId",
+                                    title = card.title.ifBlank { "Spotify Track" },
+                                    artist = card.subtitle.ifBlank { "Spotify" },
+                                    album = "",
+                                    durationMs = 0uL,
+                                    path = null,
+                                    source = uniffi.ferric_mobile_ffi.FfiTrackSource.SPOTIFY,
+                                    codec = "SPOTIFY",
+                                    sampleRate = 44_100u,
+                                    bitDepth = 16u,
+                                    bitrateKbps = 160u,
+                                    spotifyId = spTrackId,
+                                    youtubeVideoId = null,
+                                    thumbnailUrl = card.thumbnailUrl,
+                                    replayGainDb = 0,
+                                    liked = false,
+                                )
+                                store.playQueue(listOf(track), 0, card.title.ifBlank { "Spotify" })
+                            } else if (bid.isNotBlank()) {
                                 store.openBrowseDetail(bid, card.kind)
                             }
                         }
@@ -1180,6 +1228,17 @@ private fun FerricMainShell(
                 ) {
                     val detail = state.activeDetail ?: cachedDetail
                     if (detail != null) {
+                        val detailSaveAction: (() -> Unit)? = when {
+                            detail.id.startsWith("sp:playlist:") -> {
+                                val pid = detail.id.removePrefix("sp:playlist:")
+                                ({ store.followAndImportSpotifyPlaylist(pid) })
+                            }
+                            detail.id.startsWith("social:playlist:") -> {
+                                val pid = detail.id.removePrefix("social:playlist:")
+                                ({ store.saveSocialSharedPlaylist(pid) })
+                            }
+                            else -> null
+                        }
                         DetailScreen(
                             detail = detail,
                             detailSort = state.detailSort,
@@ -1187,9 +1246,17 @@ private fun FerricMainShell(
                             offlineTrackIds = state.offlineTrackIds,
                             downloadProgress = state.downloadProgress,
                             listState = detailListState,
-                            onBack = { store.closeDetail() },
+                            onBack = {
+                                val closingId = state.activeDetail?.id
+                                store.closeDetail()
+                                if (closingId != null && closingId == pendingSocialPreviewId) {
+                                    pendingSocialPreviewId = null
+                                    showSocialSheet = true
+                                }
+                            },
                             onPlayQueue = { list, idx, ctx -> store.playQueue(list, idx, ctx) },
                             onShuffleQueue = { list, ctx -> store.shuffleQueue(list, ctx) },
+                            onSaveToLibrary = detailSaveAction,
                             onCreatePoster = {
                                 shareCardInitialPosMs = store.playbackProgress.value.positionMs
                                 shareCardInitialMode = ShareStudioMode.POSTER
@@ -1436,7 +1503,9 @@ private fun FerricMainShell(
                 social = socialState,
                 currentTrack = state.currentTrack,
                 myPlaylists = state.playlists,
-                mySpotifyUserId = state.accountStatus.spotifyUserId,
+                mySpotifyUserId = state.accountStatus.spotifyUserId.ifBlank {
+                    socialState.myProfile?.profile?.spotifyUserId.orEmpty()
+                },
                 onRefreshAll = { store.refreshSocialAll() },
                 onUpdateProfile = { req -> store.updateSocialProfile(req) },
                 onSearchProfiles = { q -> store.searchSocialProfiles(q) },
@@ -1453,13 +1522,17 @@ private fun FerricMainShell(
                 onCloseFollowList = { store.closeSocialFollowList() },
                 onPublishPlaylist = { pid -> store.publishPlaylistToSocial(pid) },
                 onPreviewSharedPlaylist = { pid ->
+                    val targetId = "social:playlist:$pid"
+                    pendingSocialPreviewId = targetId
                     showSocialSheet = false
-                    store.openBrowseDetail("social:playlist:$pid", FfiCardKind.PLAYLIST)
+                    store.openBrowseDetail(targetId, FfiCardKind.PLAYLIST)
                 },
                 onSaveSharedPlaylist = { pid -> store.saveSocialSharedPlaylist(pid) },
                 onPreviewSpotifyPlaylist = { pid ->
+                    val targetId = "sp:playlist:$pid"
+                    pendingSocialPreviewId = targetId
                     showSocialSheet = false
-                    store.openBrowseDetail("sp:playlist:$pid", FfiCardKind.PLAYLIST)
+                    store.openBrowseDetail(targetId, FfiCardKind.PLAYLIST)
                 },
                 onFollowAndImportSpotifyPlaylist = { pid -> store.followAndImportSpotifyPlaylist(pid) },
                 onCreateBlend = { handle -> store.createSocialBlend(handle) },
@@ -1517,16 +1590,30 @@ private fun FerricMainShell(
         val seasonalPaused = showShareCardSheet ||
             showRecapSheet ||
             showLaunchSplash
+        var hadOverlay by remember { mutableStateOf(false) }
+        var overlayExiting by remember { mutableStateOf(false) }
+        LaunchedEffect(showFullPlayer, showSocialSheet) {
+            val active = showFullPlayer || showSocialSheet
+            if (active) {
+                hadOverlay = true
+                overlayExiting = false
+            } else if (hadOverlay) {
+                overlayExiting = true
+                delay(320L)
+                overlayExiting = false
+            }
+        }
         val allowedSeasonalLedges = remember(
             showFullPlayer,
             showSocialSheet,
+            overlayExiting,
             hasActiveSheets,
             state.activeDetail != null,
             activeTab,
         ) {
             when {
                 hasActiveSheets -> setOf("sheet_card")
-                showSocialSheet -> emptySet()
+                showSocialSheet || overlayExiting -> emptySet()
                 showFullPlayer -> setOf("fp_mode_pill", "fp_artwork")
                 state.activeDetail != null -> setOf("mini_player", "nav_pill")
                 activeTab == FerricTab.HOME -> setOf("home_recent_pill", "mini_player", "nav_pill")

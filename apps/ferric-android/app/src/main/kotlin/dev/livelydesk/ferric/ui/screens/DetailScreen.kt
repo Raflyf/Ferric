@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -82,6 +83,7 @@ fun DetailScreen(
     onBack: () -> Unit,
     onPlayQueue: (List<FfiTrack>, Int, String) -> Unit,
     onShuffleQueue: (List<FfiTrack>, String) -> Unit,
+    onSaveToLibrary: (() -> Unit)? = null,
     onCreatePoster: () -> Unit = {},
     onCycleSort: () -> Unit,
     onDeduplicate: () -> Unit,
@@ -256,6 +258,22 @@ fun DetailScreen(
                     }
 
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (onSaveToLibrary != null && detail.tracks.isNotEmpty()) {
+                            item(key = "act_save_lib") {
+                                Button(
+                                    onClick = onSaveToLibrary,
+                                    shape = RoundedCornerShape(999.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.accent,
+                                        contentColor = palette.onAccent,
+                                    ),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Save to Library", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
                         if (detail.tracks.isNotEmpty()) {
                             item(key = "act_poster") {
                                 OutlinedButton(

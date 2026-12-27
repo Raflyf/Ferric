@@ -658,6 +658,8 @@ pub struct D3d11Window {
     pub render_target_view: Option<ID3D11RenderTargetView >,
     pub swap_texture: Option<ID3D11Texture2D >,
     pub alloc_size: DVec2,
+    pub alloc_dpi: f64,
+    pub shrunk_for_tray: bool,
     pub first_draw: bool,
     pub swap_chain: IDXGISwapChain1,
     pub dcomp_device: Option<IDCompositionDevice>,
@@ -777,6 +779,8 @@ impl D3d11Window {
                 is_in_resize: false,
                 window_id: window_id,
                 alloc_size: wg.inner_size,
+                alloc_dpi: wg.dpi_factor,
+                shrunk_for_tray: false,
                 window_geom: wg,
                 win32_window: win32_window,
                 swap_texture: Some(swap_texture),
@@ -796,7 +800,6 @@ impl D3d11Window {
     // switch back to swapchain
     pub fn stop_resize(&mut self) {
         self.is_in_resize = false;
-        self.alloc_size = DVec2::default();
     }
     
     
@@ -806,11 +809,15 @@ impl D3d11Window {
             // presents immediately without reallocating or flashing the DWM Acrylic surface.
             return;
         }
-        if self.alloc_size == self.window_geom.inner_size && self.render_target_view.is_some() {
+        if self.alloc_size == self.window_geom.inner_size
+            && (self.alloc_dpi - self.window_geom.dpi_factor).abs() < 1e-4
+            && self.render_target_view.is_some()
+        {
             return;
         }
-        let was_shrunk = self.alloc_size.x <= 0.0 || self.alloc_size.y <= 0.0;
+        let was_shrunk = std::mem::take(&mut self.shrunk_for_tray);
         self.alloc_size = self.window_geom.inner_size;
+        self.alloc_dpi = self.window_geom.dpi_factor;
         unsafe {
             // DXGI requires all backbuffer references to be unbound from the immediate context
             // before ResizeBuffers is invoked, otherwise ResizeBuffers can fail with INVALID_CALL.
@@ -831,11 +838,15 @@ impl D3d11Window {
             {
                 // Device reset / TDR / monitor hotplug: avoid aborting the process; retry next resize.
                 self.alloc_size = DVec2::default();
+                self.alloc_dpi = 0.0;
+                self.shrunk_for_tray = was_shrunk;
                 return;
             }
 
             let Ok(swap_texture) = self.swap_chain.GetBuffer(0) else {
                 self.alloc_size = DVec2::default();
+                self.alloc_dpi = 0.0;
+                self.shrunk_for_tray = was_shrunk;
                 return;
             };
             let mut render_target_view = None;
@@ -845,6 +856,8 @@ impl D3d11Window {
                 .is_err()
             {
                 self.alloc_size = DVec2::default();
+                self.alloc_dpi = 0.0;
+                self.shrunk_for_tray = was_shrunk;
                 return;
             }
 
@@ -873,6 +886,8 @@ impl D3d11Window {
         self.swap_texture = None;
         self.render_target_view = None;
         self.alloc_size = DVec2::default();
+        self.alloc_dpi = 0.0;
+        self.shrunk_for_tray = true;
         unsafe {
             let _ = self
                 .swap_chain
@@ -1790,16 +1805,75 @@ fn hash_str_128(s: &str) -> (u64, u64, usize) {
 
 const DXBC_CACHE_MAGIC: &[u8; 4] = b"FDX1";
 const DXBC_MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
+const DXBC_MAX_CACHE_FILES: usize = 400;
+const DXBC_MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+static DXBC_CACHE_PRUNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static DXBC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn prune_dxbc_shader_cache_once(dir: &std::path::Path) {
+    let _ = DXBC_CACHE_PRUNED.get_or_init(|| {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => return,
+        };
+        let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_tmp = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.eq_ignore_ascii_case("tmp"))
+                .unwrap_or(false);
+            if is_tmp {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            let is_dxbc = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.eq_ignore_ascii_case("dxbc"))
+                .unwrap_or(false);
+            if !is_dxbc {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let len = meta.len();
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                total_bytes = total_bytes.saturating_add(len);
+                files.push((path, len, modified));
+            }
+        }
+        if files.len() > DXBC_MAX_CACHE_FILES || total_bytes > DXBC_MAX_CACHE_BYTES {
+            files.sort_by_key(|(_, _, mtime)| *mtime);
+            let mut remaining = files.len();
+            for (path, len, _) in files {
+                if remaining <= DXBC_MAX_CACHE_FILES && total_bytes <= DXBC_MAX_CACHE_BYTES {
+                    break;
+                }
+                if std::fs::remove_file(&path).is_ok() {
+                    remaining = remaining.saturating_sub(1);
+                    total_bytes = total_bytes.saturating_sub(len);
+                }
+            }
+        }
+    });
+}
 
 fn dxbc_shader_cache_dir() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)?;
     let dir = base
         .join("LivelyDesk")
         .join("Ferric")
         .join("shader_cache_dx11_v1");
-    let _ = std::fs::create_dir_all(&dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    prune_dxbc_shader_cache_once(&dir);
     Some(dir)
 }
 
@@ -1846,16 +1920,21 @@ fn save_cached_dxbc(dir: &std::path::Path, h: (u64, u64, usize), vs: &[u8], ps: 
     out.extend_from_slice(&(ps.len() as u32).to_le_bytes());
     out.extend_from_slice(ps);
     let dest = dxbc_cache_path(dir, h);
+    let seq = DXBC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(
-        "{:016x}_{:016x}_{}.{}.tmp",
+        "{:016x}_{:016x}_{}.{}.{}.tmp",
         h.0,
         h.1,
         h.2,
-        std::process::id()
+        std::process::id(),
+        seq
     ));
     if std::fs::write(&tmp, &out).is_ok() {
         if std::fs::rename(&tmp, &dest).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(&dest);
+            if std::fs::rename(&tmp, &dest).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 }
@@ -1890,18 +1969,29 @@ impl CxOsDrawShader {
                     &mut blob,
                     Some(&mut errors)
                 ).is_ok() {
-                    let b = blob.unwrap();
-                    let slice = std::slice::from_raw_parts(
-                        b.GetBufferPointer() as *const u8,
-                        b.GetBufferSize() as usize,
-                    );
-                    return Ok(slice.to_vec());
+                    if let Some(b) = blob {
+                        let ptr = b.GetBufferPointer();
+                        let size = b.GetBufferSize();
+                        if !ptr.is_null() && size > 0 {
+                            let slice = std::slice::from_raw_parts(ptr as *const u8, size);
+                            return Ok(slice.to_vec());
+                        }
+                    }
+                    return Err(format!(
+                        "D3DCompile succeeded for {entry} ({target}) but returned an empty bytecode blob"
+                    ));
                 };
-                let error = errors.unwrap();
-                let pointer = error.GetBufferPointer();
-                let size = error.GetBufferSize();
-                let slice = std::slice::from_raw_parts(pointer as *const u8, size as usize);
-                Err(String::from_utf8_lossy(slice).into_owned())
+                if let Some(error) = errors {
+                    let pointer = error.GetBufferPointer();
+                    let size = error.GetBufferSize();
+                    if !pointer.is_null() && size > 0 {
+                        let slice = std::slice::from_raw_parts(pointer as *const u8, size);
+                        return Err(String::from_utf8_lossy(slice).into_owned());
+                    }
+                }
+                Err(format!(
+                    "D3DCompile failed for {entry} ({target}) without error diagnostics"
+                ))
             }
         }
         fn split_source(src: &str) -> String {

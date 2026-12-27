@@ -241,10 +241,18 @@ fn fetch_allowlisted_spotify_get(
                 .get("location")
                 .and_then(|v| v.to_str().ok())?
                 .trim();
+            if loc.starts_with("//") {
+                return None;
+            }
             current = if loc.starts_with("https://") {
                 loc.to_string()
             } else if loc.starts_with('/') {
-                format!("https://open.spotify.com{loc}")
+                let origin_host = current
+                    .strip_prefix("https://")
+                    .and_then(|r| r.split(['/', '?', '#']).next())
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or("open.spotify.com");
+                format!("https://{origin_host}{loc}")
             } else {
                 return None;
             };
@@ -259,10 +267,9 @@ fn extract_search_chunk_url_from_bundle(js: &str) -> Option<String> {
     const ROUTE_TAG: &str = ":\"xpui-routes-search\"";
     let tag_pos = js.find(ROUTE_TAG)?;
     let prefix = &js[..tag_pos];
-    let id_start = prefix
-        .rfind(|c: char| !c.is_ascii_digit())
-        .map_or(0, |idx| idx + 1);
-    let chunk_id = &prefix[id_start..];
+    let chunk_id = prefix
+        .rsplit_once(|c: char| !c.is_ascii_digit())
+        .map_or(prefix, |(_, tail)| tail);
     if chunk_id.is_empty() || chunk_id.len() > 10 {
         return None;
     }
@@ -1262,16 +1269,23 @@ pub fn sync_spotify_web_catalog_with_prefix(
                     if public_fallback_attempts < 5 {
                         public_fallback_attempts += 1;
                         let pub_url = format!("https://open.spotify.com/playlist/{}", stub.id);
-                        if let Ok((mut pub_pl, pub_tracks)) =
+                        if let Ok((mut pub_pl, mut pub_tracks)) =
                             crate::public_sync::import_spotify_public_url(&pub_url)
                             && !pub_tracks.is_empty()
                         {
                             pub_pl.id = local_key;
+                            pub_pl.description = stub.description;
                             if pub_pl.name.trim().is_empty() || pub_pl.name == "Spotify Playlist" {
                                 pub_pl.name = stub.name;
                             }
                             if pub_pl.thumbnail_url.is_none() {
                                 pub_pl.thumbnail_url = stub.thumbnail_url;
+                            }
+                            for t in &mut pub_tracks {
+                                if let Some(sid) = t.spotify_id.as_deref() {
+                                    t.id = format!("spotify:{sid}");
+                                    t.liked = liked_ids.contains(sid);
+                                }
                             }
                             pub_pl.etag = None;
                             pub_pl.track_count = pub_tracks.len();
@@ -1816,7 +1830,7 @@ pub fn fetch_spotify_rich_home(
         }),
     )?;
     let rich = parse_spotify_rich_home(&val);
-    {
+    if !rich.shortcuts.is_empty() || !rich.shelves.is_empty() || !rich.stations.is_empty() {
         let lock = SPOTIFY_HOME_CACHE.get_or_init(|| Mutex::new(None));
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         *guard = Some((fp, Instant::now(), rich.clone()));
@@ -1917,9 +1931,15 @@ pub fn fetch_spotify_album_by_id(
         let agent = pathfinder_agent();
         let mut client_token = fetch_client_token(&agent).unwrap_or_default();
         let url = format!("https://api.spotify.com/v1/albums/{aid}?market=from_token");
-        if let Ok(val) =
-            spotify_rest_json(&agent, "GET", &url, access_token, &mut client_token, None)
-        {
+        let val_opt =
+            match spotify_rest_json(&agent, "GET", &url, access_token, &mut client_token, None) {
+                Ok(v) => Some(v),
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    return Err(SpotifyWebSyncError::AuthExpired);
+                }
+                Err(_) => None,
+            };
+        if let Some(val) = val_opt {
             let album_name = val
                 .get("name")
                 .and_then(Value::as_str)
@@ -2013,8 +2033,14 @@ pub fn fetch_spotify_album_by_id(
     }
 
     let pub_url = format!("https://open.spotify.com/album/{aid}");
-    let (mut pl, tracks) = crate::public_sync::import_spotify_public_url(&pub_url)
+    let (mut pl, mut tracks) = crate::public_sync::import_spotify_public_url(&pub_url)
         .map_err(|e| SpotifyWebSyncError::FallbackToRest(e.to_string()))?;
+    for t in &mut tracks {
+        if let Some(sid) = t.spotify_id.as_deref() {
+            t.id = format!("spotify:{sid}");
+            t.liked = liked_ids.contains(sid);
+        }
+    }
     pl.id = format!("sp:album:{aid}");
     pl.track_count = tracks.len();
     Ok(SyncedPlaylistBundle {
@@ -2044,15 +2070,18 @@ pub fn fetch_spotify_artist_top_tracks(
         let agent = pathfinder_agent();
         let mut client_token = fetch_client_token(&agent).unwrap_or_default();
         let meta_url = format!("https://api.spotify.com/v1/artists/{aid}");
-        let meta = spotify_rest_json(
+        let meta = match spotify_rest_json(
             &agent,
             "GET",
             &meta_url,
             access_token,
             &mut client_token,
             None,
-        )
-        .ok();
+        ) {
+            Ok(v) => Some(v),
+            Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+            Err(_) => None,
+        };
         let name = meta
             .as_ref()
             .and_then(|v| v.get("name").and_then(Value::as_str))
@@ -2065,40 +2094,54 @@ pub fn fetch_spotify_artist_top_tracks(
             .and_then(|v| pick_best_cover_url(v.get("images")));
         let top_url =
             format!("https://api.spotify.com/v1/artists/{aid}/top-tracks?market=from_token");
-        let top_val = spotify_rest_json(
+        let top_val_opt = match spotify_rest_json(
             &agent,
             "GET",
             &top_url,
             access_token,
             &mut client_token,
             None,
-        )?;
-        let mut tracks = Vec::new();
-        if let Some(arr) = top_val.get("tracks").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(t) = map_rest_spotify_track_value(item, liked_ids) {
-                    tracks.push(t);
+        ) {
+            Ok(v) => Some(v),
+            Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+            Err(_) => None,
+        };
+        if let Some(top_val) = top_val_opt {
+            let mut tracks = Vec::new();
+            if let Some(arr) = top_val.get("tracks").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(t) = map_rest_spotify_track_value(item, liked_ids) {
+                        tracks.push(t);
+                    }
                 }
             }
+            if !tracks.is_empty() {
+                let track_count = tracks.len();
+                return Ok(SyncedPlaylistBundle {
+                    playlist: Playlist {
+                        id: format!("sp:artist:{aid}"),
+                        name,
+                        source: TrackSource::Spotify,
+                        etag: None,
+                        track_count,
+                        description: format!("Artist · {track_count} top tracks"),
+                        thumbnail_url: cover,
+                    },
+                    tracks,
+                });
+            }
         }
-        let track_count = tracks.len();
-        return Ok(SyncedPlaylistBundle {
-            playlist: Playlist {
-                id: format!("sp:artist:{aid}"),
-                name,
-                source: TrackSource::Spotify,
-                etag: None,
-                track_count,
-                description: format!("Artist · {track_count} top tracks"),
-                thumbnail_url: cover,
-            },
-            tracks,
-        });
     }
 
     let pub_url = format!("https://open.spotify.com/artist/{aid}");
-    let (mut pl, tracks) = crate::public_sync::import_spotify_public_url(&pub_url)
+    let (mut pl, mut tracks) = crate::public_sync::import_spotify_public_url(&pub_url)
         .map_err(|e| SpotifyWebSyncError::FallbackToRest(e.to_string()))?;
+    for t in &mut tracks {
+        if let Some(sid) = t.spotify_id.as_deref() {
+            t.id = format!("spotify:{sid}");
+            t.liked = liked_ids.contains(sid);
+        }
+    }
     pl.id = format!("sp:artist:{aid}");
     pl.track_count = tracks.len();
     Ok(SyncedPlaylistBundle {
@@ -2154,30 +2197,32 @@ fn resolve_spotify_track_id_for_seed(
     access_token: &str,
     client_token: &mut String,
     track: &Track,
-) -> Option<String> {
+) -> Result<Option<String>, SpotifyWebSyncError> {
     if let Some(sid) = track
         .spotify_id
         .as_deref()
         .map(str::trim)
         .filter(|s| is_valid_spotify_base62_id(s))
     {
-        return Some(sid.to_string());
+        return Ok(Some(sid.to_string()));
     }
     if let Some(sid) = track
         .id
-        .strip_prefix("spotify:")
+        .strip_prefix("spotify:track:")
+        .or_else(|| track.id.strip_prefix("sp:track:"))
+        .or_else(|| track.id.strip_prefix("spotify:"))
         .map(str::trim)
         .filter(|s| is_valid_spotify_base62_id(s))
     {
-        return Some(sid.to_string());
+        return Ok(Some(sid.to_string()));
     }
     if is_spotify_rest_in_429_cooldown() {
-        return None;
+        return Ok(None);
     }
     let clean_title = track.title.trim();
     let clean_artist = track.artist.trim();
     if clean_title.is_empty() {
-        return None;
+        return Ok(None);
     }
     let q = if clean_artist.is_empty() || clean_artist.eq_ignore_ascii_case("Unknown Artist") {
         clean_title.to_string()
@@ -2188,12 +2233,17 @@ fn resolve_spotify_track_id_for_seed(
         "https://api.spotify.com/v1/search?q={}&type=track&limit=3&market=from_token",
         percent_encode_query(&q)
     );
-    let val = spotify_rest_json(agent, "GET", &url, access_token, client_token, None).ok()?;
-    val.pointer("/tracks/items/0/id")
+    let val = match spotify_rest_json(agent, "GET", &url, access_token, client_token, None) {
+        Ok(v) => v,
+        Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+        Err(_) => return Ok(None),
+    };
+    Ok(val
+        .pointer("/tracks/items/0/id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| is_valid_spotify_base62_id(s))
-        .map(ToOwned::to_owned)
+        .map(ToOwned::to_owned))
 }
 
 /// Fetch authentic Spotify Song Radio / Autoplay tracks for any seed track.
@@ -2210,7 +2260,7 @@ pub fn fetch_spotify_radio_for_track(
     let agent = pathfinder_agent();
     let mut client_token = fetch_client_token(&agent).unwrap_or_default();
     let Some(seed_sid) =
-        resolve_spotify_track_id_for_seed(&agent, access_token, &mut client_token, track)
+        resolve_spotify_track_id_for_seed(&agent, access_token, &mut client_token, track)?
     else {
         return Ok(Vec::new());
     };
@@ -2265,22 +2315,28 @@ pub fn fetch_spotify_radio_for_track(
                 .read_to_vec()
                 && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(station_pid) = parse_seed_to_playlist_id(&val)
-                && let Ok(bundle) =
-                    fetch_spotify_playlist_by_id(access_token, &station_pid, liked_ids)
             {
-                let mut out: Vec<Track> = bundle
-                    .tracks
-                    .into_iter()
-                    .filter(|t| {
-                        t.spotify_id
-                            .as_deref()
-                            .is_none_or(|sid| !excluded.contains(sid))
-                    })
-                    .take(cap)
-                    .collect();
-                if !out.is_empty() {
-                    out.shrink_to_fit();
-                    return Ok(out);
+                match fetch_spotify_playlist_by_id(access_token, &station_pid, liked_ids) {
+                    Ok(bundle) => {
+                        let mut out: Vec<Track> = bundle
+                            .tracks
+                            .into_iter()
+                            .filter(|t| {
+                                t.spotify_id
+                                    .as_deref()
+                                    .is_none_or(|sid| !excluded.contains(sid))
+                            })
+                            .take(cap)
+                            .collect();
+                        if !out.is_empty() {
+                            out.shrink_to_fit();
+                            return Ok(out);
+                        }
+                    }
+                    Err(SpotifyWebSyncError::AuthExpired) => {
+                        return Err(SpotifyWebSyncError::AuthExpired);
+                    }
+                    Err(_) => {}
                 }
             }
             break;
@@ -2307,32 +2363,47 @@ pub fn fetch_spotify_radio_for_track(
             url.push_str("&prev_tracks=");
             url.push_str(&percent_encode_query(&prev_param));
         }
-        let mut req = agent
-            .get(&url)
-            .header("Authorization", &format!("Bearer {access_token}"))
-            .header("Accept", "application/json")
-            .header("Origin", "https://open.spotify.com")
-            .header("Referer", "https://open.spotify.com/")
-            .header("User-Agent", SPOTIFY_WEB_UA);
-        if !client_token.is_empty() {
-            req = req.header("client-token", client_token.as_str());
+        let mut bytes_opt = None;
+        for attempt in 0..2 {
+            let mut req = agent
+                .get(&url)
+                .header("Authorization", &format!("Bearer {access_token}"))
+                .header("Accept", "application/json")
+                .header("Origin", "https://open.spotify.com")
+                .header("Referer", "https://open.spotify.com/")
+                .header("User-Agent", SPOTIFY_WEB_UA);
+            if !client_token.is_empty() {
+                req = req.header("client-token", client_token.as_str());
+            }
+            let Ok(resp) = req.call() else {
+                break;
+            };
+            let status = resp.status().as_u16();
+            if status == 401 {
+                return Err(SpotifyWebSyncError::AuthExpired);
+            }
+            if status == 403 && attempt == 0 {
+                invalidate_cached_client_token();
+                if let Ok(fresh) = fetch_client_token(&agent) {
+                    client_token = fresh;
+                    continue;
+                }
+                break;
+            }
+            if status != 200 {
+                break;
+            }
+            if let Ok(bytes) = resp
+                .into_body()
+                .into_with_config()
+                .limit(1024 * 1024)
+                .read_to_vec()
+            {
+                bytes_opt = Some(bytes);
+            }
+            break;
         }
-        let Ok(resp) = req.call() else {
-            continue;
-        };
-        let status = resp.status().as_u16();
-        if status == 401 {
-            return Err(SpotifyWebSyncError::AuthExpired);
-        }
-        if status != 200 {
-            continue;
-        }
-        let Ok(bytes) = resp
-            .into_body()
-            .into_with_config()
-            .limit(1024 * 1024)
-            .read_to_vec()
-        else {
+        let Some(bytes) = bytes_opt else {
             continue;
         };
         let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
@@ -2349,23 +2420,28 @@ pub fn fetch_spotify_radio_for_track(
         let ids_param = track_ids.join(",");
         let hydrate_url =
             format!("https://api.spotify.com/v1/tracks?ids={ids_param}&market=from_token");
-        if let Ok(hyd) = spotify_rest_json(
+        match spotify_rest_json(
             &agent,
             "GET",
             &hydrate_url,
             access_token,
             &mut client_token,
             None,
-        ) && let Some(arr) = hyd.get("tracks").and_then(Value::as_array)
-        {
-            let out: Vec<Track> = arr
-                .iter()
-                .filter_map(|v| map_rest_spotify_track_value(v, liked_ids))
-                .take(cap)
-                .collect();
-            if !out.is_empty() {
-                return Ok(out);
+        ) {
+            Ok(hyd) => {
+                if let Some(arr) = hyd.get("tracks").and_then(Value::as_array) {
+                    let out: Vec<Track> = arr
+                        .iter()
+                        .filter_map(|v| map_rest_spotify_track_value(v, liked_ids))
+                        .take(cap)
+                        .collect();
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
+                }
             }
+            Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+            Err(_) => {}
         }
         break;
     }
@@ -2517,40 +2593,52 @@ pub fn fetch_spotify_quick_picks(
     let mut seen_exploit = HashSet::new();
 
     if !is_spotify_rest_in_429_cooldown() {
-        if let Ok(recent_val) = spotify_rest_json(
+        match spotify_rest_json(
             &agent,
             "GET",
             "https://api.spotify.com/v1/me/player/recently-played?limit=30",
             access_token,
             &mut client_token,
             None,
-        ) && let Some(items) = recent_val.get("items").and_then(Value::as_array)
-        {
-            for item in items {
-                if let Some(t) = map_rest_spotify_track_value(item, liked_ids)
-                    && seen_exploit.insert(t.id.clone())
-                {
-                    exploit.push(t);
+        ) {
+            Ok(recent_val) => {
+                if let Some(items) = recent_val.get("items").and_then(Value::as_array) {
+                    for item in items {
+                        if let Some(t) = map_rest_spotify_track_value(item, liked_ids)
+                            && seen_exploit.insert(t.id.clone())
+                        {
+                            exploit.push(t);
+                        }
+                    }
                 }
             }
+            Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+            Err(_) => {}
         }
-        if !is_spotify_rest_in_429_cooldown()
-            && let Ok(top_val) = spotify_rest_json(
+        if !is_spotify_rest_in_429_cooldown() {
+            match spotify_rest_json(
                 &agent,
                 "GET",
                 "https://api.spotify.com/v1/me/top/tracks?time_range=short_term&limit=30",
                 access_token,
                 &mut client_token,
                 None,
-            )
-            && let Some(items) = top_val.get("items").and_then(Value::as_array)
-        {
-            for item in items {
-                if let Some(t) = map_rest_spotify_track_value(item, liked_ids)
-                    && seen_exploit.insert(t.id.clone())
-                {
-                    exploit.push(t);
+            ) {
+                Ok(top_val) => {
+                    if let Some(items) = top_val.get("items").and_then(Value::as_array) {
+                        for item in items {
+                            if let Some(t) = map_rest_spotify_track_value(item, liked_ids)
+                                && seen_exploit.insert(t.id.clone())
+                            {
+                                exploit.push(t);
+                            }
+                        }
+                    }
                 }
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    return Err(SpotifyWebSyncError::AuthExpired);
+                }
+                Err(_) => {}
             }
         }
     }
@@ -2692,6 +2780,8 @@ pub fn clean_spotify_playlist_id(raw: &str) -> Option<&str> {
         rest.trim()
     } else if let Some(rest) = trimmed.strip_prefix("spotify:playlist:") {
         rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix("sp:playlist:") {
+        rest.trim()
     } else if let Some(after_user) = trimmed.strip_prefix("spotify:user:") {
         let (owner, rest) = after_user.split_once(":playlist:")?;
         if owner.is_empty()
@@ -2759,58 +2849,73 @@ fn spotify_rest_json(
 
     for attempt in 0..2 {
         let resp = match method {
-            "GET" => agent
-                .get(url)
-                .header("Authorization", &format!("Bearer {access_token}"))
-                .header("client-token", client_token.as_str())
-                .header("Accept", "application/json")
-                .header("User-Agent", SPOTIFY_WEB_UA)
-                .header("Origin", "https://open.spotify.com")
-                .header("Referer", "https://open.spotify.com/")
-                .call(),
-            "POST" => agent
-                .post(url)
-                .header("Authorization", &format!("Bearer {access_token}"))
-                .header("client-token", client_token.as_str())
-                .header("Accept", "application/json")
-                .header("Content-Type", "application/json")
-                .header("User-Agent", SPOTIFY_WEB_UA)
-                .header("Origin", "https://open.spotify.com")
-                .header("Referer", "https://open.spotify.com/")
-                .send(payload.as_deref().unwrap_or("{}").as_bytes()),
-            "PUT" => agent
-                .put(url)
-                .header("Authorization", &format!("Bearer {access_token}"))
-                .header("client-token", client_token.as_str())
-                .header("Accept", "application/json")
-                .header("Content-Type", "application/json")
-                .header("User-Agent", SPOTIFY_WEB_UA)
-                .header("Origin", "https://open.spotify.com")
-                .header("Referer", "https://open.spotify.com/")
-                .send(payload.as_deref().unwrap_or("{}").as_bytes()),
+            "GET" => {
+                let mut req = agent
+                    .get(url)
+                    .header("Authorization", &format!("Bearer {access_token}"))
+                    .header("Accept", "application/json")
+                    .header("User-Agent", SPOTIFY_WEB_UA)
+                    .header("Origin", "https://open.spotify.com")
+                    .header("Referer", "https://open.spotify.com/");
+                if !client_token.is_empty() {
+                    req = req.header("client-token", client_token.as_str());
+                }
+                req.call()
+            }
+            "POST" => {
+                let mut req = agent
+                    .post(url)
+                    .header("Authorization", &format!("Bearer {access_token}"))
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", SPOTIFY_WEB_UA)
+                    .header("Origin", "https://open.spotify.com")
+                    .header("Referer", "https://open.spotify.com/");
+                if !client_token.is_empty() {
+                    req = req.header("client-token", client_token.as_str());
+                }
+                req.send(payload.as_deref().unwrap_or("{}").as_bytes())
+            }
+            "PUT" => {
+                let mut req = agent
+                    .put(url)
+                    .header("Authorization", &format!("Bearer {access_token}"))
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", SPOTIFY_WEB_UA)
+                    .header("Origin", "https://open.spotify.com")
+                    .header("Referer", "https://open.spotify.com/");
+                if !client_token.is_empty() {
+                    req = req.header("client-token", client_token.as_str());
+                }
+                req.send(payload.as_deref().unwrap_or("{}").as_bytes())
+            }
             "DELETE" => {
                 if let Some(p) = payload.as_deref() {
-                    agent
+                    let mut req = agent
                         .delete(url)
                         .header("Authorization", &format!("Bearer {access_token}"))
-                        .header("client-token", client_token.as_str())
                         .header("Accept", "application/json")
                         .header("Content-Type", "application/json")
                         .header("User-Agent", SPOTIFY_WEB_UA)
                         .header("Origin", "https://open.spotify.com")
-                        .header("Referer", "https://open.spotify.com/")
-                        .force_send_body()
-                        .send(p.as_bytes())
+                        .header("Referer", "https://open.spotify.com/");
+                    if !client_token.is_empty() {
+                        req = req.header("client-token", client_token.as_str());
+                    }
+                    req.force_send_body().send(p.as_bytes())
                 } else {
-                    agent
+                    let mut req = agent
                         .delete(url)
                         .header("Authorization", &format!("Bearer {access_token}"))
-                        .header("client-token", client_token.as_str())
                         .header("Accept", "application/json")
                         .header("User-Agent", SPOTIFY_WEB_UA)
                         .header("Origin", "https://open.spotify.com")
-                        .header("Referer", "https://open.spotify.com/")
-                        .call()
+                        .header("Referer", "https://open.spotify.com/");
+                    if !client_token.is_empty() {
+                        req = req.header("client-token", client_token.as_str());
+                    }
+                    req.call()
                 }
             }
             _ => {
@@ -3257,6 +3362,7 @@ pub fn parse_spotify_user_id(raw: &str) -> Option<String> {
     };
     let clean = extracted.split(['?', '#', '/']).next().unwrap_or("").trim();
     if clean.is_empty()
+        || clean == "."
         || clean.len() > 64
         || clean.contains("..")
         || !clean
@@ -3484,7 +3590,24 @@ fn normalize_spotify_image_uri(raw: &str) -> Option<String> {
         return None;
     }
     if let Some(rest) = trimmed.strip_prefix("spotify:mosaic:") {
-        let parts: Vec<&str> = rest
+        let raw = rest.trim();
+        if !raw.contains(':') {
+            if !raw.is_empty()
+                && raw.len() <= 256
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                if raw.len() >= 120 {
+                    return Some(format!("https://mosaic.scdn.co/300/{raw}"));
+                }
+                if raw.len() <= 64 {
+                    return Some(format!("https://i.scdn.co/image/{raw}"));
+                }
+            }
+            return None;
+        }
+        let parts: Vec<&str> = raw
             .split(':')
             .map(str::trim)
             .filter(|p| {
@@ -4100,7 +4223,10 @@ pub fn follow_spotify_playlist(
         return Ok(());
     }
     if is_spotify_rest_in_429_cooldown() {
-        return Ok(());
+        return Err(SpotifyWebSyncError::FallbackToRest(
+            "Spotify temporarily rate-limited playlist follow actions. Wait a moment and try again."
+                .to_string(),
+        ));
     }
     if client_token.is_empty() {
         client_token = fetch_client_token(&agent)?;
@@ -4562,33 +4688,43 @@ pub fn search_spotify_users(
             if results.is_empty()
                 && !query.contains(char::is_whitespace)
                 && parse_spotify_user_id(query).is_some()
-                && let Ok(prof) = fetch_spotify_user_profile(access_token, query)
             {
-                results.push(SpotifyFollowUser {
-                    user_id: prof.user_id,
-                    display_name: prof.display_name,
-                    avatar_url: prof.avatar_url,
-                    followers_count: prof.followers_count,
-                    profile_url: prof.profile_url,
-                    ..Default::default()
-                });
+                match fetch_spotify_user_profile(access_token, query) {
+                    Ok(prof) => results.push(SpotifyFollowUser {
+                        user_id: prof.user_id,
+                        display_name: prof.display_name,
+                        avatar_url: prof.avatar_url,
+                        followers_count: prof.followers_count,
+                        profile_url: prof.profile_url,
+                        ..Default::default()
+                    }),
+                    Err(SpotifyWebSyncError::AuthExpired) => {
+                        return Err(SpotifyWebSyncError::AuthExpired);
+                    }
+                    Err(_) => {}
+                }
             }
             Ok(results)
         }
         Err(SpotifyWebSyncError::AuthExpired) => Err(SpotifyWebSyncError::AuthExpired),
         Err(err) => {
-            if !query.contains(char::is_whitespace)
-                && parse_spotify_user_id(query).is_some()
-                && let Ok(prof) = fetch_spotify_user_profile(access_token, query)
-            {
-                return Ok(vec![SpotifyFollowUser {
-                    user_id: prof.user_id,
-                    display_name: prof.display_name,
-                    avatar_url: prof.avatar_url,
-                    followers_count: prof.followers_count,
-                    profile_url: prof.profile_url,
-                    ..Default::default()
-                }]);
+            if !query.contains(char::is_whitespace) && parse_spotify_user_id(query).is_some() {
+                match fetch_spotify_user_profile(access_token, query) {
+                    Ok(prof) => {
+                        return Ok(vec![SpotifyFollowUser {
+                            user_id: prof.user_id,
+                            display_name: prof.display_name,
+                            avatar_url: prof.avatar_url,
+                            followers_count: prof.followers_count,
+                            profile_url: prof.profile_url,
+                            ..Default::default()
+                        }]);
+                    }
+                    Err(SpotifyWebSyncError::AuthExpired) => {
+                        return Err(SpotifyWebSyncError::AuthExpired);
+                    }
+                    Err(_) => {}
+                }
             }
             Err(err)
         }

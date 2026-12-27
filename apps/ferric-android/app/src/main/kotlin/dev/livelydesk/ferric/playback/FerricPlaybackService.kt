@@ -55,8 +55,10 @@ import dev.livelydesk.ferric.core.runCatchingCancelSafe
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -248,6 +250,7 @@ private data class SessionStateKey(
     val album: String?,
     val thumbnailUrl: String?,
     val isPlaying: Boolean,
+    val isStartingLocalPlayback: Boolean,
     val durationMs: Long,
     val playbackSpeed: Float,
     val seekSyncNonce: Long,
@@ -271,6 +274,8 @@ class FerricPlaybackService : MediaSessionService() {
     private var audioDeviceCallback: AudioDeviceCallback? = null
     private var lastArtUrl: String? = null
     private var cachedArtBytes: ByteArray? = null
+    private var artworkJob: Job? = null
+    private var placeholderDemoteJob: Job? = null
     private var foregroundPromoted = false
     @Volatile
     private var fgsStartBlocked = false
@@ -435,6 +440,7 @@ class FerricPlaybackService : MediaSessionService() {
                         album = disp?.album,
                         thumbnailUrl = disp?.thumbnailUrl,
                         isPlaying = ui.activeDisplayIsPlaying(),
+                        isStartingLocalPlayback = ui.isStartingLocalPlayback,
                         durationMs = if (ui.connectState.isLocalActiveSpeaker) {
                             ui.durationMs
                         } else {
@@ -458,12 +464,18 @@ class FerricPlaybackService : MediaSessionService() {
                         artworkBytes = artBytes,
                     )
                     if (key.trackId != null) {
+                        placeholderDemoteJob?.cancel()
+                        placeholderDemoteJob = null
                         triggerNotificationUpdate()
+                    } else if (!key.isPlaying && !key.isStartingLocalPlayback && foregroundPromoted) {
+                        schedulePlaceholderDemote()
                     }
                     val artUrl = key.thumbnailUrl
                     if (!artUrl.isNullOrBlank() && artUrl != lastArtUrl) {
                         fetchArtworkForNotification(artUrl, player)
                     } else if (artUrl.isNullOrBlank()) {
+                        artworkJob?.cancel()
+                        artworkJob = null
                         lastArtUrl = null
                         cachedArtBytes = null
                     }
@@ -471,8 +483,32 @@ class FerricPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun schedulePlaceholderDemote() {
+        placeholderDemoteJob?.cancel()
+        val snapStartId = latestStartId.get()
+        placeholderDemoteJob = serviceScope.launch {
+            delay(6_000L)
+            val ui = store.uiState.value
+            if (foregroundPromoted &&
+                latestStartId.get() == snapStartId &&
+                ui.activeDisplayTrack() == null &&
+                !ui.activeDisplayIsPlaying() &&
+                !ui.isStartingLocalPlayback
+            ) {
+                foregroundPromoted = false
+                isForegroundActive = false
+                ServiceCompat.stopForeground(
+                    this@FerricPlaybackService,
+                    ServiceCompat.STOP_FOREGROUND_REMOVE,
+                )
+                stopSelf(snapStartId)
+            }
+        }
+    }
+
     private fun fetchArtworkForNotification(url: String, player: RustBridgePlayer) {
-        serviceScope.launch(Dispatchers.IO) {
+        artworkJob?.cancel()
+        artworkJob = serviceScope.launch(Dispatchers.IO) {
             val bytes = runCatchingCancelSafe {
                 val loader = SingletonImageLoader.get(applicationContext)
                 val req = ImageRequest.Builder(applicationContext)
@@ -504,6 +540,7 @@ class FerricPlaybackService : MediaSessionService() {
                             album = disp.album,
                             thumbnailUrl = disp.thumbnailUrl,
                             isPlaying = current.activeDisplayIsPlaying(),
+                            isStartingLocalPlayback = current.isStartingLocalPlayback,
                             durationMs = if (current.connectState.isLocalActiveSpeaker) {
                                 current.durationMs
                             } else {
@@ -547,8 +584,28 @@ class FerricPlaybackService : MediaSessionService() {
         if (widgetAction != null) {
             val suppliedToken = intent.getStringExtra(dev.livelydesk.ferric.widget.EXTRA_WIDGET_TOKEN)
             if (!dev.livelydesk.ferric.widget.WidgetActionAuth.isValid(this, suppliedToken)) {
+                val hasActiveSession = store.uiState.value.activeDisplayTrack() != null
                 if (!foregroundPromoted && !hasActiveForegroundMediaNotification()) {
-                    stopSelf(startId)
+                    // Always satisfy startForegroundService() contract on API 26+ (even when paused
+                    // with an active session) so stale/forged widget intents never trigger
+                    // ForegroundServiceDidNotStartInTimeException.
+                    if (promoteToForegroundImmediately()) {
+                        foregroundPromoted = false
+                        isForegroundActive = false
+                        ServiceCompat.stopForeground(
+                            this,
+                            if (hasActiveSession) {
+                                ServiceCompat.STOP_FOREGROUND_DETACH
+                            } else {
+                                ServiceCompat.STOP_FOREGROUND_REMOVE
+                            },
+                        )
+                    }
+                    if (hasActiveSession) {
+                        triggerNotificationUpdate()
+                    } else {
+                        stopSelf(startId)
+                    }
                 }
                 return START_NOT_STICKY
             }
@@ -559,6 +616,12 @@ class FerricPlaybackService : MediaSessionService() {
             return START_NOT_STICKY
         }
         latestStartId.set(startId)
+        if (promotedPlaceholder && widgetAction == null) {
+            val ui = store.uiState.value
+            if (ui.activeDisplayTrack() == null && !ui.activeDisplayIsPlaying() && !ui.isStartingLocalPlayback) {
+                schedulePlaceholderDemote()
+            }
+        }
         if (widgetAction != null) {
             serviceScope.launch {
                 val playbackDispatched = when (widgetAction) {
@@ -587,6 +650,12 @@ class FerricPlaybackService : MediaSessionService() {
                         ServiceCompat.STOP_FOREGROUND_REMOVE,
                     )
                     stopSelf(startId)
+                } else if (playbackDispatched &&
+                    latestStartId.get() == startId &&
+                    after.activeDisplayTrack() == null &&
+                    !after.activeDisplayIsPlaying()
+                ) {
+                    schedulePlaceholderDemote()
                 }
             }
         }
@@ -666,10 +735,8 @@ class FerricPlaybackService : MediaSessionService() {
         } catch (e: IllegalStateException) {
             foregroundPromoted = false
             isForegroundActive = false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 ForegroundServiceApi31Bridge.isStartNotAllowed(e)
-            ) {
-                stopSelf()
             }
             false
         } catch (_: Exception) {
@@ -770,6 +837,7 @@ private class RustBridgePlayer(
         album = null,
         thumbnailUrl = null,
         isPlaying = false,
+        isStartingLocalPlayback = false,
         durationMs = 0L,
         playbackSpeed = 1f,
         seekSyncNonce = 0L,

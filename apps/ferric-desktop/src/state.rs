@@ -577,15 +577,16 @@ pub enum BgMessage {
         result: Result<(), String>,
     },
     SpotifyPlaylistImported(Result<Box<(Playlist, Vec<Track>)>, String>),
-    SocialPlaylistPreviewLoaded(
-        Result<
+    SocialPlaylistPreviewLoaded {
+        playlist_id: String,
+        result: Result<
             Box<(
                 Option<ferric_providers::cloud_sync::CloudSyncSession>,
                 ferric_providers::social::SocialSharedPlaylistBundle,
             )>,
             String,
         >,
-    ),
+    },
     SpotifyRichHomeLoaded {
         seq: u64,
         home: Box<ferric_providers::spotify_web::SpotifyRichHome>,
@@ -898,6 +899,7 @@ pub fn collection_share_url(id: &str, kind: YtmCardKind) -> Option<(&'static str
         "spotify:premium:playlist:",
         "spotify:station:",
         "station:spotify:",
+        "sp:playlist:",
     ] {
         if let Some(rest) = trimmed.strip_prefix(prefix)
             && let Some(clean) = clean_url_id(rest)
@@ -908,12 +910,16 @@ pub fn collection_share_url(id: &str, kind: YtmCardKind) -> Option<(&'static str
             ));
         }
     }
-    if let Some(rest) = trimmed.strip_prefix("spotify:album:")
+    if let Some(rest) = trimmed
+        .strip_prefix("spotify:album:")
+        .or_else(|| trimmed.strip_prefix("sp:album:"))
         && let Some(clean) = clean_url_id(rest)
     {
         return Some(("Spotify", format!("https://open.spotify.com/album/{clean}")));
     }
-    if let Some(rest) = trimmed.strip_prefix("spotify:artist:")
+    if let Some(rest) = trimmed
+        .strip_prefix("spotify:artist:")
+        .or_else(|| trimmed.strip_prefix("sp:artist:"))
         && let Some(clean) = clean_url_id(rest)
     {
         return Some((

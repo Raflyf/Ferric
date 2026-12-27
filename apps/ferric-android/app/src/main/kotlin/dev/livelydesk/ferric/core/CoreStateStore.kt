@@ -622,6 +622,7 @@ class CoreStateStore(private val appContext: Context) {
 
     private val appForeground = AtomicBoolean(true)
     private val startupUpdateChecked = AtomicBoolean(false)
+    private val bootstrapped = AtomicBoolean(false)
     private val lifecycleGen = java.util.concurrent.atomic.AtomicLong(0L)
 
     @Volatile
@@ -844,6 +845,13 @@ class CoreStateStore(private val appContext: Context) {
                 if (track != null) clearedExhausted.copy(miniPlayerDismissed = false) else clearedExhausted
             }
             refreshQueueHistoryAsync()
+            if (track != null) {
+                scope.launch {
+                    val handle = core ?: return@launch
+                    val rec = runCatching { handle.listRecentSongs() }.getOrNull() ?: return@launch
+                    _uiState.update { prev -> syncOpenRecentsDetail(prev.copy(recentTracks = rec), rec) }
+                }
+            }
             FerricWidgetUpdater.updateAll(appContext, _uiState.value)
             if (track != null && track.id != prevId) {
                 extractCoverShadeAsync(track.thumbnailUrl)
@@ -1126,9 +1134,13 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun bootstrapLibrary() {
+        if (!bootstrapped.compareAndSet(false, true)) return
         val myGen = lifecycleGen.get()
         scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
+            val handle = getOrCreateCore() ?: run {
+                bootstrapped.set(false)
+                return@launch
+            }
             if (myGen != lifecycleGen.get()) return@launch
             try {
                 handle.seedDemoIfEmpty()
@@ -1195,6 +1207,7 @@ class CoreStateStore(private val appContext: Context) {
                 triggerStartupUpdateCheckIfEnabled(handle)
             } catch (err: Throwable) {
                 if (err is kotlinx.coroutines.CancellationException) throw err
+                bootstrapped.set(false)
                 _uiState.update { it.copy(statusMessage = "Init failed: ${err.message}") }
             }
         }
@@ -3091,6 +3104,7 @@ class CoreStateStore(private val appContext: Context) {
     private val socialSilentPollInFlight = AtomicBoolean(false)
     private val socialRefreshGen = AtomicLong(0L)
     private val socialThreadSeq = AtomicLong(0L)
+    private val socialThreadLoadSeq = AtomicLong(0L)
     private val socialInboxSeq = AtomicLong(0L)
     @Volatile
     private var socialPollBackoffUntilMs: Long = 0L
@@ -3290,18 +3304,30 @@ class CoreStateStore(private val appContext: Context) {
             return
         }
         val tSeq = socialThreadSeq.incrementAndGet()
+        val loadSeq = socialThreadLoadSeq.incrementAndGet()
         _socialState.update {
             it.copy(isLoading = true, activeGroupId = null, activePeerHandle = clean, activeThread = null)
         }
         scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
+            val handle = getOrCreateCore()
+            if (handle == null) {
+                _socialState.update { prev ->
+                    if (socialThreadLoadSeq.get() == loadSeq) prev.copy(isLoading = false) else prev
+                }
+                return@launch
+            }
             runCatching { handle.socialThreadMessages(clean, null, true) }
                 .onSuccess { thr ->
                     _socialState.update { prev ->
-                        if (socialThreadSeq.get() == tSeq && prev.activePeerHandle == clean && prev.activeGroupId == null) {
-                            prev.copy(isLoading = false, activeThread = thr)
-                        } else {
-                            prev.copy(isLoading = false)
+                        val isSameLoad = socialThreadLoadSeq.get() == loadSeq
+                        val canApplyThread = socialThreadSeq.get() == tSeq &&
+                            prev.activePeerHandle == clean &&
+                            prev.activeGroupId == null
+                        when {
+                            canApplyThread && isSameLoad -> prev.copy(isLoading = false, activeThread = thr)
+                            canApplyThread -> prev.copy(activeThread = thr)
+                            isSameLoad -> prev.copy(isLoading = false)
+                            else -> prev
                         }
                     }
                     val iSeq = socialInboxSeq.incrementAndGet()
@@ -3313,7 +3339,9 @@ class CoreStateStore(private val appContext: Context) {
                         }
                 }
                 .onFailure { err ->
-                    _socialState.update { it.copy(isLoading = false) }
+                    _socialState.update { prev ->
+                        if (socialThreadLoadSeq.get() == loadSeq) prev.copy(isLoading = false) else prev
+                    }
                     postToast(humanizeUiError(err.message, context = "open chat"))
                 }
         }
@@ -3321,18 +3349,28 @@ class CoreStateStore(private val appContext: Context) {
 
     fun openSocialGroupThread(groupId: String) {
         val tSeq = socialThreadSeq.incrementAndGet()
+        val loadSeq = socialThreadLoadSeq.incrementAndGet()
         _socialState.update {
             it.copy(isLoading = true, activePeerHandle = null, activeGroupId = groupId, activeThread = null)
         }
         scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
+            val handle = getOrCreateCore()
+            if (handle == null) {
+                _socialState.update { prev ->
+                    if (socialThreadLoadSeq.get() == loadSeq) prev.copy(isLoading = false) else prev
+                }
+                return@launch
+            }
             runCatching { handle.socialThreadMessages(null, groupId, true) }
                 .onSuccess { thr ->
                     _socialState.update { prev ->
-                        if (socialThreadSeq.get() == tSeq && prev.activeGroupId == groupId) {
-                            prev.copy(isLoading = false, activeThread = thr)
-                        } else {
-                            prev.copy(isLoading = false)
+                        val isSameLoad = socialThreadLoadSeq.get() == loadSeq
+                        val canApplyThread = socialThreadSeq.get() == tSeq && prev.activeGroupId == groupId
+                        when {
+                            canApplyThread && isSameLoad -> prev.copy(isLoading = false, activeThread = thr)
+                            canApplyThread -> prev.copy(activeThread = thr)
+                            isSameLoad -> prev.copy(isLoading = false)
+                            else -> prev
                         }
                     }
                     val iSeq = socialInboxSeq.incrementAndGet()
@@ -3344,7 +3382,9 @@ class CoreStateStore(private val appContext: Context) {
                         }
                 }
                 .onFailure { err ->
-                    _socialState.update { it.copy(isLoading = false) }
+                    _socialState.update { prev ->
+                        if (socialThreadLoadSeq.get() == loadSeq) prev.copy(isLoading = false) else prev
+                    }
                     postToast(humanizeUiError(err.message, context = "open group"))
                 }
         }
@@ -3352,7 +3392,8 @@ class CoreStateStore(private val appContext: Context) {
 
     fun closeSocialActiveThread() {
         socialThreadSeq.incrementAndGet()
-        _socialState.update { it.copy(activePeerHandle = null, activeGroupId = null, activeThread = null) }
+        socialThreadLoadSeq.incrementAndGet()
+        _socialState.update { it.copy(isLoading = false, activePeerHandle = null, activeGroupId = null, activeThread = null) }
         refreshSocialInboxAndThreadSilent(force = true)
     }
 
@@ -3368,7 +3409,8 @@ class CoreStateStore(private val appContext: Context) {
                     }
                     if (status == "declined" && _socialState.value.activePeerHandle == peerHandle) {
                         socialThreadSeq.incrementAndGet()
-                        _socialState.update { it.copy(activePeerHandle = null, activeThread = null) }
+                        socialThreadLoadSeq.incrementAndGet()
+                        _socialState.update { it.copy(isLoading = false, activePeerHandle = null, activeThread = null) }
                     } else if (_socialState.value.activePeerHandle == peerHandle && _socialState.value.activeGroupId == null) {
                         val tSeq = socialThreadSeq.incrementAndGet()
                         runCatching { handle.socialThreadMessages(peerHandle, null, true) }
@@ -3461,10 +3503,11 @@ class CoreStateStore(private val appContext: Context) {
                     postToast("Left group chat")
                     if (_socialState.value.activeGroupId == groupId) {
                         socialThreadSeq.incrementAndGet()
+                        socialThreadLoadSeq.incrementAndGet()
                     }
                     _socialState.update { prev ->
                         if (prev.activeGroupId == groupId) {
-                            prev.copy(activeGroupId = null, activeThread = null)
+                            prev.copy(isLoading = false, activeGroupId = null, activeThread = null)
                         } else {
                             prev
                         }
@@ -3520,10 +3563,11 @@ class CoreStateStore(private val appContext: Context) {
                     postToast("Group deleted")
                     if (_socialState.value.activeGroupId == groupId) {
                         socialThreadSeq.incrementAndGet()
+                        socialThreadLoadSeq.incrementAndGet()
                     }
                     _socialState.update { prev ->
                         if (prev.activeGroupId == groupId) {
-                            prev.copy(activeGroupId = null, activeThread = null)
+                            prev.copy(isLoading = false, activeGroupId = null, activeThread = null)
                         } else {
                             prev
                         }
@@ -4221,6 +4265,7 @@ class CoreStateStore(private val appContext: Context) {
 
     fun shutdown(blocking: Boolean = false) {
         silentSpotifyRefresher.cancel()
+        bootstrapped.set(false)
         lifecycleGen.incrementAndGet()
         replaceJob(localSearchJob, null)
         replaceJob(onlineSearchJob, null)
@@ -4289,6 +4334,28 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
+    private fun syncOpenRecentsDetail(state: PlaybackUiState, recent: List<FfiTrack>): PlaybackUiState {
+        val det = state.activeDetail ?: return state
+        val isRecentsView = det.id.equals("collection:recently played", ignoreCase = true) ||
+            det.id.equals("collection:listening history", ignoreCase = true)
+        if (!isRecentsView) return state
+        val sorted = when (state.detailSort) {
+            FfiDetailSort.ORIGINAL -> recent
+            FfiDetailSort.TITLE -> recent.sortedBy { it.title.lowercase() }
+            FfiDetailSort.ARTIST -> recent.sortedBy { it.artist.lowercase() }
+            FfiDetailSort.DURATION -> recent.sortedBy { it.durationMs }
+        }
+        val subtitle = if (det.id.equals("collection:listening history", ignoreCase = true)) {
+            "${recent.size} recent tracks"
+        } else {
+            "${recent.size} songs"
+        }
+        return state.copy(
+            activeDetail = det.copy(subtitle = subtitle, tracks = sorted),
+            originalDetailTracks = recent,
+        )
+    }
+
     private fun refreshLibraryInternal() {
         val handle = core ?: return
         val filter = _uiState.value.playlistSourceFilter
@@ -4313,20 +4380,23 @@ class CoreStateStore(private val appContext: Context) {
             null
         }
         _uiState.update {
-            it.copy(
-                tracks = songs,
-                likedTracks = liked,
-                recentTracks = recent,
-                localTracks = local,
-                offlineTracks = offline,
-                offlineTrackIds = offlineIds,
-                playlists = playlists,
-                albums = albums,
-                artists = artists,
-                listeningStats = statsRes ?: it.listeningStats,
-                annualRecap = recapRes ?: it.annualRecap,
-                currentTrack = if (currentRes.isSuccess) currentRes.getOrNull() else it.currentTrack,
-                upNext = upNextRes.getOrNull() ?: it.upNext,
+            syncOpenRecentsDetail(
+                it.copy(
+                    tracks = songs,
+                    likedTracks = liked,
+                    recentTracks = recent,
+                    localTracks = local,
+                    offlineTracks = offline,
+                    offlineTrackIds = offlineIds,
+                    playlists = playlists,
+                    albums = albums,
+                    artists = artists,
+                    listeningStats = statsRes ?: it.listeningStats,
+                    annualRecap = recapRes ?: it.annualRecap,
+                    currentTrack = if (currentRes.isSuccess) currentRes.getOrNull() else it.currentTrack,
+                    upNext = upNextRes.getOrNull() ?: it.upNext,
+                ),
+                recent,
             )
         }
         FerricWidgetUpdater.updateAll(appContext, _uiState.value)

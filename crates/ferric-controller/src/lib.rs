@@ -661,9 +661,9 @@ impl FerricController {
                 .is_some_and(|dl| is_playable_local_path(&PathBuf::from(dl.local_path)))
     }
 
-    pub(crate) fn remember_current_track_locked(st: &mut ControllerState, track: &Track) {
+    pub(crate) fn remember_current_track_locked(st: &mut ControllerState, track: &Track) -> bool {
         if track.id.trim().is_empty() {
-            return;
+            return false;
         }
         let _ = st.db.upsert_recent_track_meta(track);
         let mut dirty = false;
@@ -680,6 +680,7 @@ impl FerricController {
         if dirty {
             let _ = st.db.save_session_state(&st.session);
         }
+        dirty
     }
 
     pub(crate) fn flush_play_tracker_locked(st: &mut ControllerState, _is_eof: bool) -> bool {
@@ -752,7 +753,7 @@ impl FerricController {
         self.ensure_audio_started()?;
         let clamped_idx = start_index.min(tracks.len() - 1);
         let tel_snap = self.telemetry();
-        let (current, up_next, gen_id, should_auto_extend, library_changed) = {
+        let (current, up_next, gen_id, should_auto_extend, library_changed, recents_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(req_gen) = expected_handoff_gen {
                 if st.handoff_gen != req_gen {
@@ -800,14 +801,24 @@ impl FerricController {
                 cur.as_ref(),
             );
             st.play_tracker = cur.as_ref().cloned().map(ActivePlayTracker::new);
+            let mut remembered = false;
             if let Some(ref cur_track) = cur {
-                Self::remember_current_track_locked(&mut st, cur_track);
+                remembered = Self::remember_current_track_locked(&mut st, cur_track);
             }
-            (cur, next_list, st.resolve_gen, auto_ext, flushed_lib)
+            (
+                cur,
+                next_list,
+                st.resolve_gen,
+                auto_ext,
+                flushed_lib,
+                remembered,
+            )
         };
 
-        if library_changed {
+        if library_changed || recents_changed {
             self.sink.on_library_changed();
+        }
+        if library_changed {
             self.trigger_cloud_history_sync(false, false);
         }
         self.sink.on_now_playing(current.clone());
@@ -1433,7 +1444,15 @@ impl FerricController {
     pub(crate) fn next_local_only(self: &Arc<Self>) -> ControllerResult<()> {
         self.ensure_audio_started()?;
         let tel_snap = self.telemetry();
-        let (next_track, up_next, gen_id, should_extend, end_of_queue_refresh, library_changed) = {
+        let (
+            next_track,
+            up_next,
+            gen_id,
+            should_extend,
+            end_of_queue_refresh,
+            library_changed,
+            recents_changed,
+        ) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let next_t = st.queue.next_track_manual().cloned();
             if next_t.is_none() {
@@ -1443,7 +1462,15 @@ impl FerricController {
                 if has_cur {
                     st.pending_advance_after_extend = true;
                 }
-                (None, Vec::new(), st.resolve_gen, false, has_cur, false)
+                (
+                    None,
+                    Vec::new(),
+                    st.resolve_gen,
+                    false,
+                    has_cur,
+                    false,
+                    false,
+                )
             } else {
                 let flushed_lib = Self::flush_play_tracker_locked(&mut st, false);
                 st.last_finished_seq = tel_snap.track_finished_seq;
@@ -1470,8 +1497,9 @@ impl FerricController {
                     next_t.as_ref(),
                 );
                 st.play_tracker = next_t.as_ref().cloned().map(ActivePlayTracker::new);
+                let mut remembered = false;
                 if let Some(ref next_track) = next_t {
-                    Self::remember_current_track_locked(&mut st, next_track);
+                    remembered = Self::remember_current_track_locked(&mut st, next_track);
                 }
                 (
                     next_t,
@@ -1480,11 +1508,14 @@ impl FerricController {
                     auto_ext,
                     false,
                     flushed_lib,
+                    remembered,
                 )
             }
         };
-        if library_changed {
+        if library_changed || recents_changed {
             self.sink.on_library_changed();
+        }
+        if library_changed {
             self.trigger_cloud_history_sync(false, false);
         }
         if end_of_queue_refresh {
@@ -1559,6 +1590,7 @@ impl FerricController {
             spotify_token,
             liked_spotify_ids,
             existing_ids,
+            exclude_sp_ids,
             existing_cores,
             tail_artists,
             tail_album,
@@ -1596,6 +1628,24 @@ impl FerricController {
 
             let q_tracks = st.queue.tracks();
             let existing: HashSet<String> = q_tracks.iter().map(|t| t.id.clone()).collect();
+            let mut exclude_sp_seen: HashSet<String> = HashSet::new();
+            let exclude_sp_ids: Vec<String> = q_tracks
+                .iter()
+                .filter_map(|t| {
+                    t.spotify_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && !s.contains(':'))
+                        .or_else(|| {
+                            t.id.strip_prefix("spotify:track:")
+                                .or_else(|| t.id.strip_prefix("sp:track:"))
+                                .or_else(|| t.id.strip_prefix("spotify:"))
+                                .filter(|s| !s.is_empty() && !s.contains(':'))
+                        })
+                })
+                .filter(|sid| exclude_sp_seen.insert((*sid).to_string()))
+                .map(ToOwned::to_owned)
+                .take(40)
+                .collect();
             let cores: Vec<String> = q_tracks
                 .iter()
                 .rev()
@@ -1603,14 +1653,16 @@ impl FerricController {
                 .map(|t| normalize_core_title(&t.title))
                 .filter(|c| !c.is_empty())
                 .collect();
-            let recent_tail_artists: Vec<String> = upcoming
+            let mut recent_tail_artists: Vec<String> = cur
                 .iter()
-                .rev()
-                .take(3)
-                .chain(cur.iter())
+                .chain(upcoming.iter())
                 .map(|t| primary_artist_key(&t.artist))
                 .filter(|a| !a.is_empty())
                 .collect();
+            if recent_tail_artists.len() > 3 {
+                let keep_from = recent_tail_artists.len() - 3;
+                recent_tail_artists.drain(..keep_from);
+            }
             let last_alb = upcoming
                 .last()
                 .or(cur.as_ref())
@@ -1692,6 +1744,7 @@ impl FerricController {
                 sp_tok,
                 liked_sp,
                 existing,
+                exclude_sp_ids,
                 cores,
                 recent_tail_artists,
                 last_alb,
@@ -1710,12 +1763,6 @@ impl FerricController {
                 if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
                     return;
                 }
-                let exclude_sp_ids: Vec<String> = existing_ids
-                    .iter()
-                    .filter_map(|id| id.strip_prefix("spotify:"))
-                    .map(ToOwned::to_owned)
-                    .take(40)
-                    .collect();
                 let mut radio_pools: Vec<Vec<Track>> = Vec::with_capacity(2);
                 for (pool_idx, seed_opt) in [Some(anchor_seed.clone()), horizon_seed]
                     .into_iter()
@@ -1887,7 +1934,7 @@ impl FerricController {
             return Ok(());
         }
         let tel_snap = self.telemetry();
-        let (prev_track, up_next, gen_id, library_changed) = {
+        let (prev_track, up_next, gen_id, library_changed, recents_changed) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let Some(prev_t) = st.queue.prev_track().cloned() else {
                 return Ok(());
@@ -1909,11 +1956,13 @@ impl FerricController {
                 .cloned()
                 .collect();
             st.play_tracker = Some(ActivePlayTracker::new(prev_t.clone()));
-            Self::remember_current_track_locked(&mut st, &prev_t);
-            (prev_t, upcoming, st.resolve_gen, flushed_lib)
+            let remembered = Self::remember_current_track_locked(&mut st, &prev_t);
+            (prev_t, upcoming, st.resolve_gen, flushed_lib, remembered)
         };
-        if library_changed {
+        if library_changed || recents_changed {
             self.sink.on_library_changed();
+        }
+        if library_changed {
             self.trigger_cloud_history_sync(false, false);
         }
         self.sink.on_now_playing(Some(prev_track.clone()));
@@ -2443,6 +2492,7 @@ impl FerricController {
         let mut seek_error_fired = false;
         let mut load_ok_cleared_buffering = false;
         let mut library_changed = false;
+        let mut recents_changed = false;
         let emit_telemetry;
         let awaiting_load;
 
@@ -2568,8 +2618,10 @@ impl FerricController {
                     .cloned()
                     .collect();
                 st.play_tracker = next_t.as_ref().cloned().map(ActivePlayTracker::new);
-                if let Some(ref next_track) = next_t {
-                    Self::remember_current_track_locked(&mut st, next_track);
+                if let Some(ref next_track) = next_t
+                    && Self::remember_current_track_locked(&mut st, next_track)
+                {
+                    recents_changed = true;
                 }
                 track_changed = Some(MonitorTrackChange {
                     next_track: next_t,
@@ -2600,8 +2652,10 @@ impl FerricController {
             awaiting_load = st.awaiting_local_load;
         }
 
-        if library_changed {
+        if library_changed || recents_changed {
             self.sink.on_library_changed();
+        }
+        if library_changed {
             self.trigger_cloud_history_sync(false, false);
         }
 
@@ -2987,7 +3041,8 @@ fn sequence_spotify_up_next(
     affinity_bucket.sort_by_key(|c| std::cmp::Reverse(c.score));
 
     let mut artist_window: VecDeque<String> = VecDeque::with_capacity(4);
-    for a in profile.tail_artists.iter().rev().take(3) {
+    let tail_start = profile.tail_artists.len().saturating_sub(3);
+    for a in &profile.tail_artists[tail_start..] {
         artist_window.push_back(a.clone());
     }
     let mut prev_album = profile.tail_album.to_string();
@@ -3504,6 +3559,37 @@ mod tests {
                 w[1].artist
             );
         }
+
+        // Verify chronological tail_artists [oldest, ..., newest] enforces cooldown on newest tail artist
+        let tail_chronological = vec![
+            "charlie puth".to_string(),
+            "sabrina carpenter".to_string(),
+            "joji".to_string(),
+        ];
+        let seq_tail = sequence_spotify_up_next(
+            &[vec![
+                mk("t1", "Sanctuary", "Joji", "Nectar", false),
+                mk("t2", "Kill Bill", "SZA", "SOS", false),
+            ]],
+            Vec::new(),
+            &UpNextProfile {
+                seed_locale: MusicLocale::GlobalEn,
+                seed_title: "Glimpse of Us",
+                existing_ids: &existing_ids,
+                existing_cores: &existing_cores,
+                tail_artists: &tail_chronological,
+                tail_album: "",
+                track_scores: &track_scores,
+                artist_scores: &artist_scores,
+                recent_cooldown_ids: &recent_cooldown,
+                limit: 2,
+            },
+        );
+        assert_eq!(
+            seq_tail.first().map(|t| t.id.as_str()),
+            Some("t2"),
+            "newest tail artist ('joji') must not immediately repeat as first sequenced track"
+        );
 
         // Personal habit bridge seed skips recent cooldown tracks, anchor artist, and mismatched locales
         let anchor = mk("cur", "Infinity", "Jaymes Young", "Feel Something", false);

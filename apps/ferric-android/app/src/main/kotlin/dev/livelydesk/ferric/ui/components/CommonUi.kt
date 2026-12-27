@@ -624,7 +624,11 @@ fun FloatingLiquidGlassDock(
                             )
                         }
                         .width(miniW)
-                        .reportSeasonalLedge("mini_player", cornerRadius = 30.dp),
+                        .reportSeasonalLedge(
+                            id = "mini_player",
+                            cornerRadius = 30.dp,
+                            alphaProvider = { miniVisible },
+                        ),
                 )
             }
 
@@ -1049,7 +1053,7 @@ private fun FloatingNavPill(
                         )
                         val contentColor by animateColorAsState(
                             targetValue = when {
-                                selected && palette.isLiquidGlass -> Color.White
+                                selected && palette.isLiquidGlass && !palette.isLight -> Color.White
                                 selected -> palette.accent
                                 palette.isLiquidGlass && !palette.isLight -> Color(0xFFD6DFEE)
                                 else -> palette.textSecondary

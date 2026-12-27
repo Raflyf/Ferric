@@ -81,6 +81,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -94,6 +95,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -112,6 +114,7 @@ import java.security.MessageDigest
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -119,9 +122,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -130,9 +135,12 @@ import dev.livelydesk.ferric.core.SocialUiState
 import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
 import dev.livelydesk.ferric.ui.theme.GlassTier
+import dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect
 import dev.livelydesk.ferric.ui.theme.LocalBackdropState
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
+import dev.livelydesk.ferric.ui.theme.blockUnderlyingTouches
 import dev.livelydesk.ferric.ui.theme.ferricBackdropSource
+import dev.livelydesk.ferric.ui.theme.ferricDialogContainerColor
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
 import dev.livelydesk.ferric.ui.theme.ferricPressableScale
 import dev.livelydesk.ferric.ui.theme.rememberFerricBackdropState
@@ -168,6 +176,26 @@ private val BLEND_NEON_B = Color(0xFF7B61FF)
 private val BLEND_NEON_C = Color(0xFF00E5A0)
 private val PRIVATE_VIOLET = Color(0xFFA78BFA)
 private val DANGER_RED = Color(0xFFEF4444)
+
+private fun socialGreen(isLight: Boolean) = if (isLight) Color(0xFF0E7A38) else SPOTIFY_GREEN
+private fun socialMint(isLight: Boolean) = if (isLight) Color(0xFF0B7A5C) else BLEND_NEON_C
+private fun socialViolet(isLight: Boolean) = if (isLight) Color(0xFF5B3CC4) else PRIVATE_VIOLET
+private fun socialIndigo(isLight: Boolean) = if (isLight) Color(0xFF4F38C7) else BLEND_NEON_B
+private fun socialPink(isLight: Boolean) = if (isLight) Color(0xFFB81B54) else BLEND_NEON_A
+private fun socialDanger(isLight: Boolean) = if (isLight) Color(0xFFB91C1C) else DANGER_RED
+
+private fun adaptSocialSemanticColor(color: Color, isLight: Boolean): Color {
+    if (!isLight) return color
+    return when (color) {
+        SPOTIFY_GREEN, Color(0xFF22C55E) -> Color(0xFF0E7A38)
+        BLEND_NEON_C -> Color(0xFF0B7A5C)
+        PRIVATE_VIOLET -> Color(0xFF5B3CC4)
+        BLEND_NEON_B -> Color(0xFF4F38C7)
+        BLEND_NEON_A -> Color(0xFFB81B54)
+        DANGER_RED -> Color(0xFFB91C1C)
+        else -> color
+    }
+}
 
 private val REACTION_KEYS = listOf(
     "love" to "Love",
@@ -346,13 +374,7 @@ fun SocialSheet(
     }
 
     val socialBackdrop = rememberFerricBackdropState()
-    val surfaceBg = if (palette.isLight) {
-        palette.canvas
-    } else if (palette.isLiquidGlass) {
-        palette.canvas
-    } else {
-        palette.canvas
-    }
+    val surfaceBg = palette.canvas
     val cardBg = if (palette.isLight) {
         palette.surface.copy(alpha = 0.96f)
     } else if (palette.isLiquidGlass) {
@@ -369,9 +391,24 @@ fun SocialSheet(
         )
     }
 
+    LaunchedEffect(palette.accent, palette.isLight, palette.isLiquidGlass, surfaceBg) {
+        if (palette.isLiquidGlass) {
+            socialBackdrop.requestRefresh()
+        }
+    }
+    LegacyStaticBackdropBlurEffect(
+        backdrop = socialBackdrop,
+        enabled = palette.isLiquidGlass,
+        throttleMs = 120L,
+        blurRadius = 9,
+        saturation = 1.44f,
+        maxDim = 144,
+    )
+
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .blockUnderlyingTouches()
             .background(surfaceBg),
     ) {
         // Isolated luminous ambient backdrop captured solely for SocialSheet's Liquid Glass cards & pills
@@ -381,37 +418,42 @@ fun SocialSheet(
                 .ferricBackdropSource(socialBackdrop, enabled = palette.isLiquidGlass),
         ) {
             if (palette.isLiquidGlass) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    drawRect(color = surfaceBg)
-                    val orbAlpha = if (palette.isLight) 0.24f else 0.30f
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(palette.accent.copy(alpha = orbAlpha), Color.Transparent),
-                            center = androidx.compose.ui.geometry.Offset(size.width * 0.16f, size.height * 0.10f),
-                            radius = size.width * 0.78f,
-                        ),
-                        center = androidx.compose.ui.geometry.Offset(size.width * 0.16f, size.height * 0.10f),
-                        radius = size.width * 0.78f,
-                    )
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(BLEND_NEON_B.copy(alpha = orbAlpha * 0.72f), Color.Transparent),
-                            center = androidx.compose.ui.geometry.Offset(size.width * 0.88f, size.height * 0.36f),
-                            radius = size.width * 0.72f,
-                        ),
-                        center = androidx.compose.ui.geometry.Offset(size.width * 0.88f, size.height * 0.36f),
-                        radius = size.width * 0.72f,
-                    )
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(BLEND_NEON_C.copy(alpha = orbAlpha * 0.52f), Color.Transparent),
-                            center = androidx.compose.ui.geometry.Offset(size.width * 0.24f, size.height * 0.82f),
-                            radius = size.width * 0.76f,
-                        ),
-                        center = androidx.compose.ui.geometry.Offset(size.width * 0.24f, size.height * 0.82f),
-                        radius = size.width * 0.76f,
-                    )
-                }
+                val accentOrb = palette.accent
+                val isLightMode = palette.isLight
+                Spacer(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawWithCache {
+                            val orbAlpha = if (isLightMode) 0.24f else 0.30f
+                            val c1 = androidx.compose.ui.geometry.Offset(size.width * 0.16f, size.height * 0.10f)
+                            val r1 = (size.width * 0.78f).coerceAtLeast(1f)
+                            val b1 = Brush.radialGradient(
+                                colors = listOf(accentOrb.copy(alpha = orbAlpha), Color.Transparent),
+                                center = c1,
+                                radius = r1,
+                            )
+                            val c2 = androidx.compose.ui.geometry.Offset(size.width * 0.88f, size.height * 0.36f)
+                            val r2 = (size.width * 0.72f).coerceAtLeast(1f)
+                            val b2 = Brush.radialGradient(
+                                colors = listOf(BLEND_NEON_B.copy(alpha = orbAlpha * 0.72f), Color.Transparent),
+                                center = c2,
+                                radius = r2,
+                            )
+                            val c3 = androidx.compose.ui.geometry.Offset(size.width * 0.24f, size.height * 0.82f)
+                            val r3 = (size.width * 0.76f).coerceAtLeast(1f)
+                            val b3 = Brush.radialGradient(
+                                colors = listOf(BLEND_NEON_C.copy(alpha = orbAlpha * 0.52f), Color.Transparent),
+                                center = c3,
+                                radius = r3,
+                            )
+                            onDrawBehind {
+                                drawRect(color = surfaceBg)
+                                drawCircle(brush = b1, center = c1, radius = r1)
+                                drawCircle(brush = b2, center = c2, radius = r2)
+                                drawCircle(brush = b3, center = c3, radius = r3)
+                            }
+                        },
+                )
             } else {
                 Box(
                     modifier = Modifier
@@ -463,9 +505,9 @@ fun SocialSheet(
                             color = palette.textPrimary,
                         )
                         if (me?.privateSessionActive == true) {
-                            StatusBadge("Private 6h", PRIVATE_VIOLET)
+                            StatusBadge("Private 6h", socialViolet(palette.isLight))
                         } else if (me?.shareActivity == true) {
-                            StatusBadge("Live", Color(0xFF22C55E))
+                            StatusBadge("Live", socialGreen(palette.isLight))
                         }
                     }
                     Text(
@@ -551,7 +593,6 @@ fun SocialSheet(
                     }
                     val pillBg by animateColorAsState(
                         targetValue = when {
-                            selected && palette.isLiquidGlass -> palette.accent.copy(alpha = 0.72f)
                             selected -> palette.accent
                             palette.isLiquidGlass -> Color.Transparent
                             else -> cardBg
@@ -560,7 +601,7 @@ fun SocialSheet(
                         label = "social_tab_bg",
                     )
                     val pillContent by animateColorAsState(
-                        targetValue = if (selected) Color.White else palette.textPrimary,
+                        targetValue = if (selected) palette.onAccent else palette.textPrimary,
                         animationSpec = tween(durationMillis = 280, easing = FerricEaseOut),
                         label = "social_tab_fg",
                     )
@@ -591,7 +632,7 @@ fun SocialSheet(
                             Icon(
                                 imageVector = tab.icon,
                                 contentDescription = null,
-                                tint = if (selected) Color.White else palette.textSecondary,
+                                tint = if (selected) palette.onAccent else palette.textSecondary,
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
@@ -892,18 +933,18 @@ private fun ActivityFeedTab(
                     modifier = Modifier.weight(1f),
                     onClick = onOpenDiscover,
                 ) {
-                    Icon(Icons.Rounded.PersonSearch, contentDescription = null, tint = BLEND_NEON_B, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Rounded.PersonSearch, contentDescription = null, tint = socialIndigo(palette.isLight), modifier = Modifier.size(20.dp))
                     Spacer(Modifier.height(6.dp))
                     Text("Discover", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     Text("Ferric & Spotify", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                 }
                 SocialCard(
                     cardBg = cardBg,
-                    cardBorder = if (social.activeJam != null) BLEND_NEON_C.copy(alpha = 0.6f) else cardBorder,
+                    cardBorder = if (social.activeJam != null) socialMint(palette.isLight).copy(alpha = 0.6f) else cardBorder,
                     modifier = Modifier.weight(1f),
                     onClick = onOpenJam,
                 ) {
-                    Icon(Icons.Rounded.Groups, contentDescription = null, tint = BLEND_NEON_C, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Rounded.Groups, contentDescription = null, tint = socialMint(palette.isLight), modifier = Modifier.size(20.dp))
                     Spacer(Modifier.height(6.dp))
                     Text(
                         text = if (social.activeJam != null) "Jam Live" else "Jam Room",
@@ -1302,12 +1343,12 @@ private fun MessagesV2Tab(
                                 onEnsureSocialPeopleLoaded()
                             }
                         },
-                        border = BorderStroke(1.dp, BLEND_NEON_B.copy(alpha = 0.6f)),
+                        border = BorderStroke(1.dp, socialIndigo(palette.isLight).copy(alpha = 0.6f)),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Icon(Icons.Rounded.GroupAdd, contentDescription = null, tint = BLEND_NEON_B, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.GroupAdd, contentDescription = null, tint = socialIndigo(palette.isLight), modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("New Group", color = BLEND_NEON_B)
+                        Text("New Group", color = socialIndigo(palette.isLight))
                     }
                 }
             }
@@ -1354,7 +1395,7 @@ private fun MessagesV2Tab(
 
             if (showNewGroup) {
                 item(key = "new_group_card") {
-                    SocialCard(cardBg, BLEND_NEON_B.copy(alpha = 0.55f)) {
+                    SocialCard(cardBg, socialIndigo(palette.isLight).copy(alpha = 0.55f)) {
                         Text("Create Group Chat", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
@@ -1405,7 +1446,7 @@ private fun MessagesV2Tab(
                                     showNewGroup = false
                                 }
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = BLEND_NEON_B),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F38C7), contentColor = Color.White),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text("Create Group", fontWeight = FontWeight.Bold)
@@ -1648,7 +1689,7 @@ private fun DmThreadCard(
                             text = "$unread",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
-                            color = Color.White,
+                            color = palette.onAccent,
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                         )
                     }
@@ -1667,7 +1708,8 @@ private fun GroupThreadCard(
 ) {
     val palette = LocalFerricPalette.current
     val unread = grp.unreadCount.toInt()
-    SocialCard(cardBg, if (unread > 0) BLEND_NEON_B.copy(alpha = 0.6f) else cardBorder, onClick = onClick) {
+    val groupAccent = socialIndigo(palette.isLight)
+    SocialCard(cardBg, if (unread > 0) groupAccent.copy(alpha = 0.6f) else cardBorder, onClick = onClick) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1677,10 +1719,10 @@ private fun GroupThreadCard(
                 modifier = Modifier
                     .size(46.dp)
                     .clip(CircleShape)
-                    .background(BLEND_NEON_B.copy(alpha = 0.22f)),
+                    .background(groupAccent.copy(alpha = 0.22f)),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Rounded.Groups, contentDescription = null, tint = BLEND_NEON_B)
+                Icon(Icons.Rounded.Groups, contentDescription = null, tint = groupAccent)
             }
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1692,7 +1734,8 @@ private fun GroupThreadCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    StatusBadge("${grp.memberCount} members", BLEND_NEON_B)
+                    val memberLabel = if (grp.memberCount == 1u) "1 member" else "${grp.memberCount} members"
+                    StatusBadge(memberLabel, BLEND_NEON_B)
                 }
                 Text(
                     text = grp.lastMessagePreview,
@@ -1705,7 +1748,7 @@ private fun GroupThreadCard(
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(formatRelativeTime(grp.lastMessageAt), style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                 if (unread > 0) {
-                    Surface(shape = CircleShape, color = BLEND_NEON_B) {
+                    Surface(shape = CircleShape, color = Color(0xFF4F38C7)) {
                         Text(
                             text = "$unread",
                             style = MaterialTheme.typography.labelSmall,
@@ -1754,17 +1797,108 @@ private fun ChatThreadView(
 
     var draftText by rememberSaveable(peerHandle, groupId) { mutableStateOf("") }
     var editingMsgId by remember(peerHandle, groupId) { mutableStateOf<Long?>(null) }
-    var showGroupAdd by rememberSaveable { mutableStateOf(false) }
-    var newMemberHandle by rememberSaveable { mutableStateOf("") }
+    var showGroupAdd by rememberSaveable(peerHandle, groupId) { mutableStateOf(false) }
+    var newMemberHandle by rememberSaveable(peerHandle, groupId) { mutableStateOf("") }
     var renameGroupDraft by remember(groupId, thread?.title) { mutableStateOf(thread?.title.orEmpty()) }
-    var showPlaylistPicker by rememberSaveable { mutableStateOf(false) }
+    var showPlaylistPicker by rememberSaveable(peerHandle, groupId) { mutableStateOf(false) }
     var pickerMessageId by remember(peerHandle, groupId) { mutableStateOf<Long?>(null) }
+    var confirmLeaveGroup by remember(groupId) { mutableStateOf(false) }
+    var confirmDeleteGroup by remember(groupId) { mutableStateOf(false) }
+    var lastSentSig by remember(peerHandle, groupId) { mutableStateOf("") }
+    var lastSentAtMs by remember(peerHandle, groupId) { mutableLongStateOf(0L) }
+    val isBlocked = !isGroup && thread?.status == "blocked"
+    val mintColor = socialMint(palette.isLight)
+    val indigoColor = socialIndigo(palette.isLight)
+    val pinkColor = socialPink(palette.isLight)
+    val dangerColor = socialDanger(palette.isLight)
+
+    val sendWithDedup: (FfiSocialSendMessageRequest, String) -> Boolean = { req, sig ->
+        val nowMs = System.currentTimeMillis()
+        if (sig != lastSentSig || (nowMs - lastSentAtMs) > 1200L) {
+            lastSentSig = sig
+            lastSentAtMs = nowMs
+            editingMsgId = null
+            onSendMessage(req)
+            true
+        } else {
+            false
+        }
+    }
 
     val listState = rememberLazyListState()
-    LaunchedEffect(messages.size) {
+    var initialScrolled by remember(peerHandle, groupId) { mutableStateOf(false) }
+    LaunchedEffect(peerHandle, groupId, messages.lastOrNull()?.id) {
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+            val lastVis = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val total = listState.layoutInfo.totalItemsCount
+            val nearBottom = total == 0 || lastVis >= (total - 3).coerceAtLeast(0)
+            val newestMine = messages.lastOrNull()?.isMine == true
+            if (!initialScrolled) {
+                initialScrolled = true
+                listState.scrollToItem(messages.lastIndex)
+            } else if (nearBottom || newestMine) {
+                listState.animateScrollToItem(messages.lastIndex)
+            }
         }
+    }
+
+    if (confirmLeaveGroup && !groupId.isNullOrBlank()) {
+        AlertDialog(
+            onDismissRequest = { confirmLeaveGroup = false },
+            containerColor = ferricDialogContainerColor(palette),
+            title = { Text("Leave group?", color = palette.textPrimary) },
+            text = {
+                Text(
+                    "You will leave \"${thread?.title ?: "this group"}\" and stop receiving messages here.",
+                    color = palette.textSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmLeaveGroup = false
+                        onLeaveGroup(groupId)
+                    },
+                ) {
+                    Text("Leave", color = dangerColor, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmLeaveGroup = false }) {
+                    Text("Cancel", color = palette.textSecondary)
+                }
+            },
+        )
+    }
+
+    if (confirmDeleteGroup && !groupId.isNullOrBlank()) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteGroup = false },
+            containerColor = ferricDialogContainerColor(palette),
+            title = { Text("Delete group?", color = palette.textPrimary) },
+            text = {
+                Text(
+                    "This permanently deletes \"${thread?.title ?: "this group"}\" and its message history for everyone.",
+                    color = palette.textSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteGroup = false
+                        showGroupAdd = false
+                        onDeleteGroup(groupId)
+                    },
+                ) {
+                    Text("Delete", color = dangerColor, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteGroup = false }) {
+                    Text("Cancel", color = palette.textSecondary)
+                }
+            },
+        )
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1803,14 +1937,14 @@ private fun ChatThreadView(
                         if (showGroupAdd) onEnsureSocialPeopleLoaded()
                     },
                 ) {
-                    Icon(Icons.Rounded.GroupAdd, contentDescription = "Add Member", tint = BLEND_NEON_B)
+                    Icon(Icons.Rounded.GroupAdd, contentDescription = "Add Member", tint = socialIndigo(palette.isLight))
                 }
                 OutlinedButton(
-                    onClick = { onLeaveGroup(groupId) },
-                    border = BorderStroke(1.dp, DANGER_RED.copy(alpha = 0.5f)),
+                    onClick = { confirmLeaveGroup = true },
+                    border = BorderStroke(1.dp, dangerColor.copy(alpha = 0.5f)),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 ) {
-                    Text("Leave", color = DANGER_RED, style = MaterialTheme.typography.labelSmall)
+                    Text("Leave", color = dangerColor, style = MaterialTheme.typography.labelSmall)
                 }
             } else if (peerHandle.isNotBlank()) {
                 val blocked = thread?.status == "blocked"
@@ -1818,7 +1952,7 @@ private fun ChatThreadView(
                     Icon(
                         Icons.Rounded.Block,
                         contentDescription = if (blocked) "Unblock" else "Block",
-                        tint = if (blocked) BLEND_NEON_C else palette.textSecondary,
+                        tint = if (blocked) mintColor else palette.textSecondary,
                     )
                 }
             }
@@ -1923,7 +2057,7 @@ private fun ChatThreadView(
                                 showGroupAdd = false
                             }
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = BLEND_NEON_B),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F38C7), contentColor = Color.White),
                     ) {
                         Text("Add")
                     }
@@ -1947,16 +2081,15 @@ private fun ChatThreadView(
                     OutlinedButton(
                         onClick = {
                             if (groupId != null) {
-                                showGroupAdd = false
-                                onDeleteGroup(groupId)
+                                confirmDeleteGroup = true
                             }
                         },
-                        border = BorderStroke(1.dp, DANGER_RED.copy(alpha = 0.65f)),
+                        border = BorderStroke(1.dp, dangerColor.copy(alpha = 0.65f)),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                     ) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = DANGER_RED, modifier = Modifier.size(15.dp))
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = dangerColor, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Delete Group", color = DANGER_RED, style = MaterialTheme.typography.labelSmall)
+                        Text("Delete Group", color = dangerColor, style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -1964,13 +2097,18 @@ private fun ChatThreadView(
 
         // Message Request Banner (Accept / Decline / Block)
         if (!isGroup && thread?.status == "pending" && peerHandle.isNotBlank()) {
-            Surface(
-                color = palette.accent.copy(alpha = 0.14f),
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                    .ferricGlassSurface(
+                        palette = palette,
+                        cornerRadius = 14.dp,
+                        tier = GlassTier.FROSTED_PANEL,
+                        accentGlow = palette.accent,
+                        fallbackColor = palette.accent.copy(alpha = 0.14f),
+                        borderColorOverride = palette.accent.copy(alpha = 0.45f),
+                    ),
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -1987,7 +2125,10 @@ private fun ChatThreadView(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = { onActOnThread(peerHandle, "accept") },
-                            colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.accent,
+                                contentColor = palette.onAccent,
+                            ),
                             modifier = Modifier.weight(1f),
                         ) {
                             Text("Accept")
@@ -2001,11 +2142,41 @@ private fun ChatThreadView(
                         }
                         OutlinedButton(
                             onClick = { onActOnThread(peerHandle, "block") },
-                            border = BorderStroke(1.dp, DANGER_RED.copy(alpha = 0.6f)),
+                            border = BorderStroke(1.dp, dangerColor.copy(alpha = 0.6f)),
                         ) {
-                            Text("Block", color = DANGER_RED)
+                            Text("Block", color = dangerColor)
                         }
                     }
+                }
+            }
+        }
+
+        if (isBlocked && peerHandle.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .ferricGlassSurface(
+                        palette = palette,
+                        cornerRadius = 14.dp,
+                        tier = GlassTier.FROSTED_PANEL,
+                        fallbackColor = dangerColor.copy(alpha = 0.12f),
+                        borderColorOverride = dangerColor.copy(alpha = 0.45f),
+                    ),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "You blocked @$peerHandle. Unblock to send messages.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    StatusBadge("Unblock", mintColor) { onActOnThread(peerHandle, "unblock") }
                 }
             }
         }
@@ -2084,12 +2255,18 @@ private fun ChatThreadView(
         }
 
         // Playlist Share Picker Strip
-        AnimatedVisibility(visible = showPlaylistPicker) {
+        AnimatedVisibility(visible = showPlaylistPicker && !isBlocked) {
             val pubPlaylists = social.myProfile?.publishedPlaylists.orEmpty()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(cardBg)
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .ferricGlassSurface(
+                        palette = palette,
+                        cornerRadius = 14.dp,
+                        tier = GlassTier.FROSTED_PANEL,
+                        fallbackColor = cardBg,
+                    )
                     .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -2109,19 +2286,23 @@ private fun ChatThreadView(
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         itemsIndexed(pubPlaylists, key = { idx, pl -> "${idx}_${pl.playlistId}" }) { _, pl ->
                             StatusBadge(pl.title, palette.accent, onClick = {
-                                onSendMessage(
+                                val bodyTxt = draftText.trim().ifEmpty { "Check out my playlist: ${pl.title}" }
+                                val sent = sendWithDedup(
                                     emptySendRequest(
                                         recipientHandle = peerHandle,
                                         groupId = groupId,
-                                        body = draftText.trim().ifEmpty { "Check out my playlist: ${pl.title}" },
+                                        body = bodyTxt,
                                     ).copy(
                                         playlistId = pl.playlistId,
                                         playlistTitle = pl.title,
                                         playlistCoverUrl = pl.coverUrl,
                                     ),
+                                    "pl:${pl.playlistId}:$bodyTxt",
                                 )
-                                draftText = ""
-                                showPlaylistPicker = false
+                                if (sent) {
+                                    draftText = ""
+                                    showPlaylistPicker = false
+                                }
                             })
                         }
                     }
@@ -2132,82 +2313,97 @@ private fun ChatThreadView(
         HorizontalDivider(color = cardBorder)
 
         // Rich Attachment Strip
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            item {
-                ComposerChip("Drop Song", Icons.Rounded.MusicNote, palette.accent) {
-                    if (currentTrack == null) {
-                        onToast("Play a song first to drop it")
-                    } else {
-                        onSendMessage(
-                            emptySendRequest(recipientHandle = peerHandle, groupId = groupId, body = draftText.trim()).copy(
-                                trackId = currentTrack.id,
-                                trackTitle = currentTrack.title,
-                                trackArtist = currentTrack.artist,
-                                trackThumbnailUrl = currentTrack.thumbnailUrl,
-                            ),
-                        )
-                        draftText = ""
+        if (!isBlocked) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item {
+                    ComposerChip("Drop Song", Icons.Rounded.MusicNote, palette.accent) {
+                        if (currentTrack == null) {
+                            onToast("Play a song first to drop it")
+                        } else {
+                            val bodyTxt = draftText.trim()
+                            val sent = sendWithDedup(
+                                emptySendRequest(recipientHandle = peerHandle, groupId = groupId, body = bodyTxt).copy(
+                                    trackId = currentTrack.id,
+                                    trackTitle = currentTrack.title,
+                                    trackArtist = currentTrack.artist,
+                                    trackThumbnailUrl = currentTrack.thumbnailUrl,
+                                ),
+                                "song:${currentTrack.id}:$bodyTxt",
+                            )
+                            if (sent) draftText = ""
+                        }
                     }
                 }
-            }
-            item {
-                ComposerChip("Share Jam", Icons.Rounded.Groups, BLEND_NEON_C) {
-                    val jam = social.activeJam
-                    if (jam == null) {
-                        onToast("Start or join a Jam room first")
-                    } else {
-                        onSendMessage(
-                            emptySendRequest(
-                                recipientHandle = peerHandle,
-                                groupId = groupId,
-                                body = draftText.trim().ifEmpty { "Join my Jam: ${jam.roomName}" },
-                            ).copy(jamRoomCode = jam.roomCode),
-                        )
-                        draftText = ""
+                item {
+                    ComposerChip("Share Jam", Icons.Rounded.Groups, mintColor) {
+                        val jam = social.activeJam
+                        if (jam == null) {
+                            onToast("Start or join a Jam room first")
+                        } else {
+                            val bodyTxt = draftText.trim().ifEmpty { "Join my Jam: ${jam.roomName}" }
+                            val sent = sendWithDedup(
+                                emptySendRequest(
+                                    recipientHandle = peerHandle,
+                                    groupId = groupId,
+                                    body = bodyTxt,
+                                ).copy(jamRoomCode = jam.roomCode),
+                                "jam:${jam.roomCode}:$bodyTxt",
+                            )
+                            if (sent) draftText = ""
+                        }
                     }
                 }
-            }
-            item {
-                ComposerChip("Playlist", Icons.AutoMirrored.Rounded.QueueMusic, BLEND_NEON_B) {
-                    showPlaylistPicker = !showPlaylistPicker
+                item {
+                    ComposerChip("Playlist", Icons.AutoMirrored.Rounded.QueueMusic, indigoColor) {
+                        showPlaylistPicker = !showPlaylistPicker
+                    }
                 }
-            }
-            item {
-                ComposerChip("Blend", Icons.Rounded.AutoAwesome, BLEND_NEON_A) {
-                    val blend = social.activeBlend
-                    if (blend == null) {
-                        onToast("Open a friend's profile and create a Blend first")
-                    } else {
-                        onSendMessage(
-                            emptySendRequest(
-                                recipientHandle = peerHandle,
-                                groupId = groupId,
-                                body = draftText.trim().ifEmpty {
-                                    "Our Ferric Blend is ${blend.tasteMatchPct}% (${blend.matchLevel})"
-                                },
-                            ).copy(
-                                blendFriendHandle = blend.friendHandle,
-                                blendScore = blend.tasteMatchPct,
-                            ),
-                        )
-                        draftText = ""
+                item {
+                    ComposerChip("Blend", Icons.Rounded.AutoAwesome, pinkColor) {
+                        val blend = social.activeBlend
+                        if (blend == null) {
+                            onToast("Open a friend's profile and create a Blend first")
+                        } else {
+                            val bodyTxt = draftText.trim().ifEmpty {
+                                "Our Ferric Blend is ${blend.tasteMatchPct}% (${blend.matchLevel})"
+                            }
+                            val sent = sendWithDedup(
+                                emptySendRequest(
+                                    recipientHandle = peerHandle,
+                                    groupId = groupId,
+                                    body = bodyTxt,
+                                ).copy(
+                                    blendFriendHandle = blend.friendHandle,
+                                    blendScore = blend.tasteMatchPct,
+                                ),
+                                "blend:${blend.friendHandle}:$bodyTxt",
+                            )
+                            if (sent) draftText = ""
+                        }
                     }
                 }
             }
         }
 
         // Editing Banner (when editing own message)
-        AnimatedVisibility(visible = editingMsgId != null) {
+        AnimatedVisibility(visible = editingMsgId != null && !isBlocked) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(palette.accent.copy(alpha = 0.14f))
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .ferricGlassSurface(
+                        palette = palette,
+                        cornerRadius = 12.dp,
+                        tier = GlassTier.FROSTED_PANEL,
+                        accentGlow = palette.accent,
+                        fallbackColor = palette.accent.copy(alpha = 0.14f),
+                    )
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -2231,8 +2427,6 @@ private fun ChatThreadView(
         }
 
         // Composer Text Input
-        var lastSentSig by remember(peerHandle, groupId) { mutableStateOf("") }
-        var lastSentAtMs by remember(peerHandle, groupId) { mutableLongStateOf(0L) }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2241,37 +2435,40 @@ private fun ChatThreadView(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val submitDraft: () -> Unit = {
-                val trimmed = draftText.trim()
-                val editId = editingMsgId
-                if (trimmed.isNotEmpty()) {
-                    val nowMs = System.currentTimeMillis()
-                    if (editId != null) {
-                        draftText = ""
-                        editingMsgId = null
-                        onEditMessage(editId, isGroup, trimmed)
-                    } else if (trimmed != lastSentSig || (nowMs - lastSentAtMs) > 1200L) {
-                        lastSentSig = trimmed
-                        lastSentAtMs = nowMs
-                        draftText = ""
-                        onSendMessage(emptySendRequest(recipientHandle = peerHandle, groupId = groupId, body = trimmed))
-                    } else {
-                        draftText = ""
+                if (!isBlocked) {
+                    val trimmed = draftText.trim()
+                    val editId = editingMsgId
+                    if (trimmed.isNotEmpty()) {
+                        if (editId != null) {
+                            draftText = ""
+                            editingMsgId = null
+                            onEditMessage(editId, isGroup, trimmed)
+                        } else {
+                            sendWithDedup(
+                                emptySendRequest(recipientHandle = peerHandle, groupId = groupId, body = trimmed),
+                                "txt:$trimmed",
+                            )
+                            draftText = ""
+                        }
                     }
                 }
             }
             OutlinedTextField(
                 value = draftText,
-                onValueChange = { draftText = it },
+                onValueChange = { if (!isBlocked) draftText = it },
+                enabled = !isBlocked,
                 placeholder = {
                     Text(
                         when {
+                            isBlocked -> "Unblock @$peerHandle to reply"
                             editingMsgId != null -> "Edit your message..."
                             isGroup -> "Message group..."
                             else -> "Message @$peerHandle..."
                         },
                     )
                 },
-                singleLine = true,
+                singleLine = false,
+                maxLines = 4,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(onSend = { submitDraft() }),
                 modifier = Modifier.weight(1f),
@@ -2279,17 +2476,16 @@ private fun ChatThreadView(
             )
             Surface(
                 shape = CircleShape,
-                color = palette.accent,
+                color = if (isBlocked) palette.border else palette.accent,
                 modifier = Modifier
                     .size(46.dp)
-                    .ferricPressableScale(0.90f)
-                    .clickable(onClick = submitDraft),
+                    .then(if (!isBlocked) Modifier.ferricPressableScale(0.90f).clickable(onClick = submitDraft) else Modifier),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = if (editingMsgId != null) Icons.Rounded.Edit else Icons.AutoMirrored.Rounded.Send,
                         contentDescription = if (editingMsgId != null) "Save Edit" else "Send",
-                        tint = Color.White,
+                        tint = if (isBlocked) palette.textSecondary else palette.onAccent,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -2317,6 +2513,11 @@ private fun ChatBubbleRow(
     val align = if (msg.isMine) Alignment.End else Alignment.Start
     val bubbleColor = if (msg.isMine) palette.accent.copy(alpha = 0.22f) else palette.elevated.copy(alpha = 0.85f)
     val bubbleBorder = if (msg.isMine) palette.accent.copy(alpha = 0.45f) else palette.border.copy(alpha = 0.45f)
+    val maxBubbleWidth = minOf(310f, LocalConfiguration.current.screenWidthDp * 0.78f).dp
+    val mintColor = socialMint(palette.isLight)
+    val indigoColor = socialIndigo(palette.isLight)
+    val pinkColor = socialPink(palette.isLight)
+    val dangerColor = socialDanger(palette.isLight)
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -2326,7 +2527,7 @@ private fun ChatBubbleRow(
             Text(
                 text = "@${msg.senderHandle}",
                 style = MaterialTheme.typography.labelSmall,
-                color = BLEND_NEON_C,
+                color = mintColor,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             )
@@ -2339,13 +2540,15 @@ private fun ChatBubbleRow(
         )
         Box(
             modifier = Modifier
-                .widthIn(max = 310.dp)
+                .widthIn(max = maxBubbleWidth)
                 .ferricGlassSurface(
                     palette = palette,
                     cornerRadius = 16.dp,
                     tier = GlassTier.FROSTED_PANEL,
                     accentGlow = if (msg.isMine) palette.accent else Color.Unspecified,
                     fallbackColor = bubbleColor,
+                    shapeOverride = bubbleShape,
+                    borderColorOverride = bubbleBorder,
                 )
                 .then(
                     if (palette.isLiquidGlass && msg.isMine) {
@@ -2358,10 +2561,16 @@ private fun ChatBubbleRow(
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                horizontalAlignment = if (msg.isMine) Alignment.End else Alignment.Start,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (msg.body.isNotBlank()) {
-                    Text(msg.body, style = MaterialTheme.typography.bodyMedium, color = palette.textPrimary)
+                    Text(
+                        text = msg.body,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textPrimary,
+                        textAlign = if (msg.isMine) TextAlign.End else TextAlign.Start,
+                    )
                 }
 
                 // Song Drop Card
@@ -2393,8 +2602,8 @@ private fun ChatBubbleRow(
                 if (!plId.isNullOrBlank() && !plTitle.isNullOrBlank()) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = BLEND_NEON_B.copy(alpha = 0.16f),
-                        border = BorderStroke(1.dp, BLEND_NEON_B.copy(alpha = 0.45f)),
+                        color = indigoColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, indigoColor.copy(alpha = 0.45f)),
                         modifier = Modifier.fillMaxWidth().clickable { onSavePlaylist(plId) },
                     ) {
                         Row(
@@ -2402,7 +2611,7 @@ private fun ChatBubbleRow(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = BLEND_NEON_B)
+                            Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = indigoColor)
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(plTitle, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text("Tap to save playlist to Library", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
@@ -2416,8 +2625,8 @@ private fun ChatBubbleRow(
                 if (!blendHandle.isNullOrBlank()) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = BLEND_NEON_A.copy(alpha = 0.16f),
-                        border = BorderStroke(1.dp, BLEND_NEON_A.copy(alpha = 0.5f)),
+                        color = pinkColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, pinkColor.copy(alpha = 0.5f)),
                         modifier = Modifier.fillMaxWidth().clickable { onOpenBlend(blendHandle) },
                     ) {
                         Row(
@@ -2425,7 +2634,7 @@ private fun ChatBubbleRow(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = BLEND_NEON_A)
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = pinkColor)
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("${msg.blendScore}% Ferric Blend", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                                 Text("with @$blendHandle · Tap to open", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
@@ -2439,7 +2648,10 @@ private fun ChatBubbleRow(
                 if (jamCode != null) {
                     Button(
                         onClick = { onJoinJam(jamCode) },
-                        colors = ButtonDefaults.buttonColors(containerColor = BLEND_NEON_C, contentColor = Color(0xFF0A1412)),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = mintColor,
+                            contentColor = if (palette.isLight) Color.White else Color(0xFF0A1412),
+                        ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -2479,11 +2691,11 @@ private fun ChatBubbleRow(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 REACTION_KEYS.forEach { (key, label) ->
-                    StatusBadge(label, BLEND_NEON_C, onClick = { onReact(key) })
+                    StatusBadge(label, mintColor, onClick = { onReact(key) })
                 }
                 if (msg.isMine) {
                     StatusBadge("Edit", palette.accent, onClick = onStartEdit)
-                    StatusBadge("Delete", DANGER_RED, onClick = onDelete)
+                    StatusBadge("Delete", dangerColor, onClick = onDelete)
                 }
             }
         }
@@ -2533,7 +2745,7 @@ private fun FriendsDirectoryTab(
                     ?: "Mutual Friends (${social.friends.size})").uppercase(),
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
-                color = if (isSpotifyMode) SPOTIFY_GREEN else palette.textSecondary,
+                color = if (isSpotifyMode) socialGreen(palette.isLight) else palette.textSecondary,
                 letterSpacing = 0.7.sp,
             )
         }
@@ -2541,7 +2753,7 @@ private fun FriendsDirectoryTab(
         if (isSpotifyMode) {
             if (social.spotifyFollowList.isEmpty()) {
                 item(key = "sp_friends_empty") {
-                    SocialCard(cardBg, SPOTIFY_GREEN.copy(alpha = 0.35f)) {
+                    SocialCard(cardBg, socialGreen(palette.isLight).copy(alpha = 0.35f)) {
                         Text(
                             text = social.spotifyFollowListNote
                                 ?: "Tap Spotify Flw or Spotify Flwg to sync from your Spotify account.",
@@ -2671,20 +2883,20 @@ private fun SpotifyFollowRowCard(
                 }
                 OutlinedButton(
                     onClick = onBlendFerric,
-                    border = BorderStroke(1.dp, BLEND_NEON_B.copy(alpha = 0.55f)),
+                    border = BorderStroke(1.dp, socialIndigo(palette.isLight).copy(alpha = 0.55f)),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Blend", color = BLEND_NEON_B, style = MaterialTheme.typography.labelSmall)
+                    Text("Blend", color = socialIndigo(palette.isLight), style = MaterialTheme.typography.labelSmall)
                 }
             }
             OutlinedButton(
                 onClick = onOpenSpotify,
-                border = BorderStroke(1.dp, SPOTIFY_GREEN.copy(alpha = 0.65f)),
+                border = BorderStroke(1.dp, socialGreen(palette.isLight).copy(alpha = 0.65f)),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 modifier = if (ferricHandle == null) Modifier.weight(1f) else Modifier,
             ) {
-                Text("Spotify Profile", color = SPOTIFY_GREEN, style = MaterialTheme.typography.labelSmall)
+                Text("Spotify Profile", color = socialGreen(palette.isLight), style = MaterialTheme.typography.labelSmall)
             }
         }
     }
@@ -2762,35 +2974,35 @@ private fun FriendActionRowCard(
                 }
                 OutlinedButton(
                     onClick = onBlend,
-                    border = BorderStroke(1.dp, BLEND_NEON_B.copy(alpha = 0.55f)),
+                    border = BorderStroke(1.dp, socialIndigo(palette.isLight).copy(alpha = 0.55f)),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Blend", color = BLEND_NEON_B, style = MaterialTheme.typography.labelSmall)
+                    Text("Blend", color = socialIndigo(palette.isLight), style = MaterialTheme.typography.labelSmall)
                 }
                 if (hasActiveJam) {
                     OutlinedButton(
                         onClick = onInviteJam,
-                        border = BorderStroke(1.dp, BLEND_NEON_C.copy(alpha = 0.6f)),
+                        border = BorderStroke(1.dp, socialMint(palette.isLight).copy(alpha = 0.6f)),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     ) {
-                        Text("Jam", color = BLEND_NEON_C, style = MaterialTheme.typography.labelSmall)
+                        Text("Jam", color = socialMint(palette.isLight), style = MaterialTheme.typography.labelSmall)
                     }
                 }
                 if (onRemoveFollower != null) {
                     OutlinedButton(
                         onClick = onRemoveFollower,
-                        border = BorderStroke(1.dp, DANGER_RED.copy(alpha = 0.55f)),
+                        border = BorderStroke(1.dp, socialDanger(palette.isLight).copy(alpha = 0.55f)),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     ) {
-                        Text("Remove", color = DANGER_RED, style = MaterialTheme.typography.labelSmall)
+                        Text("Remove", color = socialDanger(palette.isLight), style = MaterialTheme.typography.labelSmall)
                     }
                 }
                 Button(
                     onClick = onToggleFollow,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (prof.isFollowing) palette.elevated else palette.accent,
-                        contentColor = if (prof.isFollowing) palette.textPrimary else Color.White,
+                        contentColor = if (prof.isFollowing) palette.textPrimary else palette.onAccent,
                     ),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 ) {
@@ -2978,10 +3190,10 @@ private fun DiscoverAndProfilesTab(
                             }
                             OutlinedButton(
                                 onClick = { onSearchSpotifyUsers(searchQuery) },
-                                border = BorderStroke(1.dp, SPOTIFY_GREEN.copy(alpha = 0.65f)),
+                                border = BorderStroke(1.dp, socialGreen(palette.isLight).copy(alpha = 0.65f)),
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("Search Spotify", color = SPOTIFY_GREEN)
+                                Text("Search Spotify", color = socialGreen(palette.isLight))
                             }
                         }
                     }
@@ -3144,7 +3356,7 @@ private fun FerricProfileDetailView(
                                 text = "Friends",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = BLEND_NEON_C,
+                                color = socialMint(palette.isLight),
                                 modifier = Modifier.clickable { onLoadFriends() },
                             )
                             Text(
@@ -3190,7 +3402,7 @@ private fun FerricProfileDetailView(
                             onClick = onToggleFollow,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (p.isFollowing) palette.elevated else palette.accent,
-                                contentColor = if (p.isFollowing) palette.textPrimary else Color.White,
+                                contentColor = if (p.isFollowing) palette.textPrimary else palette.onAccent,
                             ),
                             modifier = Modifier.weight(1f),
                         ) {
@@ -3200,7 +3412,7 @@ private fun FerricProfileDetailView(
                         }
                         Button(
                             onClick = onCreateBlend,
-                            colors = ButtonDefaults.buttonColors(containerColor = BLEND_NEON_B),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F38C7), contentColor = Color.White),
                             modifier = Modifier.weight(1f),
                         ) {
                             Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -3225,10 +3437,10 @@ private fun FerricProfileDetailView(
                         if (hasActiveJam) {
                             OutlinedButton(
                                 onClick = onInviteJam,
-                                border = BorderStroke(1.dp, BLEND_NEON_C.copy(alpha = 0.6f)),
+                                border = BorderStroke(1.dp, socialMint(palette.isLight).copy(alpha = 0.6f)),
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("Invite Jam", color = BLEND_NEON_C)
+                                Text("Invite Jam", color = socialMint(palette.isLight))
                             }
                         }
                     }
@@ -3591,7 +3803,7 @@ private fun SpotifyProfileDetailView(
                     text = "PUBLIC PLAYLISTS · TAP ANY PLAYLIST TO VIEW SONGS",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
-                    color = SPOTIFY_GREEN,
+                    color = socialGreen(palette.isLight),
                     letterSpacing = 0.8.sp,
                 )
             }
@@ -3609,7 +3821,7 @@ private fun SpotifyProfileDetailView(
                         modifier = Modifier
                             .size(54.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(SPOTIFY_GREEN.copy(alpha = 0.14f)),
+                            .background(socialGreen(palette.isLight).copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center,
                     ) {
                         if (!pl.coverUrl.isNullOrBlank()) {
@@ -3620,7 +3832,7 @@ private fun SpotifyProfileDetailView(
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else {
-                            Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = SPOTIFY_GREEN)
+                            Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = socialGreen(palette.isLight))
                         }
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -3766,7 +3978,7 @@ private fun JamRoomTab(
                         Button(
                             onClick = { onJoinJam(joinCode) },
                             enabled = joinCode.trim().length == 6,
-                            colors = ButtonDefaults.buttonColors(containerColor = BLEND_NEON_B),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F38C7), contentColor = Color.White),
                         ) {
                             Text("Join")
                         }
@@ -3808,10 +4020,18 @@ private fun JamRoomTab(
                                     color = palette.textSecondary,
                                 )
                             }
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = BLEND_NEON_C.copy(alpha = 0.16f),
-                                modifier = Modifier.clickable { onCopyJamCode(jam.roomCode) },
+                            val jamMint = socialMint(palette.isLight)
+                            Box(
+                                modifier = Modifier
+                                    .ferricGlassSurface(
+                                        palette = palette,
+                                        cornerRadius = 12.dp,
+                                        tier = GlassTier.FROSTED_PANEL,
+                                        accentGlow = jamMint,
+                                        fallbackColor = jamMint.copy(alpha = 0.16f),
+                                        borderColorOverride = jamMint.copy(alpha = 0.45f),
+                                    )
+                                    .clickable { onCopyJamCode(jam.roomCode) },
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -3822,13 +4042,13 @@ private fun JamRoomTab(
                                         text = jam.roomCode,
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.Black,
-                                        color = BLEND_NEON_C,
+                                        color = jamMint,
                                         letterSpacing = 2.sp,
                                     )
                                     Icon(
                                         Icons.Rounded.ContentCopy,
                                         contentDescription = "Copy Jam Code",
-                                        tint = BLEND_NEON_C,
+                                        tint = jamMint,
                                         modifier = Modifier.size(15.dp),
                                     )
                                 }
@@ -3838,10 +4058,17 @@ private fun JamRoomTab(
                         if (jam.title.isNotBlank()) {
                             val secs = (jam.positionMs / 1000uL).toLong()
                             val ts = "%02d:%02d".format(secs / 60L, secs % 60L)
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = palette.accent.copy(alpha = 0.12f),
-                                modifier = Modifier.fillMaxWidth(),
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .ferricGlassSurface(
+                                        palette = palette,
+                                        cornerRadius = 12.dp,
+                                        tier = GlassTier.FROSTED_PANEL,
+                                        accentGlow = palette.accent,
+                                        fallbackColor = palette.accent.copy(alpha = 0.12f),
+                                        borderColorOverride = palette.accent.copy(alpha = 0.35f),
+                                    ),
                             ) {
                                 Row(
                                     modifier = Modifier.padding(12.dp),
@@ -3937,7 +4164,7 @@ private fun JamRoomTab(
                                             jam.positionMs.toLong(),
                                         )
                                     },
-                                    colors = ButtonDefaults.buttonColors(containerColor = BLEND_NEON_B),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F38C7), contentColor = Color.White),
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -3960,10 +4187,10 @@ private fun JamRoomTab(
                             }
                             OutlinedButton(
                                 onClick = onLeaveJam,
-                                border = BorderStroke(1.dp, DANGER_RED.copy(alpha = 0.5f)),
+                                border = BorderStroke(1.dp, socialDanger(palette.isLight).copy(alpha = 0.5f)),
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("Leave Jam", color = DANGER_RED)
+                                Text("Leave Jam", color = socialDanger(palette.isLight))
                             }
                         }
                     }
@@ -4042,7 +4269,7 @@ private fun JamRoomTab(
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
                                         contentDescription = "Remove from queue",
-                                        tint = DANGER_RED,
+                                        tint = socialDanger(palette.isLight),
                                         modifier = Modifier.size(16.dp),
                                     )
                                 }
@@ -4106,7 +4333,7 @@ private fun MyProfileAndPrivacyTab(
                             text = "${social.friends.size}",
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Black,
-                            color = BLEND_NEON_C,
+                            color = socialMint(palette.isLight),
                         )
                         Text("Friends", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                     }
@@ -4291,17 +4518,17 @@ private fun MyProfileAndPrivacyTab(
                         if (pub != null) {
                             OutlinedButton(
                                 onClick = onOpenMessages,
-                                border = BorderStroke(1.dp, BLEND_NEON_C.copy(alpha = 0.7f)),
+                                border = BorderStroke(1.dp, socialMint(palette.isLight).copy(alpha = 0.7f)),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             ) {
-                                Text("Share", color = BLEND_NEON_C, style = MaterialTheme.typography.labelSmall)
+                                Text("Share", color = socialMint(palette.isLight), style = MaterialTheme.typography.labelSmall)
                             }
                             OutlinedButton(
                                 onClick = { onUnpublishPlaylist(pub.playlistId) },
-                                border = BorderStroke(1.dp, DANGER_RED.copy(alpha = 0.6f)),
+                                border = BorderStroke(1.dp, socialDanger(palette.isLight).copy(alpha = 0.6f)),
                                 contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
                             ) {
-                                Text("Unpublish", color = DANGER_RED, style = MaterialTheme.typography.labelSmall)
+                                Text("Unpublish", color = socialDanger(palette.isLight), style = MaterialTheme.typography.labelSmall)
                             }
                         }
                         OutlinedButton(
@@ -4350,7 +4577,6 @@ private fun FilterPill(
     val palette = LocalFerricPalette.current
     val bg by animateColorAsState(
         targetValue = when {
-            selected && palette.isLiquidGlass -> palette.accent.copy(alpha = 0.72f)
             selected -> palette.accent
             else -> cardBg
         },
@@ -4358,7 +4584,7 @@ private fun FilterPill(
         label = "filter_pill_bg",
     )
     val fg by animateColorAsState(
-        targetValue = if (selected) Color.White else palette.textPrimary,
+        targetValue = if (selected) palette.onAccent else palette.textPrimary,
         animationSpec = tween(durationMillis = 260, easing = FerricEaseOut),
         label = "filter_pill_fg",
     )
@@ -4399,6 +4625,7 @@ private fun ComposerChip(
     onClick: () -> Unit,
 ) {
     val palette = LocalFerricPalette.current
+    val safeTint = adaptSocialSemanticColor(tint, palette.isLight)
     Box(
         modifier = Modifier
             .ferricPressableScale(0.94f)
@@ -4406,8 +4633,8 @@ private fun ComposerChip(
                 palette = palette,
                 cornerRadius = 999.dp,
                 tier = GlassTier.FROSTED_PANEL,
-                accentGlow = tint,
-                fallbackColor = tint.copy(alpha = 0.14f),
+                accentGlow = safeTint,
+                fallbackColor = safeTint.copy(alpha = 0.14f),
             )
             .clickable(onClick = onClick),
     ) {
@@ -4416,8 +4643,8 @@ private fun ComposerChip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(14.dp))
-            Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = tint)
+            Icon(icon, contentDescription = null, tint = safeTint, modifier = Modifier.size(14.dp))
+            Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = safeTint)
         }
     }
 }
@@ -4495,21 +4722,22 @@ private fun ProfileAvatarCircle(
 @Composable
 private fun StatusBadge(text: String, color: Color, onClick: (() -> Unit)? = null) {
     val palette = LocalFerricPalette.current
+    val safeColor = adaptSocialSemanticColor(color, palette.isLight)
     val mod = if (onClick != null) Modifier.ferricPressableScale(0.94f).clickable(onClick = onClick) else Modifier
     Box(
         modifier = mod.ferricGlassSurface(
             palette = palette,
             cornerRadius = 999.dp,
             tier = GlassTier.FROSTED_PANEL,
-            accentGlow = color,
-            fallbackColor = color.copy(alpha = 0.16f),
+            accentGlow = safeColor,
+            fallbackColor = safeColor.copy(alpha = 0.16f),
         ),
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
-            color = color,
+            color = safeColor,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }

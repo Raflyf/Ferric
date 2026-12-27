@@ -53,7 +53,8 @@ enum ArtworkJob {
 enum ArtworkDone {
     Loaded {
         key: String,
-        buffer: ImageBuffer,
+        buffer: Box<ImageBuffer>,
+        thumb_buffer: Option<Box<ImageBuffer>>,
         accent_rgb: [f32; 3],
         aurora_zones: [[f32; 3]; 4],
         high_res: bool,
@@ -129,7 +130,18 @@ impl ArtworkCache {
                     }
 
                     let high_res = max_dim >= HERO_MAX_DIM;
-                    let decoded = raw_bytes.and_then(|bytes| decode_and_downscale(&bytes, max_dim));
+                    let (decoded, thumb_buffer) = match raw_bytes {
+                        Some(bytes) => {
+                            let main = decode_and_downscale(&bytes, max_dim);
+                            let thumb = if high_res && main.is_some() {
+                                decode_and_downscale(&bytes, THUMB_MAX_DIM)
+                            } else {
+                                None
+                            };
+                            (main, thumb)
+                        }
+                        None => (None, None),
+                    };
                     if paused.load(Ordering::Acquire) {
                         continue;
                     }
@@ -139,7 +151,8 @@ impl ArtworkCache {
                             let aurora_zones = extract_aurora_zones(&buffer);
                             let _ = tx.send(ArtworkDone::Loaded {
                                 key,
-                                buffer,
+                                buffer: Box::new(buffer),
+                                thumb_buffer: thumb_buffer.map(Box::new),
                                 accent_rgb,
                                 aurora_zones,
                                 high_res,
@@ -238,7 +251,38 @@ impl ArtworkCache {
         if self.paused_flag.load(Ordering::Acquire) {
             return None;
         }
-        let norm = normalize_ytm_thumbnail_url(raw_url);
+        let trimmed = raw_url.trim();
+        if let Some(local_path) = trimmed.strip_prefix("local:") {
+            let path_str = local_path.trim();
+            if path_str.is_empty() {
+                return None;
+            }
+            let key = format!("local:{path_str}");
+            self.clock = self.clock.wrapping_add(1);
+            let want_hi = max_dim >= HERO_MAX_DIM;
+            if want_hi {
+                if let Some((hk, hv)) = &mut self.hero_entry
+                    && *hk == key
+                {
+                    hv.last_used = self.clock;
+                    return Some(key);
+                }
+            } else if let Some(existing) = self.entries.get_mut(&key) {
+                existing.last_used = self.clock;
+                return Some(key);
+            }
+            let inflight_key = (key.clone(), want_hi);
+            if !self.in_flight.contains(&inflight_key) && !self.is_recently_failed(&key) {
+                self.in_flight.insert(inflight_key);
+                self.enqueue_job(ArtworkJob::LocalFile {
+                    key: key.clone(),
+                    path: PathBuf::from(path_str),
+                    max_dim,
+                });
+            }
+            return Some(key);
+        }
+        let norm = normalize_ytm_thumbnail_url(trimmed);
         if norm.is_empty() {
             return None;
         }
@@ -293,20 +337,25 @@ impl ArtworkCache {
         if self.in_flight.contains(&inflight_key) || self.is_recently_failed(&key) {
             return Some(key);
         }
-        self.in_flight.insert(inflight_key);
-        if key.starts_with("http://") || key.starts_with("https://") {
-            self.enqueue_job(ArtworkJob::Url {
+        let job = if key.starts_with("http://") || key.starts_with("https://") {
+            Some(ArtworkJob::Url {
                 key: key.clone(),
                 url: key.clone(),
                 max_dim,
-            });
-        } else if let Some(path) = track.path.clone() {
-            self.enqueue_job(ArtworkJob::LocalFile {
-                key: key.clone(),
-                path,
-                max_dim,
-            });
-        }
+            })
+        } else {
+            track
+                .path
+                .clone()
+                .or_else(|| key.strip_prefix("local:").map(std::path::PathBuf::from))
+                .map(|path| ArtworkJob::LocalFile {
+                    key: key.clone(),
+                    path,
+                    max_dim,
+                })
+        }?;
+        self.in_flight.insert(inflight_key);
+        self.enqueue_job(job);
         Some(key)
     }
 
@@ -325,6 +374,7 @@ impl ArtworkCache {
                 ArtworkDone::Loaded {
                     key,
                     buffer,
+                    thumb_buffer,
                     accent_rgb,
                     aurora_zones,
                     high_res,
@@ -345,10 +395,23 @@ impl ArtworkCache {
                         last_used: self.clock,
                     };
                     if high_res {
-                        // Also retain in `entries` so transitioning a track from Now Playing into
-                        // right-sidebar History never flashes a blank cover when `hero_entry` changes.
+                        // Store the lean 256px thumbnail in the 320-slot LRU instead of the 640px hero texture
+                        // so VRAM/working-set stays bounded while transitioning Now Playing -> History.
                         if !self.entries.contains_key(&key) {
-                            self.entries.insert(key.clone(), item.clone());
+                            let lru_item = if let Some(tb) = thumb_buffer {
+                                let t_tex = (*tb).into_new_texture(cx);
+                                t_tex.set_release_cpu_after_upload(cx, true);
+                                CachedArtwork {
+                                    texture: t_tex,
+                                    aspect,
+                                    accent,
+                                    aurora_zones,
+                                    last_used: self.clock,
+                                }
+                            } else {
+                                item.clone()
+                            };
+                            self.entries.insert(key.clone(), lru_item);
                             self.evict_lru_if_needed(cx);
                         }
                         if self.hero_entry.replace((key, item)).is_some() {

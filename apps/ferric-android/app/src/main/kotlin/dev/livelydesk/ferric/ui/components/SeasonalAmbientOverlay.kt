@@ -8,13 +8,17 @@ import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint as AndroidPaint
 import android.graphics.Path as AndroidPath
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.os.PowerManager
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -545,10 +549,31 @@ fun SeasonalAmbientOverlay(
     }
     val capacity = baseCapacity.coerceAtMost(maxParticles.coerceAtLeast(6))
     val pool = remember(resolved, capacity) { AmbientParticlePool(capacity, resolved.hashCode().toLong()) }
+    val density = LocalDensity.current
+    val statusBarTopPx = WindowInsets.statusBars.getTop(density).toFloat()
     val accentArgb = accentColor.toArgb()
-    val spriteAccentKey = if (resolved == "bokeh") accentArgb else 0
-    val spriteSet = remember(resolved, isLightSurface, spriteAccentKey) {
-        buildSeasonalSpriteSet(resolved, isLightSurface, accentArgb)
+    // Keep bokeh sprites neutral white and tint dynamically at draw time so adaptive album-art
+    // color animations never churn/reallocate 128x128 Bitmaps on every frame.
+    val spriteSet = remember(resolved, isLightSurface) {
+        buildSeasonalSpriteSet(resolved, isLightSurface)
+    }
+    val bokehAccentFilter = remember(accentArgb) {
+        PorterDuffColorFilter(accentArgb or (0xFF shl 24), PorterDuff.Mode.SRC_IN)
+    }
+    val bokehWarmFilter = remember(isLightSurface) {
+        PorterDuffColorFilter(
+            if (isLightSurface) 0xFF5D7EA8.toInt() else 0xFFFFE9CF.toInt(),
+            PorterDuff.Mode.SRC_IN,
+        )
+    }
+    val bokehCoolFilter = remember(isLightSurface) {
+        PorterDuffColorFilter(
+            if (isLightSurface) 0xFF8C6BB1.toInt() else 0xFFC7E4FF.toInt(),
+            PorterDuff.Mode.SRC_IN,
+        )
+    }
+    val bokehFilters = remember(bokehAccentFilter, bokehWarmFilter, bokehCoolFilter) {
+        arrayOf(bokehAccentFilter, bokehWarmFilter, bokehCoolFilter)
     }
     val drawMatrix = remember { Matrix() }
     val drawPaint = remember {
@@ -700,7 +725,20 @@ fun SeasonalAmbientOverlay(
             "shooting_stars" -> drawShootingStars(pool, activeCount, w, h, t, effIntensity, spriteSet, drawMatrix, drawPaint)
             "fireflies" -> drawFireflies(pool, activeCount, w, h, t, effIntensity, spriteSet, drawMatrix, drawPaint)
             "rain" -> drawRain(pool, activeCount, w, h, t, effIntensity, isLightSurface, spriteSet, drawMatrix, drawPaint, ripplePaint)
-            "bokeh" -> drawBokeh(pool, activeCount, w, h, t, effIntensity, spriteSet, drawMatrix, drawPaint)
+            "bokeh" -> drawBokeh(
+                pool,
+                activeCount,
+                w,
+                h,
+                t,
+                effIntensity,
+                spriteSet,
+                bokehAccentFilter,
+                bokehWarmFilter,
+                bokehCoolFilter,
+                drawMatrix,
+                drawPaint,
+            )
         }
         if (ledgeRegistry != null) {
             drawSeasonalLedges(
@@ -709,11 +747,13 @@ fun SeasonalAmbientOverlay(
                 allowedLedgeIds = latestAllowedLedges,
                 originX = overlayRootPos[0],
                 originY = overlayRootPos[1],
+                clipTopPx = (statusBarTopPx - overlayRootPos[1]).coerceAtLeast(0f),
                 t = t,
                 intensity = effIntensity,
                 isLight = isLightSurface,
                 accentArgb = accentArgb,
                 sprites = spriteSet,
+                bokehFilters = bokehFilters,
                 matrix = drawMatrix,
                 paint = drawPaint,
                 fillPaint = ledgeFillPaint,
@@ -868,11 +908,13 @@ private fun DrawScope.drawSeasonalLedges(
     allowedLedgeIds: Set<String>?,
     originX: Float,
     originY: Float,
+    clipTopPx: Float,
     t: Float,
     intensity: Float,
     isLight: Boolean,
     accentArgb: Int,
     sprites: SeasonalSpriteSet,
+    bokehFilters: Array<PorterDuffColorFilter>,
     matrix: Matrix,
     paint: AndroidPaint,
     fillPaint: AndroidPaint,
@@ -892,6 +934,9 @@ private fun DrawScope.drawSeasonalLedges(
 ) {
     val canvas = drawContext.canvas.nativeCanvas
     val baseAlphaScale = intensity.coerceIn(0f, 1f)
+    val saveCount = canvas.save()
+    canvas.clipRect(0f, clipTopPx.coerceAtLeast(0f), size.width, size.height)
+    try {
 
     for (lIdx in 0 until registry.ledges.size) {
         val ledge = registry.ledges[lIdx]
@@ -1251,6 +1296,7 @@ private fun DrawScope.drawSeasonalLedges(
                         val bx = startX + u * span
                         val surfY = ledgeSurfaceY(bx, left, right, top, trueCorner)
                         val sc = ((14f + (k % 3) * 4.5f) * density * breath) / bmp.width.toFloat()
+                        paint.colorFilter = bokehFilters[k % bokehFilters.size]
                         blitSprite(
                             bmp = bmp,
                             cx = bx,
@@ -1262,10 +1308,14 @@ private fun DrawScope.drawSeasonalLedges(
                             matrix = matrix,
                             paint = paint,
                         )
+                        paint.colorFilter = null
                     }
                 }
             }
         }
+    }
+    } finally {
+        canvas.restoreToCount(saveCount)
     }
 
     // Draw live scatter / raindrop splash bursts using crisp seasonal sprites (zero alloc!)
@@ -1282,6 +1332,9 @@ private fun DrawScope.drawSeasonalLedges(
             val targetPx = (10f + registry.burstSize[i] * 7.5f) * density * (0.45f + 0.55f * frac)
             val sc = targetPx / bmp.width.toFloat()
             val rot = (registry.burstSpin[i] * (registry.burstMaxLife[i] - rem)) % 360f
+            if (effect == "bokeh" && bokehFilters.isNotEmpty()) {
+                paint.colorFilter = bokehFilters[i % bokehFilters.size]
+            }
             blitSprite(
                 bmp = bmp,
                 cx = bx,
@@ -1293,6 +1346,9 @@ private fun DrawScope.drawSeasonalLedges(
                 matrix = matrix,
                 paint = paint,
             )
+            if (effect == "bokeh") {
+                paint.colorFilter = null
+            }
         } else {
             // Delicate translucent micro-mist raindrop splash
             val br = (0.95f + registry.burstSize[i] * 1.05f) * density * (0.45f + 0.55f * frac)
@@ -1599,6 +1655,9 @@ private fun DrawScope.drawBokeh(
     t: Float,
     intensity: Float,
     sprites: SeasonalSpriteSet,
+    accentFilter: PorterDuffColorFilter,
+    warmFilter: PorterDuffColorFilter,
+    coolFilter: PorterDuffColorFilter,
     matrix: Matrix,
     paint: AndroidPaint,
 ) {
@@ -1616,8 +1675,14 @@ private fun DrawScope.drawBokeh(
         val rot = (pool.phase[i] * 57.3f + t * 3.5f) % 360f
         val shimmer = 0.72f + 0.28f * sin(t * 0.8f + pool.phase[i] * 1.7f)
         val alpha = ((0.30f + d * 0.34f) * intensity * shimmer).coerceIn(0f, 0.72f)
+        paint.colorFilter = when (i % 3) {
+            0 -> accentFilter
+            1 -> warmFilter
+            else -> coolFilter
+        }
         blitSprite(bmp, px, py, sc, sc, rot, alpha, matrix, paint)
     }
+    paint.colorFilter = null
 }
 
 // ============================================================================================
@@ -1637,7 +1702,6 @@ private fun argbWithAlpha(rgb: Int, alpha: Float): Int {
 private fun buildSeasonalSpriteSet(
     effect: String,
     isLight: Boolean,
-    accentArgb: Int,
 ): SeasonalSpriteSet = when (effect) {
     "snow" -> SeasonalSpriteSet(
         listOf(
@@ -1680,9 +1744,9 @@ private fun buildSeasonalSpriteSet(
     )
     "bokeh" -> SeasonalSpriteSet(
         listOf(
-            bakeOpticalBokeh(128, accentArgb, hexagonal = false),
-            bakeOpticalBokeh(128, if (isLight) 0xFF5D7EA8.toInt() else 0xFFFFE9CF.toInt(), hexagonal = true),
-            bakeOpticalBokeh(128, if (isLight) 0xFF8C6BB1.toInt() else 0xFFC7E4FF.toInt(), hexagonal = false),
+            bakeOpticalBokeh(128, 0xFFFFFFFF.toInt(), hexagonal = false),
+            bakeOpticalBokeh(128, 0xFFFFFFFF.toInt(), hexagonal = true),
+            bakeOpticalBokeh(128, 0xFFFFFFFF.toInt(), hexagonal = false),
         ),
     )
     else -> SeasonalSpriteSet(emptyList())

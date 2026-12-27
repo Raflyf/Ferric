@@ -368,7 +368,7 @@ fun SearchScreen(
                                 text = scopeOpt.label,
                                 style = MaterialTheme.typography.labelLarge,
                                 color = if (selected) {
-                                    Color.Black
+                                    palette.onAccent
                                 } else {
                                     palette.textSecondary
                                 },
@@ -446,7 +446,7 @@ fun SearchScreen(
                             shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = palette.accent,
-                                contentColor = if (palette.isLight) Color.White else Color.Black,
+                                contentColor = palette.onAccent,
                             ),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -500,7 +500,7 @@ fun SearchScreen(
                                 text = cat.label,
                                 style = MaterialTheme.typography.labelLarge,
                                 color = if (selected) {
-                                    Color.Black
+                                    palette.onAccent
                                 } else {
                                     palette.textPrimary
                                 },

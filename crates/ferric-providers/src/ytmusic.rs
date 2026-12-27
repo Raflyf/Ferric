@@ -393,15 +393,51 @@ pub fn normalize_ytm_thumbnail_url(raw: &str) -> String {
     }
     if let Some(hex) = trimmed.strip_prefix("spotify:image:") {
         let id = hex.trim();
-        if !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
             return format!("https://i.scdn.co/image/{id}");
         }
         return String::new();
     }
-    if let Some(hex) = trimmed.strip_prefix("spotify:mosaic:") {
-        let id = hex.trim();
-        if !id.is_empty() && id.len() <= 256 && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return format!("https://mosaic.scdn.co/640/{id}");
+    if let Some(raw_mosaic) = trimmed.strip_prefix("spotify:mosaic:") {
+        let raw = raw_mosaic.trim();
+        if !raw.contains(':') {
+            if !raw.is_empty()
+                && raw.len() <= 256
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                if raw.len() >= 120 {
+                    return format!("https://mosaic.scdn.co/640/{raw}");
+                }
+                if raw.len() <= 64 {
+                    return format!("https://i.scdn.co/image/{raw}");
+                }
+            }
+            return String::new();
+        }
+        let parts: Vec<&str> = raw
+            .split(':')
+            .map(str::trim)
+            .filter(|p| {
+                !p.is_empty()
+                    && p.len() <= 64
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+            .collect();
+        if parts.len() >= 4 {
+            let joined: String = parts.iter().take(4).copied().collect();
+            if joined.len() <= 256 {
+                return format!("https://mosaic.scdn.co/640/{joined}");
+            }
+        } else if let Some(first) = parts.first() {
+            return format!("https://i.scdn.co/image/{first}");
         }
         return String::new();
     }
@@ -430,6 +466,14 @@ pub fn normalize_ytm_thumbnail_url(raw: &str) -> String {
 
     if host == "i.ytimg.com" || host == "i9.ytimg.com" {
         let clean = full.split('?').next().unwrap_or(&full);
+        if let Some(rest) = clean
+            .strip_prefix("https://i.ytimg.com/vi_webp/")
+            .or_else(|| clean.strip_prefix("https://i9.ytimg.com/vi_webp/"))
+            && let Some((vid, _)) = rest.split_once('/')
+            && is_valid_video_id(vid)
+        {
+            return format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
+        }
         if let Some(stem) = clean.strip_suffix("/mqdefault.jpg") {
             return format!("{stem}/hqdefault.jpg");
         }

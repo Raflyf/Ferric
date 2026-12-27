@@ -1330,7 +1330,10 @@ fn parse_ebml_info_duration_ms(buf: &[u8]) -> Option<u64> {
                     break;
                 };
                 cur += sz_len;
-                let end = cur.saturating_add(sz as usize);
+                let Ok(sz_usize) = usize::try_from(sz) else {
+                    break;
+                };
+                let end = cur.saturating_add(sz_usize);
                 if end > body_end {
                     break;
                 }

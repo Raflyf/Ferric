@@ -511,6 +511,10 @@ private class GlassCache {
     var lastSize: IntSize = IntSize.Zero
     var lastPadPx: Int = -1
     var lastRadiusPx: Float = -1f
+    var lastTlRadiusPx: Float = -1f
+    var lastTrRadiusPx: Float = -1f
+    var lastBrRadiusPx: Float = -1f
+    var lastBlRadiusPx: Float = -1f
     var lastBlurPx: Float = -1f
     var lastSaturation: Float = -1f
     var lastRefractionHeightPx: Float = -1f
@@ -533,8 +537,13 @@ private class GlassCache {
     var lastRimRadiusPx: Float = -1f
     var lastRimLightMode: Boolean = false
     var cachedPath: Path = Path()
+    var cachedRimPath: Path = Path()
     var cachedPathSize: Size = Size.Zero
-    var cachedPathRadius: Float = -1f
+    var cachedPathTl: Float = -1f
+    var cachedPathTr: Float = -1f
+    var cachedPathBr: Float = -1f
+    var cachedPathBl: Float = -1f
+    var cachedRimInset: Float = -1f
 }
 
 @RequiresApi(Build.VERSION_CODES.S)
@@ -550,7 +559,10 @@ private object GlassApi31Bridge {
         widthPx: Float,
         heightPx: Float,
         padPx: Float,
-        radiusPx: Float,
+        tlRadiusPx: Float,
+        trRadiusPx: Float,
+        brRadiusPx: Float,
+        blRadiusPx: Float,
         blurPx: Float,
         saturation: Float,
         refractionHeightPx: Float,
@@ -587,7 +599,10 @@ private object GlassApi31Bridge {
             widthPx = widthPx,
             heightPx = heightPx,
             padPx = padPx,
-            radiusPx = radiusPx,
+            tlRadiusPx = tlRadiusPx,
+            trRadiusPx = trRadiusPx,
+            brRadiusPx = brRadiusPx,
+            blRadiusPx = blRadiusPx,
             refractionHeightPx = refractionHeightPx,
             refractionAmountPx = refractionAmountPx,
             dispersion = dispersion,
@@ -623,7 +638,10 @@ private object GlassApi33Bridge {
         widthPx: Float,
         heightPx: Float,
         padPx: Float,
-        radiusPx: Float,
+        tlRadiusPx: Float,
+        trRadiusPx: Float,
+        brRadiusPx: Float,
+        blRadiusPx: Float,
         refractionHeightPx: Float,
         refractionAmountPx: Float,
         dispersion: Float,
@@ -634,13 +652,18 @@ private object GlassApi33Bridge {
         val halfW = (widthPx * 0.5f).coerceAtLeast(1f)
         val halfH = (heightPx * 0.5f).coerceAtLeast(1f)
         val minHalf = min(halfW, halfH)
-        val clampedRadius = radiusPx.coerceAtMost(minHalf)
         shader.setFloatUniform("bufferSize", paddedWidthPx, paddedHeightPx)
         shader.setFloatUniform("backdropBounds", backdropMinX, backdropMinY, backdropMaxX, backdropMaxY)
         shader.setFloatUniform("halfSize", halfW, halfH)
         shader.setFloatUniform("minHalf", minHalf)
         shader.setFloatUniform("offset", -padPx, -padPx)
-        shader.setFloatUniform("cornerRadii", clampedRadius, clampedRadius, clampedRadius, clampedRadius)
+        shader.setFloatUniform(
+            "cornerRadii",
+            tlRadiusPx.coerceAtMost(minHalf),
+            trRadiusPx.coerceAtMost(minHalf),
+            brRadiusPx.coerceAtMost(minHalf),
+            blRadiusPx.coerceAtMost(minHalf),
+        )
         shader.setFloatUniform("refractionHeight", refractionHeightPx.coerceIn(4f, minHalf))
         shader.setFloatUniform("refractionAmount", refractionAmountPx.coerceAtLeast(0f))
         shader.setFloatUniform("depthEffect", 1.0f)
@@ -731,13 +754,14 @@ fun Modifier.ferricLiquidGlass(
     saturation: Float = 1.55f,
     veilScale: Float = 0.76f,
     sharpDiagonals: Boolean = false,
+    shapeOverride: RoundedCornerShape? = null,
 ): Modifier = composed {
     val palette = LocalFerricPalette.current
     val backdrop = LocalBackdropState.current
     val useGlass = alwaysGlass || palette.isLiquidGlass
 
     if (!useGlass) {
-        val shape = RoundedCornerShape(cornerRadius)
+        val shape = shapeOverride ?: RoundedCornerShape(cornerRadius)
         return@composed this
             .clip(shape)
             .background(palette.surface)
@@ -747,7 +771,7 @@ fun Modifier.ferricLiquidGlass(
     val isHero = tier == GlassTier.HERO_LENS
     val glassLayer = if (isHero && backdrop != null) rememberGraphicsLayer() else null
     val cache = remember { GlassCache() }
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = shapeOverride ?: RoundedCornerShape(cornerRadius)
     val opacityNorm = palette.glassOpacity.coerceIn(0.20f, 0.95f)
     // Gentle linear range across 20%..95% frost slider so turning opacity up stays airy crystal
     // glass instead of turning into heavy near-opaque black.
@@ -861,23 +885,62 @@ fun Modifier.ferricLiquidGlass(
                 return@drawWithContent
             }
             val intSize = IntSize(w.roundToInt().coerceAtLeast(1), h.roundToInt().coerceAtLeast(1))
-            val radiusPx = min(cornerRadius.toPx(), min(w, h) * 0.5f)
+            val maxR = min(w, h) * 0.5f
+            val defaultR = min(cornerRadius.toPx(), maxR)
+            val isRtl = layoutDirection == LayoutDirection.Rtl
+            val topStartR = shapeOverride?.topStart?.toPx(size, this)?.coerceIn(0f, maxR) ?: defaultR
+            val topEndR = shapeOverride?.topEnd?.toPx(size, this)?.coerceIn(0f, maxR) ?: defaultR
+            val bottomEndR = shapeOverride?.bottomEnd?.toPx(size, this)?.coerceIn(0f, maxR) ?: defaultR
+            val bottomStartR = shapeOverride?.bottomStart?.toPx(size, this)?.coerceIn(0f, maxR) ?: defaultR
+            val tlR = if (isRtl) topEndR else topStartR
+            val trR = if (isRtl) topStartR else topEndR
+            val brR = if (isRtl) bottomStartR else bottomEndR
+            val blR = if (isRtl) bottomEndR else bottomStartR
+            val radiusPx = max(max(tlR, trR), max(brR, blR))
             val blurScale = (0.70f + opacityNorm * 0.40f).coerceIn(0.60f, 1.25f)
             val blurPx = (blurRadius.toPx() * blurScale).coerceIn(4f, 56f)
             val halfMinPx = min(w, h) * 0.5f
             val refHeightPx = refractionHeight.toPx().coerceAtMost(halfMinPx * 0.85f)
             val refAmountPx = refractionAmount.toPx().coerceAtMost(halfMinPx * 0.78f)
+            val rimStrokePx = (if (isHero) 1.05.dp else 0.85.dp).toPx()
+            val inset = rimStrokePx * 0.5f
 
-            if (cache.cachedPathSize != size || cache.cachedPathRadius != radiusPx) {
+            if (cache.cachedPathSize != size ||
+                cache.cachedPathTl != tlR ||
+                cache.cachedPathTr != trR ||
+                cache.cachedPathBr != brR ||
+                cache.cachedPathBl != blR ||
+                cache.cachedRimInset != inset
+            ) {
                 cache.cachedPath.reset()
                 cache.cachedPath.addRoundRect(
                     RoundRect(
                         rect = Rect(Offset.Zero, size),
-                        cornerRadius = CornerRadius(radiusPx, radiusPx),
+                        topLeft = CornerRadius(tlR, tlR),
+                        topRight = CornerRadius(trR, trR),
+                        bottomRight = CornerRadius(brR, brR),
+                        bottomLeft = CornerRadius(blR, blR),
+                    ),
+                )
+                cache.cachedRimPath.reset()
+                cache.cachedRimPath.addRoundRect(
+                    RoundRect(
+                        rect = Rect(
+                            Offset(inset, inset),
+                            Size((w - rimStrokePx).coerceAtLeast(0f), (h - rimStrokePx).coerceAtLeast(0f)),
+                        ),
+                        topLeft = CornerRadius((tlR - inset).coerceAtLeast(0f), (tlR - inset).coerceAtLeast(0f)),
+                        topRight = CornerRadius((trR - inset).coerceAtLeast(0f), (trR - inset).coerceAtLeast(0f)),
+                        bottomRight = CornerRadius((brR - inset).coerceAtLeast(0f), (brR - inset).coerceAtLeast(0f)),
+                        bottomLeft = CornerRadius((blR - inset).coerceAtLeast(0f), (blR - inset).coerceAtLeast(0f)),
                     ),
                 )
                 cache.cachedPathSize = size
-                cache.cachedPathRadius = radiusPx
+                cache.cachedPathTl = tlR
+                cache.cachedPathTr = trR
+                cache.cachedPathBr = brR
+                cache.cachedPathBl = blR
+                cache.cachedRimInset = inset
             }
 
             val rimGeometryDirty = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && (
@@ -931,6 +994,10 @@ fun Modifier.ferricLiquidGlass(
                     abs(cache.lastBMaxX - bMaxX) > 0.5f ||
                     abs(cache.lastBMaxY - bMaxY) > 0.5f ||
                     abs(cache.lastRadiusPx - radiusPx) > 0.25f ||
+                    abs(cache.lastTlRadiusPx - tlR) > 0.25f ||
+                    abs(cache.lastTrRadiusPx - trR) > 0.25f ||
+                    abs(cache.lastBrRadiusPx - brR) > 0.25f ||
+                    abs(cache.lastBlRadiusPx - blR) > 0.25f ||
                     abs(cache.lastBlurPx - blurPx) > 0.35f ||
                     abs(cache.lastSaturation - saturation) > 0.02f ||
                     abs(cache.lastRefractionHeightPx - refHeightPx) > 0.25f ||
@@ -947,6 +1014,10 @@ fun Modifier.ferricLiquidGlass(
                     cache.lastBMaxX = bMaxX
                     cache.lastBMaxY = bMaxY
                     cache.lastRadiusPx = radiusPx
+                    cache.lastTlRadiusPx = tlR
+                    cache.lastTrRadiusPx = trR
+                    cache.lastBrRadiusPx = brR
+                    cache.lastBlRadiusPx = blR
                     cache.lastBlurPx = blurPx
                     cache.lastSaturation = saturation
                     cache.lastRefractionHeightPx = refHeightPx
@@ -965,7 +1036,10 @@ fun Modifier.ferricLiquidGlass(
                         widthPx = w,
                         heightPx = h,
                         padPx = padF,
-                        radiusPx = radiusPx,
+                        tlRadiusPx = tlR,
+                        trRadiusPx = trR,
+                        brRadiusPx = brR,
+                        blRadiusPx = blR,
                         blurPx = blurPx,
                         saturation = saturation,
                         refractionHeightPx = refHeightPx,
@@ -1071,8 +1145,6 @@ fun Modifier.ferricLiquidGlass(
             }
 
             // Crisp 45-degree specular rim highlight drawn AFTER content so child backgrounds never hide it.
-            val rimStrokePx = (if (isHero) 1.05.dp else 0.85.dp).toPx()
-            val inset = rimStrokePx * 0.5f
             val rimBrush = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 cache.cachedRimBrush ?: rimStrokeBrush
             } else {
@@ -1083,17 +1155,26 @@ fun Modifier.ferricLiquidGlass(
             } else {
                 BlendMode.SrcOver
             }
-            drawRoundRect(
-                brush = rimBrush,
-                topLeft = Offset(inset, inset),
-                size = Size((w - rimStrokePx).coerceAtLeast(0f), (h - rimStrokePx).coerceAtLeast(0f)),
-                cornerRadius = CornerRadius(
-                    (radiusPx - inset).coerceAtLeast(0f),
-                    (radiusPx - inset).coerceAtLeast(0f),
-                ),
-                style = Stroke(width = rimStrokePx),
-                blendMode = rimBlend,
-            )
+            if (shapeOverride != null) {
+                drawPath(
+                    path = cache.cachedRimPath,
+                    brush = rimBrush,
+                    style = Stroke(width = rimStrokePx),
+                    blendMode = rimBlend,
+                )
+            } else {
+                drawRoundRect(
+                    brush = rimBrush,
+                    topLeft = Offset(inset, inset),
+                    size = Size((w - rimStrokePx).coerceAtLeast(0f), (h - rimStrokePx).coerceAtLeast(0f)),
+                    cornerRadius = CornerRadius(
+                        (radiusPx - inset).coerceAtLeast(0f),
+                        (radiusPx - inset).coerceAtLeast(0f),
+                    ),
+                    style = Stroke(width = rimStrokePx),
+                    blendMode = rimBlend,
+                )
+            }
         }
         .clip(shape)
 }
@@ -1349,8 +1430,13 @@ private fun FerricSheetWindowItem(
                         Modifier.reportSeasonalLedge(
                             id = "sheet_card",
                             cornerRadius = sheetCorner,
-                            yOffsetProvider = { offsetY.value },
-                            alphaProvider = { scrimAlpha.value },
+                            yOffsetProvider = {
+                                val curY = offsetY.value
+                                val dragFrac = (curY / sheetHeightPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                val sc = sheetScale.value * (1f - dragFrac * 0.022f)
+                                curY + sheetHeightPx * (1f - sc) * 0.5f
+                            },
+                            alphaProvider = { if (isClosing) 0f else scrimAlpha.value },
                         )
                     } else {
                         Modifier
@@ -1434,7 +1520,7 @@ private fun FerricSheetWindowItem(
                                     .height(4.dp)
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(
-                                        if (palette.isLiquidGlass) {
+                                        if (palette.isLiquidGlass && !palette.isLight) {
                                             Color.White.copy(alpha = if (isDraggingSheet) 0.86f else 0.62f)
                                         } else {
                                             palette.textSecondary.copy(alpha = if (isDraggingSheet) 0.72f else 0.45f)
@@ -1591,7 +1677,13 @@ fun FerricModalBottomSheet(
                                     .width(40.dp)
                                     .height(4.dp)
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(Color.White.copy(alpha = 0.56f)),
+                                    .background(
+                                        if (!palette.isLight) {
+                                            Color.White.copy(alpha = 0.56f)
+                                        } else {
+                                            palette.textSecondary.copy(alpha = 0.45f)
+                                        },
+                                    ),
                             )
                         }
                         content()
@@ -1634,7 +1726,7 @@ fun FerricChoicePill(
     )
     val textColor by animateColorAsState(
         targetValue = if (selected) {
-            if (palette.isLight) Color.White else Color.Black
+            palette.onAccent
         } else {
             palette.textPrimary
         },

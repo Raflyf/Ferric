@@ -88,6 +88,7 @@ pub enum SpotifyTarget {
     Playlist(String),
     Album(String),
     Track(String),
+    Artist(String),
 }
 
 impl SpotifyTarget {
@@ -96,12 +97,13 @@ impl SpotifyTarget {
             Self::Playlist(_) => "playlist",
             Self::Album(_) => "album",
             Self::Track(_) => "track",
+            Self::Artist(_) => "artist",
         }
     }
 
     fn id(&self) -> &str {
         match self {
-            Self::Playlist(id) | Self::Album(id) | Self::Track(id) => id,
+            Self::Playlist(id) | Self::Album(id) | Self::Track(id) | Self::Artist(id) => id,
         }
     }
 }
@@ -120,6 +122,7 @@ pub fn parse_spotify_target(raw: &str) -> Option<SpotifyTarget> {
             "playlist" => Some(SpotifyTarget::Playlist(id.to_string())),
             "album" => Some(SpotifyTarget::Album(id.to_string())),
             "track" => Some(SpotifyTarget::Track(id.to_string())),
+            "artist" => Some(SpotifyTarget::Artist(id.to_string())),
             _ => None,
         };
     }
@@ -136,6 +139,7 @@ pub fn parse_spotify_target(raw: &str) -> Option<SpotifyTarget> {
             "playlist" => return Some(SpotifyTarget::Playlist(id.to_string())),
             "album" => return Some(SpotifyTarget::Album(id.to_string())),
             "track" => return Some(SpotifyTarget::Track(id.to_string())),
+            "artist" => return Some(SpotifyTarget::Artist(id.to_string())),
             _ => {}
         }
     }
@@ -157,8 +161,12 @@ pub fn import_spotify_public_url(raw_url: &str) -> ProviderResult<(Playlist, Vec
         target.id()
     );
     let html = fetch_text(&embed_url)?;
-    if let Ok(parsed) = parse_spotify_embed_html(&target, &html) {
-        return Ok(parsed);
+    let embed_err = match parse_spotify_embed_html(&target, &html) {
+        Ok(parsed) => return Ok(parsed),
+        Err(err) => err,
+    };
+    if !matches!(target, SpotifyTarget::Track(_)) {
+        return Err(embed_err);
     }
 
     // Fallback: Spotify public oEmbed endpoint for basic title metadata
@@ -315,7 +323,7 @@ pub fn parse_spotify_embed_html(
                 liked: false,
             });
         }
-    } else if !container_name.is_empty() {
+    } else if !container_name.is_empty() && matches!(target, SpotifyTarget::Track(_)) {
         let artists: String = entity
             .get("artists")
             .and_then(Value::as_array)

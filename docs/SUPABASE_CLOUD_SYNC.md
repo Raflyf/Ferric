@@ -8,7 +8,7 @@ Ferric persists `play_history` (annual **Year in Sound / Wrapped** recap data) t
    - Client binaries ship **only** the public project URL (`https://glycwcshkeujrfaqxzrj.supabase.co`) and the public publishable key (`sb_publishable_...`), with optional `FERRIC_SUPABASE_URL` / `FERRIC_SUPABASE_PUBLISHABLE_KEY` overrides.
    - `service_role` / `sb_secret_...` keys NEVER leave Supabase's server-side Edge Function environment (`Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")`).
 2. **Fail-Closed PostgreSQL Row Level Security:**
-   - [20261227_ferric_play_history.sql](../supabase/migrations/20261227_ferric_play_history.sql) enables RLS and runs `REVOKE ALL` from `PUBLIC`, `anon`, and `authenticated` on all tables and RPC functions.
+   - [20261227000100_ferric_play_history.sql](../supabase/migrations/20261227000100_ferric_play_history.sql) through [20261227000500_ferric_social_v2_security_hardening.sql](../supabase/migrations/20261227000500_ferric_social_v2_security_hardening.sql) enable RLS and run `REVOKE ALL` from `PUBLIC`, `anon`, and `authenticated` on all tables and RPC functions.
    - Direct PostgREST table access using `sb_publishable_...` returns `401`/`403` (zero data exposure).
    - Only the verified Edge Function (`ferric-recap-sync`) executing under `service_role` can read or write history rows.
 3. **Cryptographic Account & Guest Verification (`ferric-recap-sync`):**
@@ -24,7 +24,7 @@ Ferric persists `play_history` (annual **Year in Sound / Wrapped** recap data) t
      3. Pulls all prior cloud plays for that Spotify/YTM account from other devices or past installs.
 5. **Idempotent Incremental Sync & Guardrails:**
    - Primary key `(owner_account, event_uid)` deduplicates plays across devices, Connect P2P, `.ferric-history.json` imports, and Supabase pushes (`GREATEST(listened_ms)` + blank metadata backfill).
-   - Hard server limits: 512 KB max request body, 120 events/push batch, 50,000 rows/account cap (updates to existing `event_uid`s remain allowed), and 240 requests/hour/account rate limiting via `ferric_check_sync_rate_limit`.
+   - Hard server limits: 512 KB max request body, 120 events/push batch, 50,000 rows/account cap (updates to existing `event_uid`s remain allowed), and 1,200 authenticated requests/hour/account rate limiting via `ferric_check_sync_rate_limit` (plus `auth` caps of 240/hour/account and 120/hour/IP for Spotify/YTM or 40/hour/IP for Guest).
    - Offline / unreachable / paused Supabase never blocks playback or Spotify/YTM login.
 
 ## One-Time Activation Checklist (Supabase Dashboard)
@@ -38,8 +38,12 @@ If a `sb_secret_...` key was ever pasted into chat, logs, or notes:
 
 ### Step 2 — Run the SQL Migrations
 1. Open **SQL Editor -> New query** in the Supabase Dashboard.
-2. Copy the entire contents of [supabase/migrations/20261227_ferric_play_history.sql](../supabase/migrations/20261227_ferric_play_history.sql) and click **Run** (`Success. No rows returned`).
-3. Run a second query with the entire contents of [supabase/migrations/20261227_ferric_social.sql](../supabase/migrations/20261227_ferric_social.sql) and a third query with [supabase/migrations/20261227_ferric_social_chat_v2.sql](../supabase/migrations/20261227_ferric_social_chat_v2.sql) to enable **Ferric Social** (public profiles, mutual friends & follows, Friend Activity presence, shared playlists, Ferric Blend, Ferric Jam rooms, and full Spotify-grade Messages with Group Chats, Message Requests, and Reactions).
+2. Run each migration in order (all idempotent):
+   1. [supabase/migrations/20261227000100_ferric_play_history.sql](../supabase/migrations/20261227000100_ferric_play_history.sql)
+   2. [supabase/migrations/20261227000200_ferric_social.sql](../supabase/migrations/20261227000200_ferric_social.sql)
+   3. [supabase/migrations/20261227000300_ferric_social_chat_v2.sql](../supabase/migrations/20261227000300_ferric_social_chat_v2.sql)
+   4. [supabase/migrations/20261227000400_ferric_social_perf_hardening.sql](../supabase/migrations/20261227000400_ferric_social_perf_hardening.sql)
+   5. [supabase/migrations/20261227000500_ferric_social_v2_security_hardening.sql](../supabase/migrations/20261227000500_ferric_social_v2_security_hardening.sql)
 
 ### Step 3 — Deploy the `ferric-recap-sync` Edge Function
 Either via **Supabase Dashboard -> Edge Functions**:

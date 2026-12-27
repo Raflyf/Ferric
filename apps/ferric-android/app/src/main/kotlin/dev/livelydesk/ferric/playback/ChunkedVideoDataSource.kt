@@ -141,6 +141,8 @@ internal class ChunkedVideoDataSource(
             }
         } else if (knownTotalResourceSize != C.LENGTH_UNSET.toLong()) {
             (knownTotalResourceSize - baseSpec.position).coerceAtLeast(0L)
+        } else if (chunkingActive) {
+            C.LENGTH_UNSET.toLong()
         } else {
             upstreamLen
         }

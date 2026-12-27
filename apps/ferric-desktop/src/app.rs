@@ -218,7 +218,7 @@ live_design! {
                 let modal_acr_dark = clamp(self.tint_col.xyz * 0.92 + vec3(0.045, 0.048, 0.062), 0.0, 1.0);
                 let modal_acr_rgb = mix(modal_acr_dark, vec3(0.955, 0.935, 0.895), self.light_mode);
                 let modal_acr_a = 0.58 + 0.16 * self.light_mode;
-                let modal_acr_fill = vec4(modal_acr_rgb * modal_acr_a, modal_acr_a);
+                let modal_acr_fill = vec4(modal_acr_rgb, modal_acr_a);
                 let acrylic_fill = mix(card_acr_fill, modal_acr_fill, self.modal_mode);
                 sdf.fill_keep(mix(solid_fill, acrylic_fill, self.acrylic_on));
                 let solid_border = mix(self.border_col, vec4(0.80, 0.76, 0.69, 1.0), self.light_mode);
@@ -4711,7 +4711,7 @@ live_design! {
                                         let a = clamp(self.acrylic_opacity * 0.72 + 0.20, 0.48, 0.90);
                                         let lift = mix(vec3(0.055, 0.058, 0.068), vec3(-0.04, -0.04, -0.04), self.light_mode);
                                         let glass = clamp(self.acrylic_tint.xyz + lift, 0.0, 1.0);
-                                        sdf.fill_keep(vec4(glass * a, a));
+                                        sdf.fill_keep(vec4(glass, a));
                                         sdf.stroke(vec4(ink, 0.18 + 0.08 * self.light_mode), 1.0);
                                     } else {
                                         let solid_fill = vec4(clamp(mix(self.surface_col.xyz * 1.15 + vec3(0.02, 0.02, 0.024), self.surface_col.xyz, self.light_mode), 0.0, 1.0), 0.96);
@@ -6355,6 +6355,7 @@ impl App {
             && self.fs_video_morph_t >= 0.96
             && !self.cmdk_open
             && !self.social_open
+            && !self.recap_open
             && !self.track_menu_open
             && !self.quality_menu_open
             && !self.update_popup_visible
@@ -6385,6 +6386,7 @@ impl App {
             || self.fs_video_morph_t < 0.96
             || self.cmdk_open
             || self.social_open
+            || self.recap_open
             || self.track_menu_open
             || self.quality_menu_open
             || self.update_popup_visible
@@ -7777,6 +7779,131 @@ impl App {
             self.ui
                 .label(lid)
                 .apply_over(cx, live! { draw_text: { color: (accent) } });
+        }
+        let blend_hdr_col = if pal.is_light {
+            vec4(0.08, 0.50, 0.24, 1.0)
+        } else {
+            vec4(0.56, 0.94, 0.64, 1.0)
+        };
+        self.ui
+            .label(id!(social_blend_hdr_lbl))
+            .apply_over(cx, live! { draw_text: { color: (blend_hdr_col) } });
+        self.ui
+            .view(id!(qm_div_1))
+            .apply_over(cx, live! { draw_bg: { color: (modal_border) } });
+        let prim_fg = if pal.is_light {
+            vec4(1.0, 1.0, 1.0, 1.0)
+        } else {
+            vec4(0.035, 0.035, 0.051, 1.0)
+        };
+        for pbtn_id in [
+            id!(social_feed_open_chat_btn),
+            id!(social_req_accept_btn),
+            id!(social_msg_send_btn),
+            id!(social_search_btn),
+            id!(social_prof_follow_btn),
+            id!(social_blend_play_btn),
+            id!(social_jam_create_btn),
+            id!(social_jam_sync_push_btn),
+            id!(social_save_profile_btn),
+            id!(social_pub_btn),
+        ] {
+            self.ui.button(pbtn_id).apply_over(
+                cx,
+                live! {
+                    draw_bg: { light_mode: (lm) }
+                    draw_text: { color: (prim_fg), color_hover: (prim_fg), color_focus: (prim_fg), color_down: (prim_fg) }
+                },
+            );
+        }
+        let text_muted = rgba_to_vec4(pal.text_muted);
+        let inp_bg = if self.theme.acrylic_enabled {
+            if pal.is_light {
+                vec4(0.95, 0.93, 0.89, 0.62)
+            } else {
+                vec4(
+                    acrylic_tint.x * 0.55 + 0.04,
+                    acrylic_tint.y * 0.55 + 0.04,
+                    acrylic_tint.z * 0.55 + 0.055,
+                    0.44,
+                )
+            }
+        } else if pal.is_light {
+            vec4(0.88, 0.85, 0.79, 1.0)
+        } else {
+            vec4(0.055, 0.058, 0.075, 1.0)
+        };
+        let inp_hov = if self.theme.acrylic_enabled {
+            if pal.is_light {
+                vec4(0.97, 0.95, 0.91, 0.74)
+            } else {
+                vec4(
+                    acrylic_tint.x * 0.65 + 0.06,
+                    acrylic_tint.y * 0.65 + 0.06,
+                    acrylic_tint.z * 0.65 + 0.08,
+                    0.56,
+                )
+            }
+        } else if pal.is_light {
+            vec4(0.92, 0.89, 0.84, 1.0)
+        } else {
+            vec4(0.075, 0.078, 0.10, 1.0)
+        };
+        let inp_foc = if self.theme.acrylic_enabled {
+            if pal.is_light {
+                vec4(0.98, 0.96, 0.93, 0.84)
+            } else {
+                vec4(
+                    acrylic_tint.x * 0.7 + 0.07,
+                    acrylic_tint.y * 0.7 + 0.07,
+                    acrylic_tint.z * 0.7 + 0.09,
+                    0.68,
+                )
+            }
+        } else if pal.is_light {
+            vec4(0.96, 0.94, 0.90, 1.0)
+        } else {
+            vec4(0.085, 0.088, 0.115, 1.0)
+        };
+        let sel_col = vec4(accent.x, accent.y, accent.z, 0.32);
+        for inp_id in [
+            id!(cmdk_input),
+            id!(tm_new_pl_input),
+            id!(social_chat_new_peer_input),
+            id!(social_chat_grp_name_input),
+            id!(social_chat_grp_members_input),
+            id!(social_grp_add_input),
+            id!(social_msg_body_input),
+            id!(social_search_input),
+            id!(social_jam_name_input),
+            id!(social_jam_code_input),
+            id!(social_edit_handle_input),
+            id!(social_edit_name_input),
+            id!(social_edit_bio_input),
+            id!(social_edit_spotify_input),
+        ] {
+            self.ui.text_input(inp_id).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        color: (inp_bg),
+                        color_empty: (inp_bg),
+                        color_hover: (inp_hov),
+                        color_focus: (inp_foc),
+                        border_color_1: (modal_border),
+                        border_color_2: (modal_border),
+                        border_color_1_empty: (modal_border),
+                        border_color_2_empty: (modal_border),
+                        border_color_1_hover: (modal_border),
+                        border_color_2_hover: (modal_border),
+                        border_color_1_focus: (accent),
+                        border_color_2_focus: (accent)
+                    }
+                    draw_text: { color: (text_primary), color_empty: (text_muted) }
+                    draw_cursor: { color: (accent) }
+                    draw_selection: { color: (sel_col), color_hover: (sel_col), color_focus: (sel_col) }
+                },
+            );
         }
         let recap_btn_surface = vec4(1.0, 1.0, 1.0, 0.12);
         let recap_btn_border = vec4(1.0, 1.0, 1.0, 0.24);
@@ -9188,6 +9315,18 @@ impl App {
             id!(discord_client_id_input),
             id!(cmdk_input),
             id!(tm_new_pl_input),
+            id!(social_chat_new_peer_input),
+            id!(social_chat_grp_name_input),
+            id!(social_chat_grp_members_input),
+            id!(social_grp_add_input),
+            id!(social_msg_body_input),
+            id!(social_search_input),
+            id!(social_jam_name_input),
+            id!(social_jam_code_input),
+            id!(social_edit_handle_input),
+            id!(social_edit_name_input),
+            id!(social_edit_bio_input),
+            id!(social_edit_spotify_input),
         ] {
             self.ui.text_input(iid).apply_over(
                 cx,
@@ -11918,6 +12057,7 @@ impl App {
         self.recap_open = true;
         self.apply_modal_theme_live(cx);
         self.ui.view(id!(recap_modal)).set_visible(cx, true);
+        self.sync_video_bounds(cx);
         self.render_recap_slide(cx);
     }
 
@@ -11927,6 +12067,7 @@ impl App {
             .ferric_recap_stage(id!(recap_stage))
             .set_state(cx, false, self.recap_slide, false);
         self.ui.view(id!(recap_modal)).set_visible(cx, false);
+        self.sync_video_bounds(cx);
     }
 
     fn social_auth_pair(
@@ -11955,6 +12096,7 @@ impl App {
         self.social_open = true;
         self.apply_modal_theme_live(cx);
         self.ui.view(id!(social_modal)).set_visible(cx, true);
+        self.sync_video_bounds(cx);
         self.render_social_modal(cx);
         self.spawn_social_refresh_all();
     }
@@ -11966,8 +12108,7 @@ impl App {
         self.sync_video_bounds(cx);
     }
 
-    fn spawn_social_refresh_all(&self) {
-        self.spawn_social_me();
+    fn spawn_social_secondary_refresh(&self) {
         self.spawn_social_feed();
         self.spawn_social_inbox();
         if let Some(gid) = &self.social_active_group_id {
@@ -11980,6 +12121,15 @@ impl App {
         }
         if let Some(jam) = &self.social_jam {
             self.spawn_social_jam_state(jam.room_code.clone());
+        }
+    }
+
+    fn spawn_social_refresh_all(&self) {
+        // When no cached cloud_sync_session exists yet, authenticate once via `social_me`
+        // before fanning out feed/inbox/search so cold open never triggers an auth burst.
+        self.spawn_social_me();
+        if self.cloud_sync_session.is_some() {
+            self.spawn_social_secondary_refresh();
         }
     }
 
@@ -12162,23 +12312,30 @@ impl App {
     }
 
     fn maybe_poll_social_live(&mut self) {
-        if !self.social_open {
+        if !self.social_open || self.is_window_hidden_now() || self.cloud_sync_session.is_none() {
+            return;
+        }
+        if self
+            .social_auth_error_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
             return;
         }
         let cooled = self
             .last_social_poll_at
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(4));
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
         if !cooled {
             return;
         }
         self.last_social_poll_at = Some(Instant::now());
         match self.social_tab {
             1 => {
-                self.spawn_social_inbox();
                 if let Some(gid) = &self.social_active_group_id {
-                    self.spawn_social_thread(None, Some(gid.clone()), true);
+                    self.spawn_social_thread(None, Some(gid.clone()), false);
                 } else if let Some(peer) = &self.social_active_peer {
-                    self.spawn_social_thread(Some(peer.clone()), None, true);
+                    self.spawn_social_thread(Some(peer.clone()), None, false);
+                } else {
+                    self.spawn_social_inbox();
                 }
             }
             3 => {
@@ -12492,29 +12649,39 @@ impl App {
                     );
                 if !res.profiles.is_empty()
                     && let Some((proof, cached)) = social_auth
-                    && let Ok((_, ferric_profiles)) =
-                        ferric_providers::social::social_search_profiles(&proof, cached, "")
                 {
-                    let by_sp_id: std::collections::HashMap<String, _> = ferric_profiles
+                    let sp_ids: Vec<String> = res
+                        .profiles
                         .iter()
-                        .filter_map(|p| {
-                            p.spotify_user_id
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(|id| (id.to_ascii_lowercase(), p))
-                        })
+                        .map(|p| p.user_id.clone())
+                        .take(100)
                         .collect();
-                    for item in &mut res.profiles {
-                        if let Some(fp) = by_sp_id.get(&item.user_id.to_ascii_lowercase()) {
-                            item.matched_ferric_handle = Some(fp.handle.clone());
-                            item.matched_ferric_display_name = Some(fp.display_name.clone());
-                            item.matched_ferric_is_following = fp.is_following;
-                            item.matched_ferric_is_friend = fp.is_friend;
+                    if let Ok((_, ferric_profiles)) =
+                        ferric_providers::social::social_match_spotify_users(
+                            &proof, cached, &sp_ids,
+                        )
+                    {
+                        let by_sp_id: std::collections::HashMap<String, _> = ferric_profiles
+                            .iter()
+                            .filter_map(|p| {
+                                p.spotify_user_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|id| (id.to_ascii_lowercase(), p))
+                            })
+                            .collect();
+                        for item in &mut res.profiles {
+                            if let Some(fp) = by_sp_id.get(&item.user_id.to_ascii_lowercase()) {
+                                item.matched_ferric_handle = Some(fp.handle.clone());
+                                item.matched_ferric_display_name = Some(fp.display_name.clone());
+                                item.matched_ferric_is_following = fp.is_following;
+                                item.matched_ferric_is_friend = fp.is_friend;
+                            }
                         }
+                        res.profiles
+                            .sort_by_key(|u| std::cmp::Reverse(u.matched_ferric_handle.is_some()));
                     }
-                    res.profiles
-                        .sort_by_key(|u| std::cmp::Reverse(u.matched_ferric_handle.is_some()));
                 }
                 let _ = tx.send(BgMessage::SpotifyFollowsLoaded {
                     label,
@@ -21636,6 +21803,7 @@ impl App {
                 BgMessage::SocialMeLoaded(res) => match res {
                     Ok(boxed) => {
                         let (sess, bundle) = *boxed;
+                        let was_unauthenticated = self.cloud_sync_session.is_none();
                         self.cloud_sync_session = Some(sess);
                         self.social_auth_error = None;
                         self.social_auth_error_at = None;
@@ -21655,6 +21823,9 @@ impl App {
                             .text_input(id!(social_edit_spotify_input))
                             .set_text(cx, bundle.profile.spotify_user_id.as_deref().unwrap_or(""));
                         self.social_me = Some(bundle);
+                        if was_unauthenticated {
+                            self.spawn_social_secondary_refresh();
+                        }
                         if self.social_open {
                             self.render_social_modal(cx);
                         }

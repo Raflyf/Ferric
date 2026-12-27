@@ -574,6 +574,28 @@ pub fn social_search_profiles(
     Ok((session, env.profiles))
 }
 
+/// Match up to 100 Spotify user IDs directly against public Ferric Social profiles.
+pub fn social_match_spotify_users(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    spotify_user_ids: &[String],
+) -> ProviderResult<(CloudSyncSession, Vec<SocialProfileSummary>)> {
+    let ids: Vec<&str> = spotify_user_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(100)
+        .collect();
+    let (session, env): (_, ProfilesEnvelope) = call_social_authed(
+        proof,
+        cached,
+        "social_search_profiles",
+        &json!({ "action": "social_search_profiles", "spotify_user_ids": ids }),
+    )?;
+    Ok((session, env.profiles))
+}
+
 pub fn social_get_profile(
     proof: &CloudAuthProof,
     cached: Option<CloudSyncSession>,

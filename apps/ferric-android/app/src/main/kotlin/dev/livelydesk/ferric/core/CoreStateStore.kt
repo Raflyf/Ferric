@@ -821,7 +821,9 @@ class CoreStateStore(private val appContext: Context) {
             FerricWidgetUpdater.updateAll(appContext, _uiState.value)
             if (track != null && track.id != prevId) {
                 extractCoverShadeAsync(track.thumbnailUrl)
-                runCatching { core?.socialUpdatePresence(track, true, 0uL) }
+                scope.launch(Dispatchers.IO) {
+                    runCatching { core?.socialUpdatePresence(track, true, 0uL) }
+                }
                 _uiState.update {
                     it.copy(
                         lyricsState = FfiLyricsState(
@@ -1161,7 +1163,7 @@ class CoreStateStore(private val appContext: Context) {
                 }
                 handle.loadHome(forceRefresh = false, moodIdx = null)
                 triggerStartupUpdateCheckIfEnabled(handle)
-            } catch (err: Exception) {
+            } catch (err: Throwable) {
                 if (err is kotlinx.coroutines.CancellationException) throw err
                 _uiState.update { it.copy(statusMessage = "Init failed: ${err.message}") }
             }
@@ -1190,7 +1192,8 @@ class CoreStateStore(private val appContext: Context) {
                     registerConnectNetworkCallback()
                 }
                 created
-            } catch (err: Exception) {
+            } catch (err: Throwable) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
                 _uiState.update { it.copy(statusMessage = "Rust core failed: ${err.message}") }
                 null
             }
@@ -1202,7 +1205,8 @@ class CoreStateStore(private val appContext: Context) {
         return try {
             handle.ensureAudioStarted()
             true
-        } catch (err: Exception) {
+        } catch (err: Throwable) {
+            if (err is kotlinx.coroutines.CancellationException) throw err
             _uiState.update { it.copy(statusMessage = "Audio start failed: ${err.message}") }
             false
         }
@@ -3048,6 +3052,10 @@ class CoreStateStore(private val appContext: Context) {
 
     // --- Ferric Social Native (Supabase) & Spotify-Native Social ---
 
+    private val socialSilentPollInFlight = AtomicBoolean(false)
+    @Volatile
+    private var socialPollBackoffUntilMs: Long = 0L
+
     fun refreshSocialAll() {
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
@@ -3055,6 +3063,20 @@ class CoreStateStore(private val appContext: Context) {
             val meRes = runCatching { handle.socialMe() }
             val me = meRes.getOrNull()
             val authErr = if (me == null) meRes.exceptionOrNull()?.message else null
+            if (me == null) {
+                val msg = authErr.orEmpty()
+                if (msg.contains("401") || msg.contains("429")) {
+                    socialPollBackoffUntilMs = System.currentTimeMillis() + 60_000L
+                }
+                _socialState.update { prev ->
+                    prev.copy(
+                        isLoading = false,
+                        authError = authErr ?: prev.authError,
+                    )
+                }
+                return@launch
+            }
+            socialPollBackoffUntilMs = 0L
             val feed = runCatching { handle.socialFeed() }.getOrNull()
             val inbox = runCatching { handle.socialInbox() }.getOrNull()
             val friends = runCatching { handle.socialListFriends(null) }.getOrNull()
@@ -3080,37 +3102,59 @@ class CoreStateStore(private val appContext: Context) {
             _socialState.update { prev ->
                 prev.copy(
                     isLoading = false,
-                    myProfile = me ?: prev.myProfile,
+                    myProfile = me,
                     feed = feed ?: prev.feed,
                     inbox = inbox ?: prev.inbox,
                     friends = friends ?: prev.friends,
                     activeThread = refreshedThread ?: prev.activeThread,
                     searchResults = people ?: prev.searchResults,
                     activeJam = refreshedJam ?: prev.activeJam,
-                    authError = if (me != null) null else authErr ?: prev.authError,
+                    authError = null,
                 )
             }
         }
     }
 
     fun refreshSocialInboxAndThreadSilent() {
+        if (!appForeground.get()) return
+        if (System.currentTimeMillis() < socialPollBackoffUntilMs) return
+        if (!socialSilentPollInFlight.compareAndSet(false, true)) return
         scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
-            val snap = _socialState.value
-            val inbox = runCatching { handle.socialInbox() }.getOrNull()
-            val thread = when {
-                !snap.activeGroupId.isNullOrBlank() ->
-                    runCatching { handle.socialThreadMessages(null, snap.activeGroupId, true) }.getOrNull()
-                !snap.activePeerHandle.isNullOrBlank() ->
-                    runCatching { handle.socialThreadMessages(snap.activePeerHandle, null, true) }.getOrNull()
-                else -> null
-            }
-            _socialState.update { prev ->
-                val sameThread = prev.activeGroupId == snap.activeGroupId && prev.activePeerHandle == snap.activePeerHandle
-                prev.copy(
-                    inbox = inbox ?: prev.inbox,
-                    activeThread = if (sameThread && thread != null) thread else prev.activeThread,
-                )
+            try {
+                val handle = getOrCreateCore() ?: return@launch
+                val snap = _socialState.value
+                val inThread = !snap.activeGroupId.isNullOrBlank() || !snap.activePeerHandle.isNullOrBlank()
+                if (inThread) {
+                    val threadRes = when {
+                        !snap.activeGroupId.isNullOrBlank() ->
+                            runCatching { handle.socialThreadMessages(null, snap.activeGroupId, false) }
+                        else ->
+                            runCatching { handle.socialThreadMessages(snap.activePeerHandle, null, false) }
+                    }
+                    threadRes.onSuccess { thread ->
+                        _socialState.update { prev ->
+                            val sameThread = prev.activeGroupId == snap.activeGroupId && prev.activePeerHandle == snap.activePeerHandle
+                            if (sameThread) prev.copy(activeThread = thread) else prev
+                        }
+                    }.onFailure { err ->
+                        val msg = err.message.orEmpty()
+                        if (msg.contains("401") || msg.contains("429")) {
+                            socialPollBackoffUntilMs = System.currentTimeMillis() + 60_000L
+                        }
+                    }
+                } else {
+                    val inboxRes = runCatching { handle.socialInbox() }
+                    inboxRes.onSuccess { inbox ->
+                        _socialState.update { prev -> prev.copy(inbox = inbox) }
+                    }.onFailure { err ->
+                        val msg = err.message.orEmpty()
+                        if (msg.contains("401") || msg.contains("429")) {
+                            socialPollBackoffUntilMs = System.currentTimeMillis() + 60_000L
+                        }
+                    }
+                }
+            } finally {
+                socialSilentPollInFlight.set(false)
             }
         }
     }
@@ -3404,6 +3448,9 @@ class CoreStateStore(private val appContext: Context) {
                             isLoading = false,
                             selectedProfile = null,
                             activeBlend = null,
+                            followListTitle = null,
+                            followListKind = null,
+                            followListProfiles = emptyList(),
                             spotifyProfile = prof,
                         )
                     }

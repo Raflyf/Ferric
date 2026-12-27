@@ -4,7 +4,11 @@ import dev.livelydesk.ferric.ui.components.ambientEffectLabel
 import dev.livelydesk.ferric.ui.components.effectiveAmbientEffect
 import dev.livelydesk.ferric.ui.components.formatSeasonalPreviewSubtitle
 import dev.livelydesk.ferric.ui.components.resolveSeasonalAmbientEffect
+import dev.livelydesk.ferric.ui.components.seasonalEdgeTaper
+import dev.livelydesk.ferric.ui.screens.computeSocialPublishedPlaylistId
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SeasonalAmbientTest {
@@ -46,5 +50,26 @@ class SeasonalAmbientTest {
             "100% Snow · 100% · 1.8x",
             formatSeasonalPreviewSubtitle("100% Snow", 1.4f, 2.5f),
         )
+    }
+
+    @Test
+    fun snowLedgeEdgeTaperIsFiniteAcrossAllBinsIncludingEndPoint() {
+        for (b in 0 until 24) {
+            val u = b.toFloat() / 23f
+            val snowTaper = seasonalEdgeTaper(u, 0.28f)
+            val meteorFade = seasonalEdgeTaper(u, 0.75f)
+            assertTrue("snowTaper NaN/Inf at b=$b (u=$u)", snowTaper.isFinite() && snowTaper >= 0f)
+            assertTrue("meteorFade NaN/Inf at b=$b (u=$u)", meteorFade.isFinite() && meteorFade >= 0f)
+        }
+        assertEquals(0f, seasonalEdgeTaper(1.0f, 0.28f), 1e-6f)
+        assertEquals(0f, seasonalEdgeTaper(0.0f, 0.28f), 1e-6f)
+    }
+
+    @Test
+    fun socialPublishedPlaylistHashMatchesEdgeFunctionFormat() {
+        val hash = computeSocialPublishedPlaylistId("spotify:rafly123", "sp:pl:abc", "Night Drive")
+        assertTrue(hash != null && hash.matches(Regex("^fpl_[0-9a-f]{16}$")))
+        assertEquals(hash, computeSocialPublishedPlaylistId("spotify:rafly123", "sp:pl:abc", "Renamed"))
+        assertNull(computeSocialPublishedPlaylistId("", "sp:pl:abc", "Night Drive"))
     }
 }

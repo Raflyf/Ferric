@@ -714,7 +714,7 @@ fun HomeScreen(
                         contentPadding = PaddingValues(horizontal = 18.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        items(home.stations, key = { it.id }) { station ->
+                        itemsIndexed(home.stations, key = { idx, station -> "st_${idx}_${station.id}" }) { _, station ->
                             StationShowcaseCard(
                                 station = station,
                                 onClick = { onOpenStation(station.id) },

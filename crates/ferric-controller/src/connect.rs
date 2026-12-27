@@ -261,6 +261,14 @@ impl FerricController {
                         }
                     }
                     Err(err) => {
+                        if err.to_string().contains("401")
+                            && matches!(
+                                proof,
+                                ferric_providers::cloud_sync::CloudAuthProof::Spotify { .. }
+                            )
+                        {
+                            this.sink.on_spotify_auth_expired();
+                        }
                         if show_toast {
                             let clean = ferric_core::errors::humanize_error(
                                 &err.to_string(),

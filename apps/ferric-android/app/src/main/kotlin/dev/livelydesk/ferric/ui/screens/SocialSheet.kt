@@ -81,6 +81,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -88,6 +89,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import java.security.MessageDigest
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -239,17 +244,29 @@ fun SocialSheet(
     onDismiss: () -> Unit,
 ) {
     val palette = LocalFerricPalette.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, _ ->
+            isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
     var activeTabIdx by rememberSaveable { mutableIntStateOf(0) }
     val activeTab = SocialTab.entries[activeTabIdx.coerceIn(0, SocialTab.entries.lastIndex)]
     val unreadCount = social.inbox?.totalUnread?.toInt() ?: 0
 
-    // Live auto-refresh polling for Messages v2 (3.5s) and Jam Room (4s)
-    LaunchedEffect(activeTab, social.activePeerHandle, social.activeGroupId, social.activeJam?.roomCode) {
+    // Live auto-refresh polling for Messages v2 (10s) and Jam Room (10s), paused in background
+    LaunchedEffect(isResumed, activeTab, social.activePeerHandle, social.activeGroupId, social.activeJam?.roomCode) {
+        if (!isResumed) return@LaunchedEffect
         when (activeTab) {
             SocialTab.MESSAGES -> {
                 onRefreshInboxAndThread()
                 while (true) {
-                    delay(3_500L)
+                    delay(10_000L)
                     onRefreshInboxAndThread()
                 }
             }
@@ -259,7 +276,7 @@ fun SocialSheet(
             SocialTab.JAM -> {
                 if (social.activeJam != null) {
                     while (true) {
-                        delay(4_000L)
+                        delay(10_000L)
                         onRefreshJam()
                     }
                 }
@@ -705,10 +722,10 @@ private fun ActivityFeedTab(
                 }
             }
         } else {
-            items(
+            itemsIndexed(
                 items = social.feed,
-                key = { "${it.source}:${it.ownerAccount}:${it.trackId}:${it.updatedAt}" },
-            ) { item ->
+                key = { idx, item -> "${idx}_${item.source}:${item.ownerAccount}:${item.trackId}:${item.updatedAt}" },
+            ) { _, item ->
                 FriendActivityCard(
                     item = item,
                     pulseAlpha = pulseAlpha,
@@ -1075,7 +1092,7 @@ private fun MessagesV2Tab(
                         Text("No group chats yet. Tap \"New Group\" to drop songs together.", color = palette.textSecondary, style = MaterialTheme.typography.bodySmall)
                     }
                 } else {
-                    items(groups, key = { it.groupId }) { grp ->
+                    itemsIndexed(groups, key = { idx, grp -> "${idx}_grp:${grp.groupId}" }) { _, grp ->
                         GroupThreadCard(grp, cardBg, cardBorder) { onOpenGroupThread(grp.groupId) }
                     }
                 }
@@ -1086,7 +1103,7 @@ private fun MessagesV2Tab(
                         Text("No pending message requests. Messages from people you don't follow land here first.", color = palette.textSecondary, style = MaterialTheme.typography.bodySmall)
                     }
                 } else {
-                    items(requestThreads, key = { "req:${it.peerHandle}" }) { thr ->
+                    itemsIndexed(requestThreads, key = { idx, thr -> "${idx}_req:${thr.peerHandle}" }) { _, thr ->
                         DmThreadCard(thr, isRequest = true, cardBg, cardBorder) { onOpenDmThread(thr.peerHandle) }
                     }
                 }
@@ -1097,7 +1114,7 @@ private fun MessagesV2Tab(
                         Text("No conversations yet. Start a DM or message a friend from the Friends tab.", color = palette.textSecondary, style = MaterialTheme.typography.bodySmall)
                     }
                 } else {
-                    items(dmThreads, key = { "dm:${it.peerHandle}" }) { thr ->
+                    itemsIndexed(dmThreads, key = { idx, thr -> "${idx}_dm:${thr.peerHandle}" }) { _, thr ->
                         DmThreadCard(thr, isRequest = false, cardBg, cardBorder) { onOpenDmThread(thr.peerHandle) }
                     }
                 }
@@ -1429,7 +1446,7 @@ private fun ChatThreadView(
                     )
                 }
             } else {
-                items(messages, key = { "${it.isGroup}_${it.id}" }) { msg ->
+                itemsIndexed(messages, key = { idx, msg -> "${idx}_${msg.isGroup}_${msg.id}" }) { _, msg ->
                     ChatBubbleRow(
                         msg = msg,
                         showSender = isGroup && !msg.isMine,
@@ -1494,7 +1511,7 @@ private fun ChatThreadView(
                     )
                 } else {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(pubPlaylists, key = { it.playlistId }) { pl ->
+                        itemsIndexed(pubPlaylists, key = { idx, pl -> "${idx}_${pl.playlistId}" }) { _, pl ->
                             StatusBadge(pl.title, palette.accent, onClick = {
                                 onSendMessage(
                                     emptySendRequest(
@@ -1863,7 +1880,7 @@ private fun FriendsDirectoryTab(
                     }
                 }
             } else {
-                items(social.spotifyFollowList, key = { "sp_${it.userId}" }) { sp ->
+                itemsIndexed(social.spotifyFollowList, key = { idx, sp -> "${idx}_sp_${sp.userId}" }) { _, sp ->
                     SpotifyFollowRowCard(
                         user = sp,
                         cardBg = cardBg,
@@ -1890,7 +1907,7 @@ private fun FriendsDirectoryTab(
                 }
             }
         } else {
-            items(displayed, key = { it.ownerAccount }) { prof ->
+            itemsIndexed(displayed, key = { idx, prof -> "${idx}_${prof.ownerAccount}" }) { _, prof ->
                 FriendActionRowCard(
                     prof = prof,
                     hasActiveJam = social.activeJam != null,
@@ -2129,51 +2146,17 @@ private fun DiscoverAndProfilesTab(
     val palette = LocalFerricPalette.current
     var searchQuery by rememberSaveable { mutableStateOf("") }
 
-    // Sub-screen 1: Browsable Friends / Followers / Following list
-    if (social.followListTitle != null && social.selectedProfile == null) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            item(key = "flw_back") {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.clickable(onClick = onCloseFollowList),
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = palette.textPrimary)
-                    Text(
-                        text = social.followListTitle,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.textPrimary,
-                    )
-                }
-            }
-            if (social.followListProfiles.isEmpty()) {
-                item(key = "flw_empty") {
-                    Text("No users in this list yet.", color = palette.textSecondary)
-                }
-            } else {
-                items(social.followListProfiles, key = { it.ownerAccount }) { prof ->
-                    FriendActionRowCard(
-                        prof = prof,
-                        hasActiveJam = social.activeJam != null,
-                        cardBg = cardBg,
-                        cardBorder = cardBorder,
-                        onOpenProfile = { onOpenProfile(prof.handle) },
-                        onChat = { onMessageHandle(prof.handle) },
-                        onBlend = {
-                            onOpenProfile(prof.handle)
-                            onCreateBlend(prof.handle)
-                        },
-                        onInviteJam = { onInviteJam(prof.handle) },
-                        onToggleFollow = { onToggleFollow(prof.handle, !prof.isFollowing) },
-                    )
-                }
-            }
-        }
+    // Sub-screen 1: Selected Spotify Native User Profile (always takes priority over follow lists)
+    val spProf = social.spotifyProfile
+    if (spProf != null) {
+        SpotifyProfileDetailView(
+            profile = spProf,
+            cardBg = cardBg,
+            cardBorder = cardBorder,
+            onBack = onClearSelectedProfile,
+            onToggleFollow = { onToggleSpotifyFollow(spProf.userId, !spProf.isFollowing) },
+            onSavePlaylist = onFollowAndImportSpotifyPlaylist,
+        )
         return
     }
 
@@ -2204,17 +2187,52 @@ private fun DiscoverAndProfilesTab(
         return
     }
 
-    // Sub-screen 3: Selected Spotify Native User Profile
-    val spProf = social.spotifyProfile
-    if (spProf != null) {
-        SpotifyProfileDetailView(
-            profile = spProf,
-            cardBg = cardBg,
-            cardBorder = cardBorder,
-            onBack = onClearSelectedProfile,
-            onToggleFollow = { onToggleSpotifyFollow(spProf.userId, !spProf.isFollowing) },
-            onSavePlaylist = onFollowAndImportSpotifyPlaylist,
-        )
+    // Sub-screen 3: Browsable Ferric Friends / Followers / Following list (never shadowed by Spotify lists)
+    val isSpotifyList = social.followListKind == "sp_followers" || social.followListKind == "sp_following"
+    if (social.followListTitle != null && !isSpotifyList) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item(key = "flw_back") {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.clickable(onClick = onCloseFollowList),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = palette.textPrimary)
+                    Text(
+                        text = social.followListTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                    )
+                }
+            }
+            if (social.followListProfiles.isEmpty()) {
+                item(key = "flw_empty") {
+                    Text("No users in this list yet.", color = palette.textSecondary)
+                }
+            } else {
+                itemsIndexed(social.followListProfiles, key = { idx, prof -> "${idx}_${prof.ownerAccount}" }) { _, prof ->
+                    FriendActionRowCard(
+                        prof = prof,
+                        hasActiveJam = social.activeJam != null,
+                        cardBg = cardBg,
+                        cardBorder = cardBorder,
+                        onOpenProfile = { onOpenProfile(prof.handle) },
+                        onChat = { onMessageHandle(prof.handle) },
+                        onBlend = {
+                            onOpenProfile(prof.handle)
+                            onCreateBlend(prof.handle)
+                        },
+                        onInviteJam = { onInviteJam(prof.handle) },
+                        onToggleFollow = { onToggleFollow(prof.handle, !prof.isFollowing) },
+                    )
+                }
+            }
+        }
         return
     }
 
@@ -2276,7 +2294,7 @@ private fun DiscoverAndProfilesTab(
                 )
             }
         } else {
-            items(social.searchResults, key = { it.ownerAccount }) { prof ->
+            itemsIndexed(social.searchResults, key = { idx, prof -> "${idx}_${prof.ownerAccount}" }) { _, prof ->
                 FriendActionRowCard(
                     prof = prof,
                     hasActiveJam = social.activeJam != null,
@@ -2493,7 +2511,7 @@ private fun FerricProfileDetailView(
                     letterSpacing = 0.8.sp,
                 )
             }
-            items(detail.publishedPlaylists, key = { it.playlistId }) { pl ->
+            itemsIndexed(detail.publishedPlaylists, key = { idx, pl -> "${idx}_${pl.playlistId}" }) { _, pl ->
                 SocialCard(cardBg, cardBorder) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2794,7 +2812,7 @@ private fun SpotifyProfileDetailView(
                 }
             }
         }
-        items(profile.playlists, key = { it.id }) { pl ->
+        itemsIndexed(profile.playlists, key = { idx, pl -> "${idx}_${pl.id}" }) { _, pl ->
             SocialCard(cardBg, cardBorder) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -3404,7 +3422,10 @@ private fun MyProfileAndPrivacyTab(
             }
         }
 
-        val publishedById = social.myProfile?.publishedPlaylists.orEmpty().associateBy { it.playlistId }
+        val myOwnerAccount = social.myProfile?.profile?.ownerAccount.orEmpty()
+        val publishedList = social.myProfile?.publishedPlaylists.orEmpty()
+        val publishedById = publishedList.associateBy { it.playlistId }
+        val publishedByTitle = publishedList.associateBy { it.title.trim().lowercase() }
         val publishable = myPlaylists.filter { it.trackCount > 0u }
         if (publishable.isEmpty()) {
             item(key = "no_pub_pls") {
@@ -3415,8 +3436,13 @@ private fun MyProfileAndPrivacyTab(
                 )
             }
         } else {
-            items(publishable.take(15), key = { it.id }) { pl ->
+            itemsIndexed(publishable.take(15), key = { idx, pl -> "${idx}_${pl.id}" }) { _, pl ->
+                val expectedHashId = remember(myOwnerAccount, pl.id, pl.name) {
+                    computeSocialPublishedPlaylistId(myOwnerAccount, pl.id, pl.name)
+                }
                 val pub = publishedById[pl.id]
+                    ?: expectedHashId?.let { publishedById[it] }
+                    ?: publishedByTitle[pl.name.trim().lowercase()]
                 SocialCard(cardBg, cardBorder) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -3461,6 +3487,27 @@ private fun MyProfileAndPrivacyTab(
             }
         }
     }
+}
+
+internal fun computeSocialPublishedPlaylistId(
+    ownerAccount: String,
+    rawPlaylistId: String,
+    title: String,
+): String? {
+    val owner = ownerAccount.trim()
+    if (owner.isEmpty()) return null
+    val keyPart = rawPlaylistId.trim().take(64).ifEmpty { title.trim().take(120) }
+    if (keyPart.isEmpty()) return null
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest("$owner:$keyPart".toByteArray(Charsets.UTF_8))
+    val sb = StringBuilder(20)
+    sb.append("fpl_")
+    for (i in 0 until 8) {
+        val b = digest[i].toInt() and 0xFF
+        sb.append("0123456789abcdef"[b ushr 4])
+        sb.append("0123456789abcdef"[b and 0x0F])
+    }
+    return sb.toString()
 }
 
 @Composable

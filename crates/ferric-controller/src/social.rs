@@ -23,9 +23,68 @@ use ferric_providers::spotify_web::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static LAST_SOCIAL_401_UNIX: AtomicU64 = AtomicU64::new(0);
+
+fn unix_now_secs_social() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 impl FerricController {
+    fn notify_if_social_auth_401(
+        &self,
+        proof: &CloudAuthProof,
+        err: &ferric_providers::ProviderError,
+    ) {
+        if err.to_string().contains("401") {
+            LAST_SOCIAL_401_UNIX.store(unix_now_secs_social(), Ordering::Relaxed);
+            if matches!(proof, CloudAuthProof::Spotify { .. }) {
+                self.sink.on_spotify_auth_expired();
+            }
+        }
+    }
+
+    fn finish_social_call<T>(
+        &self,
+        proof: &CloudAuthProof,
+        res: ferric_providers::ProviderResult<(CloudSyncSession, T)>,
+    ) -> ControllerResult<T> {
+        match res {
+            Ok((session, val)) => {
+                LAST_SOCIAL_401_UNIX.store(0, Ordering::Relaxed);
+                self.store_social_session(session);
+                Ok(val)
+            }
+            Err(err) => {
+                self.notify_if_social_auth_401(proof, &err);
+                Err(err.into())
+            }
+        }
+    }
+
+    fn finish_social_unit(
+        &self,
+        proof: &CloudAuthProof,
+        res: ferric_providers::ProviderResult<CloudSyncSession>,
+    ) -> ControllerResult<()> {
+        match res {
+            Ok(session) => {
+                LAST_SOCIAL_401_UNIX.store(0, Ordering::Relaxed);
+                self.store_social_session(session);
+                Ok(())
+            }
+            Err(err) => {
+                self.notify_if_social_auth_401(proof, &err);
+                Err(err.into())
+            }
+        }
+    }
+
     fn extract_social_auth(&self) -> ControllerResult<(CloudAuthProof, Option<CloudSyncSession>)> {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let guest_secret = st.db.get_or_create_guest_sync_secret().ok();
@@ -50,9 +109,8 @@ impl FerricController {
 
     pub fn social_me(&self) -> ControllerResult<SocialMeBundle> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, bundle) = ferric_providers::social::social_me(&proof, cached)?;
-        self.store_social_session(session);
-        Ok(bundle)
+        let res = ferric_providers::social::social_me(&proof, cached);
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_update_profile(
@@ -60,10 +118,8 @@ impl FerricController {
         req: SocialUpdateProfileRequest,
     ) -> ControllerResult<SocialProfileSummary> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, profile) =
-            ferric_providers::social::social_update_profile(&proof, cached, &req)?;
-        self.store_social_session(session);
-        Ok(profile)
+        let res = ferric_providers::social::social_update_profile(&proof, cached, &req);
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_search_profiles(
@@ -71,18 +127,14 @@ impl FerricController {
         query: String,
     ) -> ControllerResult<Vec<SocialProfileSummary>> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, profiles) =
-            ferric_providers::social::social_search_profiles(&proof, cached, &query)?;
-        self.store_social_session(session);
-        Ok(profiles)
+        let res = ferric_providers::social::social_search_profiles(&proof, cached, &query);
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_get_profile(&self, handle: String) -> ControllerResult<SocialProfileDetail> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, detail) =
-            ferric_providers::social::social_get_profile(&proof, cached, &handle)?;
-        self.store_social_session(session);
-        Ok(detail)
+        let res = ferric_providers::social::social_get_profile(&proof, cached, &handle);
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_follow(
@@ -91,10 +143,8 @@ impl FerricController {
         follow: bool,
     ) -> ControllerResult<SocialFollowOutcome> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, outcome) =
-            ferric_providers::social::social_follow(&proof, cached, &handle, follow)?;
-        self.store_social_session(session);
-        Ok(outcome)
+        let res = ferric_providers::social::social_follow(&proof, cached, &handle, follow);
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_list_follows(
@@ -103,14 +153,13 @@ impl FerricController {
         followers: bool,
     ) -> ControllerResult<Vec<SocialProfileSummary>> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, profiles) = ferric_providers::social::social_list_follows(
+        let res = ferric_providers::social::social_list_follows(
             &proof,
             cached,
             handle.as_deref(),
             followers,
-        )?;
-        self.store_social_session(session);
-        Ok(profiles)
+        );
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_list_friends(
@@ -118,17 +167,14 @@ impl FerricController {
         handle: Option<String>,
     ) -> ControllerResult<Vec<SocialProfileSummary>> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, profiles) =
-            ferric_providers::social::social_list_friends(&proof, cached, handle.as_deref())?;
-        self.store_social_session(session);
-        Ok(profiles)
+        let res = ferric_providers::social::social_list_friends(&proof, cached, handle.as_deref());
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_inbox(&self) -> ControllerResult<SocialInboxBundle> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, inbox) = ferric_providers::social::social_inbox(&proof, cached)?;
-        self.store_social_session(session);
-        Ok(inbox)
+        let res = ferric_providers::social::social_inbox(&proof, cached);
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_thread_messages(
@@ -138,15 +184,14 @@ impl FerricController {
         mark_read: bool,
     ) -> ControllerResult<SocialThreadBundle> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, bundle) = ferric_providers::social::social_thread_messages(
+        let res = ferric_providers::social::social_thread_messages(
             &proof,
             cached,
             peer_handle.as_deref(),
             group_id.as_deref(),
             mark_read,
-        )?;
-        self.store_social_session(session);
-        Ok(bundle)
+        );
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_thread_action(
@@ -155,14 +200,9 @@ impl FerricController {
         decision: String,
     ) -> ControllerResult<String> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, status) = ferric_providers::social::social_thread_action(
-            &proof,
-            cached,
-            &peer_handle,
-            &decision,
-        )?;
-        self.store_social_session(session);
-        Ok(status)
+        let res =
+            ferric_providers::social::social_thread_action(&proof, cached, &peer_handle, &decision);
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_message_react(
@@ -172,15 +212,14 @@ impl FerricController {
         reaction_key: String,
     ) -> ControllerResult<Vec<SocialReactionCount>> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, reactions) = ferric_providers::social::social_message_react(
+        let res = ferric_providers::social::social_message_react(
             &proof,
             cached,
             message_id,
             is_group,
             &reaction_key,
-        )?;
-        self.store_social_session(session);
-        Ok(reactions)
+        );
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_group_create(
@@ -189,10 +228,9 @@ impl FerricController {
         member_handles: Vec<String>,
     ) -> ControllerResult<SocialGroupSummary> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, grp) =
-            ferric_providers::social::social_group_create(&proof, cached, &name, &member_handles)?;
-        self.store_social_session(session);
-        Ok(grp)
+        let res =
+            ferric_providers::social::social_group_create(&proof, cached, &name, &member_handles);
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_group_add_member(
@@ -201,21 +239,19 @@ impl FerricController {
         member_handle: String,
     ) -> ControllerResult<()> {
         let (proof, cached) = self.extract_social_auth()?;
-        let session = ferric_providers::social::social_group_add_member(
+        let res = ferric_providers::social::social_group_add_member(
             &proof,
             cached,
             &group_id,
             &member_handle,
-        )?;
-        self.store_social_session(session);
-        Ok(())
+        );
+        self.finish_social_unit(&proof, res)
     }
 
     pub fn social_group_leave(&self, group_id: String) -> ControllerResult<()> {
         let (proof, cached) = self.extract_social_auth()?;
-        let session = ferric_providers::social::social_group_leave(&proof, cached, &group_id)?;
-        self.store_social_session(session);
-        Ok(())
+        let res = ferric_providers::social::social_group_leave(&proof, cached, &group_id);
+        self.finish_social_unit(&proof, res)
     }
 
     /// Friend Activity feed merging native Ferric followed users + best-effort Spotify buddies.
@@ -225,8 +261,10 @@ impl FerricController {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             active_spotify_token(&st.accounts)
         };
-        let (session, mut items) = ferric_providers::social::social_feed(&proof, cached)?;
-        self.store_social_session(session);
+        let mut items = self.finish_social_call(
+            &proof,
+            ferric_providers::social::social_feed(&proof, cached),
+        )?;
 
         if let Some(tok) = sp_tok {
             let buddies = fetch_spotify_friend_activity_best_effort(&tok);
@@ -280,6 +318,10 @@ impl FerricController {
         if self.cfg.headless_audio {
             return;
         }
+        let last_401 = LAST_SOCIAL_401_UNIX.load(Ordering::Relaxed);
+        if last_401 > 0 && unix_now_secs_social().saturating_sub(last_401) < 120 {
+            return;
+        }
         let Ok((proof, cached)) = self.extract_social_auth() else {
             return;
         };
@@ -287,7 +329,7 @@ impl FerricController {
         let _ = thread::Builder::new()
             .name("ferric-social-pres".to_string())
             .spawn(move || {
-                if let Ok(session) = ferric_providers::social::social_update_presence(
+                match ferric_providers::social::social_update_presence(
                     &proof,
                     cached,
                     &track.id,
@@ -298,7 +340,13 @@ impl FerricController {
                     is_playing,
                     position_ms,
                 ) {
-                    this.store_social_session(session);
+                    Ok(session) => {
+                        LAST_SOCIAL_401_UNIX.store(0, Ordering::Relaxed);
+                        this.store_social_session(session);
+                    }
+                    Err(err) => {
+                        this.notify_if_social_auth_401(&proof, &err);
+                    }
                 }
             });
     }
@@ -333,16 +381,18 @@ impl FerricController {
             .map(SocialSharedTrack::from_track)
             .collect();
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, summary) = ferric_providers::social::social_publish_playlist(
+        let summary = self.finish_social_call(
             &proof,
-            cached,
-            &pl.id,
-            &pl.name,
-            &pl.description,
-            pl.thumbnail_url.as_deref(),
-            &shared_tracks,
+            ferric_providers::social::social_publish_playlist(
+                &proof,
+                cached,
+                &pl.id,
+                &pl.name,
+                &pl.description,
+                pl.thumbnail_url.as_deref(),
+                &shared_tracks,
+            ),
         )?;
-        self.store_social_session(session);
         self.sink
             .on_toast(format!("Published \"{}\" to Ferric Social", summary.title));
         Ok(summary)
@@ -350,9 +400,10 @@ impl FerricController {
 
     pub fn social_save_shared_playlist(&self, playlist_id: String) -> ControllerResult<Playlist> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, bundle) =
-            ferric_providers::social::social_get_playlist(&proof, cached, &playlist_id, true)?;
-        self.store_social_session(session);
+        let bundle = self.finish_social_call(
+            &proof,
+            ferric_providers::social::social_get_playlist(&proof, cached, &playlist_id, true),
+        )?;
         if bundle.tracks.is_empty() {
             return Err(ControllerError::State(
                 "Shared playlist has no tracks".to_string(),
@@ -400,10 +451,8 @@ impl FerricController {
 
     pub fn social_blend(&self, friend_handle: String) -> ControllerResult<SocialBlendBundle> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, blend) =
-            ferric_providers::social::social_blend(&proof, cached, &friend_handle)?;
-        self.store_social_session(session);
-        Ok(blend)
+        let res = ferric_providers::social::social_blend(&proof, cached, &friend_handle);
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_save_blend_playlist(
@@ -452,17 +501,15 @@ impl FerricController {
         peer_handle: Option<String>,
     ) -> ControllerResult<Vec<SocialMessageItem>> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, msgs) =
-            ferric_providers::social::social_messages_list(&proof, cached, peer_handle.as_deref())?;
-        self.store_social_session(session);
-        Ok(msgs)
+        let res =
+            ferric_providers::social::social_messages_list(&proof, cached, peer_handle.as_deref());
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_message_send(&self, req: SocialSendMessageRequest) -> ControllerResult<()> {
         let (proof, cached) = self.extract_social_auth()?;
-        let session = ferric_providers::social::social_message_send(&proof, cached, &req)?;
-        self.store_social_session(session);
-        Ok(())
+        let res = ferric_providers::social::social_message_send(&proof, cached, &req);
+        self.finish_social_unit(&proof, res)
     }
 
     fn current_jam_snapshot(&self) -> (Option<SocialSharedTrack>, bool, u64) {
@@ -479,7 +526,7 @@ impl FerricController {
     ) -> ControllerResult<SocialJamRoom> {
         let (proof, cached) = self.extract_social_auth()?;
         let (track, is_playing, pos_ms) = self.current_jam_snapshot();
-        let (session, room) = ferric_providers::social::social_jam_create(
+        let res = ferric_providers::social::social_jam_create(
             &proof,
             cached,
             &room_name,
@@ -487,25 +534,20 @@ impl FerricController {
             is_playing,
             pos_ms,
             allow_guest_control,
-        )?;
-        self.store_social_session(session);
-        Ok(room)
+        );
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_jam_join(&self, room_code: String) -> ControllerResult<SocialJamRoom> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, room) =
-            ferric_providers::social::social_jam_join(&proof, cached, &room_code)?;
-        self.store_social_session(session);
-        Ok(room)
+        let res = ferric_providers::social::social_jam_join(&proof, cached, &room_code);
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_jam_state(&self, room_code: String) -> ControllerResult<SocialJamRoom> {
         let (proof, cached) = self.extract_social_auth()?;
-        let (session, room) =
-            ferric_providers::social::social_jam_state(&proof, cached, &room_code)?;
-        self.store_social_session(session);
-        Ok(room)
+        let res = ferric_providers::social::social_jam_state(&proof, cached, &room_code);
+        self.finish_social_call(&proof, res)
     }
 
     pub fn social_jam_sync(
@@ -515,7 +557,7 @@ impl FerricController {
     ) -> ControllerResult<()> {
         let (proof, cached) = self.extract_social_auth()?;
         let (track, is_playing, pos_ms) = self.current_jam_snapshot();
-        let session = ferric_providers::social::social_jam_sync(
+        let res = ferric_providers::social::social_jam_sync(
             &proof,
             cached,
             &room_code,
@@ -523,9 +565,8 @@ impl FerricController {
             is_playing,
             pos_ms,
             allow_guest_control,
-        )?;
-        self.store_social_session(session);
-        Ok(())
+        );
+        self.finish_social_unit(&proof, res)
     }
 
     pub fn social_jam_queue_add(
@@ -541,9 +582,9 @@ impl FerricController {
             ControllerError::State("Play or pick a track first to add to Jam queue".to_string())
         })?;
         let (proof, cached) = self.extract_social_auth()?;
-        let session =
-            ferric_providers::social::social_jam_queue_add(&proof, cached, &room_code, &chosen)?;
-        self.store_social_session(session);
+        let res =
+            ferric_providers::social::social_jam_queue_add(&proof, cached, &room_code, &chosen);
+        self.finish_social_unit(&proof, res)?;
         self.sink
             .on_toast(format!("Added \"{}\" to Jam queue", chosen.title));
         Ok(())
@@ -551,9 +592,8 @@ impl FerricController {
 
     pub fn social_jam_leave(&self, room_code: String) -> ControllerResult<()> {
         let (proof, cached) = self.extract_social_auth()?;
-        let session = ferric_providers::social::social_jam_leave(&proof, cached, &room_code)?;
-        self.store_social_session(session);
-        Ok(())
+        let res = ferric_providers::social::social_jam_leave(&proof, cached, &room_code);
+        self.finish_social_unit(&proof, res)
     }
 
     /// Best-effort Spotify Followers/Following lookup via `spclient` `user-profile-view/v3`
@@ -581,34 +621,49 @@ impl FerricController {
             .or(saved_uid);
         let mut result =
             fetch_spotify_profile_follows_best_effort(&token, resolved_uid.as_deref(), followers);
+        if result
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("HTTP 401"))
+        {
+            self.sink.on_spotify_auth_expired();
+        }
 
         if !result.profiles.is_empty()
             && let Ok((proof, cached)) = self.extract_social_auth()
-            && let Ok((session, ferric_profiles)) =
-                ferric_providers::social::social_search_profiles(&proof, cached, "")
         {
-            self.store_social_session(session);
-            let by_sp_id: HashMap<String, &SocialProfileSummary> = ferric_profiles
-                .iter()
-                .filter_map(|p| {
-                    p.spotify_user_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|id| (id.to_ascii_lowercase(), p))
-                })
-                .collect();
-            for item in &mut result.profiles {
-                if let Some(fp) = by_sp_id.get(&item.user_id.to_ascii_lowercase()) {
-                    item.matched_ferric_handle = Some(fp.handle.clone());
-                    item.matched_ferric_display_name = Some(fp.display_name.clone());
-                    item.matched_ferric_is_following = fp.is_following;
-                    item.matched_ferric_is_friend = fp.is_friend;
-                }
-            }
-            result
+            let sp_ids: Vec<String> = result
                 .profiles
-                .sort_by_key(|u| std::cmp::Reverse(u.matched_ferric_handle.is_some()));
+                .iter()
+                .map(|p| p.user_id.clone())
+                .take(100)
+                .collect();
+            if let Ok((session, ferric_profiles)) =
+                ferric_providers::social::social_match_spotify_users(&proof, cached, &sp_ids)
+            {
+                self.store_social_session(session);
+                let by_sp_id: HashMap<String, &SocialProfileSummary> = ferric_profiles
+                    .iter()
+                    .filter_map(|p| {
+                        p.spotify_user_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|id| (id.to_ascii_lowercase(), p))
+                    })
+                    .collect();
+                for item in &mut result.profiles {
+                    if let Some(fp) = by_sp_id.get(&item.user_id.to_ascii_lowercase()) {
+                        item.matched_ferric_handle = Some(fp.handle.clone());
+                        item.matched_ferric_display_name = Some(fp.display_name.clone());
+                        item.matched_ferric_is_following = fp.is_following;
+                        item.matched_ferric_is_friend = fp.is_friend;
+                    }
+                }
+                result
+                    .profiles
+                    .sort_by_key(|u| std::cmp::Reverse(u.matched_ferric_handle.is_some()));
+            }
         }
 
         Ok(result)

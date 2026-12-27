@@ -324,7 +324,7 @@ fun LibraryScreen(
                         )
                     }
                 } else if (gridView) {
-                    items(state.playlists.chunked(2), key = { pair -> "all_plg_${pair.first().id}" }) { pair ->
+                    itemsIndexed(state.playlists.chunked(2), key = { idx, pair -> "all_plg_${idx}_${pair.first().id}" }) { _, pair ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -342,7 +342,7 @@ fun LibraryScreen(
                         }
                     }
                 } else {
-                    items(state.playlists, key = { "all_pl_${it.id}" }) { pl ->
+                    itemsIndexed(state.playlists, key = { idx, pl -> "all_pl_${idx}_${pl.id}" }) { _, pl ->
                         BorderlessPlaylistRow(
                             name = pl.name,
                             subtitle = "${sourceBadgeLabel(pl.source)} · ${pl.trackCount} songs",
@@ -426,7 +426,7 @@ fun LibraryScreen(
                         )
                     }
                 } else if (gridView) {
-                    items(state.playlists.chunked(2), key = { pair -> "plg_${pair.first().id}" }) { pair ->
+                    itemsIndexed(state.playlists.chunked(2), key = { idx, pair -> "plg_${idx}_${pair.first().id}" }) { _, pair ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -444,7 +444,7 @@ fun LibraryScreen(
                         }
                     }
                 } else {
-                    items(state.playlists, key = { it.id }) { pl ->
+                    itemsIndexed(state.playlists, key = { idx, pl -> "pl_${idx}_${pl.id}" }) { _, pl ->
                         BorderlessPlaylistRow(
                             name = pl.name,
                             subtitle = "${sourceBadgeLabel(pl.source)} · ${pl.trackCount} songs",

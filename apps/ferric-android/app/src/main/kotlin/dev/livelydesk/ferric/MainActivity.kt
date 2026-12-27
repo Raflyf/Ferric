@@ -1300,12 +1300,23 @@ private fun FerricMainShell(
         // Layer 3a: Non-interactive seasonal ambient particles mounted OUTSIDE all Liquid Glass
         // ferricBackdropSource containers so particle motion never invalidates backdrop FBOs.
         if (!showShareCardSheet && !showRecapSheet && !showSocialSheet && !showLaunchSplash) {
+            val allowedSeasonalLedges = remember(showFullPlayer, hasActiveSheets, state.activeDetail != null, activeTab) {
+                when {
+                    hasActiveSheets -> emptySet()
+                    showFullPlayer -> setOf("fp_mode_pill", "fp_artwork")
+                    state.activeDetail != null -> setOf("mini_player", "nav_pill")
+                    activeTab == FerricTab.HOME -> setOf("home_recent_pill", "mini_player", "nav_pill")
+                    activeTab == FerricTab.SEARCH -> setOf("search_pill", "mini_player", "nav_pill")
+                    else -> setOf("mini_player", "nav_pill")
+                }
+            }
             SeasonalAmbientOverlay(
                 effectSetting = state.themeConfig?.ambientEffect,
                 intensity = state.themeConfig?.ambientIntensity ?: 0.65f,
                 speed = state.themeConfig?.ambientSpeed ?: 1.0f,
                 isLightSurface = palette.isLight,
                 accentColor = palette.accent,
+                allowedLedgeIds = allowedSeasonalLedges,
             )
         }
 

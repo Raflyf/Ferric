@@ -192,6 +192,7 @@ mod imp {
     }
 
     struct VideoHostState {
+        owner_hwnd: Option<HWND>,
         controller: ICoreWebView2Controller,
         webview: ICoreWebView2,
         cmd_rx: RefCell<Receiver<VideoCmd>>,
@@ -630,8 +631,9 @@ mod imp {
             width: init_w,
             height: init_h,
         };
+        let owner_fg = unsafe { owner.is_some_and(|o| GetForegroundWindow() == o) };
+        let actually_visible = initially_visible && owner_fg;
         unsafe {
-            let owner_fg = owner.is_some_and(|o| GetForegroundWindow() == o);
             let (insert_after, swp_flags) = if owner_fg {
                 (Some(HWND_TOP), SWP_NOACTIVATE)
             } else {
@@ -647,7 +649,7 @@ mod imp {
                 swp_flags,
             );
             apply_rounded_video_corners(hwnd, init_w, init_h);
-            if initially_visible && owner_fg {
+            if actually_visible {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 let _ = UpdateWindow(hwnd);
             }
@@ -738,7 +740,7 @@ mod imp {
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
             let _ = controller.SetBounds(client);
-            let _ = controller.SetIsVisible(initially_visible);
+            let _ = controller.SetIsVisible(actually_visible);
             let wv = match controller.CoreWebView2() {
                 Ok(wv) => wv,
                 Err(e) => {
@@ -748,23 +750,20 @@ mod imp {
                 }
             };
             harden_video_webview(&wv);
-            let html = player_shell_html(
-                &initial_url,
-                initial_pos,
-                initial_playing,
-                initially_visible,
-            );
+            let html =
+                player_shell_html(&initial_url, initial_pos, initial_playing, actually_visible);
             let html_w = CoTaskMemPWSTR::from(html.as_str());
             let _ = wv.NavigateToString(*html_w.as_ref().as_pcwstr());
             wv
         };
 
         let state = Rc::new(VideoHostState {
+            owner_hwnd: owner,
             controller,
             webview,
             cmd_rx: RefCell::new(cmd_rx),
             shared_hwnd,
-            is_visible: Cell::new(initially_visible),
+            is_visible: Cell::new(actually_visible),
             last_bounds: Cell::new(init_rect),
         });
 
@@ -907,6 +906,14 @@ mod imp {
                     }
                 }
                 VideoCmd::SetVisible(vis) => {
+                    if vis {
+                        // Never raise an owned popup while Ferric's main window is behind another app.
+                        let owner_fg =
+                            unsafe { st.owner_hwnd.is_some_and(|o| GetForegroundWindow() == o) };
+                        if !owner_fg {
+                            continue;
+                        }
+                    }
                     if st.is_visible.get() == vis {
                         continue;
                     }

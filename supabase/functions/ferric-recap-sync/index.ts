@@ -28,6 +28,7 @@ function generateGroupId(): string {
 
 function formatReactions(
   raw: unknown,
+  viewerAccount: string,
   viewerHandle: string,
 ): Array<{ key: string; count: number; reacted_by_me: boolean }> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
@@ -35,12 +36,14 @@ function formatReactions(
   const out: Array<{ key: string; count: number; reacted_by_me: boolean }> = [];
   for (const [k, v] of Object.entries(obj)) {
     if (!ALLOWED_REACTIONS.has(k) || !Array.isArray(v)) continue;
-    const handles = v.filter((x): x is string => typeof x === "string" && x.length > 0);
-    if (handles.length === 0) continue;
+    const entries = v.filter((x): x is string => typeof x === "string" && x.length > 0);
+    if (entries.length === 0) continue;
     out.push({
       key: k,
-      count: handles.length,
-      reacted_by_me: viewerHandle.length > 0 && handles.includes(viewerHandle),
+      count: entries.length,
+      reacted_by_me:
+        (viewerAccount.length > 0 && entries.includes(viewerAccount)) ||
+        (viewerHandle.length > 0 && entries.includes(viewerHandle)),
     });
   }
   return out;
@@ -70,6 +73,20 @@ function sanitizeHttpsUrl(raw: unknown, maxLen = 512): string {
 function sanitizeHandle(raw: unknown): string {
   if (typeof raw !== "string") return "";
   return raw.trim().toLowerCase().replace(/^@+/, "").replace(/[^a-z0-9_]/g, "").slice(0, 24);
+}
+
+function sanitizeSpotifyUserId(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  let s = raw.trim();
+  const userMarker = "/user/";
+  const idx = s.toLowerCase().indexOf(userMarker);
+  if (idx >= 0) {
+    s = s.slice(idx + userMarker.length);
+  } else if (s.toLowerCase().startsWith("spotify:user:")) {
+    s = s.slice("spotify:user:".length);
+  }
+  s = s.split(/[/?#]/)[0]?.trim() ?? "";
+  return s.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64);
 }
 
 function generateJamCode(): string {
@@ -697,7 +714,7 @@ Deno.serve(async (req: Request) => {
 
   const { data: allowed, error: rlErr } = await admin.rpc("ferric_check_sync_rate_limit", {
     p_owner_account: ownerAccount,
-    p_max_per_hour: 600,
+    p_max_per_hour: 1200,
   });
   if (rlErr) {
     return jsonResp({ error: "Database rate-limit check failed" }, 503);
@@ -825,7 +842,7 @@ Deno.serve(async (req: Request) => {
     const bio = typeof body.bio === "string" ? body.bio.trim().slice(0, 240) : String(existing.bio ?? "");
     const avatarUrl = body.avatar_url !== undefined ? sanitizeHttpsUrl(body.avatar_url) : String(existing.avatar_url ?? "");
     const spotifyUid = typeof body.spotify_user_id === "string"
-      ? body.spotify_user_id.trim().slice(0, 64)
+      ? sanitizeSpotifyUserId(body.spotify_user_id)
       : String(existing.spotify_user_id ?? "");
     const isPublic = typeof body.is_public === "boolean" ? body.is_public : existing.is_public !== false;
     const shareActivity = typeof body.share_activity === "boolean"
@@ -863,6 +880,23 @@ Deno.serve(async (req: Request) => {
 
   if (action === "social_search_profiles") {
     await ensureSocialProfile(admin, ownerAccount);
+    const rawSpIds = Array.isArray(body.spotify_user_ids) ? body.spotify_user_ids : [];
+    const spIds = [...new Set(rawSpIds.map((x) => sanitizeSpotifyUserId(x)).filter((s) => s.length > 0))].slice(0, 100);
+    if (spIds.length > 0) {
+      const spLower = [...new Set(spIds.map((s) => s.toLowerCase()))];
+      const spAll = [...new Set([...spIds, ...spLower])];
+      const { data: rows, error } = await admin
+        .from("ferric_profiles")
+        .select("*")
+        .eq("is_public", true)
+        .in("spotify_user_id", spAll)
+        .limit(100);
+      if (error) return jsonResp({ error: "Profile match failed" }, 502);
+      const profiles = await Promise.all(
+        (rows ?? []).map((r: Record<string, unknown>) => hydrateProfileSummary(admin, r, ownerAccount)),
+      );
+      return jsonResp({ profiles });
+    }
     const rawQ = typeof body.query === "string" ? body.query.trim().replace(/^@+/, "").slice(0, 64) : "";
     const escaped = rawQ.replace(/[%_\\,()"']/g, "");
     let queryBuilder = admin
@@ -1154,6 +1188,16 @@ Deno.serve(async (req: Request) => {
     if (!targetProf || !targetAccount || targetAccount === ownerAccount) {
       return jsonResp({ error: "Friend profile not found for Blend" }, 404);
     }
+    const targetPrivUntilMs = targetProf.private_session_until
+      ? new Date(String(targetProf.private_session_until)).getTime()
+      : 0;
+    if (
+      targetProf.is_public === false ||
+      targetProf.share_activity === false ||
+      targetPrivUntilMs > Date.now()
+    ) {
+      return jsonResp({ error: "This user's listening activity is private" }, 403);
+    }
     const [{ data: myRows }, { data: friendRows }] = await Promise.all([
       admin
         .from("ferric_play_history")
@@ -1266,8 +1310,25 @@ Deno.serve(async (req: Request) => {
       ? body.owner_account.trim()
       : ownerAccount;
     if (targetHandle.length >= 3) {
-      const { data: p } = await admin.from("ferric_profiles").select("owner_account").eq("handle", targetHandle).maybeSingle();
-      if (p?.owner_account) targetAccount = String(p.owner_account);
+      const { data: p } = await admin
+        .from("ferric_profiles")
+        .select("owner_account, is_public")
+        .eq("handle", targetHandle)
+        .maybeSingle();
+      if (!p?.owner_account) return jsonResp({ error: "Profile not found" }, 404);
+      targetAccount = String(p.owner_account);
+      if (targetAccount !== ownerAccount && p.is_public === false) {
+        return jsonResp({ error: "Profile not found" }, 404);
+      }
+    } else if (targetAccount !== ownerAccount) {
+      const { data: p } = await admin
+        .from("ferric_profiles")
+        .select("is_public")
+        .eq("owner_account", targetAccount)
+        .maybeSingle();
+      if (!p || p.is_public === false) {
+        return jsonResp({ error: "Profile not found" }, 404);
+      }
     }
     let ids: string[] = [];
     if (kind === "friends") {
@@ -1334,11 +1395,6 @@ Deno.serve(async (req: Request) => {
         if (createdMs > lastReadMs) {
           peerUnread.set(peer, (peerUnread.get(peer) ?? 0) + 1);
         }
-      }
-    }
-    for (const [peer, tr] of threadMap.entries()) {
-      if (String(tr.status ?? "") === "accepted" && !peerLastMsg.has(peer)) {
-        peerLastMsg.set(peer, { body: "", created_at: tr.updated_at, sender_account: ownerAccount });
       }
     }
 
@@ -1527,7 +1583,7 @@ Deno.serve(async (req: Request) => {
           playlist_cover_url: m.playlist_cover_url ? String(m.playlist_cover_url) : null,
           blend_friend_handle: m.blend_friend_handle ? String(m.blend_friend_handle) : null,
           blend_score: Number(m.blend_score ?? 0),
-          reactions: formatReactions(m.reactions_json, myHandle),
+          reactions: formatReactions(m.reactions_json, ownerAccount, myHandle),
           created_at: m.created_at ? Math.floor(new Date(String(m.created_at)).getTime() / 1000) : 0,
         };
       });
@@ -1546,15 +1602,37 @@ Deno.serve(async (req: Request) => {
     const { data: peerRow } = await admin.from("ferric_profiles").select("*").eq("handle", peerHandle).maybeSingle();
     if (!peerRow) return jsonResp({ error: "User not found" }, 404);
     const peerAccount = String(peerRow.owner_account ?? "");
+    if (!peerAccount || peerAccount === ownerAccount) {
+      return jsonResp({ error: "Cannot open a direct message with yourself" }, 400);
+    }
     const peerSummary = await hydrateProfileSummary(admin, peerRow as Record<string, unknown>, ownerAccount);
-    const { data: tr } = await admin
-      .from("ferric_dm_threads")
-      .select("status")
-      .eq("owner_account", ownerAccount)
-      .eq("peer_account", peerAccount)
-      .maybeSingle();
-    const status = tr?.status ? String(tr.status) : (peerSummary.is_following ? "accepted" : "pending");
-    if (markRead && status !== "blocked") {
+    const pgQuote = (v: string) => `"${v.replace(/["\\]/g, "")}"`;
+    const qMe = pgQuote(ownerAccount);
+    const qPeer = pgQuote(peerAccount);
+    const [{ data: tr }, { data: msgs, error }] = await Promise.all([
+      admin
+        .from("ferric_dm_threads")
+        .select("status")
+        .eq("owner_account", ownerAccount)
+        .eq("peer_account", peerAccount)
+        .maybeSingle(),
+      admin
+        .from("ferric_messages")
+        .select("*")
+        .or(
+          `and(sender_account.eq.${qMe},recipient_account.eq.${qPeer}),and(sender_account.eq.${qPeer},recipient_account.eq.${qMe})`,
+        )
+        .order("created_at", { ascending: false })
+        .limit(80),
+    ]);
+    if (error) return jsonResp({ error: "Could not load conversation" }, 502);
+    const rawMsgs = (msgs ?? []) as Array<Record<string, unknown>>;
+    const hasIncoming = rawMsgs.some((m) => String(m.sender_account ?? "") === peerAccount);
+    const hasMine = rawMsgs.some((m) => String(m.sender_account ?? "") === ownerAccount);
+    const status = tr?.status
+      ? String(tr.status)
+      : (hasIncoming && !hasMine && !peerSummary.is_following ? "pending" : "accepted");
+    if (markRead && status !== "blocked" && (rawMsgs.length > 0 || tr?.status)) {
       await admin.from("ferric_dm_threads").upsert({
         owner_account: ownerAccount,
         peer_account: peerAccount,
@@ -1563,19 +1641,7 @@ Deno.serve(async (req: Request) => {
         updated_at: new Date().toISOString(),
       });
     }
-    const pgQuote = (v: string) => `"${v.replace(/["\\]/g, "")}"`;
-    const qMe = pgQuote(ownerAccount);
-    const qPeer = pgQuote(peerAccount);
-    const { data: msgs, error } = await admin
-      .from("ferric_messages")
-      .select("*")
-      .or(
-        `and(sender_account.eq.${qMe},recipient_account.eq.${qPeer}),and(sender_account.eq.${qPeer},recipient_account.eq.${qMe})`,
-      )
-      .order("created_at", { ascending: false })
-      .limit(80);
-    if (error) return jsonResp({ error: "Could not load conversation" }, 502);
-    const items = ((msgs ?? []) as Array<Record<string, unknown>>).reverse().map((m) => {
+    const items = rawMsgs.reverse().map((m) => {
       const isMine = String(m.sender_account ?? "") === ownerAccount;
       return {
         id: Number(m.id ?? 0),
@@ -1597,7 +1663,7 @@ Deno.serve(async (req: Request) => {
         playlist_cover_url: m.playlist_cover_url ? String(m.playlist_cover_url) : null,
         blend_friend_handle: m.blend_friend_handle ? String(m.blend_friend_handle) : null,
         blend_score: Number(m.blend_score ?? 0),
-        reactions: formatReactions(m.reactions_json, myHandle),
+        reactions: formatReactions(m.reactions_json, ownerAccount, myHandle),
         created_at: m.created_at ? Math.floor(new Date(String(m.created_at)).getTime() / 1000) : 0,
       };
     });
@@ -1667,14 +1733,15 @@ Deno.serve(async (req: Request) => {
         }
       }
       const list = nextMap[key] ?? [];
-      if (list.includes(myHandle)) {
-        nextMap[key] = list.filter((h) => h !== myHandle);
+      const alreadyReacted = list.includes(ownerAccount) || (myHandle.length > 0 && list.includes(myHandle));
+      if (alreadyReacted) {
+        nextMap[key] = list.filter((h) => h !== ownerAccount && h !== myHandle);
         if (nextMap[key].length === 0) delete nextMap[key];
       } else {
-        nextMap[key] = [...list.slice(-30), myHandle];
+        nextMap[key] = [...list.slice(-30), ownerAccount];
       }
       await admin.from("ferric_group_messages").update({ reactions_json: nextMap }).eq("id", messageId);
-      return jsonResp({ ok: true, reactions: formatReactions(nextMap, myHandle) });
+      return jsonResp({ ok: true, reactions: formatReactions(nextMap, ownerAccount, myHandle) });
     } else {
       const { data: row } = await admin
         .from("ferric_messages")
@@ -1694,14 +1761,15 @@ Deno.serve(async (req: Request) => {
         }
       }
       const list = nextMap[key] ?? [];
-      if (list.includes(myHandle)) {
-        nextMap[key] = list.filter((h) => h !== myHandle);
+      const alreadyReacted = list.includes(ownerAccount) || (myHandle.length > 0 && list.includes(myHandle));
+      if (alreadyReacted) {
+        nextMap[key] = list.filter((h) => h !== ownerAccount && h !== myHandle);
         if (nextMap[key].length === 0) delete nextMap[key];
       } else {
-        nextMap[key] = [...list.slice(-30), myHandle];
+        nextMap[key] = [...list.slice(-30), ownerAccount];
       }
       await admin.from("ferric_messages").update({ reactions_json: nextMap }).eq("id", messageId);
-      return jsonResp({ ok: true, reactions: formatReactions(nextMap, myHandle) });
+      return jsonResp({ ok: true, reactions: formatReactions(nextMap, ownerAccount, myHandle) });
     }
   }
 
@@ -1857,7 +1925,7 @@ Deno.serve(async (req: Request) => {
         playlist_cover_url: m.playlist_cover_url ? String(m.playlist_cover_url) : null,
         blend_friend_handle: m.blend_friend_handle ? String(m.blend_friend_handle) : null,
         blend_score: Number(m.blend_score ?? 0),
-        reactions: formatReactions(m.reactions_json, myHandle),
+        reactions: formatReactions(m.reactions_json, ownerAccount, myHandle),
         created_at: m.created_at ? Math.floor(new Date(String(m.created_at)).getTime() / 1000) : 0,
       };
     });

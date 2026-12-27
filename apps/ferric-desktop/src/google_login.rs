@@ -145,7 +145,7 @@ mod imp {
         GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IsWindow, KillTimer, MSG,
         PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetTimer,
         SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_SIZE, WM_TIMER,
-        WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{Interface, PCWSTR, PWSTR, w};
 
@@ -814,10 +814,17 @@ mod imp {
             ((sw - win_w) / 2, (sh - win_h) / 2)
         };
 
-        // SAFETY: Standard top-level overlapped window owned by this thread.
+        let silent_mode = silent_sp_dc.is_some();
+        let ex_style = if silent_mode {
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        } else {
+            Default::default()
+        };
+
+        // SAFETY: Standard top-level overlapped window owned by this thread (hidden toolwindow in silent mode).
         let hwnd = unsafe {
             CreateWindowExW(
-                Default::default(),
+                ex_style,
                 class_name,
                 target.window_title(),
                 WS_OVERLAPPEDWINDOW,
@@ -833,7 +840,6 @@ mod imp {
         }
         .map_err(|e| format!("Failed to create sign-in window: {e}"))?;
 
-        let silent_mode = silent_sp_dc.is_some();
         if !silent_mode {
             crate::shell::win32_style_dialog_window(hwnd.0 as isize);
             // SAFETY: Present sign-in window immediately before WebView2 finishes loading.
@@ -929,7 +935,7 @@ mod imp {
             let mut rect = RECT::default();
             let _ = GetClientRect(hwnd, &mut rect);
             let _ = controller.SetBounds(rect);
-            let _ = controller.SetIsVisible(true);
+            let _ = controller.SetIsVisible(!silent_mode);
             let wv = match controller.CoreWebView2() {
                 Ok(wv) => wv,
                 Err(e) => {

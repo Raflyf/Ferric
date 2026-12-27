@@ -103,6 +103,14 @@ fun formatSeasonalPreviewSubtitle(
     return "$activeAmbLabel · $pct% · $spd"
 }
 
+/**
+ * Finite edge-taper curve on `[0, 1]`. Clamps `sin(u * PI.toFloat())` at `>= 0f` because
+ * IEEE-754 float32 `PI.toFloat() = 3.1415927f > pi`, making `sin(1f * PI.toFloat())` negative
+ * and `pow(fractional)` evaluate to `Float.NaN` (which causes Skia to drop the entire Path).
+ */
+internal fun seasonalEdgeTaper(u: Float, exponent: Float): Float =
+    max(0f, sin(u.coerceIn(0f, 1f) * PI.toFloat())).pow(exponent)
+
 private const val LEDGE_BINS = 24
 private const val MAX_LEDGE_BIN = 2.45f
 private const val MAX_BURST_PARTICLES = 32
@@ -429,6 +437,7 @@ fun SeasonalAmbientOverlay(
     modifier: Modifier = Modifier,
     maxParticles: Int = Int.MAX_VALUE,
     ledgeRegistry: SeasonalLedgeRegistry? = LocalSeasonalLedges.current,
+    allowedLedgeIds: Set<String>? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -453,7 +462,8 @@ fun SeasonalAmbientOverlay(
     }
     val clampedIntensity = intensity.coerceIn(0f, 1f)
     val latestSpeed by rememberUpdatedState(speed.coerceIn(0.4f, 1.8f))
-    if (resolved == "off" || clampedIntensity <= 0.01f || !isResumed) return
+    val latestAllowedLedges by rememberUpdatedState(allowedLedgeIds)
+    if (resolved == "off" || clampedIntensity <= 0.01f) return
 
     val powerSave = remember(isResumed) {
         runCatching {
@@ -475,7 +485,8 @@ fun SeasonalAmbientOverlay(
     val capacity = baseCapacity.coerceAtMost(maxParticles.coerceAtLeast(6))
     val pool = remember(resolved, capacity) { AmbientParticlePool(capacity, resolved.hashCode().toLong()) }
     val accentArgb = accentColor.toArgb()
-    val spriteSet = remember(resolved, isLightSurface, accentArgb) {
+    val spriteAccentKey = if (resolved == "bokeh") accentArgb else 0
+    val spriteSet = remember(resolved, isLightSurface, spriteAccentKey) {
         buildSeasonalSpriteSet(resolved, isLightSurface, accentArgb)
     }
     val drawMatrix = remember { Matrix() }
@@ -501,6 +512,7 @@ fun SeasonalAmbientOverlay(
     val elapsedState = remember { floatArrayOf(0f) }
 
     LaunchedEffect(resolved, isResumed, powerSave, ledgeRegistry) {
+        if (!isResumed) return@LaunchedEffect
         var lastNanos = 0L
         var powerSaveSkip = false
         while (true) {
@@ -524,6 +536,7 @@ fun SeasonalAmbientOverlay(
                     elapsed = elapsedState[0],
                     overlayRootPos = overlayRootPos,
                     ledges = ledgeRegistry,
+                    allowedLedgeIds = latestAllowedLedges,
                 )
                 if (ledgeRegistry != null) {
                     ledgeRegistry.stepAmbientBuildup(dt)
@@ -568,6 +581,7 @@ fun SeasonalAmbientOverlay(
             drawSeasonalLedges(
                 effect = resolved,
                 registry = ledgeRegistry,
+                allowedLedgeIds = latestAllowedLedges,
                 originX = overlayRootPos[0],
                 originY = overlayRootPos[1],
                 t = t,
@@ -592,6 +606,7 @@ private fun advancePool(
     elapsed: Float,
     overlayRootPos: FloatArray,
     ledges: SeasonalLedgeRegistry?,
+    allowedLedgeIds: Set<String>?,
 ) {
     val n = pool.cap
     val wind = sin(elapsed * 0.24f) * 0.014f
@@ -633,7 +648,7 @@ private fun advancePool(
                 pool.x[i] -= dt * (0.15f * pool.speed[i] * depthFactor)
                 if (pool.y[i] > 1.12f) {
                     pool.y[i] -= 1.24f
-                    pool.x[i] = (pool.x[i] + 1.20f) % 1.0f
+                    pool.x[i] = (((pool.x[i] + 1.20f) % 1.0f) + 1.0f) % 1.0f
                 }
             }
             "bokeh" -> {
@@ -658,6 +673,7 @@ private fun advancePool(
                 for (lIdx in 0 until ledges.ledges.size) {
                     val ledge = ledges.ledges[lIdx]
                     if (!ledge.visible) continue
+                    if (allowedLedgeIds != null && ledge.id !in allowedLedgeIds) continue
                     val inset = ledge.cornerRadiusPx * 0.25f
                     if (prevRootY <= ledge.topRootPx + 3f &&
                         curRootY >= ledge.topRootPx - 1f &&
@@ -679,6 +695,7 @@ private fun advancePool(
                             )
                             if ((i and 3) == 0) {
                                 pool.y[i] = -0.06f
+                                pool.x[i] = (((pool.x[i] + 0.37f) % 1.0f) + 1.0f) % 1.0f
                             }
                         } else {
                             ledges.addDeposit(ledge, u, 0.055f)
@@ -694,6 +711,7 @@ private fun advancePool(
 private fun DrawScope.drawSeasonalLedges(
     effect: String,
     registry: SeasonalLedgeRegistry,
+    allowedLedgeIds: Set<String>?,
     originX: Float,
     originY: Float,
     t: Float,
@@ -713,6 +731,7 @@ private fun DrawScope.drawSeasonalLedges(
     for (lIdx in 0 until registry.ledges.size) {
         val ledge = registry.ledges[lIdx]
         if (!ledge.visible) continue
+        if (allowedLedgeIds != null && ledge.id !in allowedLedgeIds) continue
         val left = ledge.leftRootPx - originX
         val right = ledge.rightRootPx - originX
         val top = ledge.topRootPx - originY
@@ -734,7 +753,8 @@ private fun DrawScope.drawSeasonalLedges(
                 for (b in 0 until LEDGE_BINS) {
                     val u = b.toFloat() / (LEDGE_BINS - 1).toFloat()
                     val x = startX + u * span
-                    val edgeTaper = sin(u * PI.toFloat()).pow(0.28f)
+                    // Clamp sin() >= 0 because float32 PI (3.1415927f) > pi makes sin(PI) negative -> pow() NaN!
+                    val edgeTaper = seasonalEdgeTaper(u, 0.28f)
                     val ripple = 0.82f + 0.16f * sin(u * 18f + lIdx * 2.1f) + 0.09f * cos(u * 33f - lIdx)
                     val hPx = (ledge.bins[b] * unitH * edgeTaper * ripple).coerceAtLeast(1.8f * density)
                     val y = top - hPx
@@ -794,7 +814,7 @@ private fun DrawScope.drawSeasonalLedges(
                     val spark = tw * tw * tw
                     if (spark > 0.18f && ledge.bins[bin] > 0.25f) {
                         val sx = startX + u * span
-                        val sy = top - ledge.bins[bin] * unitH * sin(u * PI.toFloat()).pow(0.28f)
+                        val sy = top - ledge.bins[bin] * unitH * seasonalEdgeTaper(u, 0.28f)
                         fillPaint.alpha = (spark * 245f).roundToInt().coerceIn(0, 255)
                         canvas.drawCircle(sx, sy, (1.6f + spark * 1.4f) * density, fillPaint)
                     }
@@ -1241,7 +1261,7 @@ private fun DrawScope.drawShootingStars(
         val periodIdx = raw.toInt()
         if (cycle > 0.45f) continue
         val u = cycle / 0.45f
-        val fade = sin(u * PI.toFloat()).pow(0.75f).coerceIn(0f, 1f)
+        val fade = seasonalEdgeTaper(u, 0.75f).coerceIn(0f, 1f)
         val sx = w * (0.34f + 0.28f * m + ((periodIdx * 13 + m * 7) % 5) * 0.055f)
         val sy = h * (0.04f + 0.16f * m + ((periodIdx * 5 + m * 3) % 4) * 0.04f)
         val travel = w * 0.56f * u

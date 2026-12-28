@@ -431,6 +431,52 @@ impl LibraryDb {
             )?;
             tx.commit()?;
         }
+        // One-time v3 heal: scrub legacy ephemeral `stream_cache` paths that older builds persisted
+        // into `tracks.file_path` (which bypassed updated `youtube_video_id` bindings and replayed
+        // stale wrong songs straight off disk), and clear non-offline Spotify video IDs so the
+        // stricter studio-master matcher rebinds cleanly. Local library files and offline downloads
+        // are never touched.
+        let migrated_v3: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'spotify_ytm_match_v3_migrated'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if migrated_v3.is_none() {
+            let tx = self.conn.transaction()?;
+            tx.execute(
+                "UPDATE tracks \
+                 SET file_path = NULL \
+                 WHERE UPPER(source) != 'LOCAL' \
+                   AND file_path IS NOT NULL \
+                   AND LOWER(file_path) LIKE '%stream_cache%'",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE tracks \
+                 SET youtube_video_id = NULL \
+                 WHERE UPPER(source) = 'SPOTIFY' \
+                   AND youtube_video_id IS NOT NULL \
+                   AND id NOT IN (SELECT track_id FROM offline_downloads)",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE recent_track_meta \
+                 SET youtube_video_id = NULL \
+                 WHERE UPPER(source) = 'SPOTIFY' \
+                   AND youtube_video_id IS NOT NULL \
+                   AND id NOT IN (SELECT track_id FROM offline_downloads)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json) \
+                 VALUES ('spotify_ytm_match_v3_migrated', '1')",
+                [],
+            )?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -4868,5 +4914,89 @@ mod tests {
             after_clear.is_empty(),
             "clear_recent_tracks must hide pre-clear plays from Recents"
         );
+    }
+
+    #[test]
+    fn v3_migration_scrubs_ephemeral_stream_cache_paths_and_preserves_local_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferric_v3_mig_test_{}",
+            crate::secrets::csprng_hex(4)
+        ));
+        let db_path = dir.join("ferric.db");
+        {
+            let mut db = LibraryDb::open(&db_path).expect("open initial db");
+            let sp = Track {
+                id: "spotify:2eAvDnpXP5W0cVtiI0PUxV".to_string(),
+                title: "Dandelions".to_string(),
+                artist: "Ruth B.".to_string(),
+                album: "Safe Haven".to_string(),
+                duration_ms: 233_720,
+                path: Some(PathBuf::from(
+                    r"C:\Users\Test\AppData\Local\Ferric\data\stream_cache\rQp1IR8G7ws_best.webm",
+                )),
+                source: TrackSource::Spotify,
+                codec: "OPUS".to_string(),
+                sample_rate: 48_000,
+                bit_depth: 16,
+                bitrate_kbps: 160,
+                spotify_id: Some("2eAvDnpXP5W0cVtiI0PUxV".to_string()),
+                youtube_video_id: Some("7BKi8vqiIZQ".to_string()),
+                isrc: None,
+                thumbnail_url: None,
+                replay_gain_db: 0,
+                liked: true,
+            };
+            let local = Track {
+                id: "local:song1".to_string(),
+                title: "My Local FLAC".to_string(),
+                artist: "Local Artist".to_string(),
+                album: "Local Album".to_string(),
+                duration_ms: 180_000,
+                path: Some(PathBuf::from(r"D:\Music\local_song.flac")),
+                source: TrackSource::Local,
+                codec: "FLAC".to_string(),
+                sample_rate: 44_100,
+                bit_depth: 16,
+                bitrate_kbps: 900,
+                spotify_id: None,
+                youtube_video_id: None,
+                isrc: None,
+                thumbnail_url: None,
+                replay_gain_db: 0,
+                liked: false,
+            };
+            db.upsert_tracks(&[sp, local]).expect("seed tracks");
+            // Simulate upgrading from a pre-v3 DB by clearing the v3 marker
+            db.conn
+                .execute(
+                    "DELETE FROM app_settings WHERE key = 'spotify_ytm_match_v3_migrated'",
+                    [],
+                )
+                .expect("reset v3 flag");
+        }
+        // Re-opening must execute v3 migration cleanly
+        let db = LibraryDb::open(&db_path).expect("reopen with v3 migration");
+        let sp_after = db
+            .get_track_by_id("spotify:2eAvDnpXP5W0cVtiI0PUxV")
+            .expect("query sp")
+            .expect("sp exists");
+        assert_eq!(
+            sp_after.path, None,
+            "legacy stream_cache file_path on Spotify track must be scrubbed"
+        );
+        assert_eq!(
+            sp_after.youtube_video_id, None,
+            "non-offline Spotify youtube_video_id must be reset for clean studio re-match"
+        );
+        let local_after = db
+            .get_track_by_id("local:song1")
+            .expect("query local")
+            .expect("local exists");
+        assert_eq!(
+            local_after.path,
+            Some(PathBuf::from(r"D:\Music\local_song.flac")),
+            "real LOCAL music file_path must never be modified"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

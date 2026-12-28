@@ -119,6 +119,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.livelydesk.ferric.ui.components.ArtworkThumb
 import dev.livelydesk.ferric.ui.theme.blockUnderlyingTouches
+import dev.livelydesk.ferric.ui.theme.rememberDisplayHeavyFont
 import dev.livelydesk.ferric.ui.theme.resolveUiFontFamily
 import dev.livelydesk.ferric.util.RecapPosterRenderer
 import dev.livelydesk.ferric.util.RecapPosterTheme
@@ -334,7 +335,7 @@ fun RecapSheet(
         }
     }
 
-    val displayFont = remember { resolveUiFontFamily("figtree") }
+    val displayFont = rememberDisplayHeavyFont(weight = 850)
     val bodyFont = remember { resolveUiFontFamily("dm sans") }
     val monoFont = remember { resolveUiFontFamily("jetbrains mono") }
 
@@ -850,7 +851,12 @@ private fun RecapLiquidSilkBackdrop(
                     last = now
                     return@withFrameNanos
                 }
-                val dt = ((now - last).coerceIn(1_000_000L, 50_000_000L)) / 1_000_000_000f
+                val dtNanos = now - last
+                // Pace ambient silk AGSL passes cleanly (~48fps instead of 120Hz full-screen burn)
+                if (dtNanos < 20_000_000L) {
+                    return@withFrameNanos
+                }
+                val dt = (dtNanos.coerceIn(1_000_000L, 64_000_000L)) / 1_000_000_000f
                 last = now
                 state[0] = (state[0] + dt) % 6283f
                 val rawAudio = audioEnergyProvider().coerceIn(0f, 1f)
@@ -2450,10 +2456,16 @@ private fun SoundErasSlide(
                             color = mood.accent,
                         )
                         Spacer(Modifier.height(3.dp))
+                        val trackHeadline = when {
+                            era.topTrackTitle.isNotBlank() && era.topTrackArtist.isNotBlank() ->
+                                "${era.topTrackTitle} · ${era.topTrackArtist}"
+                            era.topTrackTitle.isNotBlank() -> era.topTrackTitle
+                            else -> era.topArtist
+                        }
                         Text(
-                            text = if (era.topTrackTitle.isNotBlank()) era.topTrackTitle else era.topArtist,
+                            text = trackHeadline,
                             fontFamily = displayFont,
-                            fontSize = 17.sp,
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
                             color = INK_PRIMARY,
                             maxLines = 1,

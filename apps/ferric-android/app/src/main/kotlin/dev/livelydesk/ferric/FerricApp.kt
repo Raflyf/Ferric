@@ -43,13 +43,13 @@ class FerricApp : Application(), SingletonImageLoader.Factory {
         ImageLoader.Builder(context)
             .memoryCache {
                 MemoryCache.Builder()
-                    .maxSizeBytes(24L * 1024L * 1024L)
+                    .maxSizeBytes(18L * 1024L * 1024L)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(context.cacheDir.resolve("coil_artwork").toOkioPath())
-                    .maxSizeBytes(48L * 1024L * 1024L)
+                    .maxSizeBytes(36L * 1024L * 1024L)
                     .build()
             }
             .allowHardware(true)

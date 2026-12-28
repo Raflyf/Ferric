@@ -27,7 +27,8 @@ use ferric_providers::spotify_web::{SpotifyWebSyncError, fetch_spotify_radio_for
 use ferric_providers::subsonic::{SubsonicCredentials, download_and_cache_subsonic_stream};
 use ferric_providers::ytmusic::{
     MusicLocale, RecommendedStation, detect_track_locale, fetch_radio_up_next_for_track,
-    is_low_quality_radio_candidate, is_same_song_variant, normalize_core_title, primary_artist_key,
+    is_low_quality_radio_candidate, is_same_song_variant, is_unplayable_stream_error,
+    normalize_core_title, primary_artist_key, resolve_alternate_video_id_for_track,
     resolve_and_cache_audio_stream_with_quality, resolve_best_video_id_for_track_with_duration,
 };
 
@@ -246,6 +247,15 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn is_ephemeral_stream_cache_path(path: &std::path::Path) -> bool {
+    path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(s) if s.eq_ignore_ascii_case("stream_cache")
+        )
+    })
+}
+
 fn is_playable_local_path(path: &std::path::Path) -> bool {
     if let Some(raw) = path.to_str()
         && raw.starts_with("content://")
@@ -253,6 +263,27 @@ fn is_playable_local_path(path: &std::path::Path) -> bool {
         return true;
     }
     path.is_file()
+}
+
+fn is_playable_track_path(track: &Track, path: &std::path::Path) -> bool {
+    if !is_playable_local_path(path) {
+        return false;
+    }
+    if !is_ephemeral_stream_cache_path(path) || track.source == TrackSource::Subsonic {
+        return true;
+    }
+    let Some(vid) = track
+        .youtube_video_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| track.id.strip_prefix("yt:video:").filter(|s| !s.is_empty()))
+    else {
+        return false;
+    };
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.starts_with(&format!("{vid}_")))
 }
 
 fn same_album_consecutive(current: &Track, next: &Track) -> bool {
@@ -653,7 +684,7 @@ impl FerricController {
         track
             .path
             .as_ref()
-            .is_some_and(|p| is_playable_local_path(p))
+            .is_some_and(|p| is_playable_track_path(track, p))
             || db
                 .get_offline_download(&track.id)
                 .ok()
@@ -923,7 +954,7 @@ impl FerricController {
         track
             .path
             .as_ref()
-            .filter(|p| is_playable_local_path(p))
+            .filter(|p| is_playable_track_path(track, p))
             .cloned()
     }
 
@@ -980,11 +1011,36 @@ impl FerricController {
             )
             .map_err(|e| e.to_string())?;
         }
-        let vid =
+        let mut vid =
             video_id.ok_or_else(|| format!("No playable stream source for {}", track.title))?;
-        let cached =
-            resolve_and_cache_audio_stream_with_quality(&vid, &session, &cache_dir, quality)
-                .map_err(|e| e.to_string())?;
+        let cached = match resolve_and_cache_audio_stream_with_quality(
+            &vid, &session, &cache_dir, quality,
+        ) {
+            Ok(stream) => stream,
+            Err(first_err) => {
+                let err_str = first_err.to_string();
+                if is_unplayable_stream_error(&err_str) && !track.title.trim().is_empty() {
+                    if let Ok(Some(alt_vid)) = resolve_alternate_video_id_for_track(
+                        &session,
+                        &track.artist,
+                        &track.title,
+                        track.duration_ms,
+                        &vid,
+                    ) && alt_vid != vid
+                    {
+                        vid = alt_vid;
+                        resolve_and_cache_audio_stream_with_quality(
+                            &vid, &session, &cache_dir, quality,
+                        )
+                        .map_err(|e| e.to_string())?
+                    } else {
+                        return Err(err_str);
+                    }
+                } else {
+                    return Err(err_str);
+                }
+            }
+        };
         let effective_rg = if cached.replay_gain_db != 0 {
             cached.replay_gain_db
         } else {
@@ -1226,7 +1282,7 @@ impl FerricController {
                 let has_local = next
                     .path
                     .as_ref()
-                    .is_some_and(|p| is_playable_local_path(p));
+                    .is_some_and(|p| is_playable_track_path(next, p));
                 !has_offline && !has_local
             });
             let Some(track) = needs_fetch else {
@@ -1292,7 +1348,11 @@ impl FerricController {
                         .flatten()
                         .map(|d| PathBuf::from(d.local_path))
                         .filter(|p| is_playable_local_path(p))
-                        .or_else(|| next.path.clone().filter(|p| is_playable_local_path(p)))?;
+                        .or_else(|| {
+                            next.path
+                                .clone()
+                                .filter(|p| is_playable_track_path(&next, p))
+                        })?;
                     let same_album = cur.is_some_and(|c| same_album_consecutive(c, &next));
                     Some((path, same_album, next.replay_gain_db, next.duration_ms))
                 })

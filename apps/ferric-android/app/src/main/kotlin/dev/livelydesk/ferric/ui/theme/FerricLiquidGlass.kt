@@ -29,9 +29,11 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -39,18 +41,25 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.SheetState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.draw.shadow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -1485,15 +1494,14 @@ private fun FerricSheetWindowItem(
                                 .matchParentSize()
                                 .ferricLiquidGlass(
                                     cornerRadius = sheetCorner,
-                                    blurRadius = 8.5.dp,
+                                    blurRadius = 7.5.dp,
                                     refractionHeight = 24.dp,
-                                    refractionAmount = 24.dp,
-                                    chromaticDispersion = 0.88f,
-                                    saturation = 1.68f,
-                                    veilScale = 0.24f,
+                                    refractionAmount = 22.dp,
+                                    chromaticDispersion = 0.85f,
+                                    saturation = 1.56f,
+                                    veilScale = 0.28f,
                                     alwaysGlass = true,
                                     tier = GlassTier.HERO_LENS,
-                                    accentGlow = palette.accent,
                                     screenOffsetProvider = {
                                         Offset(
                                             x = sheetRestOffset.x,
@@ -1930,4 +1938,352 @@ fun FerricLiquidDialogWindow() {
  */
 fun Modifier.blockUnderlyingTouches(): Modifier = pointerInput(Unit) {
     detectTapGestures(onTap = {})
+}
+
+internal sealed interface FerricPopupPlacement {
+    data object Centered : FerricPopupPlacement
+    data class Anchored(val anchorOffset: Offset, val anchorSize: IntSize) : FerricPopupPlacement
+}
+
+@Stable
+internal class FerricDialogEntry(
+    onDismiss: () -> Unit,
+    placement: FerricPopupPlacement,
+    cornerRadius: Dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    var onDismiss by mutableStateOf(onDismiss)
+    var placement by mutableStateOf(placement)
+    var cornerRadius by mutableStateOf(cornerRadius)
+    var content by mutableStateOf(content)
+}
+
+/**
+ * In-window Liquid Glass dialog & anchored popup-menu stack so every AlertDialog and DropdownMenu
+ * renders inside the Activity window over the live 1:1 AGSL backdrop — giving identical Home-Pill
+ * convex lens refraction, blur, chromatic dispersion, and specular rim highlights.
+ */
+@Stable
+class FerricDialogHostState internal constructor() {
+    internal val entries = mutableStateListOf<FerricDialogEntry>()
+    val hasActivePopups: Boolean get() = entries.isNotEmpty()
+
+    internal fun add(entry: FerricDialogEntry) {
+        if (!entries.contains(entry)) {
+            entries.add(entry)
+        }
+    }
+
+    internal fun remove(entry: FerricDialogEntry) {
+        entries.remove(entry)
+    }
+}
+
+val LocalFerricDialogHost = compositionLocalOf<FerricDialogHostState?> { null }
+
+@Composable
+fun rememberFerricDialogHostState(): FerricDialogHostState = remember { FerricDialogHostState() }
+
+@Composable
+fun FerricDialogPortalOverlay(
+    host: FerricDialogHostState,
+    backdrop: FerricBackdropState?,
+) {
+    if (!host.hasActivePopups) return
+
+    val palette = LocalFerricPalette.current
+    BackHandler(enabled = host.hasActivePopups) {
+        host.entries.lastOrNull()?.onDismiss?.invoke()
+    }
+
+    LegacyStaticBackdropBlurEffect(
+        backdrop = backdrop,
+        enabled = palette.isLiquidGlass,
+        debounceMs = 60L,
+        blurRadius = 9,
+        saturation = 1.38f,
+    )
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        host.entries.forEach { entry ->
+            key(entry) {
+                FerricDialogWindowItem(
+                    entry = entry,
+                    backdrop = backdrop,
+                    palette = palette,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FerricDialogWindowItem(
+    entry: FerricDialogEntry,
+    backdrop: FerricBackdropState?,
+    palette: FerricVisualPalette,
+) {
+    val density = LocalDensity.current
+    val config = LocalConfiguration.current
+    val animProgress = remember(entry) { Animatable(0f) }
+    LaunchedEffect(entry) {
+        animProgress.animateTo(1f, FerricSheetSpring)
+    }
+    val progress = animProgress.value.coerceIn(0f, 1.15f)
+    val alphaAnim = progress.coerceIn(0f, 1f)
+    val scaleAnim = 0.92f + 0.08f * progress
+
+    val isAnchored = entry.placement is FerricPopupPlacement.Anchored
+    val scrimMaxAlpha = when {
+        isAnchored -> if (palette.isLiquidGlass) 0.04f else 0.14f
+        palette.isLiquidGlass -> if (palette.isLight) 0.10f else 0.14f
+        else -> 0.48f
+    }
+    val dismissInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+    var cardRestOffset by remember(entry) { mutableStateOf(Offset.Zero) }
+    var cardSize by remember(entry) { mutableStateOf(IntSize.Zero) }
+    val shape = RoundedCornerShape(entry.cornerRadius)
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .blockUnderlyingTouches()
+                .drawBehind {
+                    drawRect(Color.Black.copy(alpha = scrimMaxAlpha * alphaAnim))
+                }
+                .clickable(
+                    interactionSource = dismissInteraction,
+                    indication = null,
+                    onClick = { entry.onDismiss() },
+                ),
+        )
+
+        val containerMod = when (val pl = entry.placement) {
+            is FerricPopupPlacement.Centered -> Modifier
+                .align(Alignment.Center)
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .imePadding()
+                .widthIn(max = 400.dp)
+            is FerricPopupPlacement.Anchored -> {
+                val screenW = with(density) { config.screenWidthDp.dp.toPx() }.roundToInt().coerceAtLeast(1)
+                val screenH = with(density) { config.screenHeightDp.dp.toPx() }.roundToInt().coerceAtLeast(1)
+                val marginPx = with(density) { 12.dp.toPx() }.roundToInt()
+                val estW = if (cardSize.width > 0) cardSize.width else with(density) { 228.dp.toPx() }.roundToInt()
+                val estH = if (cardSize.height > 0) cardSize.height else with(density) { 260.dp.toPx() }.roundToInt()
+                val anchorRight = pl.anchorOffset.x.roundToInt() + pl.anchorSize.width
+                val anchorBottom = pl.anchorOffset.y.roundToInt() + pl.anchorSize.height
+                val rawX = anchorRight - estW
+                val x = rawX.coerceIn(marginPx, (screenW - estW - marginPx).coerceAtLeast(marginPx))
+                val belowFits = anchorBottom + estH + marginPx <= screenH
+                val rawY = if (belowFits) anchorBottom + 6 else (pl.anchorOffset.y.roundToInt() - estH - 6)
+                val y = rawY.coerceIn(marginPx + with(density) { 32.dp.toPx() }.roundToInt(), (screenH - estH - marginPx).coerceAtLeast(marginPx))
+                Modifier
+                    .offset { IntOffset(x, y) }
+                    .widthIn(min = 204.dp, max = 256.dp)
+            }
+        }
+
+        Box(
+            modifier = containerMod
+                .onGloballyPositioned { coords ->
+                    cardRestOffset = coords.positionInRoot()
+                    if (coords.size.width > 0 && coords.size.height > 0) {
+                        cardSize = coords.size
+                    }
+                }
+                .graphicsLayer {
+                    alpha = alphaAnim
+                    scaleX = scaleAnim
+                    scaleY = scaleAnim
+                }
+                .clickable(
+                    interactionSource = cardInteraction,
+                    indication = null,
+                    onClick = {},
+                )
+                .shadow(
+                    elevation = if (palette.isLiquidGlass) 16.dp else 14.dp,
+                    shape = shape,
+                    ambientColor = Color.Black.copy(alpha = 0.28f),
+                    spotColor = Color.Black.copy(alpha = 0.36f),
+                ),
+        ) {
+            if (palette.isLiquidGlass) {
+                CompositionLocalProvider(LocalBackdropState provides backdrop) {
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .ferricLiquidGlass(
+                                cornerRadius = entry.cornerRadius,
+                                blurRadius = 7.5.dp,
+                                refractionHeight = if (isAnchored) 22.dp else 24.dp,
+                                refractionAmount = if (isAnchored) 20.dp else 22.dp,
+                                chromaticDispersion = 0.85f,
+                                saturation = 1.56f,
+                                veilScale = 0.28f,
+                                alwaysGlass = true,
+                                tier = GlassTier.HERO_LENS,
+                                screenOffsetProvider = { cardRestOffset },
+                            ),
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .clip(shape)
+                        .background(palette.elevated)
+                        .border(1.dp, palette.border, shape),
+                )
+            }
+
+            CompositionLocalProvider(LocalBackdropState provides null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(shape),
+                    content = entry.content,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * In-window optical Liquid Glass dialog matching the Home Nav Pill's exact AGSL convex lens
+ * refraction, blur, chromatic dispersion, and specular rim highlights.
+ */
+@Composable
+fun FerricAlertDialog(
+    onDismissRequest: () -> Unit,
+    confirmButton: @Composable () -> Unit,
+    dismissButton: (@Composable () -> Unit)? = null,
+    title: (@Composable () -> Unit)? = null,
+    text: (@Composable () -> Unit)? = null,
+) {
+    val host = LocalFerricDialogHost.current
+    val palette = LocalFerricPalette.current
+    if (host == null) {
+        AlertDialog(
+            onDismissRequest = onDismissRequest,
+            modifier = ferricDialogGlassModifier(palette),
+            containerColor = ferricDialogContainerColor(palette),
+            tonalElevation = 0.dp,
+            title = title,
+            text = text,
+            confirmButton = confirmButton,
+            dismissButton = dismissButton,
+        )
+        return
+    }
+
+    val entry = remember {
+        FerricDialogEntry(
+            onDismiss = onDismissRequest,
+            placement = FerricPopupPlacement.Centered,
+            cornerRadius = if (palette.isLiquidGlass) 28.dp else palette.cornerRadiusDp.coerceIn(14.dp, 28.dp),
+            content = {},
+        )
+    }
+    SideEffect {
+        entry.onDismiss = onDismissRequest
+        entry.cornerRadius = if (palette.isLiquidGlass) 28.dp else palette.cornerRadiusDp.coerceIn(14.dp, 28.dp)
+        entry.content = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 22.dp, vertical = 20.dp),
+            ) {
+                if (title != null) {
+                    ProvideTextStyle(
+                        MaterialTheme.typography.headlineSmall.copy(
+                            color = if (palette.isLiquidGlass && !palette.isLight) Color.White else palette.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    ) {
+                        CompositionLocalProvider(
+                            LocalContentColor provides (if (palette.isLiquidGlass && !palette.isLight) Color.White else palette.textPrimary),
+                        ) {
+                            title()
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+                if (text != null) {
+                    ProvideTextStyle(
+                        MaterialTheme.typography.bodyMedium.copy(
+                            color = if (palette.isLiquidGlass && !palette.isLight) Color.White.copy(alpha = 0.86f) else palette.textSecondary,
+                        ),
+                    ) {
+                        CompositionLocalProvider(
+                            LocalContentColor provides (if (palette.isLiquidGlass && !palette.isLight) Color.White.copy(alpha = 0.86f) else palette.textSecondary),
+                        ) {
+                            text()
+                        }
+                    }
+                    Spacer(Modifier.height(18.dp))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (dismissButton != null) {
+                        dismissButton()
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    confirmButton()
+                }
+            }
+        }
+    }
+    DisposableEffect(host, entry) {
+        host.add(entry)
+        onDispose { host.remove(entry) }
+    }
+}
+
+/**
+ * In-window anchored Liquid Glass menu matching Home Pill AGSL lens distortion for Track 3-dot menus.
+ */
+@Composable
+fun FerricLiquidMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    anchorOffset: Offset,
+    anchorSize: IntSize,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val host = LocalFerricDialogHost.current
+    val palette = LocalFerricPalette.current
+    if (!expanded || host == null) return
+
+    val entry = remember {
+        FerricDialogEntry(
+            onDismiss = onDismissRequest,
+            placement = FerricPopupPlacement.Anchored(anchorOffset, anchorSize),
+            cornerRadius = if (palette.isLiquidGlass) 20.dp else 16.dp,
+            content = content,
+        )
+    }
+    SideEffect {
+        entry.onDismiss = onDismissRequest
+        entry.placement = FerricPopupPlacement.Anchored(anchorOffset, anchorSize)
+        entry.cornerRadius = if (palette.isLiquidGlass) 20.dp else 16.dp
+        entry.content = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
+                content = content,
+            )
+        }
+    }
+    DisposableEffect(host, entry) {
+        host.add(entry)
+        onDispose { host.remove(entry) }
+    }
 }

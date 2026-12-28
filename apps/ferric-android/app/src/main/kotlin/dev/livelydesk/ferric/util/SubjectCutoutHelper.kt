@@ -9,23 +9,31 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
 import android.graphics.RectF
 import androidx.core.graphics.createBitmap
+import com.google.android.gms.common.moduleinstall.InstallStatusListener
 import com.google.android.gms.common.moduleinstall.ModuleInstall
 import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
+import com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.segmentation.Segmentation
-import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.google.mlkit.vision.segmentation.subject.Subject
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenter
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
-import java.nio.ByteOrder
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class SubjectCutoutEffect(val label: String) {
     NONE("Clean"),
@@ -36,26 +44,75 @@ enum class SubjectCutoutEffect(val label: String) {
     DOUBLE_OUTLINE("Double"),
 }
 
+enum class SubjectDetectionMode(val label: String) {
+    FULL_SUBJECT("Full Subject"),
+    CENTER_FOCUS("Center Hero"),
+}
+
+enum class SubjectCutoutSource {
+    MLKIT,
+    MLKIT_ENHANCED,
+    SALIENT_FALLBACK,
+}
+
+data class SubjectCutoutResult(
+    val bitmap: Bitmap,
+    val source: SubjectCutoutSource,
+    val coverageRatio: Float,
+)
+
 /**
- * Extracts a crisp foreground cutout bitmap (people, pets, products, instruments, objects)
- * using ML Kit Subject Segmentation with automatic bundled Selfie Segmentation fallback so
- * Poster cards can layer naturally behind foreground subjects.
+ * Multi-stage foreground subject extraction engine for Poster depth layering:
+ * 1. Proactive Google Play Services ML Kit Subject Segmentation module readiness.
+ * 2. Holistic foreground + multi-subject fusion (preserving limbs, hair, props, and companions)
+ *    with automatic contrast/exposure-rescued second inference pass for dark/moody photos.
+ * 3. Offline perceptual border-color + spatial-prior saliency fallback when GMS/ML Kit is
+ *    unavailable or returns empty on stylized artwork.
+ * 4. Interior hole filling, proximity-aware component retention, RGB-guided edge snapping,
+ *    and foreground color defringing for clean hair/shoulder mattes without halos.
  */
 object SubjectCutoutHelper {
-    private data class MaskGrid(
+    internal data class MaskGrid(
         val width: Int,
         val height: Int,
         val alpha: FloatArray,
+        val source: SubjectCutoutSource,
     )
 
     suspend fun extractSubjectCutout(
         context: Context,
         croppedBackdrop: Bitmap,
         darkenFraction: Float = 0f,
-    ): Bitmap? = withContext(Dispatchers.Default) {
+        mode: SubjectDetectionMode = SubjectDetectionMode.FULL_SUBJECT,
+        sensitivity: Float = 0.58f,
+        onStatus: ((String) -> Unit)? = null,
+    ): Bitmap? = extractSubjectCutoutDetailed(
+        context = context,
+        croppedBackdrop = croppedBackdrop,
+        darkenFraction = darkenFraction,
+        mode = mode,
+        sensitivity = sensitivity,
+        onStatus = onStatus,
+    )?.bitmap
+
+    suspend fun extractSubjectCutoutDetailed(
+        context: Context,
+        croppedBackdrop: Bitmap,
+        darkenFraction: Float = 0f,
+        mode: SubjectDetectionMode = SubjectDetectionMode.FULL_SUBJECT,
+        sensitivity: Float = 0.58f,
+        onStatus: ((String) -> Unit)? = null,
+    ): SubjectCutoutResult? = withContext(Dispatchers.Default) {
         try {
-            extractSubjectCutoutUnsafe(context, croppedBackdrop, darkenFraction)
-        } catch (e: kotlinx.coroutines.CancellationException) {
+            extractSubjectCutoutUnsafe(
+                context = context,
+                croppedBackdrop = croppedBackdrop,
+                darkenFraction = darkenFraction,
+                mode = mode,
+                sensitivity = sensitivity.coerceIn(0f, 1f),
+                onStatus = onStatus,
+            )
+        } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
             null
@@ -66,11 +123,14 @@ object SubjectCutoutHelper {
         context: Context,
         croppedBackdrop: Bitmap,
         darkenFraction: Float,
-    ): Bitmap? = withContext(Dispatchers.Default) {
+        mode: SubjectDetectionMode,
+        sensitivity: Float,
+        onStatus: ((String) -> Unit)?,
+    ): SubjectCutoutResult? = withContext(Dispatchers.Default) {
         if (croppedBackdrop.isRecycled) return@withContext null
         val srcW = croppedBackdrop.width.coerceAtLeast(1)
         val srcH = croppedBackdrop.height.coerceAtLeast(1)
-        val maxSegDim = 768
+        val maxSegDim = if (Runtime.getRuntime().maxMemory() <= 256L * 1024L * 1024L) 720 else 960
         val scale = if (maxOf(srcW, srcH) > maxSegDim) {
             maxSegDim.toFloat() / maxOf(srcW, srcH).toFloat()
         } else {
@@ -85,25 +145,53 @@ object SubjectCutoutHelper {
         }
 
         try {
-            val grid = trySubjectSegmentation(context, workBmp)
-                ?: trySelfieSegmentation(workBmp)
-                ?: return@withContext null
+            val workPixels = IntArray(workW * workH)
+            workBmp.getPixels(workPixels, 0, workW, 0, 0, workW, workH)
 
-            val refinedMask = refineMaskGrid(grid.width, grid.height, grid.alpha)
-            val fgCount = refinedMask.count { it >= 0.54f }
-            val fgRatio = fgCount.toFloat() / refinedMask.size.coerceAtLeast(1).toFloat()
-            if (fgRatio < 0.015f || fgRatio > 0.96f) {
+            onStatus?.invoke("Analyzing subject...")
+            var grid = tryMultiPassSubjectSegmentation(
+                context = context,
+                workBmp = workBmp,
+                workPixels = workPixels,
+                mode = mode,
+                onStatus = onStatus,
+            )
+
+            // Offline saliency fallback when GMS module isn't available or returns unusable mask
+            if (grid == null) {
+                onStatus?.invoke("Running smart cutout fallback...")
+                grid = extractOfflineSaliencyMask(workPixels, workW, workH, mode)
+            }
+            val resolvedGrid = grid ?: return@withContext null
+
+            val refinedMask = refineMaskGrid(
+                width = resolvedGrid.width,
+                height = resolvedGrid.height,
+                rawAlpha = resolvedGrid.alpha,
+                sensitivity = sensitivity,
+            )
+            val guidedMask = if (resolvedGrid.width == workW && resolvedGrid.height == workH) {
+                guidedEdgeRefine(workPixels, refinedMask, workW, workH)
+            } else {
+                refinedMask
+            }
+
+            // Adaptive ramp driven by user sensitivity (default 0.58 => smoothstep 0.30..0.72)
+            val lowEdge = (0.48f - sensitivity * 0.28f).coerceIn(0.18f, 0.48f)
+            val highEdge = (lowEdge + 0.36f + (1f - sensitivity) * 0.08f).coerceIn(lowEdge + 0.24f, 0.88f)
+            val fgCount = guidedMask.count { it >= lowEdge + 0.08f }
+            val fgRatio = fgCount.toFloat() / guidedMask.size.coerceAtLeast(1).toFloat()
+            if (fgRatio < 0.012f || fgRatio > 0.965f) {
                 return@withContext null
             }
 
-            // Build cutout on target source resolution with morphological mask refinement,
-            // tighter smoothstep confidence ramp, and gentle boundary color decontamination.
             val outBmp = createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888)
             val srcPixels = IntArray(srcW * srcH)
             croppedBackdrop.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
-            val mw = grid.width
-            val mh = grid.height
+            val mw = resolvedGrid.width
+            val mh = resolvedGrid.height
             val dimScale = (1f - darkenFraction.coerceIn(0f, 0.85f) * 0.40f).coerceIn(0.45f, 1f)
+            val outAlpha = FloatArray(srcW * srcH)
 
             for (y in 0 until srcH) {
                 val fy = if (srcH <= 1) 0f else (y.toFloat() / (srcH - 1).toFloat()) * (mh - 1).toFloat()
@@ -119,30 +207,72 @@ object SubjectCutoutHelper {
                     val x1 = (x0 + 1).coerceIn(0, mw - 1)
                     val wx = fx - x0
 
-                    val a00 = refinedMask[mRow0 + x0]
-                    val a10 = refinedMask[mRow0 + x1]
-                    val a01 = refinedMask[mRow1 + x0]
-                    val a11 = refinedMask[mRow1 + x1]
+                    val a00 = guidedMask[mRow0 + x0]
+                    val a10 = guidedMask[mRow0 + x1]
+                    val a01 = guidedMask[mRow1 + x0]
+                    val a11 = guidedMask[mRow1 + x1]
                     val rawConf = (a00 * (1f - wx) + a10 * wx) * (1f - wy) +
                         (a01 * (1f - wx) + a11 * wx) * wy
-
-                    val alphaNorm = smoothstep(0.54f, 0.86f, rawConf)
-                    if (alphaNorm <= 0.01f) {
-                        srcPixels[rowOff + x] = Color.TRANSPARENT
-                    } else {
-                        val px = srcPixels[rowOff + x]
-                        val aOut = (alphaNorm * 255f).roundToInt().coerceIn(0, 255)
-                        val edgeDespill = 0.88f + 0.12f * smoothstep(0.54f, 0.94f, rawConf)
-                        val effDim = dimScale * edgeDespill
-                        val rOut = (((px ushr 16) and 0xFF) * effDim).roundToInt().coerceIn(0, 255)
-                        val gOut = (((px ushr 8) and 0xFF) * effDim).roundToInt().coerceIn(0, 255)
-                        val bOut = ((px and 0xFF) * effDim).roundToInt().coerceIn(0, 255)
-                        srcPixels[rowOff + x] = (aOut shl 24) or (rOut shl 16) or (gOut shl 8) or bOut
-                    }
+                    outAlpha[rowOff + x] = smoothstep(lowEdge, highEdge, rawConf)
                 }
             }
-            outBmp.setPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
-            outBmp
+
+            // Foreground edge color decontamination (defringing): pull semi-transparent hair/clothing
+            // perimeter RGB toward adjacent solid interior pixels so bright skies leave zero white halo.
+            val finalPixels = IntArray(srcW * srcH)
+            for (y in 0 until srcH) {
+                val rowOff = y * srcW
+                for (x in 0 until srcW) {
+                    val idx = rowOff + x
+                    val aNorm = outAlpha[idx]
+                    if (aNorm <= 0.01f) {
+                        finalPixels[idx] = Color.TRANSPARENT
+                        continue
+                    }
+                    val px = srcPixels[idx]
+                    var r = ((px ushr 16) and 0xFF).toFloat()
+                    var g = ((px ushr 8) and 0xFF).toFloat()
+                    var b = (px and 0xFF).toFloat()
+
+                    if (aNorm < 0.88f) {
+                        var bestA = aNorm
+                        var bestPx = px
+                        val step = if (srcW >= 640) 2 else 1
+                        for (dy in -1..1) {
+                            val ny = (y + dy * step).coerceIn(0, srcH - 1)
+                            val nRow = ny * srcW
+                            for (dx in -1..1) {
+                                if (dx == 0 && dy == 0) continue
+                                val nx = (x + dx * step).coerceIn(0, srcW - 1)
+                                val na = outAlpha[nRow + nx]
+                                if (na > bestA) {
+                                    bestA = na
+                                    bestPx = srcPixels[nRow + nx]
+                                }
+                            }
+                        }
+                        if (bestA > aNorm + 0.14f) {
+                            val blend = ((1f - aNorm) * 0.52f).coerceIn(0f, 0.48f)
+                            r = r * (1f - blend) + ((bestPx ushr 16) and 0xFF) * blend
+                            g = g * (1f - blend) + ((bestPx ushr 8) and 0xFF) * blend
+                            b = b * (1f - blend) + (bestPx and 0xFF) * blend
+                        }
+                    }
+
+                    val aOut = (aNorm * 255f).roundToInt().coerceIn(0, 255)
+                    val rOut = (r * dimScale).roundToInt().coerceIn(0, 255)
+                    val gOut = (g * dimScale).roundToInt().coerceIn(0, 255)
+                    val bOut = (b * dimScale).roundToInt().coerceIn(0, 255)
+                    finalPixels[idx] = (aOut shl 24) or (rOut shl 16) or (gOut shl 8) or bOut
+                }
+            }
+
+            outBmp.setPixels(finalPixels, 0, srcW, 0, 0, srcW, srcH)
+            SubjectCutoutResult(
+                bitmap = outBmp,
+                source = resolvedGrid.source,
+                coverageRatio = fgRatio,
+            )
         } finally {
             if (workBmp !== croppedBackdrop) {
                 workBmp.recycle()
@@ -187,17 +317,22 @@ object SubjectCutoutHelper {
         return out
     }
 
-    private suspend fun trySubjectSegmentation(context: Context, bmp: Bitmap): MaskGrid? {
-        var segmenter: com.google.mlkit.vision.segmentation.subject.SubjectSegmenter? = null
-        var mlBmp: Bitmap? = null
+    private suspend fun tryMultiPassSubjectSegmentation(
+        context: Context,
+        workBmp: Bitmap,
+        workPixels: IntArray,
+        mode: SubjectDetectionMode,
+        onStatus: ((String) -> Unit)?,
+    ): MaskGrid? {
+        var segmenter: SubjectSegmenter? = null
         val closed = java.util.concurrent.atomic.AtomicBoolean(false)
         var deferredCloseOnComplete = false
-        val releaseNow = {
+        val releaseSegmenter = {
             if (closed.compareAndSet(false, true)) {
                 runCatching { segmenter?.close() }
-                runCatching { mlBmp?.recycle() }
             }
         }
+
         return try {
             val subjectResultOpts = SubjectSegmenterOptions.SubjectResultOptions.Builder()
                 .enableConfidenceMask()
@@ -208,64 +343,213 @@ object SubjectCutoutHelper {
                 .build()
             val client = SubjectSegmentation.getClient(options)
             segmenter = client
-            // Private bitmap copy ensures caller cancellation/recycling never races with ML Kit's worker.
-            val copy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return null
-            mlBmp = copy
+
+            // Proactively ensure the dynamic Google Play Services model is ready before inference
+            // instead of silently failing on the very first run.
+            ensureModuleInstalled(context, client, onStatus)
+
+            val (primaryMask, deferred1) = runSingleMlKitPass(client, workBmp, mode, SubjectCutoutSource.MLKIT)
+            if (deferred1) {
+                deferredCloseOnComplete = true
+                return null
+            }
+
+            val stats = computeLumaStats(workPixels)
+            val primaryRatio = primaryMask?.let { maskCoverage(it.alpha, 0.38f) } ?: 0f
+            val needsEnhancedPass = primaryMask == null ||
+                primaryRatio < 0.035f ||
+                primaryRatio > 0.94f ||
+                (primaryRatio < 0.24f && (stats.mean < 0.34f || stats.contrast < 0.16f))
+
+            if (!needsEnhancedPass) {
+                return primaryMask
+            }
+
+            onStatus?.invoke("Enhancing low-contrast edges...")
+            val enhancedBmp = buildContrastEnhancedCopy(workPixels, workBmp.width, workBmp.height, stats)
+            try {
+                val (enhancedMask, deferred2) = runSingleMlKitPass(
+                    client = client,
+                    bmp = enhancedBmp,
+                    mode = mode,
+                    source = SubjectCutoutSource.MLKIT_ENHANCED,
+                )
+                if (deferred2) {
+                    deferredCloseOnComplete = true
+                    return primaryMask
+                }
+                if (enhancedMask == null) return primaryMask
+                val enhancedRatio = maskCoverage(enhancedMask.alpha, 0.38f)
+                if (primaryMask == null || primaryRatio < 0.02f) {
+                    return if (enhancedRatio in 0.015f..0.95f) enhancedMask else null
+                }
+                // If the enhanced pass recovered missing shadowed regions without blowing out the background, fuse!
+                if (enhancedRatio in 0.02f..0.88f && enhancedRatio > primaryRatio * 1.12f) {
+                    val fused = FloatArray(primaryMask.alpha.size) { i ->
+                        max(primaryMask.alpha[i], enhancedMask.alpha[i] * 0.96f)
+                    }
+                    return MaskGrid(
+                        width = primaryMask.width,
+                        height = primaryMask.height,
+                        alpha = fused,
+                        source = SubjectCutoutSource.MLKIT_ENHANCED,
+                    )
+                }
+                return primaryMask
+            } finally {
+                enhancedBmp.recycle()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (!deferredCloseOnComplete) {
+                releaseSegmenter()
+            }
+        }
+    }
+
+    private suspend fun ensureModuleInstalled(
+        context: Context,
+        client: SubjectSegmenter,
+        onStatus: ((String) -> Unit)?,
+    ) {
+        val installer = runCatching { ModuleInstall.getClient(context) }.getOrNull() ?: return
+        val available = runCatching {
+            withTimeoutOrNull(2_000L) {
+                installer.areModulesAvailable(client).awaitTask().areModulesAvailable()
+            }
+        }.getOrNull()
+        if (available == true) return
+
+        onStatus?.invoke("Downloading AI Subject model...")
+        withTimeoutOrNull(14_000L) {
+            suspendCancellableCoroutine<Boolean> { cont ->
+                var listener: InstallStatusListener? = null
+                val statusListener = InstallStatusListener { update ->
+                    val state = update.installState
+                    val pct = update.progressInfo?.let { info ->
+                        if (info.totalBytesToDownload > 0L) {
+                            ((info.bytesDownloaded * 100L) / info.totalBytesToDownload).toInt().coerceIn(1, 99)
+                        } else {
+                            null
+                        }
+                    }
+                    if (pct != null) {
+                        onStatus?.invoke("Downloading AI model ($pct%)...")
+                    }
+                    if (state == ModuleInstallStatusUpdate.InstallState.STATE_COMPLETED ||
+                        state == ModuleInstallStatusUpdate.InstallState.STATE_FAILED ||
+                        state == ModuleInstallStatusUpdate.InstallState.STATE_CANCELED
+                    ) {
+                        listener?.let { runCatching { installer.unregisterListener(it) } }
+                        if (cont.isActive) {
+                            cont.resume(state == ModuleInstallStatusUpdate.InstallState.STATE_COMPLETED)
+                        }
+                    }
+                }
+                listener = statusListener
+                cont.invokeOnCancellation {
+                    runCatching { installer.unregisterListener(statusListener) }
+                }
+                val req = ModuleInstallRequest.newBuilder()
+                    .addApi(client)
+                    .setListener(statusListener)
+                    .build()
+                installer.installModules(req)
+                    .addOnSuccessListener { resp ->
+                        if (resp.areModulesAlreadyInstalled()) {
+                            runCatching { installer.unregisterListener(statusListener) }
+                            if (cont.isActive) cont.resume(true)
+                        }
+                    }
+                    .addOnFailureListener {
+                        runCatching { installer.unregisterListener(statusListener) }
+                        if (cont.isActive) cont.resume(false)
+                    }
+            }
+        }
+    }
+
+    private suspend fun runSingleMlKitPass(
+        client: SubjectSegmenter,
+        bmp: Bitmap,
+        mode: SubjectDetectionMode,
+        source: SubjectCutoutSource,
+    ): Pair<MaskGrid?, Boolean> {
+        val copy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return null to false
+        var deferred = false
+        return try {
             val input = InputImage.fromBitmap(copy, 0)
             val task = client.process(input)
             val result = try {
                 task.awaitTask()
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                deferredCloseOnComplete = true
-                task.addOnCompleteListener { releaseNow() }
+            } catch (e: CancellationException) {
+                deferred = true
+                task.addOnCompleteListener {
+                    runCatching { copy.recycle() }
+                    runCatching { client.close() }
+                }
                 throw e
             }
             val w = bmp.width
             val h = bmp.height
             val count = w * h
 
-            // Prefer multi-subject segmentation so disconnected background clutter is excluded
-            // by spatial centrality and relative subject area before building the composite mask.
-            val subjectGrid = buildMultiSubjectMask(result.subjects, w, h)
-            if (subjectGrid != null) {
-                return subjectGrid
+            val fgAlpha = result.foregroundConfidenceMask?.let { buf ->
+                buf.rewind()
+                val arr = FloatArray(count)
+                val lim = minOf(count, buf.remaining())
+                for (i in 0 until lim) {
+                    arr[i] = buf.get().coerceIn(0f, 1f)
+                }
+                arr
             }
 
-            val maskBuf = result.foregroundConfidenceMask ?: return null
-            maskBuf.rewind()
-            val alpha = FloatArray(count)
-            val limit = minOf(count, maskBuf.remaining())
-            for (i in 0 until limit) {
-                alpha[i] = maskBuf.get().coerceIn(0f, 1f)
-            }
-            MaskGrid(w, h, alpha)
-        } catch (e: kotlinx.coroutines.CancellationException) {
+            val fused = fuseMlKitMasks(
+                fgAlpha = fgAlpha,
+                subjects = result.subjects,
+                w = w,
+                h = h,
+                mode = mode,
+            )
+            (fused?.let { MaskGrid(w, h, it, source) }) to false
+        } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
-            val failed = segmenter
-            if (failed != null) {
-                runCatching {
-                    ModuleInstall.getClient(context).installModules(
-                        ModuleInstallRequest.newBuilder().addApi(failed).build(),
-                    )
-                }
-            }
-            null
+            null to deferred
         } finally {
-            if (!deferredCloseOnComplete) {
-                releaseNow()
+            if (!deferred) {
+                runCatching { copy.recycle() }
             }
         }
     }
 
-    private fun buildMultiSubjectMask(
-        subjects: List<com.google.mlkit.vision.segmentation.subject.Subject>,
+    /**
+     * Fuses ML Kit's holistic `foregroundConfidenceMask` with per-subject masks:
+     * - [SubjectDetectionMode.FULL_SUBJECT]: Unions `fgAlpha` with every meaningful detected
+     *   subject (`>= 2%` of primary area), eliminating the partial-body / missing-limb cuts that
+     *   occurred when `buildMultiSubjectMask` discarded `fgAlpha` and secondary regions `< 22%`.
+     * - [SubjectDetectionMode.CENTER_FOCUS]: Isolates the hero subject near center while padding
+     *   its bbox and intersecting with `fgAlpha` so connected limbs/hair stay cleanly attached.
+     */
+    private fun fuseMlKitMasks(
+        fgAlpha: FloatArray?,
+        subjects: List<Subject>,
         w: Int,
         h: Int,
-    ): MaskGrid? {
-        if (subjects.isEmpty() || w <= 0 || h <= 0) return null
+        mode: SubjectDetectionMode,
+    ): FloatArray? {
+        if (w <= 0 || h <= 0) return null
+        val count = w * h
+
+        if (subjects.isEmpty()) {
+            return fgAlpha
+        }
+
         data class ScoredSubject(
-            val subject: com.google.mlkit.vision.segmentation.subject.Subject,
+            val subject: Subject,
             val area: Int,
             val centerNormDist: Float,
             val score: Float,
@@ -282,25 +566,39 @@ object SubjectCutoutHelper {
             val total = minOf(sw * sh, buf.remaining())
             var area = 0
             for (i in 0 until total) {
-                if (buf.get() >= 0.45f) area++
+                if (buf.get() >= 0.35f) area++
             }
             if (area <= 0) return@mapNotNull null
             val cx = subject.startX + sw * 0.5f
             val cy = subject.startY + sh * 0.5f
             val normDist = hypot((cx - halfW) / halfW, (cy - halfH) / halfH).coerceIn(0f, 1.4f)
-            val score = area.toFloat() * (1f - 0.35f * normDist)
+            val score = area.toFloat() * (1f - 0.32f * normDist)
             ScoredSubject(subject, area, normDist, score)
         }
-        if (scored.isEmpty()) return null
+
+        if (scored.isEmpty()) return fgAlpha
 
         val primary = scored.maxBy { it.score }
-        val minSecondaryArea = (primary.area * 0.22f).roundToInt().coerceAtLeast(1)
-        val selected = scored.filter { cand ->
-            cand === primary || (cand.area >= minSecondaryArea && cand.centerNormDist <= 0.90f)
+        val selected = when (mode) {
+            SubjectDetectionMode.FULL_SUBJECT -> {
+                val minArea = (primary.area * 0.02f).roundToInt().coerceAtLeast(24)
+                scored.filter { it === primary || it.area >= minArea }
+            }
+            SubjectDetectionMode.CENTER_FOCUS -> {
+                val minArea = (primary.area * 0.16f).roundToInt().coerceAtLeast(1)
+                scored.filter { cand ->
+                    cand === primary || (cand.area >= minArea && cand.centerNormDist <= 0.82f)
+                }
+            }
         }
 
-        val combined = FloatArray(w * h)
+        val subjectUnion = FloatArray(count)
+        var minX = w
+        var minY = h
+        var maxX = 0
+        var maxY = 0
         var anyWritten = false
+
         for (item in selected) {
             val s = item.subject
             val buf = s.confidenceMask ?: continue
@@ -309,6 +607,10 @@ object SubjectCutoutHelper {
             val sh = s.height
             val sx0 = s.startX
             val sy0 = s.startY
+            if (sx0 < minX) minX = sx0
+            if (sy0 < minY) minY = sy0
+            if (sx0 + sw > maxX) maxX = sx0 + sw
+            if (sy0 + sh > maxY) maxY = sy0 + sh
             val limit = minOf(sw * sh, buf.remaining())
             for (i in 0 until limit) {
                 val lx = i % sw
@@ -318,12 +620,268 @@ object SubjectCutoutHelper {
                 val conf = buf.get().coerceIn(0f, 1f)
                 if (gx in 0 until w && gy in 0 until h) {
                     val idx = gy * w + gx
-                    if (conf > combined[idx]) combined[idx] = conf
+                    if (conf > subjectUnion[idx]) subjectUnion[idx] = conf
                     anyWritten = true
                 }
             }
         }
-        return if (anyWritten) MaskGrid(w, h, combined) else null
+
+        if (!anyWritten) return fgAlpha
+        if (fgAlpha == null || fgAlpha.size < count) return subjectUnion
+
+        return when (mode) {
+            SubjectDetectionMode.FULL_SUBJECT -> {
+                // Fuse holistic foreground mask with full subject union so nothing gets truncated.
+                FloatArray(count) { i -> max(fgAlpha[i], subjectUnion[i]) }
+            }
+            SubjectDetectionMode.CENTER_FOCUS -> {
+                // Pad hero bounding box slightly so hair/fingers touching the bbox edge stay whole.
+                val padX = ((maxX - minX) * 0.08f).roundToInt().coerceAtLeast(8)
+                val padY = ((maxY - minY) * 0.08f).roundToInt().coerceAtLeast(8)
+                val rx0 = (minX - padX).coerceIn(0, w - 1)
+                val ry0 = (minY - padY).coerceIn(0, h - 1)
+                val rx1 = (maxX + padX).coerceIn(0, w)
+                val ry1 = (maxY + padY).coerceIn(0, h)
+                val out = FloatArray(count)
+                for (y in ry0 until ry1) {
+                    val row = y * w
+                    for (x in rx0 until rx1) {
+                        val idx = row + x
+                        out[idx] = max(subjectUnion[idx], fgAlpha[idx] * 0.88f)
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    private data class LumaStats(
+        val mean: Float,
+        val contrast: Float,
+        val p05: Float,
+        val p95: Float,
+    )
+
+    private fun computeLumaStats(pixels: IntArray): LumaStats {
+        if (pixels.isEmpty()) return LumaStats(0.5f, 0.25f, 0f, 1f)
+        val hist = IntArray(256)
+        val stride = max(1, pixels.size / 12_000)
+        var sum = 0.0
+        var sumSq = 0.0
+        var n = 0
+        var i = 0
+        while (i < pixels.size) {
+            val px = pixels[i]
+            val luma = ((px ushr 16) and 0xFF) * 0.299 +
+                ((px ushr 8) and 0xFF) * 0.587 +
+                (px and 0xFF) * 0.114
+            val bin = luma.roundToInt().coerceIn(0, 255)
+            hist[bin]++
+            val norm = luma / 255.0
+            sum += norm
+            sumSq += norm * norm
+            n++
+            i += stride
+        }
+        val mean = (sum / n.coerceAtLeast(1)).toFloat()
+        val variance = (sumSq / n.coerceAtLeast(1) - mean * mean).coerceAtLeast(0.0)
+        val p05Target = (n * 0.05).roundToInt()
+        val p95Target = (n * 0.95).roundToInt()
+        var acc = 0
+        var p05 = 0
+        var p95 = 255
+        var foundLow = false
+        for (b in 0..255) {
+            acc += hist[b]
+            if (!foundLow && acc >= p05Target) {
+                p05 = b
+                foundLow = true
+            }
+            if (acc >= p95Target) {
+                p95 = b
+                break
+            }
+        }
+        return LumaStats(
+            mean = mean,
+            contrast = sqrt(variance).toFloat(),
+            p05 = p05 / 255f,
+            p95 = p95 / 255f,
+        )
+    }
+
+    /**
+     * Auto-exposes and stretches contrast on a private working bitmap sent to ML Kit when the
+     * original photo is dark, moody, backlit, or low-contrast. Original RGB stays untouched.
+     */
+    private fun buildContrastEnhancedCopy(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        stats: LumaStats,
+    ): Bitmap {
+        val lo = (stats.p05 * 255f).coerceIn(0f, 180f)
+        val hi = (stats.p95 * 255f).coerceAtLeast(lo + 28f).coerceAtMost(255f)
+        val invSpan = 1f / (hi - lo).coerceAtLeast(1f)
+        val gamma = when {
+            stats.mean < 0.24f -> 0.58f
+            stats.mean < 0.36f -> 0.72f
+            stats.mean > 0.78f -> 1.25f
+            else -> 0.86f
+        }
+        val lut = IntArray(256) { v ->
+            val norm = ((v - lo) * invSpan).coerceIn(0f, 1f)
+            (norm.pow(gamma) * 255f).roundToInt().coerceIn(0, 255)
+        }
+        val outPx = IntArray(pixels.size) { i ->
+            val px = pixels[i]
+            val r = lut[(px ushr 16) and 0xFF]
+            val g = lut[(px ushr 8) and 0xFF]
+            val b = lut[px and 0xFF]
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        return createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(outPx, 0, w, 0, 0, w, h)
+        }
+    }
+
+    /**
+     * Offline zero-dependency salient-foreground estimator (perceptual YCbCr border palette +
+     * spatial center-portrait prior). Runs only when GMS/ML Kit Subject Segmentation is absent
+     * or fails to locate a subject on stylized artwork.
+     */
+    internal fun extractOfflineSaliencyMask(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        mode: SubjectDetectionMode = SubjectDetectionMode.FULL_SUBJECT,
+    ): MaskGrid? {
+        if (w < 16 || h < 16 || pixels.size < w * h) return null
+        // Downsample to <= 160px for fast multi-cluster border modeling, then upsample smoothly.
+        val maxS = 160
+        val ratio = if (max(w, h) > maxS) maxS.toFloat() / max(w, h).toFloat() else 1f
+        val sw = (w * ratio).roundToInt().coerceAtLeast(16)
+        val sh = (h * ratio).roundToInt().coerceAtLeast(16)
+
+        val yArr = FloatArray(sw * sh)
+        val cbArr = FloatArray(sw * sh)
+        val crArr = FloatArray(sw * sh)
+        for (y in 0 until sh) {
+            val sy = ((y.toFloat() / sh) * h).toInt().coerceIn(0, h - 1)
+            val sRow = sy * w
+            val dRow = y * sw
+            for (x in 0 until sw) {
+                val sx = ((x.toFloat() / sw) * w).toInt().coerceIn(0, w - 1)
+                val px = pixels[sRow + sx]
+                val r = ((px ushr 16) and 0xFF) / 255f
+                val g = ((px ushr 8) and 0xFF) / 255f
+                val b = (px and 0xFF) / 255f
+                yArr[dRow + x] = 0.299f * r + 0.587f * g + 0.114f * b
+                cbArr[dRow + x] = -0.1687f * r - 0.3313f * g + 0.5f * b
+                crArr[dRow + x] = 0.5f * r - 0.4187f * g - 0.0813f * b
+            }
+        }
+
+        // Collect representative border swatches along top, left, and right edges (portraits often
+        // touch the bottom edge, so weight bottom border samples lightly).
+        val bgY = FloatArray(24)
+        val bgCb = FloatArray(24)
+        val bgCr = FloatArray(24)
+        var bgCount = 0
+        fun addSwatch(ix: Int, iy: Int) {
+            if (bgCount >= bgY.size) return
+            val idx = iy.coerceIn(0, sh - 1) * sw + ix.coerceIn(0, sw - 1)
+            bgY[bgCount] = yArr[idx]
+            bgCb[bgCount] = cbArr[idx]
+            bgCr[bgCount] = crArr[idx]
+            bgCount++
+        }
+        val topY = (sh * 0.04f).roundToInt()
+        val leftX = (sw * 0.04f).roundToInt()
+        val rightX = (sw * 0.96f).roundToInt()
+        for (k in 0 until 8) {
+            val tx = ((k + 0.5f) / 8f * sw).roundToInt()
+            addSwatch(tx, topY)
+        }
+        for (k in 0 until 8) {
+            val ty = ((k + 0.5f) / 8f * (sh * 0.85f)).roundToInt()
+            addSwatch(leftX, ty)
+            addSwatch(rightX, ty)
+        }
+
+        val rawSal = FloatArray(sw * sh)
+        var maxSal = 1e-4f
+        val sigmaX = if (mode == SubjectDetectionMode.CENTER_FOCUS) 0.40f else 0.54f
+        val sigmaY = if (mode == SubjectDetectionMode.CENTER_FOCUS) 0.48f else 0.62f
+        for (y in 0 until sh) {
+            val ny = (y.toFloat() / sh - 0.56f) / sigmaY
+            val row = y * sw
+            for (x in 0 until sw) {
+                val nx = (x.toFloat() / sw - 0.50f) / sigmaX
+                val idx = row + x
+                val py = yArr[idx]
+                val pcb = cbArr[idx]
+                val pcr = crArr[idx]
+                var minDistSq = Float.POSITIVE_INFINITY
+                for (c in 0 until bgCount) {
+                    val dy = (py - bgY[c]) * 0.9f
+                    val dcb = (pcb - bgCb[c]) * 1.45f
+                    val dcr = (pcr - bgCr[c]) * 1.45f
+                    val d2 = dy * dy + dcb * dcb + dcr * dcr
+                    if (d2 < minDistSq) minDistSq = d2
+                }
+                val colorSal = sqrt(minDistSq).coerceIn(0f, 1.2f)
+                val spatialPrior = 0.25f + 0.75f * exp(-(nx * nx + ny * ny) * 0.75f)
+                val sal = colorSal * spatialPrior
+                rawSal[idx] = sal
+                if (sal > maxSal) maxSal = sal
+            }
+        }
+        if (maxSal < 0.08f) return null
+
+        // Normalize saliency and map softly into [0, 1] confidence around adaptive threshold
+        var sumSal = 0f
+        for (i in rawSal.indices) {
+            rawSal[i] = (rawSal[i] / maxSal).coerceIn(0f, 1f)
+            sumSal += rawSal[i]
+        }
+        val meanSal = sumSal / rawSal.size
+        val thresh = (meanSal * 1.18f).coerceIn(0.24f, 0.56f)
+        val confSmall = FloatArray(sw * sh) { i ->
+            smoothstep((thresh - 0.14f).coerceAtLeast(0.05f), (thresh + 0.20f).coerceAtMost(0.95f), rawSal[i])
+        }
+        val cov = maskCoverage(confSmall, 0.45f)
+        if (cov < 0.04f || cov > 0.80f) return null
+
+        // Bilinearly upsample to (w, h) so guidedEdgeRefine snaps edges to full resolution
+        val out = FloatArray(w * h)
+        for (y in 0 until h) {
+            val fy = if (h <= 1) 0f else (y.toFloat() / (h - 1)) * (sh - 1)
+            val y0 = fy.toInt().coerceIn(0, sh - 1)
+            val y1 = (y0 + 1).coerceIn(0, sh - 1)
+            val wy = fy - y0
+            val r0 = y0 * sw
+            val r1 = y1 * sw
+            val dRow = y * w
+            for (x in 0 until w) {
+                val fx = if (w <= 1) 0f else (x.toFloat() / (w - 1)) * (sw - 1)
+                val x0 = fx.toInt().coerceIn(0, sw - 1)
+                val x1 = (x0 + 1).coerceIn(0, sw - 1)
+                val wx = fx - x0
+                out[dRow + x] = (confSmall[r0 + x0] * (1f - wx) + confSmall[r0 + x1] * wx) * (1f - wy) +
+                    (confSmall[r1 + x0] * (1f - wx) + confSmall[r1 + x1] * wx) * wy
+            }
+        }
+        return MaskGrid(w, h, out, SubjectCutoutSource.SALIENT_FALLBACK)
+    }
+
+    private fun maskCoverage(alpha: FloatArray, threshold: Float): Float {
+        if (alpha.isEmpty()) return 0f
+        var count = 0
+        for (a in alpha) {
+            if (a >= threshold) count++
+        }
+        return count.toFloat() / alpha.size.toFloat()
     }
 
     /**
@@ -360,8 +918,6 @@ object SubjectCutoutHelper {
             return outBmp
         }
 
-        // Cap peak working buffers on 32-bit / <=256MB-heap devices to stay safely under OOM while
-        // still drawing the full-resolution subject bitmap crisply on top.
         val maxWorkDim = if (Runtime.getRuntime().maxMemory() <= 256L * 1024L * 1024L) 640 else 1080
         val downscale = maxOf(w, h) > maxWorkDim
         val workScaleRatio = if (downscale) maxWorkDim.toFloat() / maxOf(w, h).toFloat() else 1f
@@ -398,7 +954,6 @@ object SubjectCutoutHelper {
                 SubjectCutoutEffect.NONE, SubjectCutoutEffect.CHROMATIC_OFFSET -> 14f * workPxScale
             }
             val dist = computeOutsideDistanceField(alphaBytes, ew, eh, maxRadius)
-            // Reuse `pixels` in-place for the underlay to avoid allocating a second IntArray(count).
             pixels.fill(0)
 
             val brightAccent = lightenRgb(accentArgb, 0.30f)
@@ -506,112 +1061,212 @@ object SubjectCutoutHelper {
     }
 
     /**
-     * Morphological opening (3x3 erode then 3x3 dilate) + 4-connected island filtering to drop
-     * isolated wispy background fragments while retaining coherent primary/secondary subjects.
+     * Structure-preserving mask refinement:
+     * 1. Gentle neighbor speckle despeckle (preserves thin hair/fingers unlike full 3x3 erosion).
+     * 2. Flood-fill enclosed interior holes inside the subject silhouette so dark patches on
+     *    clothing/faces never leave Swiss-cheese cutouts.
+     * 3. Connected-component cleanup that drops isolated noise specks/distant fragments while
+     *    retaining secondary subjects and nearby limbs/hands/props.
      */
-    internal fun refineMaskGrid(width: Int, height: Int, rawAlpha: FloatArray): FloatArray {
+    internal fun refineMaskGrid(
+        width: Int,
+        height: Int,
+        rawAlpha: FloatArray,
+        sensitivity: Float = 0.58f,
+    ): FloatArray {
         val count = width * height
         if (width < 3 || height < 3 || rawAlpha.size < count) return rawAlpha
 
-        val fg = BooleanArray(count) { i -> rawAlpha[i] >= 0.52f }
-        val eroded = BooleanArray(count)
+        val coreThresh = (0.46f - sensitivity.coerceIn(0f, 1f) * 0.18f).coerceIn(0.24f, 0.48f)
+        val fg = BooleanArray(count) { i -> rawAlpha[i] >= coreThresh }
+
+        // Remove isolated 1-2px noise without eroding thin foreground contours (hair/fingers)
+        val cleaned = BooleanArray(count)
         for (y in 0 until height) {
             val rowOff = y * width
             for (x in 0 until width) {
-                var allSet = true
+                val idx = rowOff + x
+                if (!fg[idx]) continue
+                var neighbors = 0
                 for (dy in -1..1) {
-                    val ny = (y + dy).coerceIn(0, height - 1)
+                    val ny = y + dy
+                    if (ny !in 0 until height) continue
                     val nRow = ny * width
                     for (dx in -1..1) {
-                        val nx = (x + dx).coerceIn(0, width - 1)
-                        if (!fg[nRow + nx]) {
-                            allSet = false
-                            break
-                        }
+                        if (dx == 0 && dy == 0) continue
+                        val nx = x + dx
+                        if (nx in 0 until width && fg[nRow + nx]) neighbors++
                     }
-                    if (!allSet) break
                 }
-                eroded[rowOff + x] = allSet
+                cleaned[idx] = neighbors >= 3
             }
         }
 
-        val dilated = BooleanArray(count)
-        for (y in 0 until height) {
-            val rowOff = y * width
-            for (x in 0 until width) {
-                var anySet = false
-                for (dy in -1..1) {
-                    val ny = (y + dy).coerceIn(0, height - 1)
-                    val nRow = ny * width
-                    for (dx in -1..1) {
-                        val nx = (x + dx).coerceIn(0, width - 1)
-                        if (eroded[nRow + nx]) {
-                            anySet = true
-                            break
-                        }
-                    }
-                    if (anySet) break
-                }
-                dilated[rowOff + x] = anySet
-            }
-        }
-
-        val compId = IntArray(count)
+        // Fill enclosed interior holes (background pockets completely surrounded by subject)
+        val outside = BooleanArray(count)
         val queue = IntArray(count)
+        var qHead = 0
+        var qTail = 0
+        for (x in 0 until width) {
+            val top = x
+            if (!cleaned[top] && !outside[top]) {
+                outside[top] = true
+                queue[qTail++] = top
+            }
+            val bot = (height - 1) * width + x
+            if (!cleaned[bot] && !outside[bot]) {
+                outside[bot] = true
+                queue[qTail++] = bot
+            }
+        }
+        for (y in 1 until height - 1) {
+            val left = y * width
+            if (!cleaned[left] && !outside[left]) {
+                outside[left] = true
+                queue[qTail++] = left
+            }
+            val right = left + (width - 1)
+            if (!cleaned[right] && !outside[right]) {
+                outside[right] = true
+                queue[qTail++] = right
+            }
+        }
+        while (qHead < qTail) {
+            val cur = queue[qHead++]
+            val cx = cur % width
+            val cy = cur / width
+            if (cx > 0) {
+                val n = cur - 1
+                if (!cleaned[n] && !outside[n]) {
+                    outside[n] = true
+                    queue[qTail++] = n
+                }
+            }
+            if (cx + 1 < width) {
+                val n = cur + 1
+                if (!cleaned[n] && !outside[n]) {
+                    outside[n] = true
+                    queue[qTail++] = n
+                }
+            }
+            if (cy > 0) {
+                val n = cur - width
+                if (!cleaned[n] && !outside[n]) {
+                    outside[n] = true
+                    queue[qTail++] = n
+                }
+            }
+            if (cy + 1 < height) {
+                val n = cur + width
+                if (!cleaned[n] && !outside[n]) {
+                    outside[n] = true
+                    queue[qTail++] = n
+                }
+            }
+        }
+
+        // Only fill enclosed pockets that are genuinely small/medium holes (not huge background frames)
+        var holeCount = 0
+        for (i in 0 until count) {
+            if (!cleaned[i] && !outside[i]) holeCount++
+        }
+        val fillHoles = holeCount > 0 && holeCount <= (count * 0.14f).roundToInt()
+        val solid = BooleanArray(count) { i -> cleaned[i] || (fillHoles && !outside[i]) }
+
+        // Label 4-connected components + bounding boxes to preserve nearby limbs & real secondary subjects
+        val compId = IntArray(count)
         val compSizes = IntArray(count + 1)
+        val compMinX = IntArray(count + 1) { width }
+        val compMaxX = IntArray(count + 1) { 0 }
+        val compMinY = IntArray(count + 1) { height }
+        val compMaxY = IntArray(count + 1) { 0 }
         var nextId = 0
+        var maxCompId = 0
         var maxCompSize = 0
+
         for (start in 0 until count) {
-            if (!dilated[start] || compId[start] != 0) continue
+            if (!solid[start] || compId[start] != 0) continue
             nextId++
-            var head = 0
-            var tail = 0
-            queue[tail++] = start
+            qHead = 0
+            qTail = 0
+            queue[qTail++] = start
             compId[start] = nextId
             var size = 0
-            while (head < tail) {
-                val cur = queue[head++]
+            var minX = width
+            var maxX = 0
+            var minY = height
+            var maxY = 0
+            while (qHead < qTail) {
+                val cur = queue[qHead++]
                 size++
                 val cx = cur % width
                 val cy = cur / width
+                if (cx < minX) minX = cx
+                if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy
+                if (cy > maxY) maxY = cy
                 if (cx > 0) {
                     val n = cur - 1
-                    if (dilated[n] && compId[n] == 0) {
+                    if (solid[n] && compId[n] == 0) {
                         compId[n] = nextId
-                        queue[tail++] = n
+                        queue[qTail++] = n
                     }
                 }
                 if (cx + 1 < width) {
                     val n = cur + 1
-                    if (dilated[n] && compId[n] == 0) {
+                    if (solid[n] && compId[n] == 0) {
                         compId[n] = nextId
-                        queue[tail++] = n
+                        queue[qTail++] = n
                     }
                 }
                 if (cy > 0) {
                     val n = cur - width
-                    if (dilated[n] && compId[n] == 0) {
+                    if (solid[n] && compId[n] == 0) {
                         compId[n] = nextId
-                        queue[tail++] = n
+                        queue[qTail++] = n
                     }
                 }
                 if (cy + 1 < height) {
                     val n = cur + width
-                    if (dilated[n] && compId[n] == 0) {
+                    if (solid[n] && compId[n] == 0) {
                         compId[n] = nextId
-                        queue[tail++] = n
+                        queue[qTail++] = n
                     }
                 }
             }
             compSizes[nextId] = size
-            if (size > maxCompSize) maxCompSize = size
+            compMinX[nextId] = minX
+            compMaxX[nextId] = maxX
+            compMinY[nextId] = minY
+            compMaxY[nextId] = maxY
+            if (size > maxCompSize) {
+                maxCompSize = size
+                maxCompId = nextId
+            }
         }
 
         if (maxCompSize == 0) return rawAlpha
-        val minKeep = maxOf(12, (maxCompSize * 0.12f).roundToInt())
+        val keepComp = BooleanArray(nextId + 1)
+        val secondaryThreshold = maxOf(14, (maxCompSize * 0.08f).roundToInt())
+        val nearMargin = maxOf(3, min(width, height) / 36)
+        val pMinX = compMinX[maxCompId] - nearMargin
+        val pMaxX = compMaxX[maxCompId] + nearMargin
+        val pMinY = compMinY[maxCompId] - nearMargin
+        val pMaxY = compMaxY[maxCompId] + nearMargin
+        val nearMinSize = maxOf(10, (maxCompSize * 0.008f).roundToInt())
+
+        for (cid in 1..nextId) {
+            val sz = compSizes[cid]
+            val nearPrimary = compMaxX[cid] >= pMinX && compMinX[cid] <= pMaxX &&
+                compMaxY[cid] >= pMinY && compMinY[cid] <= pMaxY
+            keepComp[cid] = cid == maxCompId ||
+                sz >= secondaryThreshold ||
+                (nearPrimary && sz >= nearMinSize)
+        }
+
         val kept = BooleanArray(count) { i ->
             val cid = compId[i]
-            cid > 0 && compSizes[cid] >= minKeep
+            cid > 0 && keepComp[cid]
         }
 
         val out = FloatArray(count)
@@ -620,14 +1275,81 @@ object SubjectCutoutHelper {
             for (x in 0 until width) {
                 val idx = rowOff + x
                 if (kept[idx]) {
-                    out[idx] = rawAlpha[idx]
+                    // Sealed interior holes receive strong interior confidence; regular pixels preserve soft ML alpha.
+                    out[idx] = if (!cleaned[idx] && fillHoles && !outside[idx]) {
+                        max(rawAlpha[idx], 0.92f)
+                    } else {
+                        rawAlpha[idx]
+                    }
                 } else {
-                    val nearKept = (x > 0 && kept[idx - 1]) ||
+                    // Preserve soft 2px anti-aliased feather halo adjacent to kept foreground so hair stays silky.
+                    val near1 = (x > 0 && kept[idx - 1]) ||
                         (x + 1 < width && kept[idx + 1]) ||
                         (y > 0 && kept[idx - width]) ||
                         (y + 1 < height && kept[idx + width])
-                    out[idx] = if (nearKept) rawAlpha[idx] * 0.65f else 0f
+                    val near2 = !near1 && (
+                        (x > 1 && kept[idx - 2]) ||
+                            (x + 2 < width && kept[idx + 2]) ||
+                            (y > 1 && kept[idx - 2 * width]) ||
+                            (y + 2 < height && kept[idx + 2 * width])
+                        )
+                    out[idx] = when {
+                        near1 -> rawAlpha[idx] * 0.90f
+                        near2 -> rawAlpha[idx] * 0.55f
+                        else -> 0f
+                    }
                 }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Fast edge-aware joint bilateral filter on boundary transition pixels ONLY (`0.04 < a < 0.96`).
+     * Snaps soft ML Kit boundaries directly onto crisp RGB hair, shoulder, and garment edges with
+     * minimal CPU cost because interior/background pixels are untouched.
+     */
+    internal fun guidedEdgeRefine(
+        rgbPixels: IntArray,
+        mask: FloatArray,
+        w: Int,
+        h: Int,
+    ): FloatArray {
+        val count = w * h
+        if (w < 5 || h < 5 || rgbPixels.size < count || mask.size < count) return mask
+        val out = mask.copyOf()
+        val invColorSigmaSq = 1f / (2f * 24f * 24f)
+
+        for (y in 2 until h - 2) {
+            val row = y * w
+            for (x in 2 until w - 2) {
+                val idx = row + x
+                val aCenter = mask[idx]
+                if (aCenter <= 0.03f || aCenter >= 0.96f) continue
+                val cPx = rgbPixels[idx]
+                val cr = (cPx ushr 16) and 0xFF
+                val cg = (cPx ushr 8) and 0xFF
+                val cb = cPx and 0xFF
+
+                var wSum = 1.0f
+                var aSum = aCenter
+                for (dy in -2..2) {
+                    val nRow = (y + dy) * w
+                    for (dx in -2..2) {
+                        if (dx == 0 && dy == 0) continue
+                        val nIdx = nRow + (x + dx)
+                        val nPx = rgbPixels[nIdx]
+                        val dr = ((nPx ushr 16) and 0xFF) - cr
+                        val dg = ((nPx ushr 8) and 0xFF) - cg
+                        val db = (nPx and 0xFF) - cb
+                        val colorDistSq = (dr * dr + dg * dg + db * db).toFloat()
+                        val spatial = if (abs(dx) <= 1 && abs(dy) <= 1) 1.0f else 0.45f
+                        val weight = spatial * exp(-colorDistSq * invColorSigmaSq)
+                        wSum += weight
+                        aSum += mask[nIdx] * weight
+                    }
+                }
+                out[idx] = (aSum / wSum).coerceIn(0f, 1f)
             }
         }
         return out
@@ -692,59 +1414,6 @@ object SubjectCutoutHelper {
         val g = (((argb ushr 8) and 0xFF) * (1f - t) + 255f * t).roundToInt().coerceIn(0, 255)
         val b = ((argb and 0xFF) * (1f - t) + 255f * t).roundToInt().coerceIn(0, 255)
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-    }
-
-    private suspend fun trySelfieSegmentation(bmp: Bitmap): MaskGrid? {
-        var segmenter: com.google.mlkit.vision.segmentation.Segmenter? = null
-        var mlBmp: Bitmap? = null
-        val closed = java.util.concurrent.atomic.AtomicBoolean(false)
-        var deferredCloseOnComplete = false
-        val releaseNow = {
-            if (closed.compareAndSet(false, true)) {
-                runCatching { segmenter?.close() }
-                runCatching { mlBmp?.recycle() }
-            }
-        }
-        return try {
-            val options = SelfieSegmenterOptions.Builder()
-                .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
-                .enableRawSizeMask()
-                .build()
-            val client = Segmentation.getClient(options)
-            segmenter = client
-            val copy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return null
-            mlBmp = copy
-            val input = InputImage.fromBitmap(copy, 0)
-            val task = client.process(input)
-            val mask = try {
-                task.awaitTask()
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                deferredCloseOnComplete = true
-                task.addOnCompleteListener { releaseNow() }
-                throw e
-            }
-            val byteBuf = mask.buffer
-            byteBuf.order(ByteOrder.nativeOrder())
-            byteBuf.rewind()
-            val mw = mask.width
-            val mh = mask.height
-            val floatBuf = byteBuf.asFloatBuffer()
-            val count = mw * mh
-            val alpha = FloatArray(count)
-            val limit = minOf(count, floatBuf.remaining())
-            for (i in 0 until limit) {
-                alpha[i] = floatBuf.get().coerceIn(0f, 1f)
-            }
-            MaskGrid(mw, mh, alpha)
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            null
-        } finally {
-            if (!deferredCloseOnComplete) {
-                releaseNow()
-            }
-        }
     }
 
     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {

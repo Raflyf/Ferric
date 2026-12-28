@@ -60,29 +60,29 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Album
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Block
-import androidx.compose.material.icons.rounded.BlurOn
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Celebration
+import androidx.compose.material.icons.rounded.CameraRoll
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.Diamond
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
-import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.FilterFrames
 import androidx.compose.material.icons.rounded.FlipToBack
 import androidx.compose.material.icons.rounded.FlipToFront
-import androidx.compose.material.icons.rounded.Grain
+import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.LensBlur
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -126,20 +126,22 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -169,6 +171,8 @@ import dev.livelydesk.ferric.util.ShareCardStyle
 import dev.livelydesk.ferric.util.ShareCollageItem
 import dev.livelydesk.ferric.util.SubjectCutoutEffect
 import dev.livelydesk.ferric.util.SubjectCutoutHelper
+import dev.livelydesk.ferric.util.SubjectCutoutSource
+import dev.livelydesk.ferric.util.SubjectDetectionMode
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -234,26 +238,36 @@ fun ShareCollageEditor(
     var bgDarken by remember { mutableFloatStateOf(0.22f) }
     var bgBlurFraction by remember { mutableFloatStateOf(0f) }
     var subjectCutoutEnabled by remember { mutableStateOf(false) }
+    var subjectDetectionMode by remember { mutableStateOf(SubjectDetectionMode.FULL_SUBJECT) }
+    var subjectSensitivity by remember { mutableFloatStateOf(0.58f) }
     var particleEffect by remember { mutableStateOf(PosterParticleEffect.STARDUST) }
+    var overlayIntensity by remember { mutableFloatStateOf(0.85f) }
     var showWatermark by remember { mutableStateOf(true) }
     var exporting by remember { mutableStateOf(false) }
     var songFilter by remember { mutableStateOf("") }
     var dockExpanded by remember { mutableStateOf(false) }
     var inputFocused by remember { mutableStateOf(false) }
+    var draggingCardId by remember { mutableStateOf<String?>(null) }
+    var snapGuideX by remember { mutableStateOf(false) }
+    var snapGuideY by remember { mutableStateOf(false) }
 
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
 
     // Per-track lyrics cache for LYRIC_CARD customization inside Poster mode
     val trackLyricsCache = remember { mutableStateMapOf<String, List<String>>() }
     val lyricsLoadingIds = remember { mutableStateMapOf<String, Boolean>() }
 
-    // Foreground subject cutout bitmap cached on (photo, aspect, subjectCutoutEnabled, crop transform)
+    // Foreground subject cutout bitmap cached on (photo, aspect, mode, sensitivity, crop transform)
     var cutoutEffect by remember { mutableStateOf(SubjectCutoutEffect.NONE) }
     var subjectCutoutBmp by remember { mutableStateOf<Bitmap?>(null) }
     var stylizedCutoutBmp by remember { mutableStateOf<Bitmap?>(null) }
+    var cutoutSource by remember { mutableStateOf<SubjectCutoutSource?>(null) }
+    var cutoutStatusText by remember { mutableStateOf("Detecting subject...") }
     var cutoutTransform by remember { mutableStateOf(Triple(0f, 0f, 1f)) }
     var extractingCutout by remember { mutableStateOf(false) }
 
@@ -300,18 +314,27 @@ fun ShareCollageEditor(
     val effBgOy = if (customBgUri != null) bgOffsetY else 0f
     val effBgScale = if (customBgUri != null) bgScale else 1f
 
-    // Run on-device subject segmentation whenever the Poster photo, aspect, or crop framing changes.
-    LaunchedEffect(bgModel, aspect, subjectCutoutEnabled, effBgOx, effBgOy, effBgScale) {
+    // Run multi-stage subject segmentation whenever the Poster photo, aspect, mode, sensitivity, or crop framing changes.
+    LaunchedEffect(
+        bgModel,
+        aspect,
+        subjectCutoutEnabled,
+        subjectDetectionMode,
+        subjectSensitivity,
+        effBgOx,
+        effBgOy,
+        effBgScale,
+    ) {
         if (!subjectCutoutEnabled || bgModel == null) {
             subjectCutoutBmp = null
+            cutoutSource = null
             extractingCutout = false
             return@LaunchedEffect
         }
-        if (customBgUri != null && (abs(effBgOx) > 0.001f || abs(effBgOy) > 0.001f || effBgScale > 1.005f)) {
-            delay(180L)
-        }
+        delay(150L)
         extractingCutout = true
-        val cutout = try {
+        cutoutStatusText = "Detecting subject..."
+        val detailed = try {
             val rawPhoto = ShareCardRenderer.fetchBitmap(context, bgModel, maxSize = 1080)
             if (rawPhoto != null && !rawPhoto.isRecycled) {
                 val targetW = 720
@@ -329,7 +352,14 @@ fun ShareCollageEditor(
                     rawPhoto.recycle()
                 }
                 try {
-                    SubjectCutoutHelper.extractSubjectCutout(context, cropped, darkenFraction = 0f)
+                    SubjectCutoutHelper.extractSubjectCutoutDetailed(
+                        context = context,
+                        croppedBackdrop = cropped,
+                        darkenFraction = 0f,
+                        mode = subjectDetectionMode,
+                        sensitivity = subjectSensitivity,
+                        onStatus = { msg -> mainHandler.post { cutoutStatusText = msg } },
+                    )
                 } finally {
                     cropped.recycle()
                 }
@@ -341,11 +371,12 @@ fun ShareCollageEditor(
         } catch (_: Throwable) {
             null
         }
-        if (cutout == null && !cutoutFailureNotified) {
+        if (detailed == null && !cutoutFailureNotified) {
             cutoutFailureNotified = true
-            onMessage("Behind Subject couldn't detect a subject in this photo")
+            onMessage("No clear subject detected — try Full Subject or raise Sensitivity")
         }
-        subjectCutoutBmp = cutout
+        subjectCutoutBmp = detailed?.bitmap
+        cutoutSource = detailed?.source
         cutoutTransform = Triple(effBgOx, effBgOy, effBgScale)
         extractingCutout = false
     }
@@ -390,12 +421,13 @@ fun ShareCollageEditor(
     }
 
     val cardBackdrop = rememberFerricBackdropState()
+    val usesOpticalGlass = cardStyle == ShareCardStyle.LIQUID_GLASS || cardStyle == ShareCardStyle.FROSTED
     dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect(
         backdrop = cardBackdrop,
-        enabled = cardStyle == ShareCardStyle.LIQUID_GLASS,
+        enabled = usesOpticalGlass,
         debounceMs = 90L,
-        blurRadius = 9,
-        saturation = 1.36f,
+        blurRadius = if (cardStyle == ShareCardStyle.FROSTED) 14 else 9,
+        saturation = if (cardStyle == ShareCardStyle.FROSTED) 1.28f else 1.38f,
     )
     val liquidPreviewPalette = remember(coverShade, palette.fontFamilyName, palette.editorialMode) {
         FerricVisualPalette(
@@ -413,8 +445,10 @@ fun ShareCollageEditor(
 
     val isExpandedEditor = isImeVisible || inputFocused || dockExpanded
 
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+    val responsiveDockHeight = (maxHeight * 0.41f).coerceIn(258.dp, 344.dp)
     Column(
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (!isExpandedEditor) {
@@ -545,6 +579,11 @@ fun ShareCollageEditor(
                                 fracH = 590f / aspect.heightPx.toFloat()
                                 baseCornerRatio = 52f / 560f
                             }
+                            CollageCardVariant.VINYL_DISC -> {
+                                fracW = 620f / 1080f
+                                fracH = 440f / aspect.heightPx.toFloat()
+                                baseCornerRatio = 48f / 620f
+                            }
                             CollageCardVariant.MINI_PILL -> {
                                 fracW = 600f / 1080f
                                 fracH = 162f / aspect.heightPx.toFloat()
@@ -556,8 +595,8 @@ fun ShareCollageEditor(
                         val cornerDp = cardW * baseCornerRatio
                         val isSelected = selectedCard?.id == item.id
                         val currentItemState by rememberUpdatedState(item)
-                        val tiltY = (-currentItemState.offsetXNorm * 30f).coerceIn(-12f, 12f)
-                        val tiltX = (currentItemState.offsetYNorm * 16f).coerceIn(-8f, 8f)
+                        val tiltY = (-currentItemState.offsetXNorm * 22f).coerceIn(-10f, 10f)
+                        val tiltX = (currentItemState.offsetYNorm * 13f).coerceIn(-6f, 6f)
 
                         Box(
                             modifier = with(stageScope) {
@@ -571,7 +610,7 @@ fun ShareCollageEditor(
                                     )
                                 }
                                 .graphicsLayer {
-                                    cameraDistance = 11f * density.density
+                                    cameraDistance = 12f * density.density
                                     scaleX = currentItemState.scale
                                     scaleY = currentItemState.scale
                                     rotationZ = currentItemState.rotationDeg
@@ -587,77 +626,90 @@ fun ShareCollageEditor(
                                             val moved = cardItems.removeAt(bringIdx)
                                             cardItems.add(moved)
                                         }
+                                        val initialSnap = cardItems.find { it.id == item.id }
+                                        var rawX = initialSnap?.offsetXNorm ?: 0f
+                                        var rawY = initialSnap?.offsetYNorm ?: 0f
+                                        var rawRot = initialSnap?.rotationDeg ?: 0f
+                                        var wasSnappedX = false
+                                        var wasSnappedY = false
                                         var pastTouchSlop = false
                                         val touchSlop = viewConfiguration.touchSlop
                                         var zoomAccum = 1f
                                         var rotAccum = 0f
                                         var panAccum = Offset.Zero
 
-                                        do {
-                                            val event = awaitPointerEvent()
-                                            val canceled = event.changes.any { it.isConsumed }
-                                            if (!canceled) {
-                                                val zoomChange = event.calculateZoom()
-                                                val rotationChange = event.calculateRotation()
-                                                val panChange = event.calculatePan()
+                                        try {
+                                            do {
+                                                val event = awaitPointerEvent()
+                                                val canceled = event.changes.any { it.isConsumed }
+                                                if (!canceled) {
+                                                    val zoomChange = event.calculateZoom()
+                                                    val rotationChange = event.calculateRotation()
+                                                    val panChange = event.calculatePan()
 
-                                                if (!pastTouchSlop) {
-                                                    zoomAccum *= zoomChange
-                                                    rotAccum += rotationChange
-                                                    panAccum += panChange
-                                                    val centroidSize = event.calculateCentroidSize(useCurrent = false)
-                                                    val zoomMotion = abs(1f - zoomAccum) * centroidSize
-                                                    val rotMotion = abs(rotAccum * PI.toFloat() * centroidSize / 180f)
-                                                    val panMotion = panAccum.getDistance()
-                                                    if (zoomMotion > touchSlop || rotMotion > touchSlop || panMotion > touchSlop) {
-                                                        pastTouchSlop = true
+                                                    if (!pastTouchSlop) {
+                                                        zoomAccum *= zoomChange
+                                                        rotAccum += rotationChange
+                                                        panAccum += panChange
+                                                        val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                                        val zoomMotion = abs(1f - zoomAccum) * centroidSize
+                                                        val rotMotion = abs(rotAccum * PI.toFloat() * centroidSize / 180f)
+                                                        val panMotion = panAccum.getDistance()
+                                                        if (zoomMotion > touchSlop || rotMotion > touchSlop || panMotion > touchSlop) {
+                                                            pastTouchSlop = true
+                                                            draggingCardId = item.id
+                                                        }
+                                                    }
+                                                    if (pastTouchSlop) {
+                                                        val pos = cardItems.indexOfFirst { it.id == item.id }
+                                                        if (pos >= 0) {
+                                                            val cur = cardItems[pos]
+                                                            rawX = (rawX + panChange.x / canvasWidthPx).coerceIn(-0.46f, 0.46f)
+                                                            rawY = (rawY + panChange.y / canvasHeightPx).coerceIn(-0.46f, 0.46f)
+                                                            rawRot = (rawRot + rotationChange).coerceIn(-60f, 60f)
+
+                                                            val isSnappedX = abs(rawX) < 0.018f
+                                                            val isSnappedY = abs(rawY) < 0.016f
+                                                            if ((isSnappedX && !wasSnappedX) || (isSnappedY && !wasSnappedY)) {
+                                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            }
+                                                            wasSnappedX = isSnappedX
+                                                            wasSnappedY = isSnappedY
+                                                            snapGuideX = isSnappedX
+                                                            snapGuideY = isSnappedY
+
+                                                            val appliedX = if (isSnappedX) 0f else rawX
+                                                            val appliedY = if (isSnappedY) 0f else rawY
+                                                            val appliedRot = if (abs(rawRot) < 3.2f) 0f else rawRot
+                                                            cardItems[pos] = cur.copy(
+                                                                offsetXNorm = appliedX,
+                                                                offsetYNorm = appliedY,
+                                                                scale = (cur.scale * zoomChange).coerceIn(0.42f, 1.45f),
+                                                                rotationDeg = appliedRot,
+                                                            )
+                                                        }
+                                                        event.changes.forEach { ch ->
+                                                            if (ch.positionChanged()) ch.consume()
+                                                        }
                                                     }
                                                 }
-                                                if (pastTouchSlop) {
-                                                    val pos = cardItems.indexOfFirst { it.id == item.id }
-                                                    if (pos >= 0) {
-                                                        val cur = cardItems[pos]
-                                                        cardItems[pos] = cur.copy(
-                                                            offsetXNorm = (cur.offsetXNorm + panChange.x / canvasWidthPx).coerceIn(-0.46f, 0.46f),
-                                                            offsetYNorm = (cur.offsetYNorm + panChange.y / canvasHeightPx).coerceIn(-0.46f, 0.46f),
-                                                            scale = (cur.scale * zoomChange).coerceIn(0.42f, 1.45f),
-                                                            rotationDeg = (cur.rotationDeg + rotationChange).coerceIn(-60f, 60f),
-                                                        )
-                                                    }
-                                                    event.changes.forEach { ch ->
-                                                        if (ch.positionChanged()) ch.consume()
-                                                    }
-                                                }
-                                            }
-                                        } while (event.changes.any { it.pressed })
+                                            } while (event.changes.any { it.pressed })
+                                        } finally {
+                                            draggingCardId = null
+                                            snapGuideX = false
+                                            snapGuideY = false
+                                        }
                                     }
                                 },
                         ) {
-                            // Subtle 3D glass thickness extrusion slab behind the tilted card face
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .offset(x = (-tiltY * 0.22f).dp, y = (1.6f + tiltX * 0.14f).dp)
-                                    .clip(RoundedCornerShape(cornerDp))
-                                    .background(
-                                        Brush.linearGradient(
-                                            colors = listOf(
-                                                Color.White.copy(alpha = 0.28f),
-                                                Color.White.copy(alpha = 0.08f),
-                                                Color.Black.copy(alpha = 0.40f),
-                                            ),
-                                        ),
-                                    )
-                                    .border(1.dp, Color.White.copy(alpha = 0.34f), RoundedCornerShape(cornerDp)),
-                            )
                             val surfaceMod = when (cardStyle) {
                                 ShareCardStyle.LIQUID_GLASS -> Modifier
                                     .fillMaxSize()
                                     .shadow(
-                                        elevation = 16.dp,
+                                        elevation = 18.dp,
                                         shape = RoundedCornerShape(cornerDp),
-                                        ambientColor = Color.Black.copy(alpha = 0.55f),
-                                        spotColor = Color.Black.copy(alpha = 0.65f),
+                                        ambientColor = Color.Black.copy(alpha = 0.56f),
+                                        spotColor = Color.Black.copy(alpha = 0.68f),
                                     )
                                     .ferricLiquidGlass(
                                         cornerRadius = cornerDp,
@@ -666,7 +718,27 @@ fun ShareCollageEditor(
                                         refractionAmount = 14.dp,
                                         chromaticDispersion = 0.78f,
                                         saturation = 1.50f,
-                                        veilScale = 0.36f,
+                                        veilScale = 0.34f,
+                                        alwaysGlass = true,
+                                        tier = GlassTier.HERO_LENS,
+                                        sharpDiagonals = false,
+                                    )
+                                ShareCardStyle.FROSTED -> Modifier
+                                    .fillMaxSize()
+                                    .shadow(
+                                        elevation = 15.dp,
+                                        shape = RoundedCornerShape(cornerDp),
+                                        ambientColor = Color.Black.copy(alpha = 0.48f),
+                                        spotColor = Color.Black.copy(alpha = 0.58f),
+                                    )
+                                    .ferricLiquidGlass(
+                                        cornerRadius = cornerDp,
+                                        blurRadius = 15.dp,
+                                        refractionHeight = 10.dp,
+                                        refractionAmount = 8.dp,
+                                        chromaticDispersion = 0.25f,
+                                        saturation = 1.32f,
+                                        veilScale = 0.56f,
                                         alwaysGlass = true,
                                         tier = GlassTier.HERO_LENS,
                                         sharpDiagonals = false,
@@ -698,7 +770,7 @@ fun ShareCollageEditor(
 
                     CompositionLocalProvider(
                         LocalBackdropState provides cardBackdrop,
-                        LocalFerricPalette provides (if (cardStyle == ShareCardStyle.LIQUID_GLASS) liquidPreviewPalette else palette),
+                        LocalFerricPalette provides (if (usesOpticalGlass) liquidPreviewPalette else palette),
                     ) {
                         behindCards.forEachIndexed { idx, item ->
                             androidx.compose.runtime.key(item.id) {
@@ -745,17 +817,40 @@ fun ShareCollageEditor(
                         }
                     }
 
+                    if (draggingCardId != null && (snapGuideX || snapGuideY)) {
+                        val guideColor = palette.accent.copy(alpha = 0.78f)
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            if (snapGuideX) {
+                                drawLine(
+                                    color = guideColor,
+                                    start = Offset(size.width * 0.5f, 0f),
+                                    end = Offset(size.width * 0.5f, size.height),
+                                    strokeWidth = 1.5f,
+                                )
+                            }
+                            if (snapGuideY) {
+                                drawLine(
+                                    color = guideColor,
+                                    start = Offset(0f, size.height * 0.5f),
+                                    end = Offset(size.width, size.height * 0.5f),
+                                    strokeWidth = 1.5f,
+                                )
+                            }
+                        }
+                    }
+
                     if (extractingCutout && subjectCutoutEnabled) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .padding(top = 8.dp)
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(Color.Black.copy(alpha = 0.60f))
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                                .background(Color.Black.copy(alpha = 0.64f))
+                                .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 11.dp, vertical = 4.5.dp),
                         ) {
                             Text(
-                                text = "Detecting subject depth...",
+                                text = cutoutStatusText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White,
                             )
@@ -793,6 +888,10 @@ fun ShareCollageEditor(
                                     fracW = 560f / 1080f
                                     fracH = 590f / aspect.heightPx.toFloat()
                                 }
+                                CollageCardVariant.VINYL_DISC -> {
+                                    fracW = 620f / 1080f
+                                    fracH = 440f / aspect.heightPx.toFloat()
+                                }
                                 CollageCardVariant.MINI_PILL -> {
                                     fracW = 600f / 1080f
                                     fracH = 162f / aspect.heightPx.toFloat()
@@ -807,6 +906,11 @@ fun ShareCollageEditor(
                             val sinA = sin(rad).toFloat()
                             (cx + lx * cosA - ly * sinA) to (cy + lx * sinA + ly * cosA)
                         }
+                        val metaLabel = (selectedCard?.track?.artist ?: cardItems.firstOrNull()?.track?.artist)
+                            ?.trim()
+                            ?.uppercase()
+                            ?.ifBlank { "FERRIC ARCHIVE" }
+                            ?: "FERRIC ARCHIVE"
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             drawIntoCanvas { drawCanvas ->
                                 ShareCardRenderer.drawPosterParticleEffects(
@@ -816,6 +920,8 @@ fun ShareCollageEditor(
                                     cardRimCorners = cornersSnapshot,
                                     effect = particleEffect,
                                     accentArgb = accentArgb,
+                                    intensity = overlayIntensity,
+                                    metaLabel = metaLabel,
                                 )
                             }
                         }
@@ -836,17 +942,22 @@ fun ShareCollageEditor(
                 (activeToolTab == PosterToolTab.CARDS && selectedCard?.variant == CollageCardVariant.LYRIC_CARD)
             )
 
-        // Studio Dock Panel — locked to uniform 348.dp matching Photo & Video modes when preview stage is open
+        // Responsive Liquid Glass Studio Dock Panel
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .then(if (isExpandedEditor) Modifier.weight(1f) else Modifier.height(348.dp))
+                .then(if (isExpandedEditor) Modifier.weight(1f) else Modifier.height(responsiveDockHeight))
                 .animateContentSize(animationSpec = tween(220, easing = FerricEaseOut))
-                .ferricGlassSurface(
-                    palette = palette,
-                    cornerRadius = 20.dp,
-                    tier = GlassTier.FROSTED_PANEL,
-                    fallbackColor = palette.elevated.copy(alpha = 0.92f),
+                .ferricLiquidGlass(
+                    cornerRadius = 22.dp,
+                    blurRadius = 14.dp,
+                    refractionHeight = 14.dp,
+                    refractionAmount = 10.dp,
+                    chromaticDispersion = 0.42f,
+                    saturation = 1.36f,
+                    veilScale = 0.50f,
+                    alwaysGlass = true,
+                    tier = GlassTier.HERO_LENS,
                 )
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1115,11 +1226,11 @@ fun ShareCollageEditor(
                                         }
                                     }
                                     if (!isImeVisible && !inputFocused) {
-                                        Row(
+                                        LazyRow(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
-                                            CollageCardVariant.entries.forEach { variant ->
+                                            items(CollageCardVariant.entries, key = { it.name }) { variant ->
                                                 PosterChip(
                                                     label = variant.label,
                                                     selected = selectedCard.variant == variant,
@@ -1129,7 +1240,6 @@ fun ShareCollageEditor(
                                                             cardItems[idx] = cardItems[idx].copy(variant = variant)
                                                         }
                                                     },
-                                                    modifier = Modifier.weight(1f),
                                                 )
                                             }
                                         }
@@ -1320,16 +1430,15 @@ fun ShareCollageEditor(
                                         )
                                     }
                                 }
-                                Row(
+                                LazyRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    ShareCardStyle.entries.forEach { opt ->
+                                    items(ShareCardStyle.entries, key = { it.name }) { opt ->
                                         PosterChip(
                                             label = opt.label,
                                             selected = cardStyle == opt,
                                             onClick = { cardStyle = opt },
-                                            modifier = Modifier.weight(1f),
                                         )
                                     }
                                 }
@@ -1360,7 +1469,53 @@ fun ShareCollageEditor(
                                     enter = fadeIn(tween(180)) + expandVertically(tween(200)),
                                     exit = fadeOut(tween(150)) + shrinkVertically(tween(180)),
                                 ) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = "Subject Detection Mode",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.textSecondary,
+                                            )
+                                            val sourceBadge = when {
+                                                extractingCutout -> cutoutStatusText
+                                                cutoutSource == SubjectCutoutSource.MLKIT -> "AI Cutout"
+                                                cutoutSource == SubjectCutoutSource.MLKIT_ENHANCED -> "Enhanced AI"
+                                                cutoutSource == SubjectCutoutSource.SALIENT_FALLBACK -> "Smart Cutout"
+                                                else -> null
+                                            }
+                                            if (sourceBadge != null) {
+                                                Text(
+                                                    text = sourceBadge,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = palette.accent,
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            SubjectDetectionMode.entries.forEach { detMode ->
+                                                PosterChip(
+                                                    label = detMode.label,
+                                                    selected = subjectDetectionMode == detMode,
+                                                    onClick = { subjectDetectionMode = detMode },
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                            }
+                                        }
+                                        BackdropSliderRow(
+                                            label = "Subject Sensitivity",
+                                            percentText = "${(subjectSensitivity * 100f).roundToInt()}%",
+                                            value = subjectSensitivity,
+                                            valueRange = 0f..1f,
+                                            onValueChange = { subjectSensitivity = it },
+                                        )
                                         Text(
                                             text = "Subject Outline & Glow",
                                             style = MaterialTheme.typography.labelSmall,
@@ -1381,7 +1536,7 @@ fun ShareCollageEditor(
                                     }
                                 }
                                 Text(
-                                    text = "Custom Frame Overlay Effects",
+                                    text = "Frame Overlay",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = palette.textSecondary,
                                 )
@@ -1392,15 +1547,15 @@ fun ShareCollageEditor(
                                     items(PosterParticleEffect.entries, key = { it.name }) { fx ->
                                         val fxIcon = when (fx) {
                                             PosterParticleEffect.NONE -> Icons.Rounded.Block
-                                            PosterParticleEffect.STARDUST -> Icons.Rounded.AutoAwesome
-                                            PosterParticleEffect.HEARTS -> Icons.Rounded.Favorite
-                                            PosterParticleEffect.EMBERS -> Icons.Rounded.LocalFireDepartment
-                                            PosterParticleEffect.AURORA_BOKEH -> Icons.Rounded.BlurOn
+                                            PosterParticleEffect.STARDUST -> Icons.Rounded.FilterFrames
+                                            PosterParticleEffect.FILM_GRAIN -> Icons.Rounded.CameraRoll
                                             PosterParticleEffect.LIGHT_LEAKS -> Icons.Rounded.WbSunny
                                             PosterParticleEffect.PRISM_SHARDS -> Icons.Rounded.Diamond
-                                            PosterParticleEffect.FILM_GRAIN -> Icons.Rounded.Grain
-                                            PosterParticleEffect.NEON_BEAMS -> Icons.Rounded.Bolt
-                                            PosterParticleEffect.CONFETTI -> Icons.Rounded.Celebration
+                                            PosterParticleEffect.NEON_BEAMS -> Icons.Rounded.AspectRatio
+                                            PosterParticleEffect.AURORA_BOKEH -> Icons.Rounded.LensBlur
+                                            PosterParticleEffect.HEARTS -> Icons.Rounded.Album
+                                            PosterParticleEffect.EMBERS -> Icons.Rounded.CropFree
+                                            PosterParticleEffect.CONFETTI -> Icons.Rounded.GridOn
                                         }
                                         PosterActionPill(
                                             label = fx.label,
@@ -1409,6 +1564,19 @@ fun ShareCollageEditor(
                                             onClick = { particleEffect = fx },
                                         )
                                     }
+                                }
+                                AnimatedVisibility(
+                                    visible = particleEffect != PosterParticleEffect.NONE,
+                                    enter = fadeIn(tween(160)) + expandVertically(tween(180)),
+                                    exit = fadeOut(tween(130)) + shrinkVertically(tween(160)),
+                                ) {
+                                    BackdropSliderRow(
+                                        label = "Overlay Intensity",
+                                        percentText = "${(overlayIntensity * 100f).roundToInt()}%",
+                                        value = overlayIntensity,
+                                        valueRange = 0.2f..1f,
+                                        onValueChange = { overlayIntensity = it },
+                                    )
                                 }
                             }
 
@@ -1573,12 +1741,15 @@ fun ShareCollageEditor(
                                 editorialMode = palette.editorialMode,
                                 showWatermark = showWatermark,
                                 particleEffect = particleEffect,
+                                overlayIntensity = overlayIntensity,
                                 customBackgroundUri = customBgUri,
                                 backdropTrackCoverUrl = fixedCoverBgUrl,
                                 bgDarken = bgDarken,
                                 bgBlurFraction = bgBlurFraction,
                                 subjectCutoutEnabled = subjectCutoutEnabled,
                                 subjectCutoutEffect = cutoutEffect,
+                                subjectDetectionMode = subjectDetectionMode,
+                                subjectSensitivity = subjectSensitivity,
                                 bgOffsetX = effBgOx,
                                 bgOffsetY = effBgOy,
                                 bgScale = effBgScale,
@@ -1641,12 +1812,15 @@ fun ShareCollageEditor(
                                     editorialMode = palette.editorialMode,
                                     showWatermark = showWatermark,
                                     particleEffect = particleEffect,
+                                    overlayIntensity = overlayIntensity,
                                     customBackgroundUri = customBgUri,
                                     backdropTrackCoverUrl = fixedCoverBgUrl,
                                     bgDarken = bgDarken,
                                     bgBlurFraction = bgBlurFraction,
                                     subjectCutoutEnabled = subjectCutoutEnabled,
                                     subjectCutoutEffect = cutoutEffect,
+                                    subjectDetectionMode = subjectDetectionMode,
+                                    subjectSensitivity = subjectSensitivity,
                                     bgOffsetX = effBgOx,
                                     bgOffsetY = effBgOy,
                                     bgScale = effBgScale,
@@ -1670,6 +1844,7 @@ fun ShareCollageEditor(
                 }
             }
         }
+    }
     }
 }
 
@@ -1878,6 +2053,108 @@ private fun PosterCardContentPreview(item: ShareCollageItem) {
                 )
             }
         }
+        CollageCardVariant.VINYL_DISC -> {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val pad = (maxWidth * 0.055f).coerceIn(6.dp, 11.dp)
+                val sleeveSide = (maxHeight - pad * 2f - 24.dp).coerceAtLeast(36.dp)
+                val discSize = sleeveSide * 0.92f
+                val labelSize = discSize * 0.34f
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(pad),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(sleeveSide),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .offset(x = sleeveSide * 0.40f, y = (sleeveSide - discSize) * 0.5f)
+                                .size(discSize),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val r = size.minDimension * 0.5f
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(
+                                            Color(0xFF22242A),
+                                            Color(0xFF101115),
+                                            Color(0xFF1A1C22),
+                                            Color(0xFF0B0C0F),
+                                        ),
+                                        center = center,
+                                        radius = r,
+                                    ),
+                                )
+                                drawCircle(
+                                    brush = Brush.linearGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color.White.copy(alpha = 0.16f),
+                                            Color.Transparent,
+                                            Color.White.copy(alpha = 0.10f),
+                                            Color.Transparent,
+                                        ),
+                                    ),
+                                )
+                                for (ring in 1..5) {
+                                    drawCircle(
+                                        color = Color.White.copy(alpha = 0.14f),
+                                        radius = r * (0.45f + ring * 0.095f),
+                                        style = Stroke(width = 0.9f),
+                                    )
+                                }
+                            }
+                            ArtworkThumb(
+                                url = track.thumbnailUrl,
+                                size = labelSize,
+                                cornerRadius = labelSize * 0.5f,
+                                modifier = Modifier.border(0.8.dp, Color.White.copy(alpha = 0.56f), CircleShape),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(4.5.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF101115)),
+                            )
+                        }
+                        ArtworkThumb(
+                            url = track.thumbnailUrl,
+                            size = sleeveSide,
+                            cornerRadius = 7.dp,
+                            modifier = Modifier
+                                .align(Alignment.CenterStart)
+                                .border(0.9.dp, Color.White.copy(alpha = 0.46f), RoundedCornerShape(7.dp)),
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = track.title,
+                            style = MaterialTheme.typography.labelSmall.copy(shadow = textShadow),
+                            fontSize = 10.sp,
+                            lineHeight = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${track.artist}  ·  LP 33⅓",
+                            style = MaterialTheme.typography.labelSmall.copy(shadow = textShadow),
+                            fontSize = 7.5.sp,
+                            lineHeight = 9.sp,
+                            color = Color(0xFFDCE1EC),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
         CollageCardVariant.MINI_PILL -> {
             Row(
                 modifier = Modifier
@@ -1907,31 +2184,6 @@ private fun PosterCardContentPreview(item: ShareCollageItem) {
                 Icon(Icons.Rounded.Pause, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
             }
         }
-    }
-}
-
-@Composable
-private fun SparkleGleamCanvas(
-    radiusDp: androidx.compose.ui.unit.Dp,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier = modifier.size(radiusDp * 2f)) {
-        val cx = size.width * 0.5f
-        val cy = size.height * 0.5f
-        val r = size.minDimension * 0.48f
-        val inner = r * 0.20f
-        val path = Path().apply {
-            for (i in 0 until 8) {
-                val angle = i * (PI / 4.0) - PI / 2.0
-                val dist = if (i % 2 == 0) r else inner
-                val px = cx + (dist * cos(angle)).toFloat()
-                val py = cy + (dist * sin(angle)).toFloat()
-                if (i == 0) moveTo(px, py) else lineTo(px, py)
-            }
-            close()
-        }
-        drawPath(path, Color.White.copy(alpha = 0.94f))
-        drawCircle(Color.White, radius = r * 0.22f, center = Offset(cx, cy))
     }
 }
 

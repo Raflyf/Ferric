@@ -49,6 +49,8 @@ pub struct RecapEra {
     pub top_track_id: String,
     #[serde(default)]
     pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub top_track_artist: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,11 +364,14 @@ pub fn build_annual_recap(
             }
         }
 
-        if !clean_album.is_empty() && !clean_album.eq_ignore_ascii_case("single") {
-            let key = (
-                clean_album.to_ascii_lowercase(),
-                clean_artist.to_ascii_lowercase(),
+        let album_lower = clean_album.to_ascii_lowercase();
+        let is_generic_album = album_lower.is_empty()
+            || matches!(
+                album_lower.as_str(),
+                "single" | "youtube music" | "unknown album" | "unknown" | "spotify"
             );
+        if !is_generic_album {
+            let key = (album_lower, clean_artist.to_ascii_lowercase());
             let al = album_map.entry(key).or_insert_with(|| RecapAlbumStat {
                 album: clean_album.to_string(),
                 artist: clean_artist.to_string(),
@@ -532,7 +537,7 @@ pub fn build_annual_recap(
         let mut min_m = 11usize;
         let mut max_m = 0usize;
         let mut a_cnt: HashMap<String, (String, u64)> = HashMap::new();
-        let mut t_cnt: HashMap<&str, (u64, &str, Option<&str>)> = HashMap::new();
+        let mut t_cnt: HashMap<&str, (u64, &str, &str, Option<&str>)> = HashMap::new();
         let mut fallback_thumb: Option<&str> = None;
         for &(row, m_idx) in bucket {
             min_m = min_m.min(m_idx);
@@ -549,12 +554,20 @@ pub fn build_annual_recap(
             }
             let title = row.title.trim();
             if !title.is_empty() {
-                let te = t_cnt
-                    .entry(title)
-                    .or_insert_with(|| (0, row.track_id.as_str(), row.thumbnail_url.as_deref()));
+                let te = t_cnt.entry(title).or_insert_with(|| {
+                    (
+                        0,
+                        row.track_id.as_str(),
+                        artist,
+                        row.thumbnail_url.as_deref(),
+                    )
+                });
                 te.0 = te.0.saturating_add(1);
-                if te.2.is_none() && row.thumbnail_url.is_some() {
-                    te.2 = row.thumbnail_url.as_deref();
+                if te.2.is_empty() && !artist.is_empty() {
+                    te.2 = artist;
+                }
+                if te.3.is_none() && row.thumbnail_url.is_some() {
+                    te.3 = row.thumbnail_url.as_deref();
                 }
             }
         }
@@ -563,13 +576,18 @@ pub fn build_annual_recap(
             .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
             .map(|(k, _)| k)
             .unwrap_or_else(|| "Various Artists".to_string());
-        let (top_track_title, top_track_id, era_thumb) = t_cnt
+        let (top_track_title, top_track_id, top_track_artist, era_thumb) = t_cnt
             .into_iter()
             .max_by(|a, b| a.1.0.cmp(&b.1.0).then_with(|| b.0.cmp(a.0)))
-            .map(|(title, (_, tid, thumb))| {
+            .map(|(title, (_, tid, tartist, thumb))| {
                 (
                     title.to_string(),
                     tid.to_string(),
+                    if tartist.is_empty() {
+                        top_artist.clone()
+                    } else {
+                        tartist.to_string()
+                    },
                     thumb.or(fallback_thumb).map(ToOwned::to_owned),
                 )
             })
@@ -577,6 +595,7 @@ pub fn build_annual_recap(
                 (
                     String::new(),
                     String::new(),
+                    top_artist.clone(),
                     fallback_thumb.map(ToOwned::to_owned),
                 )
             });
@@ -586,8 +605,13 @@ pub fn build_annual_recap(
         } else {
             format!("{} defined by {top_artist}", era_meta[idx].1)
         };
+        let seq_label = match eras.len() {
+            0 => "Chapter I",
+            1 => "Chapter II",
+            _ => "Chapter III",
+        };
         eras.push(RecapEra {
-            label: era_meta[idx].0.to_string(),
+            label: seq_label.to_string(),
             month_range: month_range_label(min_m, max_m),
             top_artist,
             top_track_title,
@@ -595,6 +619,7 @@ pub fn build_annual_recap(
             vibe_tagline,
             top_track_id,
             thumbnail_url: era_thumb,
+            top_track_artist,
         });
     }
 

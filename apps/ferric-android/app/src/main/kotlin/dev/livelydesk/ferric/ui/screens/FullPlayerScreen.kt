@@ -405,12 +405,12 @@ fun FullPlayerScreen(
                             .size(40.dp)
                             .ferricLiquidGlass(
                                 cornerRadius = 20.dp,
-                                blurRadius = 9.5.dp,
-                                refractionHeight = 18.dp,
-                                refractionAmount = 20.dp,
+                                blurRadius = 7.5.dp,
+                                refractionHeight = 22.dp,
+                                refractionAmount = 22.dp,
                                 chromaticDispersion = 0.85f,
-                                saturation = 1.55f,
-                                veilScale = 0.34f,
+                                saturation = 1.56f,
+                                veilScale = 0.28f,
                                 tier = GlassTier.HERO_LENS,
                                 alwaysGlass = true,
                             )
@@ -432,12 +432,12 @@ fun FullPlayerScreen(
                             .reportSeasonalLedge("fp_mode_pill", cornerRadius = 19.dp)
                             .ferricLiquidGlass(
                                 cornerRadius = 19.dp,
-                                blurRadius = 9.5.dp,
-                                refractionHeight = 18.dp,
-                                refractionAmount = 20.dp,
+                                blurRadius = 7.5.dp,
+                                refractionHeight = 22.dp,
+                                refractionAmount = 22.dp,
                                 chromaticDispersion = 0.85f,
-                                saturation = 1.55f,
-                                veilScale = 0.34f,
+                                saturation = 1.56f,
+                                veilScale = 0.28f,
                                 tier = GlassTier.HERO_LENS,
                                 alwaysGlass = true,
                             )
@@ -483,12 +483,12 @@ fun FullPlayerScreen(
                             .size(40.dp)
                             .ferricLiquidGlass(
                                 cornerRadius = 20.dp,
-                                blurRadius = 9.5.dp,
-                                refractionHeight = 18.dp,
-                                refractionAmount = 20.dp,
+                                blurRadius = 7.5.dp,
+                                refractionHeight = 22.dp,
+                                refractionAmount = 22.dp,
                                 chromaticDispersion = 0.85f,
-                                saturation = 1.55f,
-                                veilScale = 0.34f,
+                                saturation = 1.56f,
+                                veilScale = 0.28f,
                                 tier = GlassTier.HERO_LENS,
                                 alwaysGlass = true,
                             )

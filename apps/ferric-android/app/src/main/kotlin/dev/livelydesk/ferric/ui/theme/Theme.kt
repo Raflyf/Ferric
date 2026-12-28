@@ -1,5 +1,8 @@
 package dev.livelydesk.ferric.ui.theme
 
+import android.content.Context
+import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -30,12 +33,14 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.Typeface as ComposeTypeface
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -148,6 +153,51 @@ private fun variableFontFamily(resId: Int, maxWeight: Int = 900): FontFamily = F
         variationSettings = FontVariation.Settings(FontVariation.weight(maxWeight)),
     ),
 )
+
+@RequiresApi(Build.VERSION_CODES.Q)
+private object VariableFontApi29Bridge {
+    private val cache = HashMap<Long, FontFamily>()
+
+    fun heavyFontFamily(context: Context, resId: Int, weight: Int): FontFamily {
+        val key = (resId.toLong() shl 16) or weight.toLong()
+        cache[key]?.let { return it }
+        val built = runCatching {
+            val font = android.graphics.fonts.Font.Builder(context.resources, resId)
+                .setWeight(weight)
+                .setSlant(android.graphics.fonts.FontStyle.FONT_SLANT_UPRIGHT)
+                .setFontVariationSettings("'wght' $weight")
+                .build()
+            val nativeFamily = android.graphics.fonts.FontFamily.Builder(font).build()
+            val tf = android.graphics.Typeface.CustomFallbackBuilder(nativeFamily)
+                .setStyle(android.graphics.fonts.FontStyle(weight, android.graphics.fonts.FontStyle.FONT_SLANT_UPRIGHT))
+                .build()
+            FontFamily(ComposeTypeface(tf))
+        }.getOrNull()
+        return if (built != null) {
+            cache[key] = built
+            built
+        } else {
+            FigtreeFamily
+        }
+    }
+}
+
+/**
+ * Resolves an authentic heavy variable font weight (e.g. Figtree 850 Black) via native API 29+
+ * `Font.Builder.setFontVariationSettings` so OEM Typeface caches (Xiaomi HyperOS / MIUI) never
+ * downgrade display headings to the TTF's default 300 Light axis.
+ */
+@Composable
+fun rememberDisplayHeavyFont(weight: Int = 850): FontFamily {
+    val context = LocalContext.current
+    return remember(weight) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            VariableFontApi29Bridge.heavyFontFamily(context, R.font.figtree, weight.coerceIn(300, 900))
+        } else {
+            FigtreeFamily
+        }
+    }
+}
 
 private val DmSansFamily: FontFamily by lazy { variableFontFamily(R.font.dm_sans, maxWeight = 900) }
 private val FigtreeFamily: FontFamily by lazy { variableFontFamily(R.font.figtree, maxWeight = 900) }
@@ -431,12 +481,12 @@ fun Modifier.ferricGlassSurface(
             )
             .ferricLiquidGlass(
                 cornerRadius = cornerRadius,
-                blurRadius = 9.5.dp,
-                refractionHeight = 18.dp,
-                refractionAmount = if (tier == GlassTier.HERO_LENS) 20.dp else 0.dp,
+                blurRadius = 7.5.dp,
+                refractionHeight = 22.dp,
+                refractionAmount = if (tier == GlassTier.HERO_LENS) 22.dp else 0.dp,
                 chromaticDispersion = if (tier == GlassTier.HERO_LENS) 0.85f else 0f,
-                saturation = 1.55f,
-                veilScale = 0.38f,
+                saturation = 1.56f,
+                veilScale = 0.28f,
                 tier = tier,
                 accentGlow = accentGlow,
                 shapeOverride = roundedOverride,

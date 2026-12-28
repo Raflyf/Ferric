@@ -80,9 +80,21 @@ android {
         shaders = false
     }
 
+    androidResources {
+        localeFilters += listOf("en", "in", "id")
+    }
+
     packaging {
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/CHANGES",
+                "/META-INF/README.md",
+                "/META-INF/*.txt",
+                "/META-INF/*.version",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+            )
         }
         jniLibs {
             useLegacyPackaging = false
@@ -134,7 +146,6 @@ dependencies {
     implementation(libs.coil.network.okhttp)
     implementation(libs.gms.code.scanner)
     implementation(libs.mlkit.subject.segmentation)
-    implementation(libs.mlkit.segmentation.selfie)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.coroutines.guava)
 

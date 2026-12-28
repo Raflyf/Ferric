@@ -22,9 +22,13 @@ import dev.livelydesk.ferric.ui.components.computePostMountHoldDelayMs
 import dev.livelydesk.ferric.ui.components.computeSplashCharRevealProgress
 import dev.livelydesk.ferric.ui.components.hasShareableTrackLink
 import dev.livelydesk.ferric.ui.screens.computeSharePreviewAudioGain
+import dev.livelydesk.ferric.util.CollageCardVariant
 import dev.livelydesk.ferric.util.PosterParticleEffect
+import dev.livelydesk.ferric.util.ShareCardStyle
 import dev.livelydesk.ferric.util.SubjectCutoutEffect
 import dev.livelydesk.ferric.util.SubjectCutoutHelper
+import dev.livelydesk.ferric.util.SubjectCutoutSource
+import dev.livelydesk.ferric.util.SubjectDetectionMode
 import dev.livelydesk.ferric.widget.ACTION_WIDGET_LIKE
 import dev.livelydesk.ferric.widget.ACTION_WIDGET_NEXT
 import dev.livelydesk.ferric.widget.ACTION_WIDGET_PLAY_PAUSE
@@ -583,10 +587,78 @@ class LifecycleAndWidgetPolicyTest {
     fun posterParticleAndCutoutEffectEnumsExposeExpectedLabels() {
         assertEquals(10, PosterParticleEffect.entries.size)
         assertEquals(6, SubjectCutoutEffect.entries.size)
+        assertEquals(4, ShareCardStyle.entries.size)
+        assertEquals(4, CollageCardVariant.entries.size)
+        assertEquals(2, SubjectDetectionMode.entries.size)
         assertTrue(PosterParticleEffect.entries.all { it.label.isNotBlank() })
         assertTrue(SubjectCutoutEffect.entries.all { it.label.isNotBlank() })
+        assertTrue(ShareCardStyle.entries.all { it.label.isNotBlank() })
+        assertTrue(CollageCardVariant.entries.all { it.label.isNotBlank() })
+        assertTrue(SubjectDetectionMode.entries.all { it.label.isNotBlank() })
         assertEquals(PosterParticleEffect.entries.size, PosterParticleEffect.entries.map { it.label }.distinct().size)
         assertEquals(SubjectCutoutEffect.entries.size, SubjectCutoutEffect.entries.map { it.label }.distinct().size)
+        assertEquals(ShareCardStyle.entries.size, ShareCardStyle.entries.map { it.label }.distinct().size)
+        assertEquals(CollageCardVariant.entries.size, CollageCardVariant.entries.map { it.label }.distinct().size)
+        assertEquals(SubjectDetectionMode.entries.size, SubjectDetectionMode.entries.map { it.label }.distinct().size)
+    }
+
+    @Test
+    fun refineMaskGridFillsInteriorHolesAndPreservesNearbyLimbs() {
+        val w = 40
+        val h = 40
+        val raw = FloatArray(w * h)
+        // Main torso/head silhouette 14x16
+        for (y in 10..25) {
+            for (x in 13..26) {
+                raw[y * w + x] = 0.92f
+            }
+        }
+        // Carve enclosed interior hole (e.g. dark patch on jacket)
+        for (y in 15..18) {
+            for (x in 18..21) {
+                raw[y * w + x] = 0.05f
+            }
+        }
+        // Nearby raised hand/limb 2px from torso (5x4 = 20px, within proximity margin)
+        for (y in 14..17) {
+            for (x in 29..33) {
+                raw[y * w + x] = 0.88f
+            }
+        }
+        // Distant isolated 2x2 noise speck in bottom-left corner
+        for (y in 36..37) {
+            for (x in 2..3) {
+                raw[y * w + x] = 0.90f
+            }
+        }
+
+        val refined = SubjectCutoutHelper.refineMaskGrid(w, h, raw, sensitivity = 0.62f)
+        // Interior hole must be filled
+        assertTrue(refined[16 * w + 19] >= 0.80f)
+        // Nearby hand/limb must be preserved
+        assertTrue(refined[15 * w + 31] >= 0.70f)
+        // Distant corner noise must be stripped
+        assertEquals(0f, refined[36 * w + 2], 1e-4f)
+    }
+
+    @Test
+    fun offlineSaliencyFallbackExtractsCenteredSubjectOnStudioBackdrop() {
+        val w = 64
+        val h = 64
+        val bgRgb = (0xFF shl 24) or (18 shl 16) or (20 shl 8) or 28
+        val fgRgb = (0xFF shl 24) or (235 shl 16) or (168 shl 8) or 132
+        val pixels = IntArray(w * h) { bgRgb }
+        for (y in 18..48) {
+            for (x in 20..44) {
+                pixels[y * w + x] = fgRgb
+            }
+        }
+
+        val mask = SubjectCutoutHelper.extractOfflineSaliencyMask(pixels, w, h, SubjectDetectionMode.FULL_SUBJECT)
+        assertTrue(mask != null)
+        assertEquals(SubjectCutoutSource.SALIENT_FALLBACK, mask!!.source)
+        assertTrue(mask.alpha[32 * w + 32] >= 0.70f)
+        assertTrue(mask.alpha[2 * w + 2] <= 0.15f)
     }
 
     @Test

@@ -17,14 +17,15 @@ const MAX_FAILED_ENTRIES: usize = 256;
 /// Decode pool (3 threads) keeps parallel HTTP/disk cover decodes responsive across grids and heroes
 /// without starving audio threads or exploding decoded memory.
 const WORKER_THREADS: usize = 3;
-/// Hard LRU cap for 256x256 grid/sidebar/queue thumbnails. Hero 640x640 artwork lives in its own
-/// dedicated single slot (`hero_entry`) so high-res covers never accumulate across long sessions.
-const MAX_CACHED_TEXTURES: usize = 320;
+/// Hard LRU cap for 256x256 grid/sidebar/queue thumbnails (~42 MB peak GPU/RAM, 3+ full screens).
+/// Hero 512x512 artwork lives in its own dedicated single slot (`hero_entry`).
+const MAX_CACHED_TEXTURES: usize = 160;
+const BACKGROUND_TRIM_TEXTURES: usize = 48;
 /// Crisp card thumbnail size (area-box downscaled + hardware D3D11 linear filtering: sharp on
 /// Grid/Shelf/Station cards without stair-stepping or memory bloat).
 const THUMB_MAX_DIM: usize = 256;
-/// High-detail size reserved solely for the currently playing hero/fullscreen artwork.
-const HERO_MAX_DIM: usize = 640;
+/// High-detail size reserved solely for the currently playing hero/fullscreen artwork (1.8x supersampled).
+const HERO_MAX_DIM: usize = 512;
 
 #[derive(Clone)]
 pub struct CachedArtwork {
@@ -487,6 +488,28 @@ impl ArtworkCache {
             return false;
         };
         self.in_flight.contains(&(key.clone(), true)) || self.in_flight.contains(&(key, false))
+    }
+
+    /// Trim GPU thumbnail cache down to the most recent 48 covers (+ pinned active cover)
+    /// when the window minimizes so background RAM/VRAM stays minimal without losing instant restore.
+    pub fn trim_for_background(&mut self, cx: &mut Cx) {
+        let mut evicted = false;
+        while self.entries.len() > BACKGROUND_TRIM_TEXTURES {
+            let oldest_key = self
+                .entries
+                .iter()
+                .filter(|(k, _)| self.pinned_key.as_deref() != Some(k.as_str()))
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = oldest_key else {
+                break;
+            };
+            self.entries.remove(&victim);
+            evicted = true;
+        }
+        if evicted {
+            cx.textures.free_unused_textures();
+        }
     }
 
     /// Release every decoded cover texture while hidden in System Tray and pause background

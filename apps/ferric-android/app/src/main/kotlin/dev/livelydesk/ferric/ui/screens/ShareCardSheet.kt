@@ -54,6 +54,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -64,19 +65,29 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Album
+import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.CameraRoll
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CropFree
+import androidx.compose.material.icons.rounded.Diamond
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
+import androidx.compose.material.icons.rounded.FilterFrames
+import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.LensBlur
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -117,9 +128,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
@@ -151,6 +165,7 @@ import dev.livelydesk.ferric.ui.theme.ferricBackdropSource
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
 import dev.livelydesk.ferric.ui.theme.ferricLiquidGlass
 import dev.livelydesk.ferric.ui.theme.rememberFerricBackdropState
+import dev.livelydesk.ferric.util.PosterParticleEffect
 import dev.livelydesk.ferric.util.ShareCardAspect
 import dev.livelydesk.ferric.util.ShareCardRenderer
 import dev.livelydesk.ferric.util.ShareCardStyle
@@ -274,6 +289,9 @@ fun ShareCardSheet(
     }
     var aspect by remember { mutableStateOf(ShareCardAspect.STORY_9_16) }
     var style by remember { mutableStateOf(ShareCardStyle.LIQUID_GLASS) }
+    var frameOverlay by remember { mutableStateOf(PosterParticleEffect.NONE) }
+    var overlayIntensity by remember { mutableFloatStateOf(0.85f) }
+    var centerAlignLyrics by remember { mutableStateOf(false) }
     var showWatermark by remember { mutableStateOf(true) }
     var customBackgroundUri by remember { mutableStateOf<Uri?>(null) }
     var bgOffsetX by remember { mutableFloatStateOf(0f) }
@@ -501,7 +519,8 @@ fun ShareCardSheet(
     var photoLyricsExpanded by remember { mutableStateOf(false) }
     var photoShowPlayback by remember { mutableStateOf(true) }
     val outerCorner = (palette.cornerRadiusDp.value * 0.9f).coerceIn(14f, 24f).dp
-    val cardCorner = if (style == ShareCardStyle.LIQUID_GLASS) {
+    val usesOpticalGlass = style == ShareCardStyle.LIQUID_GLASS || style == ShareCardStyle.FROSTED
+    val cardCorner = if (usesOpticalGlass) {
         22.dp
     } else {
         (palette.cornerRadiusDp.value * 0.85f).coerceIn(10f, 22f).dp
@@ -795,14 +814,16 @@ fun ShareCardSheet(
                     val cardBackdrop = rememberFerricBackdropState()
                     dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect(
                         backdrop = cardBackdrop,
-                        enabled = style == ShareCardStyle.LIQUID_GLASS,
+                        enabled = usesOpticalGlass,
                         debounceMs = 90L,
-                        blurRadius = 9,
-                        saturation = 1.36f,
+                        blurRadius = if (style == ShareCardStyle.FROSTED) 14 else 9,
+                        saturation = if (style == ShareCardStyle.FROSTED) 1.28f else 1.38f,
                     )
                     val pickerListState = rememberLazyListState(
                         initialFirstVisibleItemIndex = (initialActiveIdx - 1).coerceAtLeast(0),
                     )
+                    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val responsiveDockHeight = (maxHeight * 0.40f).coerceIn(252.dp, 340.dp)
                     Column(
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -929,7 +950,9 @@ fun ShareCardSheet(
                                                     )
                                                 }
                                             }
-                                            ShareCardStyle.LIQUID_GLASS -> {
+                                            ShareCardStyle.LIQUID_GLASS,
+                                            ShareCardStyle.FROSTED,
+                                            -> {
                                                 Box(
                                                     modifier = Modifier
                                                         .fillMaxSize()
@@ -973,10 +996,10 @@ fun ShareCardSheet(
                                         }
                                     }
 
-                                    // Floating Crystal "X" Lens Card
+                                    // Floating Crystal Lens Card
                                     CompositionLocalProvider(
                                         LocalBackdropState provides cardBackdrop,
-                                        LocalFerricPalette provides (if (style == ShareCardStyle.LIQUID_GLASS) liquidPreviewPalette else palette),
+                                        LocalFerricPalette provides (if (usesOpticalGlass) liquidPreviewPalette else palette),
                                     ) {
                                         val cardTopPad by animateDpAsState(
                                             targetValue = if (aspect == ShareCardAspect.SQUARE_1_1 && showWatermark) 6.dp else 14.dp,
@@ -1037,6 +1060,28 @@ fun ShareCardSheet(
                                                     tier = GlassTier.HERO_LENS,
                                                     sharpDiagonals = false,
                                                 )
+                                            ShareCardStyle.FROSTED -> Modifier
+                                                .padding(top = cardTopPad, bottom = cardBottomPad)
+                                                .width(scaledCardW)
+                                                .height(scaledCardH)
+                                                .shadow(
+                                                    elevation = 14.dp,
+                                                    shape = RoundedCornerShape(scaledCorner),
+                                                    ambientColor = Color.Black.copy(alpha = 0.42f),
+                                                    spotColor = Color.Black.copy(alpha = 0.50f),
+                                                )
+                                                .ferricLiquidGlass(
+                                                    cornerRadius = scaledCorner,
+                                                    blurRadius = 15.dp,
+                                                    refractionHeight = 10.dp,
+                                                    refractionAmount = 8.dp,
+                                                    chromaticDispersion = 0.25f,
+                                                    saturation = 1.32f,
+                                                    veilScale = 0.56f,
+                                                    alwaysGlass = true,
+                                                    tier = GlassTier.HERO_LENS,
+                                                    sharpDiagonals = false,
+                                                )
                                             ShareCardStyle.AMOLED -> Modifier
                                                 .padding(top = cardTopPad, bottom = cardBottomPad)
                                                 .width(scaledCardW)
@@ -1053,7 +1098,7 @@ fun ShareCardSheet(
                                                 .border(1.dp, Color.White.copy(alpha = 0.26f), RoundedCornerShape(scaledCorner))
                                         }
 
-                                        val glassTextShadow = if (style == ShareCardStyle.LIQUID_GLASS) {
+                                        val glassTextShadow = if (usesOpticalGlass) {
                                             Shadow(
                                                 color = Color.Black.copy(alpha = 0.52f),
                                                 offset = Offset(0f, 1.5f),
@@ -1108,9 +1153,13 @@ fun ShareCardSheet(
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
                                                                 .weight(1f),
-                                                            contentAlignment = Alignment.CenterStart,
+                                                            contentAlignment = if (centerAlignLyrics) Alignment.Center else Alignment.CenterStart,
                                                         ) {
-                                                            Column(verticalArrangement = Arrangement.spacedBy((6f * effCardScale).coerceIn(3f, 7f).dp)) {
+                                                            Column(
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                                horizontalAlignment = if (centerAlignLyrics) Alignment.CenterHorizontally else Alignment.Start,
+                                                                verticalArrangement = Arrangement.spacedBy((6f * effCardScale).coerceIn(3f, 7f).dp),
+                                                            ) {
                                                                 previewLines.forEach { line ->
                                                                     Text(
                                                                         text = line,
@@ -1118,7 +1167,9 @@ fun ShareCardSheet(
                                                                         fontSize = photoFontSize,
                                                                         lineHeight = (photoFontSize.value + 3.5f * effCardScale).sp,
                                                                         fontWeight = FontWeight.Bold,
+                                                                        textAlign = if (centerAlignLyrics) TextAlign.Center else TextAlign.Start,
                                                                         color = Color.White,
+                                                                        modifier = Modifier.fillMaxWidth(),
                                                                     )
                                                                 }
                                                             }
@@ -1161,6 +1212,25 @@ fun ShareCardSheet(
                                         }
                                     }
 
+                                    if (frameOverlay != PosterParticleEffect.NONE) {
+                                        val overlayAccentArgb = state.coverShade.accent.toArgb()
+                                        val overlayMeta = track.artist.trim().uppercase().ifBlank { "FERRIC ARCHIVE" }
+                                        Canvas(modifier = Modifier.fillMaxSize()) {
+                                            drawIntoCanvas { drawCanvas ->
+                                                ShareCardRenderer.drawPosterParticleEffects(
+                                                    canvas = drawCanvas.nativeCanvas,
+                                                    w = size.width,
+                                                    h = size.height,
+                                                    cardRimCorners = listOf(size.width * 0.86f to size.height * 0.22f),
+                                                    effect = frameOverlay,
+                                                    accentArgb = overlayAccentArgb,
+                                                    intensity = overlayIntensity,
+                                                    metaLabel = overlayMeta,
+                                                )
+                                            }
+                                        }
+                                    }
+
                                     if (showWatermark) {
                                         OutsideWatermarkOverlay(
                                             aspect = aspect,
@@ -1171,17 +1241,22 @@ fun ShareCardSheet(
                             }
                         } // end if (showPreviewStage)
 
-                        // Studio Control Dock for Photo & Video Modes — locked to fixed uniform height (348.dp) matching Poster
+                        // Responsive Liquid Glass Studio Control Dock for Photo & Video Modes
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .then(if (!showPreviewStage) Modifier.weight(1f) else Modifier.height(348.dp))
+                                .then(if (!showPreviewStage) Modifier.weight(1f) else Modifier.height(responsiveDockHeight))
                                 .animateContentSize(animationSpec = tween(220, easing = FerricEaseOut))
-                                .ferricGlassSurface(
-                                    palette = palette,
-                                    cornerRadius = 20.dp,
-                                    tier = GlassTier.FROSTED_PANEL,
-                                    fallbackColor = palette.elevated.copy(alpha = 0.92f),
+                                .ferricLiquidGlass(
+                                    cornerRadius = 22.dp,
+                                    blurRadius = 14.dp,
+                                    refractionHeight = 14.dp,
+                                    refractionAmount = 10.dp,
+                                    chromaticDispersion = 0.42f,
+                                    saturation = 1.36f,
+                                    veilScale = 0.50f,
+                                    alwaysGlass = true,
+                                    tier = GlassTier.HERO_LENS,
                                 )
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(7.dp),
@@ -1242,18 +1317,87 @@ fun ShareCardSheet(
                                         )
                                     }
                                 }
-                                Row(
+                                LazyRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    ShareCardStyle.entries.forEach { opt ->
+                                    items(ShareCardStyle.entries, key = { it.name }) { opt ->
                                         SharePillOption(
                                             label = opt.label,
                                             selected = style == opt,
                                             onClick = { style = opt },
-                                            modifier = Modifier.weight(1f),
                                         )
                                     }
+                                }
+                                Text(
+                                    text = "Frame Overlay",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textSecondary,
+                                )
+                                LazyRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    items(PosterParticleEffect.entries, key = { it.name }) { fx ->
+                                        val fxIcon = when (fx) {
+                                            PosterParticleEffect.NONE -> Icons.Rounded.Block
+                                            PosterParticleEffect.STARDUST -> Icons.Rounded.FilterFrames
+                                            PosterParticleEffect.FILM_GRAIN -> Icons.Rounded.CameraRoll
+                                            PosterParticleEffect.LIGHT_LEAKS -> Icons.Rounded.WbSunny
+                                            PosterParticleEffect.PRISM_SHARDS -> Icons.Rounded.Diamond
+                                            PosterParticleEffect.NEON_BEAMS -> Icons.Rounded.AspectRatio
+                                            PosterParticleEffect.AURORA_BOKEH -> Icons.Rounded.LensBlur
+                                            PosterParticleEffect.HEARTS -> Icons.Rounded.Album
+                                            PosterParticleEffect.EMBERS -> Icons.Rounded.CropFree
+                                            PosterParticleEffect.CONFETTI -> Icons.Rounded.GridOn
+                                        }
+                                        val active = frameOverlay == fx
+                                        val onAcc = if (palette.accent.luminance() > 0.45f) Color.Black else Color.White
+                                        Row(
+                                            modifier = (if (active) {
+                                                Modifier
+                                                    .height(34.dp)
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(palette.accent)
+                                                    .border(1.dp, palette.accent, RoundedCornerShape(999.dp))
+                                            } else {
+                                                Modifier
+                                                    .height(34.dp)
+                                                    .ferricGlassSurface(palette = palette, cornerRadius = 999.dp, fallbackColor = palette.elevated)
+                                            })
+                                                .clickable { frameOverlay = fx }
+                                                .padding(horizontal = 11.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = fxIcon,
+                                                contentDescription = null,
+                                                tint = if (active) onAcc else palette.accent,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                text = fx.label,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (active) onAcc else palette.textPrimary,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                                AnimatedVisibility(
+                                    visible = frameOverlay != PosterParticleEffect.NONE,
+                                    enter = fadeIn(tween(160)) + expandVertically(tween(180)),
+                                    exit = fadeOut(tween(130)) + shrinkVertically(tween(160)),
+                                ) {
+                                    BackdropSliderRow(
+                                        label = "Overlay Intensity",
+                                        percentText = "${(overlayIntensity * 100f).roundToInt()}%",
+                                        value = overlayIntensity,
+                                        valueRange = 0.2f..1f,
+                                        onValueChange = { overlayIntensity = it },
+                                    )
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1494,6 +1638,12 @@ fun ShareCardSheet(
                                                     onClick = { photoShowPlayback = !photoShowPlayback },
                                                     modifier = Modifier.weight(1f),
                                                 )
+                                                SharePillOption(
+                                                    label = if (centerAlignLyrics) "Lyrics: Center" else "Lyrics: Left",
+                                                    selected = centerAlignLyrics,
+                                                    onClick = { centerAlignLyrics = !centerAlignLyrics },
+                                                    modifier = Modifier.weight(1f),
+                                                )
                                             }
                                         }
                                     }
@@ -1638,6 +1788,9 @@ fun ShareCardSheet(
                                                 bgOffsetY = bgOffsetY,
                                                 bgScale = bgScale,
                                                 cardScale = cardScale,
+                                                frameOverlay = frameOverlay,
+                                                overlayIntensity = overlayIntensity,
+                                                centerAlignLyrics = centerAlignLyrics,
                                             )
                                             exporting = false
                                             res.onSuccess { path -> onMessage("Saved card to $path") }
@@ -1695,7 +1848,10 @@ fun ShareCardSheet(
                                                     bgOffsetX = bgOffsetX,
                                                     bgOffsetY = bgOffsetY,
                                                     bgScale = bgScale,
-                                                cardScale = cardScale,
+                                                    cardScale = cardScale,
+                                                    frameOverlay = frameOverlay,
+                                                    overlayIntensity = overlayIntensity,
+                                                    centerAlignLyrics = centerAlignLyrics,
                                                 )
                                                 exporting = false
                                                 res.onFailure { err -> onMessage("Share card failed: ${err.message}") }
@@ -1780,6 +1936,8 @@ fun ShareCardSheet(
                                                 bgOffsetY = bgOffsetY,
                                                 bgScale = bgScale,
                                                 cardScale = cardScale,
+                                                frameOverlay = frameOverlay,
+                                                overlayIntensity = overlayIntensity,
                                                 onProgress = { p ->
                                                     val next = 0.25f + p * 0.75f
                                                     mainHandler.post { if (exporting) videoExportProgress = next }
@@ -1808,6 +1966,8 @@ fun ShareCardSheet(
                                                 bgOffsetY = bgOffsetY,
                                                 bgScale = bgScale,
                                                 cardScale = cardScale,
+                                                frameOverlay = frameOverlay,
+                                                overlayIntensity = overlayIntensity,
                                                 onProgress = { p ->
                                                     val next = 0.25f + p * 0.75f
                                                     mainHandler.post { if (exporting) videoExportProgress = next }
@@ -1874,6 +2034,7 @@ fun ShareCardSheet(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }

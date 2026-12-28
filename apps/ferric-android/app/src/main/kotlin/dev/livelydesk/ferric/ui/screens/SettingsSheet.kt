@@ -278,15 +278,9 @@ fun SettingsSheet(
     }
 
     if (showDeleteAllConfirm) {
-        AlertDialog(
+        dev.livelydesk.ferric.ui.theme.FerricAlertDialog(
             onDismissRequest = { showDeleteAllConfirm = false },
-            modifier = dev.livelydesk.ferric.ui.theme.ferricDialogGlassModifier(palette),
-            containerColor = ferricDialogContainerColor(palette),
-            tonalElevation = 0.dp,
-            title = {
-                dev.livelydesk.ferric.ui.theme.FerricLiquidDialogWindow()
-                Text("Delete All Offline Downloads?", color = palette.textPrimary)
-            },
+            title = { Text("Delete All Offline Downloads?") },
             text = {
                 Text(
                     "Remove all ${storage?.offlineTrackCount ?: state.offlineTracks.size} downloaded offline tracks from device storage? Local phone music files are untouched.",

@@ -72,6 +72,8 @@ object ShareVideoRenderer {
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
         cardScale: Float = 1f,
+        frameOverlay: PosterParticleEffect = PosterParticleEffect.NONE,
+        overlayIntensity: Float = 0.85f,
         audioWavFile: File,
         onProgress: (Float) -> Unit = {},
     ): Result<File> = withContext(Dispatchers.IO) {
@@ -96,6 +98,8 @@ object ShareVideoRenderer {
                 bgOffsetY = bgOffsetY,
                 bgScale = bgScale,
                 cardScale = cardScale,
+                frameOverlay = frameOverlay,
+                overlayIntensity = overlayIntensity,
                 audioWavFile = audioWavFile,
                 onProgress = onProgress,
             )
@@ -131,6 +135,8 @@ object ShareVideoRenderer {
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
         cardScale: Float = 1f,
+        frameOverlay: PosterParticleEffect = PosterParticleEffect.NONE,
+        overlayIntensity: Float = 0.85f,
         audioWavFile: File,
         onProgress: (Float) -> Unit = {},
     ): Result<String> = withContext(Dispatchers.IO) {
@@ -155,6 +161,8 @@ object ShareVideoRenderer {
                 bgOffsetY = bgOffsetY,
                 bgScale = bgScale,
                 cardScale = cardScale,
+                frameOverlay = frameOverlay,
+                overlayIntensity = overlayIntensity,
                 audioWavFile = audioWavFile,
                 onProgress = onProgress,
             )
@@ -188,6 +196,8 @@ object ShareVideoRenderer {
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
         cardScale: Float = 1f,
+        frameOverlay: PosterParticleEffect = PosterParticleEffect.NONE,
+        overlayIntensity: Float = 0.85f,
         audioWavFile: File,
         onProgress: (Float) -> Unit,
     ): File {
@@ -218,7 +228,7 @@ object ShareVideoRenderer {
         val artSize = if (isStory) 94f else 84f
         val textStartX = innerX + artSize + 20f
         val headerW = (cardRight - 38f - textStartX).toInt().coerceAtLeast(120)
-        val isLiquid = style == ShareCardStyle.LIQUID_GLASS
+        val isLiquid = style == ShareCardStyle.LIQUID_GLASS || style == ShareCardStyle.FROSTED
         val accent = coverShade.accent.toArgb()
 
         val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -329,6 +339,19 @@ object ShareVideoRenderer {
                 staticCanvas.withTranslation(textStartX, headerY + 6f) { titleLayout.draw(this) }
                 staticCanvas.withTranslation(textStartX, headerY + 10f + titleLayout.height) { artistLayout.draw(this) }
                 staticCanvas.restore()
+
+                if (frameOverlay != PosterParticleEffect.NONE) {
+                    ShareCardRenderer.drawPosterParticleEffects(
+                        canvas = staticCanvas,
+                        w = w.toFloat(),
+                        h = h.toFloat(),
+                        cardRimCorners = listOf(scaledCardRect.right to scaledCardRect.top),
+                        effect = frameOverlay,
+                        accentArgb = accent,
+                        intensity = overlayIntensity,
+                        metaLabel = "${track.artist.uppercase()} · ${track.title.uppercase()}",
+                    )
+                }
 
                 if (showWatermark) {
                     val scaledBottom = scaledCardRect.bottom

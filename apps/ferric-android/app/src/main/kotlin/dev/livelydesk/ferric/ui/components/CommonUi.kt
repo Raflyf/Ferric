@@ -145,14 +145,15 @@ import dev.livelydesk.ferric.core.PlaybackProgress
 import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.core.UpdateCheckOutcome
 import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
+import dev.livelydesk.ferric.ui.theme.FerricAlertDialog
 import dev.livelydesk.ferric.ui.theme.FerricDockSpring
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
+import dev.livelydesk.ferric.ui.theme.FerricLiquidMenu
 import dev.livelydesk.ferric.ui.theme.FerricTapSpring
 import dev.livelydesk.ferric.ui.theme.GlassTier
 import dev.livelydesk.ferric.ui.theme.LocalBackdropState
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.blockUnderlyingTouches
-import dev.livelydesk.ferric.ui.theme.ferricDialogContainerColor
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
 import dev.livelydesk.ferric.ui.theme.ferricLiquidGlass
 import dev.livelydesk.ferric.ui.theme.ferricPressableScale
@@ -375,9 +376,16 @@ fun TrackRow(
             }
         }
         Box {
+            var menuAnchorOffset by remember { mutableStateOf(Offset.Zero) }
+            var menuAnchorSize by remember { mutableStateOf(IntSize.Zero) }
             IconButton(
                 onClick = { menuExpanded = true },
-                modifier = Modifier.size(38.dp),
+                modifier = Modifier
+                    .size(38.dp)
+                    .onGloballyPositioned { coords ->
+                        menuAnchorOffset = coords.positionInRoot()
+                        menuAnchorSize = coords.size
+                    },
             ) {
                 Icon(
                     imageVector = Icons.Rounded.MoreVert,
@@ -389,21 +397,11 @@ fun TrackRow(
             val canShareLink = remember(track.id, track.spotifyId, track.youtubeVideoId) {
                 hasShareableTrackLink(track)
             }
-            DropdownMenu(
+            FerricLiquidMenu(
                 expanded = menuExpanded,
                 onDismissRequest = { menuExpanded = false },
-                containerColor = ferricDialogContainerColor(palette),
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (palette.isLiquidGlass) {
-                        Color.White.copy(alpha = if (palette.isLight) 0.78f else 0.34f)
-                    } else {
-                        palette.border.copy(alpha = 0.85f)
-                    },
-                ),
-                shadowElevation = 14.dp,
-                tonalElevation = 0.dp,
+                anchorOffset = menuAnchorOffset,
+                anchorSize = menuAnchorSize,
             ) {
                 DropdownMenuItem(
                     text = { Text("Play Next", color = palette.textPrimary) },
@@ -612,6 +610,7 @@ fun FloatingLiquidGlassDock(
                     state = state,
                     progressFlow = progressFlow,
                     compact = morphFraction > 0.45f,
+                    ledgeAlphaProvider = { miniVisible },
                     onTogglePlayPause = onTogglePlayPause,
                     onNext = onNext,
                     onPrev = onPrev,
@@ -627,12 +626,7 @@ fun FloatingLiquidGlassDock(
                                 y = miniYDp.roundToPx(),
                             )
                         }
-                        .width(miniW)
-                        .reportSeasonalLedge(
-                            id = "mini_player",
-                            cornerRadius = 30.dp,
-                            alphaProvider = { miniVisible },
-                        ),
+                        .width(miniW),
                 )
             }
 
@@ -1428,6 +1422,7 @@ private fun FloatingMiniPlayerPill(
     state: PlaybackUiState,
     progressFlow: StateFlow<PlaybackProgress>,
     compact: Boolean,
+    ledgeAlphaProvider: () -> Float = { 1f },
     onTogglePlayPause: () -> Unit,
     onNext: () -> Unit,
     onPrev: () -> Unit,
@@ -1474,10 +1469,22 @@ private fun FloatingMiniPlayerPill(
 
     val pillShape = RoundedCornerShape(30.dp)
     val outerBackdrop = LocalBackdropState.current
+    val seasonalLedges = LocalSeasonalLedges.current
+    val latestLedgeAlpha by rememberUpdatedState(ledgeAlphaProvider)
 
     Box(
         modifier = modifier
             .height(60.dp)
+            .reportSeasonalLedge(
+                id = "mini_player",
+                cornerRadius = 30.dp,
+                xOffsetProvider = { animDragX * 0.42f },
+                yOffsetProvider = { if (animDragY > 0f) animDragY * 0.65f else animDragY * 0.28f },
+                alphaProvider = {
+                    val dragAlpha = if (animDragY > 0f) (1f - (animDragY / 210f)).coerceIn(0.45f, 1f) else 1f
+                    latestLedgeAlpha() * dragAlpha
+                },
+            )
             .offset {
                 IntOffset(
                     x = (animDragX * 0.42f).roundToInt(),
@@ -1490,10 +1497,12 @@ private fun FloatingMiniPlayerPill(
             .pointerInput(cur?.id, activeRemotePeer?.deviceId) {
                 var dragX = 0f
                 var dragY = 0f
+                var scatterDistAccum = 0f
                 detectDragGestures(
                     onDragStart = {
                         dragX = 0f
                         dragY = 0f
+                        scatterDistAccum = 0f
                         visualDragX = 0f
                         visualDragY = 0f
                     },
@@ -1511,20 +1520,31 @@ private fun FloatingMiniPlayerPill(
                         }
                         dragX = 0f
                         dragY = 0f
+                        scatterDistAccum = 0f
                         visualDragX = 0f
                         visualDragY = 0f
                     },
                     onDragCancel = {
                         dragX = 0f
                         dragY = 0f
+                        scatterDistAccum = 0f
                         visualDragX = 0f
                         visualDragY = 0f
                     },
-                    onDrag = { _, dragAmount ->
+                    onDrag = { change, dragAmount ->
                         dragX += dragAmount.x
                         dragY += dragAmount.y
                         visualDragX = dragX.coerceIn(-120f, 120f)
                         visualDragY = dragY.coerceIn(-90f, 130f)
+                        scatterDistAccum += abs(dragAmount.x) + abs(dragAmount.y)
+                        if (scatterDistAccum >= 46f) {
+                            scatterDistAccum = 0f
+                            val ledge = seasonalLedges?.ledges?.firstOrNull { it.id == "mini_player" && it.visible }
+                            if (ledge != null) {
+                                val touchRootX = ledge.effectiveLeftRootPx() + change.position.x
+                                seasonalLedges.triggerScatter("mini_player", touchRootX, count = 4)
+                            }
+                        }
                     },
                 )
             }
@@ -1545,12 +1565,12 @@ private fun FloatingMiniPlayerPill(
                     .matchParentSize()
                     .ferricLiquidGlass(
                         cornerRadius = 30.dp,
-                        blurRadius = 7.dp,
-                        refractionHeight = 20.dp,
-                        refractionAmount = 21.dp,
+                        blurRadius = 7.5.dp,
+                        refractionHeight = 22.dp,
+                        refractionAmount = 22.dp,
                         chromaticDispersion = 0.85f,
-                        saturation = 1.58f,
-                        veilScale = 0.30f,
+                        saturation = 1.56f,
+                        veilScale = 0.28f,
                         tier = GlassTier.HERO_LENS,
                         alwaysGlass = palette.isLiquidGlass,
                     ),
@@ -1718,16 +1738,11 @@ fun AddToPlaylistDialog(
     onCreateNewPlaylist: () -> Unit,
 ) {
     val palette = LocalFerricPalette.current
-    AlertDialog(
+    FerricAlertDialog(
         onDismissRequest = onDismiss,
-        modifier = dev.livelydesk.ferric.ui.theme.ferricDialogGlassModifier(palette),
-        containerColor = ferricDialogContainerColor(palette),
-        tonalElevation = 0.dp,
         title = {
-            dev.livelydesk.ferric.ui.theme.FerricLiquidDialogWindow()
             Text(
                 text = "Add \"${track.title}\"",
-                color = palette.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1827,10 +1842,10 @@ fun FerricSnackbar(
                 base.ferricLiquidGlass(
                     cornerRadius = snackCorner,
                     blurRadius = 7.5.dp,
-                    refractionHeight = 18.dp,
-                    refractionAmount = 20.dp,
-                    chromaticDispersion = 0.84f,
-                    saturation = 1.64f,
+                    refractionHeight = 22.dp,
+                    refractionAmount = 22.dp,
+                    chromaticDispersion = 0.85f,
+                    saturation = 1.56f,
                     veilScale = 0.28f,
                     alwaysGlass = true,
                     tier = GlassTier.HERO_LENS,
@@ -2015,12 +2030,12 @@ fun FerricUpdateDialogOverlay(
                             .matchParentSize()
                             .ferricLiquidGlass(
                                 cornerRadius = cardCorner,
-                                blurRadius = 8.5.dp,
-                                refractionHeight = 22.dp,
+                                blurRadius = 7.5.dp,
+                                refractionHeight = 24.dp,
                                 refractionAmount = 22.dp,
-                                chromaticDispersion = 0.86f,
-                                saturation = 1.68f,
-                                veilScale = 0.24f,
+                                chromaticDispersion = 0.85f,
+                                saturation = 1.56f,
+                                veilScale = 0.28f,
                                 alwaysGlass = true,
                                 tier = GlassTier.HERO_LENS,
                                 accentGlow = palette.accent,

@@ -132,16 +132,19 @@ import dev.livelydesk.ferric.ui.screens.YouScreen
 import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
 import dev.livelydesk.ferric.ui.theme.FERRIC_PAGE_MS
 import dev.livelydesk.ferric.ui.theme.FERRIC_SHEET_MS
+import dev.livelydesk.ferric.ui.theme.FerricAlertDialog
+import dev.livelydesk.ferric.ui.theme.FerricDialogPortalOverlay
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
 import dev.livelydesk.ferric.ui.theme.FerricSheetPortalOverlay
 import dev.livelydesk.ferric.ui.theme.FerricTheme
 import dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect
 import dev.livelydesk.ferric.ui.theme.LocalBackdropState
+import dev.livelydesk.ferric.ui.theme.LocalFerricDialogHost
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.LocalFerricSheetHost
 import dev.livelydesk.ferric.ui.theme.ferricBackdropSource
-import dev.livelydesk.ferric.ui.theme.ferricDialogContainerColor
 import dev.livelydesk.ferric.ui.theme.rememberFerricBackdropState
+import dev.livelydesk.ferric.ui.theme.rememberFerricDialogHostState
 import dev.livelydesk.ferric.ui.theme.rememberFerricSheetHostState
 import java.util.Calendar
 import java.util.Locale
@@ -364,10 +367,14 @@ private fun FerricMainShell(
     val socialState by store.socialState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val sheetHost = rememberFerricSheetHostState()
+    val dialogHost = rememberFerricDialogHostState()
     val sheetBackdrop = rememberFerricBackdropState()
     val fullPlayerBackdrop = rememberFerricBackdropState()
+    val popupSceneBackdrop = rememberFerricBackdropState()
     val hasActiveSheets = sheetHost.hasActiveSheets
+    val hasActiveDialogs = dialogHost.hasActivePopups
     val hasActiveSnackbar = snackbarHostState.currentSnackbarData != null
+    val hasTopPopup = hasActiveDialogs || hasActiveSnackbar || (!showLaunchSplash && state.startupUpdatePopup != null)
 
     var activeTab by rememberSaveable { mutableStateOf(FerricTab.HOME) }
     var outgoingTab by remember { mutableStateOf<FerricTab?>(null) }
@@ -486,6 +493,24 @@ private fun FerricMainShell(
             sheetBackdrop.requestRefresh()
             withFrameNanos { }
             sheetBackdrop.requestRefresh()
+        }
+    }
+
+    LaunchedEffect(
+        hasTopPopup,
+        hasActiveSheets,
+        showFullPlayer,
+        showSocialSheet,
+        showRecapSheet,
+        showShareCardSheet,
+        activeTab,
+        state.activeDetail?.id,
+        palette.isLiquidGlass,
+    ) {
+        if (palette.isLiquidGlass && hasTopPopup) {
+            popupSceneBackdrop.requestRefresh()
+            withFrameNanos { }
+            popupSceneBackdrop.requestRefresh()
         }
     }
 
@@ -852,6 +877,7 @@ private fun FerricMainShell(
     val seasonalLedges = remember { SeasonalLedgeRegistry() }
     CompositionLocalProvider(
         LocalFerricSheetHost provides sheetHost,
+        LocalFerricDialogHost provides dialogHost,
         LocalSeasonalLedges provides seasonalLedges,
     ) {
         Box(
@@ -859,6 +885,14 @@ private fun FerricMainShell(
                 .fillMaxSize()
                 .background(palette.canvas),
         ) {
+            // Unified scene capture strictly while an in-window Dialog, 3-dot Menu, Toast, or
+            // Update Popup is visible — guarantees authentic Home-Pill AGSL lens distortion over
+            // EVERY screen including RecapSheet, SocialSheet, ShareCardSheet, FullPlayer & Sheets.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .ferricBackdropSource(popupSceneBackdrop, enabled = palette.isLiquidGlass && hasTopPopup),
+            ) {
             // Active screen host captured into sheetBackdrop ONLY when a sheet is open
             Box(
                 modifier = Modifier
@@ -1358,7 +1392,7 @@ private fun FerricMainShell(
                 state = state,
                 progressFlow = store.playbackProgress,
                 overlayBackdrop = fullPlayerBackdrop,
-                hasExternalOverlay = hasActiveSheets || hasActiveSnackbar,
+                hasExternalOverlay = hasActiveSheets || hasTopPopup,
                 onCollapse = { showFullPlayer = false },
                 onTogglePlayPause = { store.togglePlayPause() },
                 onNext = { store.next() },
@@ -1505,6 +1539,12 @@ private fun FerricMainShell(
                 },
                 onPlayEra = { era ->
                     val targetId = era.topTrackId
+                    val matchedTop = state.annualRecap?.topTracks?.firstOrNull {
+                        (targetId.isNotBlank() && it.trackId == targetId) ||
+                            (era.topTrackTitle.isNotBlank() && it.title.equals(era.topTrackTitle, ignoreCase = true))
+                    }
+                    val resolvedTitle = era.topTrackTitle.ifBlank { matchedTop?.title ?: era.topArtist }
+                    val resolvedArtist = era.topTrackArtist.ifBlank { matchedTop?.artist ?: era.topArtist }
                     val existing = if (targetId.isNotBlank()) {
                         state.tracks.firstOrNull { it.id == targetId }
                             ?: state.likedTracks.firstOrNull { it.id == targetId }
@@ -1512,22 +1552,34 @@ private fun FerricMainShell(
                             ?: state.localTracks.firstOrNull { it.id == targetId }
                     } else {
                         null
-                    }
+                    } ?: (
+                        state.tracks.firstOrNull {
+                            it.title.equals(resolvedTitle, ignoreCase = true) &&
+                                it.artist.equals(resolvedArtist, ignoreCase = true)
+                        } ?: state.likedTracks.firstOrNull {
+                            it.title.equals(resolvedTitle, ignoreCase = true) &&
+                                it.artist.equals(resolvedArtist, ignoreCase = true)
+                        } ?: state.recentTracks.firstOrNull {
+                            it.title.equals(resolvedTitle, ignoreCase = true) &&
+                                it.artist.equals(resolvedArtist, ignoreCase = true)
+                        }
+                        )
                     if (existing != null) {
                         store.playQueue(listOf(existing), 0, "Year in Sound · ${era.label}")
-                    } else if (targetId.isNotBlank()) {
-                        val ytVid = targetId.removePrefix("yt:video:")
-                            .takeIf { targetId.startsWith("yt:video:") && it.isNotBlank() }
+                    } else if (targetId.isNotBlank() || resolvedTitle.isNotBlank()) {
+                        val effId = targetId.ifBlank { matchedTop?.trackId ?: "recap:era:${era.label}" }
+                        val ytVid = effId.removePrefix("yt:video:")
+                            .takeIf { effId.startsWith("yt:video:") && it.isNotBlank() }
                         val spId = when {
-                            targetId.startsWith("spotify:") -> targetId.removePrefix("spotify:")
-                            targetId.startsWith("sp:track:") -> targetId.removePrefix("sp:track:")
+                            effId.startsWith("spotify:") -> effId.removePrefix("spotify:")
+                            effId.startsWith("sp:track:") -> effId.removePrefix("sp:track:")
                             else -> null
                         }?.takeIf { it.isNotBlank() }
                         val synth = uniffi.ferric_mobile_ffi.FfiTrack(
-                            id = targetId,
-                            title = era.topTrackTitle.ifBlank { era.topArtist },
-                            artist = era.topArtist,
-                            album = "",
+                            id = effId,
+                            title = resolvedTitle,
+                            artist = resolvedArtist,
+                            album = matchedTop?.album.orEmpty(),
                             durationMs = 0uL,
                             path = null,
                             source = if (spId != null) {
@@ -1541,7 +1593,7 @@ private fun FerricMainShell(
                             bitrateKbps = 160u,
                             spotifyId = spId,
                             youtubeVideoId = ytVid,
-                            thumbnailUrl = era.thumbnailUrl,
+                            thumbnailUrl = era.thumbnailUrl ?: matchedTop?.thumbnailUrl,
                             replayGainDb = 0,
                             liked = false,
                         )
@@ -1661,6 +1713,7 @@ private fun FerricMainShell(
             host = sheetHost,
             sheetBackdrop = activeSheetBackdrop,
         )
+        } // end popupSceneBackdrop capture host
 
         // Layer 4b: Non-interactive seasonal ambient particles mounted ABOVE sheets and OUTSIDE all
         // ferricBackdropSource containers so Liquid Glass FBOs never invalidate while snow/petals
@@ -1709,26 +1762,33 @@ private fun FerricMainShell(
             paused = seasonalPaused,
         )
 
-        // Layer 5: Top-most theme-synced floating toast pill above dock, sheets & FullPlayer
-        val hasActiveTrackForDock = !state.miniPlayerDismissed && (
-            state.currentTrack != null ||
-                (!state.connectState.isLocalActiveSpeaker && state.connectState.peers.any { it.connected })
-            )
-        val snackBottomPad = when {
-            showSocialSheet || showRecapSheet || showShareCardSheet || showFullPlayer || hasActiveSheets -> 24.dp
-            dockCollapsed && hasActiveTrackForDock -> 84.dp
-            dockCollapsed -> 82.dp
-            hasActiveTrackForDock -> 158.dp
-            else -> 88.dp
-        }
-        val snackBackdrop = when {
-            showSocialSheet || showRecapSheet || showShareCardSheet -> null
+        // Layer 5: Top-most optical Liquid Glass Dialog/Menu portal, Toasts & Update Popup
+        val activePopupBackdrop = when {
+            popupSceneBackdrop.hasRecorded -> popupSceneBackdrop
             showFullPlayer && fullPlayerBackdrop.hasRecorded -> fullPlayerBackdrop
             hasActiveSheets && sheetBackdrop.hasRecorded -> sheetBackdrop
             !showFullPlayer && backdropState.hasRecorded -> backdropState
             else -> null
         }
-        CompositionLocalProvider(LocalBackdropState provides snackBackdrop) {
+
+        FerricDialogPortalOverlay(
+            host = dialogHost,
+            backdrop = activePopupBackdrop,
+        )
+
+        val hasActiveTrackForDock = !state.miniPlayerDismissed && (
+            state.currentTrack != null ||
+                (!state.connectState.isLocalActiveSpeaker && state.connectState.peers.any { it.connected })
+            )
+        val snackBottomPad = when {
+            showRecapSheet || showSocialSheet || showShareCardSheet -> 88.dp
+            showFullPlayer || hasActiveSheets -> 24.dp
+            dockCollapsed && hasActiveTrackForDock -> 84.dp
+            dockCollapsed -> 82.dp
+            hasActiveTrackForDock -> 158.dp
+            else -> 88.dp
+        }
+        CompositionLocalProvider(LocalBackdropState provides activePopupBackdrop) {
             SnackbarHost(
                 hostState = snackbarHostState,
                 modifier = Modifier
@@ -1750,7 +1810,7 @@ private fun FerricMainShell(
         ) {
             val updateOutcome = state.startupUpdatePopup
             if (updateOutcome != null) {
-                CompositionLocalProvider(LocalBackdropState provides snackBackdrop) {
+                CompositionLocalProvider(LocalBackdropState provides activePopupBackdrop) {
                     FerricUpdateDialogOverlay(
                         outcome = updateOutcome,
                         installState = state.updateInstallState,
@@ -1963,18 +2023,12 @@ private fun FerricMainShell(
 
     if (showCreatePlaylistDialog) {
         val pendingTrack = pendingTrackForNewPlaylist
-        AlertDialog(
+        FerricAlertDialog(
             onDismissRequest = {
                 showCreatePlaylistDialog = false
                 pendingTrackForNewPlaylist = null
             },
-            modifier = dev.livelydesk.ferric.ui.theme.ferricDialogGlassModifier(palette),
-            containerColor = ferricDialogContainerColor(palette),
-            tonalElevation = 0.dp,
-            title = {
-                dev.livelydesk.ferric.ui.theme.FerricLiquidDialogWindow()
-                Text("New Playlist", color = palette.textPrimary)
-            },
+            title = { Text("New Playlist") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(

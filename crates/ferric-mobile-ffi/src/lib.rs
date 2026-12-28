@@ -622,6 +622,7 @@ pub struct FfiRecapEra {
     pub vibe_tagline: String,
     pub top_track_id: String,
     pub thumbnail_url: Option<String>,
+    pub top_track_artist: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -745,6 +746,7 @@ impl From<ferric_core::recap::AnnualRecap> for FfiAnnualRecap {
                     vibe_tagline: e.vibe_tagline,
                     top_track_id: e.top_track_id,
                     thumbnail_url: e.thumbnail_url,
+                    top_track_artist: e.top_track_artist,
                 })
                 .collect(),
             persona_name: r.persona_name,

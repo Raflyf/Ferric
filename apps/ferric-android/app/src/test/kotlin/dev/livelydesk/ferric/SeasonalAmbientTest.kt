@@ -114,6 +114,28 @@ class SeasonalAmbientTest {
         assertEquals(1320f, sheet.effectiveTopRootPx(), 1e-4f)
         assertTrue(sheet.effectiveAlpha() <= 0.25f + 1e-4f)
 
+        // Dragging mini-player horizontally & vertically shifts effective bounds in lockstep
+        var miniDragX = 0f
+        var miniDragY = 0f
+        reg.updateBounds(
+            id = "mini_player",
+            leftRootPx = 40f,
+            topRootPx = 1800f,
+            rightRootPx = 1040f,
+            heightRootPx = 160f,
+            cornerRadiusPx = 80f,
+            isVisible = true,
+            xOffsetProvider = { miniDragX },
+            yOffsetProvider = { miniDragY },
+            ownerToken = Any(),
+        )
+        val mini = reg.ledges.first { it.id == "mini_player" }
+        miniDragX = -48f
+        miniDragY = 72f
+        assertEquals(-8f, mini.effectiveLeftRootPx(), 1e-4f)
+        assertEquals(992f, mini.effectiveRightRootPx(), 1e-4f)
+        assertEquals(1872f, mini.effectiveTopRootPx(), 1e-4f)
+
         // Disposal clears visAlpha immediately (no teleport back to rest topRootPx)
         reg.setHidden("sheet_card", sheetOwnerA)
         assertFalse(sheet.visible)

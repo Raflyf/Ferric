@@ -79,7 +79,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 debug = false
@@ -88,6 +88,30 @@ overflow-checks = false
 incremental = false
 strip = "symbols"
 panic = "abort"
+
+# Keep real-time audio DSP, resampling, EQ, and decoders at full -O3 SIMD performance
+[profile.release.package.ferric-audio]
+opt-level = 3
+[profile.release.package.symphonia-core]
+opt-level = 3
+[profile.release.package.symphonia-bundle-mp3]
+opt-level = 3
+[profile.release.package.symphonia-bundle-flac]
+opt-level = 3
+[profile.release.package.symphonia-codec-aac]
+opt-level = 3
+[profile.release.package.symphonia-codec-vorbis]
+opt-level = 3
+[profile.release.package.symphonia-codec-alac]
+opt-level = 3
+[profile.release.package.symphonia-codec-pcm]
+opt-level = 3
+[profile.release.package.symphonia-opus]
+opt-level = 3
+[profile.release.package.rubato]
+opt-level = 3
+[profile.release.package.biquad]
+opt-level = 3
 
 [patch.crates-io]
 makepad-platform = { path = "vendor/makepad-platform" }

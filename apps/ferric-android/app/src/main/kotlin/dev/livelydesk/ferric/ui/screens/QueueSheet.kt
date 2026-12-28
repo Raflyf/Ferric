@@ -609,15 +609,9 @@ fun QueueSheet(
     }
 
     if (showSaveDialog) {
-        AlertDialog(
+        dev.livelydesk.ferric.ui.theme.FerricAlertDialog(
             onDismissRequest = { showSaveDialog = false },
-            modifier = dev.livelydesk.ferric.ui.theme.ferricDialogGlassModifier(palette),
-            containerColor = ferricDialogContainerColor(palette),
-            tonalElevation = 0.dp,
-            title = {
-                dev.livelydesk.ferric.ui.theme.FerricLiquidDialogWindow()
-                Text("Save Queue as Playlist", color = palette.textPrimary)
-            },
+            title = { Text("Save Queue as Playlist") },
             text = {
                 OutlinedTextField(
                     value = saveName,

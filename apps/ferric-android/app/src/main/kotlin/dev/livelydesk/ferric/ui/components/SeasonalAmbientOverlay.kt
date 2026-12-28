@@ -169,6 +169,7 @@ class SeasonalLedgeRegistry(
         var cornerRadiusPx: Float = 0f
         var visible: Boolean = false
         var visAlpha: Float = 0f
+        var xOffsetProvider: (() -> Float)? = null
         var yOffsetProvider: (() -> Float)? = null
         var alphaProvider: (() -> Float)? = null
         var ownerToken: Any? = null
@@ -177,6 +178,10 @@ class SeasonalLedgeRegistry(
             (seedFill + 0.14f * sin(u * PI.toFloat() * 3.0f + id.hashCode() * 0.7f))
                 .coerceIn(0.32f, MAX_LEDGE_BIN)
         }
+
+        fun effectiveLeftRootPx(): Float = leftRootPx + (xOffsetProvider?.invoke() ?: 0f)
+
+        fun effectiveRightRootPx(): Float = rightRootPx + (xOffsetProvider?.invoke() ?: 0f)
 
         fun effectiveTopRootPx(): Float = topRootPx + (yOffsetProvider?.invoke() ?: 0f)
 
@@ -210,6 +215,7 @@ class SeasonalLedgeRegistry(
         heightRootPx: Float,
         cornerRadiusPx: Float,
         isVisible: Boolean,
+        xOffsetProvider: (() -> Float)? = null,
         yOffsetProvider: (() -> Float)? = null,
         alphaProvider: (() -> Float)? = null,
         ownerToken: Any? = null,
@@ -222,6 +228,7 @@ class SeasonalLedgeRegistry(
         entry.rightRootPx = rightRootPx
         entry.heightRootPx = heightRootPx
         entry.cornerRadiusPx = cornerRadiusPx
+        entry.xOffsetProvider = xOffsetProvider
         entry.yOffsetProvider = yOffsetProvider
         entry.alphaProvider = alphaProvider
         if (ownerToken != null) {
@@ -240,6 +247,7 @@ class SeasonalLedgeRegistry(
                 if (ownerToken != null && l.ownerToken !== ownerToken) return
                 l.visible = false
                 l.visAlpha = 0f
+                l.xOffsetProvider = null
                 l.yOffsetProvider = null
                 l.alphaProvider = null
                 l.ownerToken = null
@@ -300,8 +308,10 @@ class SeasonalLedgeRegistry(
     /** Gently brush / scatter snow, petals, leaves, or droplets off a UI ledge on tap or rub. */
     fun triggerScatter(id: String, touchRootX: Float, count: Int = 8) {
         val ledge = ledges.firstOrNull { it.id == id && it.visible } ?: return
-        val w = (ledge.rightRootPx - ledge.leftRootPx).coerceAtLeast(1f)
-        val u = ((touchRootX - ledge.leftRootPx) / w).coerceIn(0f, 1f)
+        val effLeft = ledge.effectiveLeftRootPx()
+        val effRight = ledge.effectiveRightRootPx()
+        val w = (effRight - effLeft).coerceAtLeast(1f)
+        val u = ((touchRootX - effLeft) / w).coerceIn(0f, 1f)
         val center = (u * (LEDGE_BINS - 1)).roundToInt()
         for (d in -4..4) {
             val idx = center + d
@@ -315,8 +325,8 @@ class SeasonalLedgeRegistry(
         val effTop = ledge.effectiveTopRootPx()
         val effCorner = ledge.effectiveCornerPx()
         for (k in 0 until n) {
-            val bx = (touchRootX + (k - n / 2) * 6f).coerceIn(ledge.leftRootPx + 4f, ledge.rightRootPx - 4f)
-            val surfY = ledgeSurfaceY(bx, ledge.leftRootPx, ledge.rightRootPx, effTop, effCorner)
+            val bx = (touchRootX + (k - n / 2) * 6f).coerceIn(effLeft + 4f, effRight - 4f)
+            val surfY = ledgeSurfaceY(bx, effLeft, effRight, effTop, effCorner)
             val angle = -PI.toFloat() * (0.14f + 0.72f * (k / (n - 1).coerceAtLeast(1).toFloat()))
             val spd = 68f + ((baseSeed + k * 41) and 0x3F).toFloat() * 1.8f
             spawnBurst(
@@ -384,6 +394,7 @@ fun Modifier.reportSeasonalLedge(
     id: String,
     cornerRadius: Dp = 24.dp,
     minTopDp: Dp = 0.dp,
+    xOffsetProvider: (() -> Float)? = null,
     yOffsetProvider: (() -> Float)? = null,
     alphaProvider: (() -> Float)? = null,
 ): Modifier = composed {
@@ -393,6 +404,7 @@ fun Modifier.reportSeasonalLedge(
     val minTopPx = with(density) { minTopDp.toPx() }
     val latestOriginX = remember { floatArrayOf(0f) }
     val ownerToken = remember { Any() }
+    val latestXOffset by rememberUpdatedState(xOffsetProvider)
     val latestYOffset by rememberUpdatedState(yOffsetProvider)
     val latestAlpha by rememberUpdatedState(alphaProvider)
 
@@ -420,6 +432,7 @@ fun Modifier.reportSeasonalLedge(
                 heightRootPx = heightPx,
                 cornerRadiusPx = cornerPx,
                 isVisible = topUnclipped,
+                xOffsetProvider = latestXOffset,
                 yOffsetProvider = latestYOffset,
                 alphaProvider = latestAlpha,
                 ownerToken = ownerToken,
@@ -435,7 +448,7 @@ fun Modifier.reportSeasonalLedge(
                         lastBrushX = Float.NaN
                         continue
                     }
-                    val rootX = latestOriginX[0] + change.position.x
+                    val rootX = latestOriginX[0] + (latestXOffset?.invoke() ?: 0f) + change.position.x
                     if (!change.previousPressed) {
                         lastBrushX = rootX
                         registry.triggerScatter(id, rootX, count = 8)
@@ -850,12 +863,14 @@ private fun advancePool(
                     if (ledge.effectiveAlpha() <= 0.05f) continue
                     val effCorner = ledge.effectiveCornerPx()
                     val inset = effCorner * 0.34f
-                    if (curRootX < ledge.leftRootPx + inset || curRootX > ledge.rightRootPx - inset) continue
+                    val effLeft = ledge.effectiveLeftRootPx()
+                    val effRight = ledge.effectiveRightRootPx()
+                    if (curRootX < effLeft + inset || curRootX > effRight - inset) continue
                     val effTop = ledge.effectiveTopRootPx()
-                    val surfY = ledgeSurfaceY(curRootX, ledge.leftRootPx, ledge.rightRootPx, effTop, effCorner)
+                    val surfY = ledgeSurfaceY(curRootX, effLeft, effRight, effTop, effCorner)
                     if (prevRootY <= surfY + 3f && curRootY >= surfY - 1f) {
-                        val w = (ledge.rightRootPx - ledge.leftRootPx).coerceAtLeast(1f)
-                        val u = (curRootX - ledge.leftRootPx) / w
+                        val w = (effRight - effLeft).coerceAtLeast(1f)
+                        val u = (curRootX - effLeft) / w
                         if (effect == "rain") {
                             ledges.addDeposit(ledge, u, 0.08f)
                             val vx = (pool.variant[i] - 0.5f) * 125f
@@ -944,8 +959,8 @@ private fun DrawScope.drawSeasonalLedges(
         if (allowedLedgeIds != null && ledge.id !in allowedLedgeIds) continue
         val visAlpha = ledge.effectiveAlpha()
         if (visAlpha <= 0.01f) continue
-        val left = ledge.leftRootPx - originX
-        val right = ledge.rightRootPx - originX
+        val left = ledge.effectiveLeftRootPx() - originX
+        val right = ledge.effectiveRightRootPx() - originX
         val top = ledge.effectiveTopRootPx() - originY
         val w = right - left
         if (w < 24f || top < -24f || top > size.height + 24f) continue

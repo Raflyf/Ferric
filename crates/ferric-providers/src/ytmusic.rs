@@ -5149,6 +5149,23 @@ const HARD_VARIANT_TAGS: &[&str] = &[
     "edit audio",
     "male version",
     "female version",
+    "unreleased",
+    "traducida",
+    "traducido",
+    "espanol",
+    "subtitulada",
+    "sub espanol",
+    "sub indo",
+    "sounds like",
+    "bbc",
+    "radio 1",
+    "live lounge",
+    "tiny desk",
+    "colors show",
+    "session",
+    "sessions",
+    "clean version",
+    "radio edit",
 ];
 
 const SOFT_VIDEO_TAGS: &[&str] = &["music video", "official video", "lyric video", "lyrics"];
@@ -5254,7 +5271,7 @@ fn select_best_matching_video_id_scored(
             }
         }
 
-        // 2. Strict Artist fidelity gate (supports official channel OR "Artist - Title" video naming)
+        // 2. Strict Artist fidelity gate (heavily favors official Artist/Topic channels over 3rd-party lyric uploaders)
         if !primary_a.is_empty() {
             let mut artist_matched = false;
             if !c_artist.is_empty()
@@ -5262,7 +5279,7 @@ fn select_best_matching_video_id_scored(
                     || contains_word_phrase(&c_artist, &primary_a)
                     || (c_artist.len() >= 3 && contains_word_phrase(&primary_a, &c_artist)))
             {
-                score += 75;
+                score += 95;
                 artist_matched = true;
             } else if !c_artist.is_empty() && !artist_tokens.is_empty() {
                 let matched = artist_tokens
@@ -5270,7 +5287,7 @@ fn select_best_matching_video_id_scored(
                     .filter(|tok| contains_word_phrase(&c_artist, tok))
                     .count();
                 if matched > 0 {
-                    score += (matched as i32 * 30).min(60);
+                    score += (matched as i32 * 34).min(72);
                     artist_matched = true;
                 }
             }
@@ -5281,12 +5298,17 @@ fn select_best_matching_video_id_scored(
                             .iter()
                             .all(|tok| contains_word_phrase(&c_title, tok))))
             {
-                score += 36;
+                score += 22;
                 artist_matched = true;
             }
             if !artist_matched {
                 continue;
             }
+        }
+
+        // Penalize unexpected crossover/mashup titles like "Artist A x Artist B - Song" when target is not a crossover.
+        if contains_word_phrase(&c_title, "x") && !contains_word_phrase(&norm_t, "x") {
+            score -= 110;
         }
 
         // 3. Variant / remix / live / cover / slowed / sped-up guard
@@ -5304,7 +5326,7 @@ fn select_best_matching_video_id_scored(
             let wanted = contains_word_phrase(&norm_t, tag);
             let present = contains_word_phrase(&c_meta, tag);
             match (wanted, present) {
-                (false, true) => score -= 22,
+                (false, true) => score -= 42,
                 (true, true) => score += 30,
                 (true, false) => score -= 20,
                 (false, false) => {}
@@ -5353,23 +5375,70 @@ pub fn select_best_matching_video_id(
     .map(|(_, vid)| vid)
 }
 
-/// Find the best matching YouTube Music `videoId` for a Spotify/local metadata track using strict
-/// title + artist fidelity, variant-guard, and studio duration scoring. Searches official Songs
-/// first, then automatically falls back to YTM Videos & unfiltered search when the official track
-/// is absent from the regional Songs tab.
-pub fn resolve_best_video_id_for_track_with_duration(
+/// Returns `true` when a YouTube Music stream-resolution error indicates a dead, deleted,
+/// private, region-locked, or unplayable `videoId` that should trigger automatic alternate lookup.
+#[must_use]
+pub fn is_unplayable_stream_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unplayable")
+        || lower.contains("not available")
+        || lower.contains("video unavailable")
+        || lower.contains("login_required")
+        || lower.contains("private video")
+        || lower.contains("age-restricted")
+        || lower.contains("sign in to confirm")
+}
+
+#[must_use]
+fn select_best_matching_video_id_excluding(
+    candidates: &[Track],
+    target_artist: &str,
+    target_title: &str,
+    target_duration_ms: u64,
+    excluded_video_id: Option<&str>,
+) -> Option<(i32, String)> {
+    let excl = excluded_video_id.map(str::trim).filter(|s| !s.is_empty());
+    if excl.is_none() {
+        return select_best_matching_video_id_scored(
+            candidates,
+            target_artist,
+            target_title,
+            target_duration_ms,
+        );
+    }
+    let filtered: Vec<Track> = candidates
+        .iter()
+        .filter(|t| {
+            let vid = t
+                .youtube_video_id
+                .as_deref()
+                .or_else(|| t.id.strip_prefix("yt:video:"));
+            vid != excl
+        })
+        .cloned()
+        .collect();
+    select_best_matching_video_id_scored(&filtered, target_artist, target_title, target_duration_ms)
+}
+
+fn resolve_best_video_id_inner(
     session: &YtmSession,
     artist: &str,
     title: &str,
     target_duration_ms: u64,
+    excluded_video_id: Option<&str>,
 ) -> ProviderResult<Option<String>> {
     let query = format!("{artist} {title}").trim().to_string();
     let song_hits = search_music(session, &query, 12)?;
-    let song_best =
-        select_best_matching_video_id_scored(&song_hits, artist, title, target_duration_ms);
+    let song_best = select_best_matching_video_id_excluding(
+        &song_hits,
+        artist,
+        title,
+        target_duration_ms,
+        excluded_video_id,
+    );
     // Clean Songs-tab studio match (title + artist matched with no hard-variant penalty) -> immediate return.
     if let Some((score, vid)) = &song_best
-        && *score >= 120
+        && *score >= 130
     {
         return Ok(Some(vid.clone()));
     }
@@ -5378,11 +5447,17 @@ pub fn resolve_best_video_id_for_track_with_duration(
     let video_best = search_music_videos(session, &query, 12)
         .ok()
         .and_then(|v_hits| {
-            select_best_matching_video_id_scored(&v_hits, artist, title, target_duration_ms)
+            select_best_matching_video_id_excluding(
+                &v_hits,
+                artist,
+                title,
+                target_duration_ms,
+                excluded_video_id,
+            )
         });
     let combined = match (song_best, video_best) {
         (Some((s_score, s_vid)), Some((v_score, v_vid))) => {
-            if s_score + 15 >= v_score {
+            if s_score + 40 >= v_score {
                 Some((s_score, s_vid))
             } else {
                 Some((v_score, v_vid))
@@ -5414,13 +5489,50 @@ pub fn resolve_best_video_id_for_track_with_duration(
     let unfilt_best = search_music_unfiltered(session, unfilt_q, 12)
         .ok()
         .and_then(|u_hits| {
-            select_best_matching_video_id_scored(&u_hits, artist, title, target_duration_ms)
+            select_best_matching_video_id_excluding(
+                &u_hits,
+                artist,
+                title,
+                target_duration_ms,
+                excluded_video_id,
+            )
         });
     match (combined, unfilt_best) {
         (Some((a_s, a_v)), Some((b_s, b_v))) => Ok(Some(if a_s >= b_s { a_v } else { b_v })),
         (Some((_, v)), None) | (None, Some((_, v))) => Ok(Some(v)),
         (None, None) => Ok(None),
     }
+}
+
+/// Find the best matching YouTube Music `videoId` for a Spotify/local metadata track using strict
+/// title + artist fidelity, variant-guard, and studio duration scoring. Searches official Songs
+/// first, then automatically falls back to YTM Videos & unfiltered search when the official track
+/// is absent from the regional Songs tab.
+pub fn resolve_best_video_id_for_track_with_duration(
+    session: &YtmSession,
+    artist: &str,
+    title: &str,
+    target_duration_ms: u64,
+) -> ProviderResult<Option<String>> {
+    resolve_best_video_id_inner(session, artist, title, target_duration_ms, None)
+}
+
+/// Find an alternate playable YouTube Music `videoId` for `(artist, title, duration)` when a cached
+/// or stored `excluded_video_id` returns `UNPLAYABLE` / unavailable.
+pub fn resolve_alternate_video_id_for_track(
+    session: &YtmSession,
+    artist: &str,
+    title: &str,
+    target_duration_ms: u64,
+    excluded_video_id: &str,
+) -> ProviderResult<Option<String>> {
+    resolve_best_video_id_inner(
+        session,
+        artist,
+        title,
+        target_duration_ms,
+        Some(excluded_video_id),
+    )
 }
 
 /// Find the best matching YouTube Music `videoId` for a Spotify/local metadata track so it can stream immediately.
@@ -9530,6 +9642,78 @@ mod tests {
             select_best_matching_video_id(&videos_tab_hits, "Ruth B.", "Dandelions", 233_720)
                 .as_deref(),
             Some("7BKi8vqiIZQ")
+        );
+        // When the primary videoId returns UNPLAYABLE, exclusion skips it and picks the clean alternate.
+        assert_eq!(
+            select_best_matching_video_id_excluding(
+                &videos_tab_hits,
+                "Ruth B.",
+                "Dandelions",
+                233_720,
+                Some("7BKi8vqiIZQ"),
+            )
+            .map(|(_, v)| v)
+            .as_deref(),
+            Some("5gg17XXXiNo")
+        );
+        assert!(is_unplayable_stream_error(
+            "Stream unavailable (UNPLAYABLE): This video is not available"
+        ));
+
+        // Guard against crossover mashups ("x Juice WRLD (Unreleased)"), BBC live sessions,
+        // Spanish lyric uploads, and 3rd-party lyric channels outscoring official studio masters.
+        let lovely_hits = vec![
+            mk(
+                "n-2WNYc6gHk",
+                "Billie Eilish x Juice WRLD - lovely (Unreleased) ft. Khalid",
+                "producedbylux",
+                200_000,
+            ),
+            mk(
+                "V1Pl8CzNzCw",
+                "lovely (with Khalid)",
+                "Billie Eilish",
+                200_000,
+            ),
+        ];
+        assert_eq!(
+            select_best_matching_video_id(
+                &lovely_hits,
+                "Billie Eilish, Khalid",
+                "lovely (with Khalid)",
+                200_185,
+            )
+            .as_deref(),
+            Some("V1Pl8CzNzCw")
+        );
+
+        let anne_hits = vec![
+            mk(
+                "Z1gPcoGiiR8",
+                "Anne-Marie - 2002 (on Sounds Like Friday Night)",
+                "BBC Music",
+                187_000,
+            ),
+            mk("Il-an3K9pjg", "2002", "Anne-Marie", 187_000),
+        ];
+        assert_eq!(
+            select_best_matching_video_id(&anne_hits, "Anne-Marie", "2002", 186_986).as_deref(),
+            Some("Il-an3K9pjg")
+        );
+
+        let ari_hits = vec![
+            mk(
+                "5STD5iSW9wo",
+                "Ariana Grande - thank u, next (Traducida al Español)",
+                "Aureal",
+                207_000,
+            ),
+            mk("gl1aHhXnN1k", "thank u, next", "Ariana Grande", 207_000),
+        ];
+        assert_eq!(
+            select_best_matching_video_id(&ari_hits, "Ariana Grande", "thank u, next", 207_320)
+                .as_deref(),
+            Some("gl1aHhXnN1k")
         );
     }
 

@@ -751,19 +751,48 @@ object ShareCardRenderer {
                 val cardCanvas = Canvas(cardSurfaceBmp)
                 val cardLocalRect = RectF(0f, 0f, baseW, baseH)
                 val clipPath = Path().apply { addRoundRect(cardLocalRect, corner, corner, Path.Direction.CW) }
+                val tiltX = item.tiltXDeg.coerceIn(-30f, 30f)
+                val tiltY = item.tiltYDeg.coerceIn(-36f, 36f)
+                val perspectiveMatrix = build3dPerspectiveMatrix(
+                    cx = centerX,
+                    cy = centerY,
+                    tiltXDeg = tiltX,
+                    tiltYDeg = tiltY,
+                    cameraZ = -19f,
+                )
 
                 if (isGlassCard) {
                     val pad = 96
                     val localBg = createBitmap(cw + pad * 2, ch + pad * 2, Bitmap.Config.ARGB_8888)
                     val glassBmp = try {
                         val localCanvas = Canvas(localBg)
-                        localCanvas.withSave {
-                            translate((cw + pad * 2) * 0.5f, (ch + pad * 2) * 0.5f)
-                            rotate(-item.rotationDeg)
-                            scale(1f / item.scale.coerceAtLeast(0.25f), 1f / item.scale.coerceAtLeast(0.25f))
-                            translate(-centerX, -centerY)
-                            drawBitmap(backdropBmp!!, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+                        // Exact inverse of (perspectiveMatrix * T(center) * R(rot) * S(scale) * T(-baseW/2-pad, -baseH/2-pad))
+                        // so tilted/scaled glass aligns 1:1 with the real background behind it with zero double-image.
+                        val localToCanvas = Matrix().apply {
+                            setTranslate(-baseW * 0.5f - pad, -baseH * 0.5f - pad)
+                            postScale(item.scale.coerceAtLeast(0.25f), item.scale.coerceAtLeast(0.25f))
+                            postRotate(item.rotationDeg)
+                            postTranslate(centerX, centerY)
+                            postConcat(perspectiveMatrix)
                         }
+                        val invMat = Matrix()
+                        val shader = android.graphics.BitmapShader(
+                            backdropBmp!!,
+                            Shader.TileMode.CLAMP,
+                            Shader.TileMode.CLAMP,
+                        )
+                        if (localToCanvas.invert(invMat)) {
+                            shader.setLocalMatrix(invMat)
+                        }
+                        localCanvas.drawRect(
+                            0f,
+                            0f,
+                            localBg.width.toFloat(),
+                            localBg.height.toFloat(),
+                            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                                this.shader = shader
+                            },
+                        )
                         buildLiquidGlassCardBitmap(
                             backdropBmp = localBg,
                             cardRect = RectF(pad.toFloat(), pad.toFloat(), pad + baseW, pad + baseH),
@@ -809,17 +838,7 @@ object ShareCardRenderer {
                     regularTypeface = regularTypeface,
                 )
 
-                val tiltX = item.tiltXDeg.coerceIn(-30f, 30f)
-                val tiltY = item.tiltYDeg.coerceIn(-36f, 36f)
                 draw3dCardDynamicSpecular(cardCanvas, cardLocalRect, corner, tiltX, tiltY)
-
-                val perspectiveMatrix = build3dPerspectiveMatrix(
-                    cx = centerX,
-                    cy = centerY,
-                    tiltXDeg = tiltX,
-                    tiltYDeg = tiltY,
-                    cameraZ = -19f,
-                )
 
                 canvas.withSave {
                     concat(perspectiveMatrix)
@@ -1928,7 +1947,10 @@ object ShareCardRenderer {
         }
     }
 
-    /** Rich crystal prism dispersion: faceted translucent glass shards + rainbow RGB light fans + flares. */
+    /**
+     * Authentic in-camera handheld glass prism refraction: borderless soft spectral chromatic light
+     * dispersion blooms & feathered optical rainbow veils (SCREEN blend, zero hard polygon stickers).
+     */
     private fun drawCrystalPrismOverlay(
         canvas: Canvas,
         w: Float,
@@ -1940,152 +1962,82 @@ object ShareCardRenderer {
         accB: Int,
         strength: Float,
     ) {
-        // 1. Wide diagonal rainbow spectral light dispersion fans across top-left and bottom-right
-        val rainbowFans = listOf(
-            floatArrayOf(w * 0.08f, h * 0.10f, 34f, w * 0.92f, 155f * s),
-            floatArrayOf(w * 0.92f, h * 0.86f, -146f, w * 0.88f, 145f * s),
-            floatArrayOf(w * 0.88f, h * 0.18f, 138f, w * 0.62f, 105f * s),
-        )
-        rainbowFans.forEach { spec ->
+        val screenMode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SCREEN)
+
+        fun drawFeatheredBloom(
+            cx: Float,
+            cy: Float,
+            rx: Float,
+            ry: Float,
+            angleDeg: Float,
+            r: Int,
+            g: Int,
+            b: Int,
+            peakAlpha: Float,
+        ) {
+            val a = (peakAlpha * strength).coerceIn(0f, 1f)
+            if (a < 0.01f) return
             canvas.withSave {
-                translate(spec[0], spec[1])
-                rotate(spec[2])
-                val len = spec[3]
-                val band = spec[4]
-                val fanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    shader = LinearGradient(
+                translate(cx, cy)
+                rotate(angleDeg)
+                scale(1f, (ry / rx.coerceAtLeast(1f)).coerceAtLeast(0.08f))
+                val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    xfermode = screenMode
+                    shader = RadialGradient(
                         0f,
-                        -band,
                         0f,
-                        band,
+                        rx.coerceAtLeast(8f),
                         intArrayOf(
-                            Color.TRANSPARENT,
-                            Color.argb((76f * strength).roundToInt(), 92, 226, 255),
-                            Color.argb((96f * strength).roundToInt(), 170, 255, 212),
-                            Color.argb((118f * strength).roundToInt(), 255, 255, 255),
-                            Color.argb((92f * strength).roundToInt(), 255, 212, 118),
-                            Color.argb((78f * strength).roundToInt(), 255, 118, 206),
+                            Color.argb((a * 255f).roundToInt().coerceIn(0, 255), r, g, b),
+                            Color.argb((a * 165f).roundToInt().coerceIn(0, 255), r, g, b),
+                            Color.argb((a * 58f).roundToInt().coerceIn(0, 255), r, g, b),
                             Color.TRANSPARENT,
                         ),
-                        floatArrayOf(0f, 0.22f, 0.36f, 0.50f, 0.64f, 0.80f, 1f),
+                        floatArrayOf(0f, 0.34f, 0.68f, 1f),
                         Shader.TileMode.CLAMP,
                     )
                 }
-                drawOval(RectF(-len * 0.18f, -band, len * 0.82f, band), fanPaint)
+                drawCircle(0f, 0f, rx, p)
             }
         }
 
-        // 2. Faceted translucent crystal shards catching spectral light around the frame perimeter
-        val shards = listOf(
-            floatArrayOf(0.08f, 0.14f, 74f, -22f, 0.90f),
-            floatArrayOf(0.91f, 0.16f, 82f, 28f, 0.92f),
-            floatArrayOf(0.07f, 0.52f, 58f, 16f, 0.78f),
-            floatArrayOf(0.93f, 0.58f, 64f, -18f, 0.82f),
-            floatArrayOf(0.13f, 0.84f, 78f, 34f, 0.88f),
-            floatArrayOf(0.86f, 0.85f, 72f, -30f, 0.88f),
-            floatArrayOf(0.24f, 0.08f, 46f, 44f, 0.72f),
-            floatArrayOf(0.74f, 0.91f, 52f, -40f, 0.76f),
+        // 1. Top-left handheld prism dispersion cluster: smoothly offset R -> Amber -> Aqua -> Violet optical veils
+        drawFeatheredBloom(w * 0.06f, h * 0.14f, w * 0.56f, h * 0.24f, 26f, 255, 118, 178, 0.36f)
+        drawFeatheredBloom(w * 0.14f, h * 0.10f, w * 0.52f, h * 0.20f, 26f, 255, 206, 128, 0.32f)
+        drawFeatheredBloom(w * 0.22f, h * 0.07f, w * 0.48f, h * 0.18f, 26f, 108, 232, 255, 0.34f)
+        drawFeatheredBloom(w * 0.02f, h * 0.24f, w * 0.38f, h * 0.17f, 34f, 168, 134, 255, 0.28f)
+        // Bright soft optical hot-core at upper prism refraction entry
+        drawFeatheredBloom(w * 0.11f, h * 0.09f, w * 0.22f, h * 0.10f, 26f, 255, 252, 246, 0.30f)
+
+        // 2. Opposing bottom-right prism counter-refraction veil (dreamy cyan-peach-violet separation)
+        drawFeatheredBloom(w * 0.94f, h * 0.86f, w * 0.58f, h * 0.24f, -152f, 96, 224, 255, 0.36f)
+        drawFeatheredBloom(w * 0.85f, h * 0.90f, w * 0.52f, h * 0.20f, -152f, 255, 186, 124, 0.30f)
+        drawFeatheredBloom(w * 0.78f, h * 0.93f, w * 0.48f, h * 0.18f, -152f, 246, 126, 214, 0.30f)
+        drawFeatheredBloom(w * 0.96f, h * 0.74f, w * 0.36f, h * 0.16f, -142f, (accR + 220) / 2, (accG + 225) / 2, 255, 0.24f)
+        drawFeatheredBloom(w * 0.89f, h * 0.91f, w * 0.20f, h * 0.09f, -152f, 255, 250, 248, 0.26f)
+
+        // 3. Soft out-of-focus chromatic bokeh refraction ghosts (borderless RGB split spheres)
+        val ghostSpecs = listOf(
+            floatArrayOf(0.84f, 0.20f, 92f * s, 0.20f),
+            floatArrayOf(0.16f, 0.78f, 84f * s, 0.18f),
+            floatArrayOf(0.90f, 0.48f, 64f * s, 0.14f),
         )
-        shards.forEachIndexed { idx, sp ->
-            val cx = sp[0] * w
-            val cy = sp[1] * h
-            val rad = sp[2] * s
-            val rot = sp[3]
-            val a = (sp[4] * strength).coerceIn(0f, 1f)
-            val tintA = when (idx % 3) {
-                0 -> Color.argb((a * 135f).roundToInt(), 110, 236, 255)
-                1 -> Color.argb((a * 135f).roundToInt(), 255, 138, 224)
-                else -> Color.argb((a * 135f).roundToInt(), (accR + 255) / 2, (accG + 230) / 2, 255)
-            }
-            val tintB = when (idx % 3) {
-                0 -> Color.argb((a * 92f).roundToInt(), 255, 198, 120)
-                1 -> Color.argb((a * 92f).roundToInt(), 120, 240, 255)
-                else -> Color.argb((a * 92f).roundToInt(), 255, 152, 206)
-            }
-            canvas.withSave {
-                translate(cx, cy)
-                rotate(rot)
-                // Crystal diamond polygon split into 2 light-catching facets
-                val leftFacet = Path().apply {
-                    moveTo(0f, -rad)
-                    lineTo(-rad * 0.56f, -rad * 0.05f)
-                    lineTo(0f, rad * 0.92f)
-                    close()
-                }
-                val rightFacet = Path().apply {
-                    moveTo(0f, -rad)
-                    lineTo(rad * 0.58f, rad * 0.08f)
-                    lineTo(0f, rad * 0.92f)
-                    close()
-                }
-                drawPath(
-                    leftFacet,
-                    Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        shader = LinearGradient(
-                            -rad * 0.56f,
-                            -rad,
-                            0f,
-                            rad,
-                            intArrayOf(Color.argb((a * 175f).roundToInt(), 255, 255, 255), tintA, Color.TRANSPARENT),
-                            floatArrayOf(0f, 0.52f, 1f),
-                            Shader.TileMode.CLAMP,
-                        )
-                    },
-                )
-                drawPath(
-                    rightFacet,
-                    Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        shader = LinearGradient(
-                            0f,
-                            -rad,
-                            rad * 0.58f,
-                            rad,
-                            intArrayOf(tintB, Color.argb((a * 125f).roundToInt(), 255, 255, 255), Color.TRANSPARENT),
-                            floatArrayOf(0f, 0.55f, 1f),
-                            Shader.TileMode.CLAMP,
-                        )
-                    },
-                )
-                val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.STROKE
-                    strokeWidth = (2.0f * s).coerceAtLeast(0.9f)
-                    color = Color.argb((a * 218f).roundToInt().coerceIn(0, 240), 255, 255, 255)
-                }
-                drawPath(leftFacet, edgePaint)
-                drawPath(rightFacet, edgePaint)
-            }
-            // Chromatic prism flare halo at shard center
-            val flare = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = RadialGradient(
-                    cx,
-                    cy,
-                    (rad * 1.15f).coerceAtLeast(4f),
-                    intArrayOf(Color.argb((a * 140f).roundToInt(), 255, 255, 255), tintA, Color.TRANSPARENT),
-                    floatArrayOf(0f, 0.35f, 1f),
-                    Shader.TileMode.CLAMP,
-                )
-            }
-            canvas.drawCircle(cx, cy, rad * 1.15f, flare)
+        ghostSpecs.forEach { sp ->
+            val gx = sp[0] * w
+            val gy = sp[1] * h
+            val r = sp[2]
+            val a = sp[3]
+            val off = r * 0.16f
+            drawFeatheredBloom(gx - off, gy - off * 0.5f, r, r, 0f, 255, 132, 188, a)
+            drawFeatheredBloom(gx, gy, r * 0.95f, r * 0.95f, 0f, 255, 236, 182, a * 0.75f)
+            drawFeatheredBloom(gx + off, gy + off * 0.5f, r, r, 0f, 112, 228, 255, a)
         }
 
-        // 3. Subtle chromatic diamond glint at card corners
-        cardRimCorners.take(3).forEach { (sx, sy) ->
-            val r = 46f * s
-            val gl = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = RadialGradient(
-                    sx,
-                    sy,
-                    r.coerceAtLeast(4f),
-                    intArrayOf(
-                        Color.argb((175f * strength).roundToInt(), 255, 255, 255),
-                        Color.argb((85f * strength).roundToInt(), 130, 232, 255),
-                        Color.TRANSPARENT,
-                    ),
-                    floatArrayOf(0f, 0.42f, 1f),
-                    Shader.TileMode.CLAMP,
-                )
-            }
-            canvas.drawCircle(sx, sy, r, gl)
+        // 4. Whisper-soft spectral glint kissing the card highlight corner
+        cardRimCorners.take(2).forEach { (sx, sy) ->
+            drawFeatheredBloom(sx - 6f * s, sy, 62f * s, 26f * s, -22f, 255, 198, 236, 0.24f)
+            drawFeatheredBloom(sx + 6f * s, sy, 62f * s, 26f * s, -22f, 128, 234, 255, 0.24f)
+            drawFeatheredBloom(sx, sy, 32f * s, 32f * s, 0f, 255, 255, 255, 0.28f)
         }
     }
 
@@ -2127,7 +2079,10 @@ object ShareCardRenderer {
         canvas.drawLine(w * 0.84f, h * 0.68f, w * 0.825f, h * 0.705f, dustPaint)
     }
 
-    /** Volumetric concert/cinema light beams: sweeping glowing light shafts, ambient haze pools & starburst nodes. */
+    /**
+     * Cinematic atmospheric god-rays & anamorphic lens bloom: 360-degree Gaussian-feathered radial
+     * light shafts blended in SCREEN mode (zero sharp triangle cones, zero hard geometric edges).
+     */
     private fun drawVolumetricBeamsOverlay(
         canvas: Canvas,
         w: Float,
@@ -2139,117 +2094,120 @@ object ShareCardRenderer {
         accB: Int,
         strength: Float,
     ) {
-        // 1. Atmospheric vignette so volumetric light beams pop with depth
+        // 1. Subtle deep-cinema edge framing so atmospheric shafts breathe with depth
         val vig = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
                 w * 0.5f,
-                h * 0.5f,
-                maxOf(w, h) * 0.72f,
-                intArrayOf(Color.TRANSPARENT, Color.argb((84f * strength).roundToInt(), 4, 7, 18)),
-                floatArrayOf(0.45f, 1f),
+                h * 0.48f,
+                maxOf(w, h) * 0.78f,
+                intArrayOf(Color.TRANSPARENT, Color.argb((58f * strength).roundToInt(), 4, 6, 14)),
+                floatArrayOf(0.55f, 1f),
                 Shader.TileMode.CLAMP,
             )
         }
         canvas.drawRect(0f, 0f, w, h, vig)
 
-        fun drawLightShaft(ox: Float, oy: Float, tx: Float, ty: Float, halfWidth: Float, r: Int, g: Int, b: Int, alpha: Float) {
-            val a = (alpha * strength).coerceIn(0f, 1f)
-            val dx = tx - ox
-            val dy = ty - oy
-            val len = hypot(dx, dy).coerceAtLeast(1f)
-            val angle = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
+        val screenMode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SCREEN)
 
-            // Origin spotlight bloom
-            val originBloom = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        fun drawAtmosphericShaft(
+            cx: Float,
+            cy: Float,
+            lengthRad: Float,
+            beamHalfWidth: Float,
+            angleDeg: Float,
+            r: Int,
+            g: Int,
+            b: Int,
+            intensity: Float,
+        ) {
+            val a = (intensity * strength).coerceIn(0f, 1f)
+            if (a < 0.01f) return
+            val layers = arrayOf(
+                floatArrayOf(1.08f, 2.35f, 0.24f), // wide soft atmospheric scatter
+                floatArrayOf(0.95f, 1.15f, 0.34f), // mid volumetric haze body
+                floatArrayOf(0.76f, 0.42f, 0.26f), // warm inner core glow
+            )
+            layers.forEachIndexed { idx, spec ->
+                val rx = (lengthRad * spec[0]).coerceAtLeast(16f)
+                val ry = (beamHalfWidth * spec[1]).coerceAtLeast(8f)
+                val la = (a * spec[2]).coerceIn(0f, 1f)
+                val cr = if (idx == 2) ((r + 255) / 2) else r
+                val cg = if (idx == 2) ((g + 255) / 2) else g
+                val cb = if (idx == 2) ((b + 255) / 2) else b
+                canvas.withSave {
+                    translate(cx, cy)
+                    rotate(angleDeg)
+                    scale(1f, (ry / rx).coerceAtLeast(0.05f))
+                    val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        xfermode = screenMode
+                        shader = RadialGradient(
+                            0f,
+                            0f,
+                            rx,
+                            intArrayOf(
+                                Color.argb((la * 255f).roundToInt().coerceIn(0, 255), cr, cg, cb),
+                                Color.argb((la * 150f).roundToInt().coerceIn(0, 255), cr, cg, cb),
+                                Color.argb((la * 48f).roundToInt().coerceIn(0, 255), r, g, b),
+                                Color.TRANSPARENT,
+                            ),
+                            floatArrayOf(0f, 0.36f, 0.72f, 1f),
+                            Shader.TileMode.CLAMP,
+                        )
+                    }
+                    drawCircle(0f, 0f, rx, p)
+                }
+            }
+        }
+
+        // 2. Harmonious diagonal studio/sunbeam washes (zero hard edges anywhere)
+        val warmR = ((accR * 0.45f) + 140f).roundToInt().coerceIn(170, 255)
+        val warmG = ((accG * 0.45f) + 128f).roundToInt().coerceIn(155, 245)
+        val warmB = ((accB * 0.35f) + 125f).roundToInt().coerceIn(145, 255)
+
+        // Primary key sunbeam cascading softly from upper-left
+        drawAtmosphericShaft(w * 0.22f, h * 0.16f, maxOf(w, h) * 0.56f, 138f * s, 32f, 255, 232, 198, 0.76f)
+        // Secondary narrow parallel sunbeam for natural window-blinds depth
+        drawAtmosphericShaft(w * 0.42f, h * 0.08f, maxOf(w, h) * 0.46f, 88f * s, 34f, warmR, warmG, warmB, 0.54f)
+        // Counter-balanced cool rim haze from upper-right
+        drawAtmosphericShaft(w * 0.88f, h * 0.22f, maxOf(w, h) * 0.44f, 118f * s, 144f, 132, 206, 255, 0.48f)
+        // Gentle lower bounce mist
+        drawAtmosphericShaft(w * 0.76f, h * 0.88f, maxOf(w, h) * 0.38f, 125f * s, -148f, warmR, warmG, warmB, 0.36f)
+
+        // 3. Soft feathered anamorphic cinema glint near upper-right highlight corner
+        val anchor = cardRimCorners.firstOrNull() ?: (w * 0.78f to h * 0.20f)
+        val ax = anchor.first.coerceIn(w * 0.16f, w * 0.84f)
+        val ay = anchor.second.coerceIn(h * 0.12f, h * 0.82f)
+        drawAtmosphericShaft(ax, ay, 190f * s, 14f * s, 0f, 210, 236, 255, 0.58f)
+        drawAtmosphericShaft(ax, ay, 66f * s, 54f * s, 0f, 255, 252, 246, 0.42f)
+
+        // 4. Subtle airborne dust motes glowing softly inside the key beam
+        val motes = arrayOf(
+            floatArrayOf(0.18f, 0.16f, 3.6f, 0.55f),
+            floatArrayOf(0.28f, 0.22f, 2.8f, 0.45f),
+            floatArrayOf(0.36f, 0.14f, 4.2f, 0.42f),
+            floatArrayOf(0.24f, 0.31f, 2.4f, 0.38f),
+            floatArrayOf(0.74f, 0.24f, 3.0f, 0.40f),
+            floatArrayOf(0.82f, 0.32f, 2.6f, 0.36f),
+            floatArrayOf(0.68f, 0.82f, 3.4f, 0.34f),
+        )
+        motes.forEach { m ->
+            val mx = m[0] * w
+            val my = m[1] * h
+            val mr = (m[2] * s * 2.4f).coerceAtLeast(3f)
+            val ma = (m[3] * strength * 210f).roundToInt().coerceIn(0, 220)
+            val mp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                xfermode = screenMode
                 shader = RadialGradient(
-                    ox,
-                    oy,
-                    (halfWidth * 1.9f).coerceAtLeast(8f),
-                    intArrayOf(
-                        Color.argb((a * 175f).roundToInt(), 255, 255, 255),
-                        Color.argb((a * 115f).roundToInt(), r, g, b),
-                        Color.TRANSPARENT,
-                    ),
-                    floatArrayOf(0f, 0.40f, 1f),
+                    mx,
+                    my,
+                    mr,
+                    intArrayOf(Color.argb(ma, 255, 248, 236), Color.TRANSPARENT),
+                    floatArrayOf(0f, 1f),
                     Shader.TileMode.CLAMP,
                 )
             }
-            canvas.drawCircle(ox, oy, halfWidth * 1.9f, originBloom)
-
-            // Wide conical volumetric beam + bright neon core
-            canvas.withSave {
-                translate(ox, oy)
-                rotate(angle)
-                val cone = Path().apply {
-                    moveTo(0f, -halfWidth * 0.22f)
-                    lineTo(len, -halfWidth * 1.35f)
-                    lineTo(len, halfWidth * 1.35f)
-                    lineTo(0f, halfWidth * 0.22f)
-                    close()
-                }
-                val conePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    shader = LinearGradient(
-                        0f,
-                        0f,
-                        len,
-                        0f,
-                        intArrayOf(
-                            Color.argb((a * 138f).roundToInt(), r, g, b),
-                            Color.argb((a * 72f).roundToInt(), r, g, b),
-                            Color.TRANSPARENT,
-                        ),
-                        floatArrayOf(0f, 0.55f, 1f),
-                        Shader.TileMode.CLAMP,
-                    )
-                }
-                drawPath(cone, conePaint)
-
-                // Bright luminous inner beam core
-                val coreW = (halfWidth * 0.14f).coerceAtLeast(3.5f * s)
-                val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    shader = LinearGradient(
-                        0f,
-                        0f,
-                        len * 0.88f,
-                        0f,
-                        intArrayOf(
-                            Color.argb((a * 228f).roundToInt(), 255, 255, 255),
-                            Color.argb((a * 130f).roundToInt(), (r + 255) / 2, (g + 255) / 2, (b + 255) / 2),
-                            Color.TRANSPARENT,
-                        ),
-                        floatArrayOf(0f, 0.48f, 1f),
-                        Shader.TileMode.CLAMP,
-                    )
-                }
-                drawOval(RectF(-coreW, -coreW, len * 0.88f, coreW), corePaint)
-            }
+            canvas.drawCircle(mx, my, mr, mp)
         }
-
-        // 2. Sweeping concert / stage volumetric beams from opposite corners
-        drawLightShaft(w * -0.04f, h * 0.04f, w * 0.94f, h * 0.58f, 138f * s, 84, 198, 255, 0.92f)
-        drawLightShaft(w * 1.04f, h * 0.08f, w * 0.08f, h * 0.66f, 130f * s, (accR + 120).coerceAtMost(255), (accG + 90).coerceAtMost(255), 255, 0.88f)
-        drawLightShaft(w * 0.04f, h * 0.94f, w * 0.92f, h * 0.42f, 118f * s, 255, 110, 214, 0.78f)
-        drawLightShaft(w * 0.98f, h * 0.92f, w * 0.16f, h * 0.34f, 108f * s, (accR + 255) / 2, (accG + 200) / 2, 255, 0.74f)
-
-        // 3. Cinema lens flare burst anchored to top card highlight corner
-        val anchor = cardRimCorners.firstOrNull() ?: (w * 0.78f to h * 0.22f)
-        val ax = anchor.first.coerceIn(w * 0.14f, w * 0.86f)
-        val ay = anchor.second.coerceIn(h * 0.12f, h * 0.84f)
-        val flareHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = RadialGradient(
-                ax,
-                ay,
-                (76f * s).coerceAtLeast(6f),
-                intArrayOf(
-                    Color.argb((215f * strength).roundToInt(), 255, 255, 255),
-                    Color.argb((118f * strength).roundToInt(), 110, 212, 255),
-                    Color.TRANSPARENT,
-                ),
-                floatArrayOf(0f, 0.36f, 1f),
-                Shader.TileMode.CLAMP,
-            )
-        }
-        canvas.drawCircle(ax, ay, 76f * s, flareHalo)
     }
 
     /** Editorial metallic-foil & pearl confetti: twisting curved ribbons, metallic diamonds & bokeh dots. */
@@ -3016,6 +2974,7 @@ object ShareCardRenderer {
         backdropBmp: Bitmap?,
         shade: CoverShadeColors,
         sharpDiagonals: Boolean = false,
+        cardTransformMatrix: Matrix? = null,
     ) {
         val isGlass = style == ShareCardStyle.LIQUID_GLASS || style == ShareCardStyle.FROSTED
         val isFrosted = style == ShareCardStyle.FROSTED
@@ -3032,15 +2991,57 @@ object ShareCardRenderer {
         }
 
         if (backdropBmp != null && isGlass) {
-            val glassCardBmp = buildLiquidGlassCardBitmap(
-                backdropBmp = backdropBmp,
-                cardRect = cardRect,
-                cornerRadius = corner,
-                glassTintArgb = shade.glassTint.toArgb(),
-                sharpDiagonals = sharpDiagonals,
-                blurRadius = if (isFrosted) 14 else 6,
-                frosted = isFrosted,
-            )
+            val glassCardBmp = if (cardTransformMatrix != null) {
+                val pad = 96
+                val cw = cardRect.width().roundToInt().coerceAtLeast(4)
+                val ch = cardRect.height().roundToInt().coerceAtLeast(4)
+                val localBg = createBitmap(cw + pad * 2, ch + pad * 2, Bitmap.Config.ARGB_8888)
+                try {
+                    val localToBackdrop = Matrix().apply {
+                        setTranslate(cardRect.left - pad, cardRect.top - pad)
+                        postConcat(cardTransformMatrix)
+                    }
+                    val invMat = Matrix()
+                    val shader = android.graphics.BitmapShader(
+                        backdropBmp,
+                        Shader.TileMode.CLAMP,
+                        Shader.TileMode.CLAMP,
+                    )
+                    if (localToBackdrop.invert(invMat)) {
+                        shader.setLocalMatrix(invMat)
+                    }
+                    Canvas(localBg).drawRect(
+                        0f,
+                        0f,
+                        localBg.width.toFloat(),
+                        localBg.height.toFloat(),
+                        Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                            this.shader = shader
+                        },
+                    )
+                    buildLiquidGlassCardBitmap(
+                        backdropBmp = localBg,
+                        cardRect = RectF(pad.toFloat(), pad.toFloat(), pad + cardRect.width(), pad + cardRect.height()),
+                        cornerRadius = corner,
+                        glassTintArgb = shade.glassTint.toArgb(),
+                        sharpDiagonals = sharpDiagonals,
+                        blurRadius = if (isFrosted) 14 else 6,
+                        frosted = isFrosted,
+                    )
+                } finally {
+                    localBg.recycle()
+                }
+            } else {
+                buildLiquidGlassCardBitmap(
+                    backdropBmp = backdropBmp,
+                    cardRect = cardRect,
+                    cornerRadius = corner,
+                    glassTintArgb = shade.glassTint.toArgb(),
+                    sharpDiagonals = sharpDiagonals,
+                    blurRadius = if (isFrosted) 14 else 6,
+                    frosted = isFrosted,
+                )
+            }
             canvas.withSave {
                 clipPath(cardPath)
                 drawBitmap(glassCardBmp, null, cardRect, Paint(Paint.FILTER_BITMAP_FLAG))
@@ -3615,6 +3616,7 @@ object ShareCardRenderer {
                 backdropBmp = backdropBmp,
                 shade = shade,
                 sharpDiagonals = false,
+                cardTransformMatrix = card3dMatrix,
             )
             draw3dCardDynamicSpecular(this, scaledCardRect, corner, cardTiltXDeg, cardTiltYDeg)
             backdropBmp?.recycle()

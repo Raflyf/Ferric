@@ -1049,6 +1049,11 @@ fun ShareCardSheet(
                                         )
                                         val effCardScale = cardScale.coerceIn(0.65f, 1.05f)
                                         val baseCardW = (stageW - cardSidePad * 2).coerceAtLeast(160.dp)
+                                        val cardTransformKey =
+                                            effCardScale.toBits().toLong() xor
+                                                (cardRotationDeg.toBits().toLong() shl 11) xor
+                                                (cardTiltXDeg.toBits().toLong() shl 22) xor
+                                                (cardTiltYDeg.toBits().toLong() shl 33)
                                         // Keep layout dimensions fixed and apply cardScale via GPU graphicsLayer so dragging
                                         // the Card Size slider runs at 120 FPS with zero relayout, text reflow, or shader flicker.
                                         val cardModifier = when (style) {
@@ -1071,6 +1076,8 @@ fun ShareCardSheet(
                                                     alwaysGlass = true,
                                                     tier = GlassTier.HERO_LENS,
                                                     sharpDiagonals = false,
+                                                    compensateParentTransform = true,
+                                                    transformKey = cardTransformKey,
                                                 )
                                             ShareCardStyle.FROSTED -> Modifier
                                                 .fillMaxSize()
@@ -1091,6 +1098,8 @@ fun ShareCardSheet(
                                                     alwaysGlass = true,
                                                     tier = GlassTier.HERO_LENS,
                                                     sharpDiagonals = false,
+                                                    compensateParentTransform = true,
+                                                    transformKey = cardTransformKey,
                                                 )
                                             ShareCardStyle.AMOLED -> Modifier
                                                 .fillMaxSize()

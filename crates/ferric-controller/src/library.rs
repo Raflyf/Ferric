@@ -11,7 +11,10 @@ use ferric_core::collections::{
     format_collection_csv, format_collection_tracklist, track_primary_link,
 };
 use ferric_core::models::{Playlist, Track, TrackSource};
-use ferric_core::text::cmp_ascii_icase;
+use ferric_core::text::{
+    canonical_album_key, canonical_title_key, clean_album_display, cmp_ascii_icase,
+    is_single_release, primary_artist_display, split_track_artists,
+};
 use ferric_providers::spotify_web::{
     SpotifyWebSyncError, add_tracks_to_spotify_playlist, create_spotify_playlist,
     remove_tracks_from_spotify_playlist, rename_spotify_playlist, replace_spotify_playlist_tracks,
@@ -212,67 +215,107 @@ impl FerricController {
     pub fn list_albums(&self) -> ControllerResult<Vec<AlbumSummary>> {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let all = st.db.list_tracks("")?;
-        let mut map: HashMap<(String, String), AlbumSummary> = HashMap::new();
+        let mut map: HashMap<(String, String), (AlbumSummary, HashSet<String>)> = HashMap::new();
         for t in all {
-            let album = if t.album.trim().is_empty() {
-                "Unknown Album".to_string()
-            } else {
-                t.album.trim().to_string()
+            if is_single_release(&t.album, &t.title) {
+                continue;
+            }
+            let album_key = canonical_album_key(&t.album);
+            let album_display = clean_album_display(&t.album);
+            if album_key.is_empty() || album_display.is_empty() {
+                continue;
+            }
+            let artist = {
+                let a = primary_artist_display(&t.artist);
+                if a.is_empty() {
+                    "Unknown Artist".to_string()
+                } else {
+                    a
+                }
             };
-            let artist = if t.artist.trim().is_empty() {
-                "Unknown Artist".to_string()
-            } else {
-                t.artist.trim().to_string()
-            };
-            let key = (album.to_ascii_lowercase(), artist.to_ascii_lowercase());
-            let entry = map.entry(key).or_insert_with(|| AlbumSummary {
-                name: album,
-                artist,
-                track_count: 0,
-                thumbnail_url: None,
+            let key = (album_key, artist.to_lowercase());
+            let (entry, seen_tracks) = map.entry(key).or_insert_with(|| {
+                (
+                    AlbumSummary {
+                        name: album_display.clone(),
+                        artist,
+                        track_count: 0,
+                        thumbnail_url: None,
+                    },
+                    HashSet::new(),
+                )
             });
-            entry.track_count += 1;
+            if album_display.len() < entry.name.len() {
+                entry.name = album_display;
+            }
+            let tk = canonical_title_key(&t.title);
+            let dedup_key = if tk.is_empty() { t.id.clone() } else { tk };
+            if seen_tracks.insert(dedup_key) {
+                entry.track_count += 1;
+            }
             if entry.thumbnail_url.is_none() && t.thumbnail_url.is_some() {
                 entry.thumbnail_url = t.thumbnail_url;
             }
         }
-        let mut list: Vec<AlbumSummary> = map.into_values().collect();
-        list.sort_by(|a, b| cmp_ascii_icase(&a.name, &b.name));
+        let multi_count = map.values().filter(|(s, _)| s.track_count >= 2).count();
+        let mut list: Vec<AlbumSummary> = map
+            .into_values()
+            .map(|(s, _)| s)
+            .filter(|s| multi_count < 3 || s.track_count >= 2)
+            .collect();
+        list.sort_by(|a, b| {
+            b.track_count
+                .cmp(&a.track_count)
+                .then_with(|| cmp_ascii_icase(&a.name, &b.name))
+        });
         Ok(list)
     }
 
     pub fn list_artists(&self) -> ControllerResult<Vec<ArtistSummary>> {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let all = st.db.list_tracks("")?;
-        let mut map: HashMap<String, (ArtistSummary, HashSet<String>)> = HashMap::new();
+        let mut map: HashMap<String, (ArtistSummary, HashSet<String>, HashSet<String>)> =
+            HashMap::new();
         for t in all {
-            let artist = if t.artist.trim().is_empty() {
-                "Unknown Artist".to_string()
-            } else {
-                t.artist.trim().to_string()
-            };
-            let key = artist.to_ascii_lowercase();
-            let (summary, albums) = map.entry(key).or_insert_with(|| {
-                (
-                    ArtistSummary {
-                        name: artist,
-                        track_count: 0,
-                        album_count: 0,
-                        thumbnail_url: None,
-                    },
-                    HashSet::new(),
-                )
-            });
-            summary.track_count += 1;
-            if !t.album.trim().is_empty() {
-                albums.insert(t.album.trim().to_ascii_lowercase());
-                summary.album_count = albums.len();
+            let mut artists = split_track_artists(&t.artist);
+            if artists.is_empty() {
+                artists.push("Unknown Artist".to_string());
             }
-            if summary.thumbnail_url.is_none() && t.thumbnail_url.is_some() {
-                summary.thumbnail_url = t.thumbnail_url;
+            let tk = canonical_title_key(&t.title);
+            let track_key = if tk.is_empty() { t.id.clone() } else { tk };
+            let studio_album_key = if is_single_release(&t.album, &t.title) {
+                None
+            } else {
+                let ak = canonical_album_key(&t.album);
+                (!ak.is_empty()).then_some(ak)
+            };
+            for artist in artists {
+                let key = artist.to_lowercase();
+                let (summary, seen_tracks, albums) = map.entry(key).or_insert_with(|| {
+                    (
+                        ArtistSummary {
+                            name: artist,
+                            track_count: 0,
+                            album_count: 0,
+                            thumbnail_url: None,
+                        },
+                        HashSet::new(),
+                        HashSet::new(),
+                    )
+                });
+                if seen_tracks.insert(track_key.clone()) {
+                    summary.track_count += 1;
+                }
+                if let Some(ref ak) = studio_album_key {
+                    albums.insert(ak.clone());
+                    summary.album_count = albums.len();
+                }
+                if summary.thumbnail_url.is_none() && t.thumbnail_url.is_some() {
+                    summary.thumbnail_url = t.thumbnail_url.clone();
+                }
             }
         }
-        let mut list: Vec<ArtistSummary> = map.into_values().map(|(s, _)| s).collect();
+        let mut list: Vec<ArtistSummary> = map.into_values().map(|(s, _, _)| s).collect();
         list.sort_by(|a, b| {
             b.track_count
                 .cmp(&a.track_count)

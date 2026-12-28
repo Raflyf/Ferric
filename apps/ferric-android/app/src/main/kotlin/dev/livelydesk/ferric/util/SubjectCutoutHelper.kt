@@ -15,7 +15,6 @@ import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
 import com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.segmentation.subject.Subject
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmenter
 import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
@@ -451,12 +450,11 @@ object SubjectCutoutHelper {
         var unlockHandledByCallback = false
         var client: SubjectSegmenter? = null
         return try {
-            val subjectResultOpts = SubjectSegmenterOptions.SubjectResultOptions.Builder()
-                .enableConfidenceMask()
-                .build()
+            // IMPORTANT: Only enable foreground confidence mask. Calling `enableMultipleSubjects(...)`
+            // triggers an uncatchable native SIGSEGV/SEGV_ACCERR inside GMS Chimera
+            // `dl-MlkitSubjectSegmentation` (265031001) on ARM64 devices regardless of input size.
             val options = SubjectSegmenterOptions.Builder()
                 .enableForegroundConfidenceMask()
-                .enableMultipleSubjects(subjectResultOpts)
                 .build()
             val segmenter = SubjectSegmentation.getClient(options)
             client = segmenter
@@ -489,16 +487,15 @@ object SubjectCutoutHelper {
                 arr
             }
 
-            val fused = fuseMlKitMasks(
+            val filtered = filterMaskByDetectionMode(
                 fgAlpha = fgAlpha,
-                subjects = result.subjects,
                 w = w,
                 h = h,
                 mode = mode,
             )
             runCatching { segmenter.close() }
             client = null
-            fused?.let { MaskGrid(w, h, it, source) }
+            filtered?.let { MaskGrid(w, h, it, source) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
@@ -574,132 +571,149 @@ object SubjectCutoutHelper {
     }
 
     /**
-     * Fuses ML Kit's holistic `foregroundConfidenceMask` with per-subject masks:
-     * - [SubjectDetectionMode.FULL_SUBJECT]: Unions `fgAlpha` with every meaningful detected
-     *   subject (`>= 2%` of primary area), eliminating the partial-body / missing-limb cuts that
-     *   occurred when `buildMultiSubjectMask` discarded `fgAlpha` and secondary regions `< 22%`.
-     * - [SubjectDetectionMode.CENTER_FOCUS]: Isolates the hero subject near center while padding
-     *   its bbox and intersecting with `fgAlpha` so connected limbs/hair stay cleanly attached.
+     * Pure-Kotlin mode filter over ML Kit's holistic `foregroundConfidenceMask` (avoids GMS
+     * `enableMultipleSubjects` native SIGSEGV):
+     * - [SubjectDetectionMode.FULL_SUBJECT]: Preserves the complete holistic foreground mask
+     *   (all people, limbs, hair, instruments, and companions).
+     * - [SubjectDetectionMode.CENTER_FOCUS]: Runs connected-component analysis on foreground
+     *   pixels (`>= 0.35`), ranks components by `area * (1 - 0.32 * centerNormDist)`, and keeps
+     *   the hero component plus nearby fragments within an 8% padded bbox so wispy hair/hands stay intact.
      */
-    private fun fuseMlKitMasks(
+    internal fun filterMaskByDetectionMode(
         fgAlpha: FloatArray?,
-        subjects: List<Subject>,
         w: Int,
         h: Int,
         mode: SubjectDetectionMode,
     ): FloatArray? {
-        if (w <= 0 || h <= 0) return null
+        if (fgAlpha == null || w <= 0 || h <= 0 || fgAlpha.size < w * h) return null
+        if (mode == SubjectDetectionMode.FULL_SUBJECT) return fgAlpha
+
         val count = w * h
-
-        if (subjects.isEmpty()) {
-            return fgAlpha
-        }
-
-        data class ScoredSubject(
-            val subject: Subject,
+        val labels = IntArray(count)
+        val queue = IntArray(count)
+        data class Component(
+            val id: Int,
             val area: Int,
-            val centerNormDist: Float,
+            val minX: Int,
+            val minY: Int,
+            val maxX: Int,
+            val maxY: Int,
+            val normDist: Float,
             val score: Float,
         )
 
         val halfW = (w * 0.5f).coerceAtLeast(1f)
         val halfH = (h * 0.5f).coerceAtLeast(1f)
-        val scored = subjects.mapNotNull { subject ->
-            val buf = subject.confidenceMask ?: return@mapNotNull null
-            val sw = subject.width
-            val sh = subject.height
-            if (sw <= 0 || sh <= 0) return@mapNotNull null
-            buf.rewind()
-            val total = minOf(sw * sh, buf.remaining())
+        val components = ArrayList<Component>(8)
+        var nextId = 1
+
+        for (start in 0 until count) {
+            if (labels[start] != 0 || fgAlpha[start] < 0.35f) continue
+            val cid = nextId++
+            var head = 0
+            var tail = 0
+            labels[start] = cid
+            queue[tail++] = start
             var area = 0
-            for (i in 0 until total) {
-                if (buf.get() >= 0.35f) area++
-            }
-            if (area <= 0) return@mapNotNull null
-            val cx = subject.startX + sw * 0.5f
-            val cy = subject.startY + sh * 0.5f
-            val normDist = hypot((cx - halfW) / halfW, (cy - halfH) / halfH).coerceIn(0f, 1.4f)
-            val score = area.toFloat() * (1f - 0.32f * normDist)
-            ScoredSubject(subject, area, normDist, score)
-        }
+            var minX = w
+            var minY = h
+            var maxX = 0
+            var maxY = 0
+            var sumX = 0.0
+            var sumY = 0.0
 
-        if (scored.isEmpty()) return fgAlpha
+            while (head < tail) {
+                val cur = queue[head++]
+                val x = cur % w
+                val y = cur / w
+                area++
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
+                sumX += x
+                sumY += y
 
-        val primary = scored.maxBy { it.score }
-        val selected = when (mode) {
-            SubjectDetectionMode.FULL_SUBJECT -> {
-                val minArea = (primary.area * 0.02f).roundToInt().coerceAtLeast(24)
-                scored.filter { it === primary || it.area >= minArea }
-            }
-            SubjectDetectionMode.CENTER_FOCUS -> {
-                val minArea = (primary.area * 0.16f).roundToInt().coerceAtLeast(1)
-                scored.filter { cand ->
-                    cand === primary || (cand.area >= minArea && cand.centerNormDist <= 0.82f)
-                }
-            }
-        }
-
-        val subjectUnion = FloatArray(count)
-        var minX = w
-        var minY = h
-        var maxX = 0
-        var maxY = 0
-        var anyWritten = false
-
-        for (item in selected) {
-            val s = item.subject
-            val buf = s.confidenceMask ?: continue
-            buf.rewind()
-            val sw = s.width
-            val sh = s.height
-            val sx0 = s.startX
-            val sy0 = s.startY
-            if (sx0 < minX) minX = sx0
-            if (sy0 < minY) minY = sy0
-            if (sx0 + sw > maxX) maxX = sx0 + sw
-            if (sy0 + sh > maxY) maxY = sy0 + sh
-            val limit = minOf(sw * sh, buf.remaining())
-            for (i in 0 until limit) {
-                val lx = i % sw
-                val ly = i / sw
-                val gx = sx0 + lx
-                val gy = sy0 + ly
-                val conf = buf.get().coerceIn(0f, 1f)
-                if (gx in 0 until w && gy in 0 until h) {
-                    val idx = gy * w + gx
-                    if (conf > subjectUnion[idx]) subjectUnion[idx] = conf
-                    anyWritten = true
-                }
-            }
-        }
-
-        if (!anyWritten) return fgAlpha
-        if (fgAlpha == null || fgAlpha.size < count) return subjectUnion
-
-        return when (mode) {
-            SubjectDetectionMode.FULL_SUBJECT -> {
-                // Fuse holistic foreground mask with full subject union so nothing gets truncated.
-                FloatArray(count) { i -> max(fgAlpha[i], subjectUnion[i]) }
-            }
-            SubjectDetectionMode.CENTER_FOCUS -> {
-                // Pad hero bounding box slightly so hair/fingers touching the bbox edge stay whole.
-                val padX = ((maxX - minX) * 0.08f).roundToInt().coerceAtLeast(8)
-                val padY = ((maxY - minY) * 0.08f).roundToInt().coerceAtLeast(8)
-                val rx0 = (minX - padX).coerceIn(0, w - 1)
-                val ry0 = (minY - padY).coerceIn(0, h - 1)
-                val rx1 = (maxX + padX).coerceIn(0, w)
-                val ry1 = (maxY + padY).coerceIn(0, h)
-                val out = FloatArray(count)
-                for (y in ry0 until ry1) {
-                    val row = y * w
-                    for (x in rx0 until rx1) {
-                        val idx = row + x
-                        out[idx] = max(subjectUnion[idx], fgAlpha[idx] * 0.88f)
+                if (x > 0) {
+                    val nb = cur - 1
+                    if (labels[nb] == 0 && fgAlpha[nb] >= 0.35f) {
+                        labels[nb] = cid
+                        queue[tail++] = nb
                     }
                 }
-                out
+                if (x + 1 < w) {
+                    val nb = cur + 1
+                    if (labels[nb] == 0 && fgAlpha[nb] >= 0.35f) {
+                        labels[nb] = cid
+                        queue[tail++] = nb
+                    }
+                }
+                if (y > 0) {
+                    val nb = cur - w
+                    if (labels[nb] == 0 && fgAlpha[nb] >= 0.35f) {
+                        labels[nb] = cid
+                        queue[tail++] = nb
+                    }
+                }
+                if (y + 1 < h) {
+                    val nb = cur + w
+                    if (labels[nb] == 0 && fgAlpha[nb] >= 0.35f) {
+                        labels[nb] = cid
+                        queue[tail++] = nb
+                    }
+                }
+            }
+
+            if (area >= 24) {
+                val cx = (sumX / area).toFloat()
+                val cy = (sumY / area).toFloat()
+                val normDist = hypot((cx - halfW) / halfW, (cy - halfH) / halfH).coerceIn(0f, 1.4f)
+                val score = area.toFloat() * (1f - 0.32f * normDist)
+                components.add(Component(cid, area, minX, minY, maxX, maxY, normDist, score))
             }
         }
+
+        if (components.size <= 1) return fgAlpha
+
+        val primary = components.maxBy { it.score }
+        val minKeepArea = (primary.area * 0.16f).roundToInt().coerceAtLeast(24)
+        val keepIds = HashSet<Int>()
+        var uMinX = w
+        var uMinY = h
+        var uMaxX = 0
+        var uMaxY = 0
+        for (c in components) {
+            if (c === primary || (c.area >= minKeepArea && c.normDist <= 0.82f)) {
+                keepIds.add(c.id)
+                if (c.minX < uMinX) uMinX = c.minX
+                if (c.minY < uMinY) uMinY = c.minY
+                if (c.maxX > uMaxX) uMaxX = c.maxX
+                if (c.maxY > uMaxY) uMaxY = c.maxY
+            }
+        }
+        if (keepIds.size == components.size) return fgAlpha
+
+        val padX = ((uMaxX - uMinX + 1) * 0.08f).roundToInt().coerceAtLeast(8)
+        val padY = ((uMaxY - uMinY + 1) * 0.08f).roundToInt().coerceAtLeast(8)
+        val rx0 = (uMinX - padX).coerceIn(0, w - 1)
+        val ry0 = (uMinY - padY).coerceIn(0, h - 1)
+        val rx1 = (uMaxX + padX).coerceIn(0, w - 1)
+        val ry1 = (uMaxY + padY).coerceIn(0, h - 1)
+
+        val out = FloatArray(count)
+        for (y in ry0..ry1) {
+            val row = y * w
+            for (x in rx0..rx1) {
+                val idx = row + x
+                val cid = labels[idx]
+                out[idx] = when {
+                    cid in keepIds -> fgAlpha[idx]
+                    cid == 0 -> fgAlpha[idx] * 0.88f
+                    else -> 0f
+                }
+            }
+        }
+        return out
     }
 
     private data class LumaStats(

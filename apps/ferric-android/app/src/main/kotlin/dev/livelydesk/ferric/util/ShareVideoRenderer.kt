@@ -361,6 +361,7 @@ object ShareVideoRenderer {
                             backdropBmp = backdropBmp,
                             shade = coverShade,
                             sharpDiagonals = false,
+                            cardTransformMatrix = card3dMatrix,
                         )
                         ShareCardRenderer.draw3dCardDynamicSpecular(this, scaledCardRect, corner, cardTiltXDeg, cardTiltYDeg)
                     }

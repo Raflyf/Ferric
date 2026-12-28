@@ -220,7 +220,13 @@ live_design! {
                 let acr_tint_rgb = clamp(self.tint_col.xyz * 1.40 + vec3(0.08, 0.08, 0.08), 0.0, 1.0);
                 let acr_rgb = mix(ink, acr_tint_rgb, 0.42 * (1.0 - self.light_mode));
                 let card_acr_fill = vec4(acr_rgb, 0.075 + 0.035 * self.light_mode);
-                let modal_acr_dark = clamp(self.tint_col.xyz * 0.90 + vec3(0.052, 0.056, 0.072), 0.0, 1.0);
+                let modal_acr_dark = clamp(
+                    self.tint_col.xyz * 0.84
+                        + self.accent_col.xyz * 0.06
+                        + vec3(0.044, 0.044, 0.046),
+                    0.0,
+                    1.0,
+                );
                 let modal_acr_rgb = mix(modal_acr_dark, vec3(0.958, 0.940, 0.904), self.light_mode);
                 let popup_t = clamp((self.modal_mode - 0.5) * 2.0, 0.0, 1.0);
                 // Windows DWM Acrylic only blurs windows behind the HWND, not internal app widgets:
@@ -5928,48 +5934,75 @@ live_design! {
                         visible: false,
                         width: Fill,
                         height: Fill,
-                        padding: { right: 18, bottom: 78 }
+                        padding: { right: 18, bottom: 92 }
                         align: { x: 1.0, y: 1.0 }
                         toast_pill = <View> {
                             width: Fit,
                             height: Fit,
-                            padding: { left: 14, right: 16, top: 8, bottom: 8 }
+                            padding: { left: 22, right: 15, top: 6.5, bottom: 6.5 }
                             show_bg: true,
                             draw_bg: {
                                 uniform acrylic_on: 0.0
                                 uniform acrylic_opacity: 0.72
-                                uniform acrylic_tint: #0B0D14
+                                uniform acrylic_tint: #141210
                                 uniform surface_col: #0F1016
                                 uniform border_col: #252734
                                 uniform accent_col: #E86A2C
                                 uniform light_mode: 0.0
                                 fn pixel(self) -> vec4 {
-                                    let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                                    let rad = min(self.rect_size.y * 0.48, 12.0);
-                                    sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, rad);
+                                    let p = self.pos * self.rect_size;
+                                    let w = max(self.rect_size.x - 1.0, 1.0);
+                                    let h = max(self.rect_size.y - 1.0, 1.0);
+                                    let sdf = Sdf2d::viewport(p);
+                                    // Makepad Sdf2d::box uses 2.0 * r as corner radius; 0.245 * min(w, h) gives exact smooth semicircle ends.
+                                    let rad = min(w, h) * 0.245;
+                                    sdf.box(0.5, 0.5, w, h, rad);
                                     let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                                     if (self.acrylic_on > 0.5) {
-                                        // Smoked frosted pill: matches the active Acrylic tint without letting
-                                        // underlying in-app buttons (e.g. Video Clip) bleed through unblurred.
-                                        let a = clamp(0.92 + self.acrylic_opacity * 0.05 + 0.03 * self.light_mode, 0.92, 0.97);
-                                        let dark_glass = clamp(self.acrylic_tint.xyz * 0.88 + vec3(0.065, 0.070, 0.088), 0.0, 1.0);
-                                        let light_glass = vec3(0.955, 0.942, 0.916);
+                                        // Theme-harmonized frosted Acrylic pill: follows active accent + Acrylic tint
+                                        // with zero cold-blue cast and balanced translucency so text stays crisp.
+                                        let a = clamp(0.76 + self.acrylic_opacity * 0.10 + 0.08 * self.light_mode, 0.76, 0.92);
+                                        let dark_glass = clamp(
+                                            self.acrylic_tint.xyz * 0.78
+                                                + self.accent_col.xyz * 0.13
+                                                + vec3(0.036, 0.036, 0.036),
+                                            0.0,
+                                            1.0
+                                        );
+                                        let light_glass = clamp(
+                                            vec3(0.955, 0.942, 0.916) * 0.94 + self.accent_col.xyz * 0.06,
+                                            0.0,
+                                            1.0
+                                        );
                                         let base_glass = mix(dark_glass, light_glass, self.light_mode);
-                                        let top_sheen = (1.0 - smoothstep(0.0, 0.42, self.pos.y)) * (0.065 - 0.03 * self.light_mode);
+                                        let top_sheen = (1.0 - smoothstep(0.0, 0.45, self.pos.y)) * (0.055 - 0.025 * self.light_mode);
                                         let glass = clamp(base_glass + vec3(top_sheen), 0.0, 1.0);
                                         sdf.fill_keep(vec4(glass, a));
-                                        let rim = mix(vec4(ink, 0.24 + 0.08 * self.light_mode), vec4(self.accent_col.xyz, 0.50), 0.22);
+                                        let rim = mix(vec4(ink, 0.20 + 0.08 * self.light_mode), vec4(self.accent_col.xyz, 0.58), 0.34);
                                         sdf.stroke(rim, 1.0);
                                     } else {
-                                        let solid_fill = vec4(clamp(mix(self.surface_col.xyz * 1.15 + vec3(0.02, 0.02, 0.024), self.surface_col.xyz, self.light_mode), 0.0, 1.0), 0.97);
+                                        let dark_solid = clamp(
+                                            self.surface_col.xyz * 1.08 + self.accent_col.xyz * 0.06 + vec3(0.015),
+                                            0.0,
+                                            1.0
+                                        );
+                                        let solid_fill = vec4(mix(dark_solid, self.surface_col.xyz, self.light_mode), 0.96);
                                         sdf.fill_keep(solid_fill);
-                                        sdf.stroke(mix(self.border_col, vec4(self.accent_col.xyz, 0.45), 0.25), 1.0);
+                                        sdf.stroke(mix(self.border_col, vec4(self.accent_col.xyz, 0.52), 0.34), 1.0);
                                     }
-                                    return sdf.result;
+                                    let mut res = sdf.result;
+                                    // Crisp glowing accent status dot inside left capsule cap
+                                    let dsdf = Sdf2d::viewport(p);
+                                    dsdf.circle(12.0, self.rect_size.y * 0.5, 2.8);
+                                    dsdf.fill(vec4(self.accent_col.xyz, 0.96));
+                                    if (dsdf.result.w > 0.01) {
+                                        res = vec4(mix(res.xyz, dsdf.result.xyz, dsdf.result.w), max(res.w, dsdf.result.w));
+                                    }
+                                    return res;
                                 }
                             }
                             toast_lbl = <Label> {
-                                draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 8.8 } }
+                                draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 8.6 } }
                                 text: ""
                             }
                         }
@@ -7061,10 +7094,11 @@ impl App {
                 active = true;
             }
             let ease = 1.0 - (1.0 - f64::from(self.toast_reveal_t)).powi(3);
-            let b_pad = 58.0 + 10.0 * ease;
+            let bar_h = (74.0 * f64::from(self.theme.ui_zoom.clamp(0.65, 1.40))).max(64.0);
+            let b_pad = (bar_h + 6.0) + 12.0 * ease;
             self.ui
                 .view(id!(toast_wrap))
-                .apply_over(cx, live! { padding: { right: 16.0, bottom: (b_pad) } });
+                .apply_over(cx, live! { padding: { right: 18.0, bottom: (b_pad) } });
         }
 
         if (self.left_w_target - self.left_w_cur).abs() > 0.5 {
@@ -7257,6 +7291,36 @@ impl App {
     fn show_toast(&mut self, cx: &mut Cx, message: &str) {
         self.toast_until = Some(Instant::now() + Duration::from_secs(3));
         self.toast_reveal_t = 0.0;
+        let pal = self.adaptive_palette();
+        let accent = rgba_to_vec4(pal.accent);
+        let text_primary = rgba_to_vec4(pal.text_primary);
+        let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
+        let acr = if self.theme.acrylic_enabled {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let op = self.theme.acrylic_opacity.clamp(0.18, 0.94);
+        let acrylic_tint = self.current_acrylic_tint();
+        let surface = rgba_vec4(&self.theme.surface_hex);
+        let border = rgba_vec4(&self.theme.border_hex);
+        self.ui.view(id!(toast_pill)).apply_over(
+            cx,
+            live! {
+                draw_bg: {
+                    acrylic_on: (acr),
+                    acrylic_opacity: (op),
+                    acrylic_tint: (acrylic_tint),
+                    surface_col: (surface),
+                    border_col: (border),
+                    accent_col: (accent),
+                    light_mode: (lm)
+                }
+            },
+        );
+        self.ui
+            .label(id!(toast_lbl))
+            .apply_over(cx, live! { draw_text: { color: (text_primary) } });
         self.ui.label(id!(toast_lbl)).set_text(cx, message);
         self.ui.view(id!(toast_wrap)).set_visible(cx, true);
         self.start_motion(cx);
@@ -7325,7 +7389,7 @@ impl App {
         );
         self.ui.view(id!(toast_wrap)).apply_over(
             cx,
-            live! { padding: { right: 16.0, bottom: (bar_h + 12.0) } },
+            live! { padding: { right: 18.0, bottom: (bar_h + 18.0) } },
         );
         self.ui
             .view(id!(bottom_left_grp))
@@ -10359,6 +10423,22 @@ impl App {
         self.ui.view(id!(top_search_box)).apply_over(
             cx,
             live! { draw_bg: { acrylic_on: (acr), accent_col: (accent), light_mode: (lm) } },
+        );
+        let surface = rgba_vec4(&self.theme.surface_hex);
+        let border = rgba_vec4(&self.theme.border_hex);
+        self.ui.view(id!(toast_pill)).apply_over(
+            cx,
+            live! {
+                draw_bg: {
+                    acrylic_on: (acr),
+                    acrylic_opacity: (op),
+                    acrylic_tint: (acrylic_tint),
+                    surface_col: (surface),
+                    border_col: (border),
+                    accent_col: (accent),
+                    light_mode: (lm)
+                }
+            },
         );
         if self.active_page == MainPage::Home {
             for qid in [

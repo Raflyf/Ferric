@@ -735,6 +735,13 @@ fun ShareCollageEditor(
                                         ),
                                 )
                             }
+                            val posterTransformKey =
+                                currentItemState.scale.toBits().toLong() xor
+                                    (currentItemState.rotationDeg.toBits().toLong() shl 9) xor
+                                    (tiltX.toBits().toLong() shl 18) xor
+                                    (tiltY.toBits().toLong() shl 27) xor
+                                    (currentItemState.offsetXNorm.toBits().toLong() shl 36) xor
+                                    (currentItemState.offsetYNorm.toBits().toLong() shl 45)
                             val surfaceMod = when (cardStyle) {
                                 ShareCardStyle.LIQUID_GLASS -> Modifier
                                     .fillMaxSize()
@@ -755,6 +762,8 @@ fun ShareCollageEditor(
                                         alwaysGlass = true,
                                         tier = GlassTier.HERO_LENS,
                                         sharpDiagonals = false,
+                                        compensateParentTransform = true,
+                                        transformKey = posterTransformKey,
                                     )
                                 ShareCardStyle.FROSTED -> Modifier
                                     .fillMaxSize()
@@ -775,6 +784,8 @@ fun ShareCollageEditor(
                                         alwaysGlass = true,
                                         tier = GlassTier.HERO_LENS,
                                         sharpDiagonals = false,
+                                        compensateParentTransform = true,
+                                        transformKey = posterTransformKey,
                                     )
                                 ShareCardStyle.AMOLED -> Modifier
                                     .fillMaxSize()

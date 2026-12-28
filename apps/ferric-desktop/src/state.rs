@@ -626,88 +626,77 @@ fn resolved_track_thumb(track: &Track) -> Option<String> {
     None
 }
 
-fn is_bogus_album_label(raw: &str) -> bool {
-    let low = raw.trim().to_ascii_lowercase();
-    if low.is_empty() {
-        return true;
-    }
-    matches!(
-        low.as_str(),
-        "unknown album"
-            | "youtube music"
-            | "youtube music radio"
-            | "music video"
-            | "trending"
-            | "quick picks"
-            | "single"
-            | "singles"
-            | "discover"
-            | "radio"
-    ) || low.contains(" likes")
-        || low.contains(" views")
-        || low.contains(" plays")
-        || low.contains(" watching")
-        || low.contains(" subscribers")
-}
-
-/// Group all library tracks into visual Album cards with real cover artwork.
+/// Group library tracks into Spotify-accurate studio Album cards:
+/// excludes standalone singles/EPs/placeholders, merges `(Deluxe)`/`(Remastered)` editions,
+/// and keys by `(canonical_album, primary_artist)` so guest features never shatter an album.
 pub fn build_album_groups(tracks: &[Track]) -> Vec<CollectionGroup> {
-    let mut map: HashMap<String, (bool, CollectionGroup)> =
-        HashMap::with_capacity((tracks.len() / 4).max(8));
-    let mut key_buf = String::with_capacity(64);
+    let mut map: HashMap<(String, String), (CollectionGroup, std::collections::HashSet<String>)> =
+        HashMap::with_capacity((tracks.len() / 6).max(8));
     for track in tracks {
-        let raw_album = track.album.trim();
-        let (is_single, album_name) = if is_bogus_album_label(raw_album) {
-            let fallback = track.title.trim();
-            if fallback.is_empty() {
-                continue;
+        if ferric_core::text::is_single_release(&track.album, &track.title) {
+            continue;
+        }
+        let album_key = ferric_core::text::canonical_album_key(&track.album);
+        let album_display = ferric_core::text::clean_album_display(&track.album);
+        if album_key.is_empty() || album_display.is_empty() {
+            continue;
+        }
+        let primary_artist = {
+            let a = ferric_core::text::primary_artist_display(&track.artist);
+            if a.is_empty() {
+                "Unknown Artist".to_string()
+            } else {
+                a
             }
-            (true, fallback)
-        } else {
-            (false, raw_album)
         };
-        let artist_trimmed = track.artist.trim();
-        key_buf.clear();
-        key_buf.extend(album_name.chars().map(|c| c.to_ascii_lowercase()));
-        key_buf.push_str("::");
-        key_buf.extend(artist_trimmed.chars().map(|c| c.to_ascii_lowercase()));
+        let key = (album_key.clone(), primary_artist.to_lowercase());
+        let tk = ferric_core::text::canonical_title_key(&track.title);
+        let dedup_key = if tk.is_empty() { track.id.clone() } else { tk };
 
-        if let Some(entry) = map.get_mut(&key_buf) {
-            if entry.1.thumbnail_url.is_none() {
-                entry.1.thumbnail_url = resolved_track_thumb(track);
+        if let Some((group, seen)) = map.get_mut(&key) {
+            if album_display.len() < group.title.len() {
+                group.title = album_display;
             }
-            entry.1.tracks.push(track.clone());
+            if group.thumbnail_url.is_none() {
+                group.thumbnail_url = resolved_track_thumb(track);
+            }
+            if seen.insert(dedup_key) {
+                group.tracks.push(track.clone());
+            }
         } else {
-            let mut id = String::with_capacity(6 + album_name.len());
-            id.push_str("album:");
-            id.extend(album_name.chars().map(|c| c.to_ascii_lowercase()));
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(dedup_key);
+            let id = format!("album:{album_key}");
             map.insert(
-                key_buf.clone(),
+                key,
                 (
-                    is_single,
                     CollectionGroup {
                         id,
-                        title: album_name.to_string(),
-                        subtitle: track.artist.clone(),
+                        title: album_display,
+                        subtitle: primary_artist,
                         kind: YtmCardKind::Album,
                         thumbnail_url: resolved_track_thumb(track),
                         tracks: vec![track.clone()],
                     },
+                    seen,
                 ),
             );
         }
     }
+    let multi_count = map.values().filter(|(g, _)| g.tracks.len() >= 2).count();
     let mut out: Vec<CollectionGroup> = map
         .into_values()
-        .map(|(is_single, mut g)| {
+        .map(|(mut g, _)| {
             g.tracks.shrink_to_fit();
-            g.subtitle = if is_single && g.tracks.len() == 1 {
-                format!("{} · Single", g.subtitle)
+            let count = g.tracks.len();
+            g.subtitle = if count == 1 {
+                format!("{} · 1 song", g.subtitle)
             } else {
-                format!("{} · {} songs", g.subtitle, g.tracks.len())
+                format!("{} · {} songs", g.subtitle, count)
             };
             g
         })
+        .filter(|g| multi_count < 3 || g.tracks.len() >= 2)
         .collect();
     out.sort_by(|a, b| {
         b.tracks
@@ -719,51 +708,91 @@ pub fn build_album_groups(tracks: &[Track]) -> Vec<CollectionGroup> {
     out
 }
 
-/// Group all library tracks into circular Artist cards with real artwork.
+/// Group all library tracks into circular Artist cards with real artwork, splitting collaborative
+/// credits (`"Ariana Grande, Nicki Minaj"`, `"Kendrick Lamar & SZA"`) and stripping `"· Single"`
+/// noise just like Spotify.
 pub fn build_artist_groups(tracks: &[Track]) -> Vec<CollectionGroup> {
-    let mut map: HashMap<String, CollectionGroup> =
-        HashMap::with_capacity((tracks.len() / 4).max(8));
-    let mut key_buf = String::with_capacity(48);
+    let mut map: HashMap<
+        String,
+        (
+            CollectionGroup,
+            std::collections::HashSet<String>,
+            std::collections::HashSet<String>,
+        ),
+    > = HashMap::with_capacity((tracks.len() / 4).max(8));
     for track in tracks {
-        let trimmed = track.artist.trim();
-        let artist_name = if trimmed.is_empty() {
-            "Unknown Artist"
+        let mut artists = ferric_core::text::split_track_artists(&track.artist);
+        if artists.is_empty() {
+            artists.push("Unknown Artist".to_string());
+        }
+        let tk = ferric_core::text::canonical_title_key(&track.title);
+        let dedup_key = if tk.is_empty() { track.id.clone() } else { tk };
+        let studio_album = if ferric_core::text::is_single_release(&track.album, &track.title) {
+            None
         } else {
-            trimmed
+            let ak = ferric_core::text::canonical_album_key(&track.album);
+            (!ak.is_empty()).then_some(ak)
         };
-        key_buf.clear();
-        key_buf.extend(artist_name.chars().map(|c| c.to_ascii_lowercase()));
-        if let Some(entry) = map.get_mut(&key_buf) {
-            if entry.thumbnail_url.is_none() {
-                entry.thumbnail_url = resolved_track_thumb(track);
+        for artist_name in artists {
+            let key = artist_name.to_lowercase();
+            if let Some((group, seen_tracks, seen_albums)) = map.get_mut(&key) {
+                if group.thumbnail_url.is_none() {
+                    group.thumbnail_url = resolved_track_thumb(track);
+                }
+                if seen_tracks.insert(dedup_key.clone()) {
+                    group.tracks.push(track.clone());
+                }
+                if let Some(ref ak) = studio_album {
+                    seen_albums.insert(ak.clone());
+                }
+            } else {
+                let mut seen_tracks = std::collections::HashSet::new();
+                seen_tracks.insert(dedup_key.clone());
+                let mut seen_albums = std::collections::HashSet::new();
+                if let Some(ref ak) = studio_album {
+                    seen_albums.insert(ak.clone());
+                }
+                let id = format!("artist:{key}");
+                map.insert(
+                    key,
+                    (
+                        CollectionGroup {
+                            id,
+                            title: artist_name,
+                            subtitle: String::new(),
+                            kind: YtmCardKind::Artist,
+                            thumbnail_url: resolved_track_thumb(track),
+                            tracks: vec![track.clone()],
+                        },
+                        seen_tracks,
+                        seen_albums,
+                    ),
+                );
             }
-            entry.tracks.push(track.clone());
-        } else {
-            let mut id = String::with_capacity(7 + key_buf.len());
-            id.push_str("artist:");
-            id.push_str(&key_buf);
-            map.insert(
-                key_buf.clone(),
-                CollectionGroup {
-                    id,
-                    title: artist_name.to_string(),
-                    subtitle: String::new(),
-                    kind: YtmCardKind::Artist,
-                    thumbnail_url: resolved_track_thumb(track),
-                    tracks: vec![track.clone()],
-                },
-            );
         }
     }
-    let mut out: Vec<CollectionGroup> = map.into_values().collect();
-    for g in &mut out {
-        g.tracks.shrink_to_fit();
-        g.subtitle = if g.tracks.len() == 1 {
-            "1 song".to_string()
-        } else {
-            format!("{} songs", g.tracks.len())
-        };
-    }
+    let mut out: Vec<CollectionGroup> = map
+        .into_values()
+        .map(|(mut g, _, albums)| {
+            g.tracks.shrink_to_fit();
+            let songs = g.tracks.len();
+            let alb_cnt = albums.len();
+            g.subtitle = if alb_cnt > 0 {
+                format!(
+                    "{} {} · {} {}",
+                    songs,
+                    if songs == 1 { "song" } else { "songs" },
+                    alb_cnt,
+                    if alb_cnt == 1 { "album" } else { "albums" }
+                )
+            } else if songs == 1 {
+                "1 song".to_string()
+            } else {
+                format!("{songs} songs")
+            };
+            g
+        })
+        .collect();
     out.sort_by(|a, b| {
         b.tracks
             .len()

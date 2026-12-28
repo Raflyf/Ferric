@@ -104,12 +104,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
@@ -168,6 +170,7 @@ class FerricBackdropState(
     val graphicsLayer: GraphicsLayer,
 ) {
     var rootOffset: Offset = Offset.Zero
+    internal var sourceCoords: LayoutCoordinates? = null
     var hasRecorded by mutableStateOf(false)
     internal var recordedFlag: Boolean = false
     var isRecordingSource: Boolean = false
@@ -308,7 +311,10 @@ fun Modifier.ferricBackdropSource(
 ): Modifier =
     this
         .onGloballyPositioned { coords ->
-            if (enabled) backdrop.rootOffset = coords.positionInRoot()
+            if (enabled) {
+                backdrop.sourceCoords = coords
+                backdrop.rootOffset = coords.positionInRoot()
+            }
         }
         .drawWithContent {
             if (enabled) {
@@ -531,6 +537,13 @@ half4 main(float2 coord) {
 
 private class GlassCache {
     var elementOffset by mutableStateOf(Offset.Zero)
+    var lastCoords: LayoutCoordinates? = null
+    var lastUsedPoly: Boolean = false
+    val lastQuad: FloatArray = FloatArray(8) { Float.NaN }
+    val invMatrix: android.graphics.Matrix = android.graphics.Matrix()
+    val srcQuadBuf: FloatArray = FloatArray(8)
+    val dstQuadBuf: FloatArray = FloatArray(8)
+    val bgCornerBuf: FloatArray = FloatArray(8)
     var lastSize: IntSize = IntSize.Zero
     var lastPadPx: Int = -1
     var lastRadiusPx: Float = -1f
@@ -784,6 +797,8 @@ fun Modifier.ferricLiquidGlass(
     veilScale: Float = 0.76f,
     sharpDiagonals: Boolean = false,
     shapeOverride: RoundedCornerShape? = null,
+    compensateParentTransform: Boolean = false,
+    transformKey: Any? = null,
 ): Modifier = composed {
     val palette = LocalFerricPalette.current
     val backdrop = LocalBackdropState.current
@@ -905,6 +920,7 @@ fun Modifier.ferricLiquidGlass(
         .then(
             if (screenOffsetProvider == null) {
                 Modifier.onGloballyPositioned { coords ->
+                    cache.lastCoords = coords
                     cache.elementOffset = coords.positionInRoot()
                 }
             } else {
@@ -1007,6 +1023,13 @@ fun Modifier.ferricLiquidGlass(
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
             if (canLiveRefract) {
+                // Read transformKey inside draw scope so parent scale/rotation/3D-tilt slider drags
+                // immediately re-record the exact inverse-projected backdrop into glassLayer.
+                val observedTransformHash = transformKey?.hashCode() ?: 0
+                if (observedTransformHash == Int.MIN_VALUE && w < 0f) {
+                    drawContent()
+                    return@drawWithContent
+                }
                 val elementPos = screenOffsetProvider?.invoke() ?: cache.elementOffset
                 val dx = elementPos.x - activeBackdrop.rootOffset.x
                 val dy = elementPos.y - activeBackdrop.rootOffset.y
@@ -1015,10 +1038,75 @@ fun Modifier.ferricLiquidGlass(
                 val paddedW = (intSize.width + 2 * padPx).coerceAtLeast(1)
                 val paddedH = (intSize.height + 2 * padPx).coerceAtLeast(1)
 
-                val bMinX = (padF - dx + 2f).coerceIn(1f, paddedW - 2f)
-                val bMinY = (padF - dy + 2f).coerceIn(1f, paddedH - 2f)
-                val bMaxX = (padF - dx + activeBackdrop.contentSize.width.toFloat() - 2f).coerceIn(bMinX + 1f, paddedW - 1f)
-                val bMaxY = (padF - dy + activeBackdrop.contentSize.height.toFloat() - 2f).coerceIn(bMinY + 1f, paddedH - 1f)
+                var usePoly = false
+                var quadChanged = false
+                if (compensateParentTransform && screenOffsetProvider == null) {
+                    val childCoords = cache.lastCoords?.takeIf { it.isAttached }
+                    if (childCoords != null) {
+                        val srcCoords = activeBackdrop.sourceCoords?.takeIf { it.isAttached }
+                        val p0: Offset
+                        val p1: Offset
+                        val p2: Offset
+                        val p3: Offset
+                        if (srcCoords != null) {
+                            p0 = srcCoords.localPositionOf(childCoords, Offset(0f, 0f))
+                            p1 = srcCoords.localPositionOf(childCoords, Offset(w, 0f))
+                            p2 = srcCoords.localPositionOf(childCoords, Offset(w, h))
+                            p3 = srcCoords.localPositionOf(childCoords, Offset(0f, h))
+                        } else {
+                            val bgRoot = activeBackdrop.rootOffset
+                            p0 = childCoords.localToRoot(Offset(0f, 0f)) - bgRoot
+                            p1 = childCoords.localToRoot(Offset(w, 0f)) - bgRoot
+                            p2 = childCoords.localToRoot(Offset(w, h)) - bgRoot
+                            p3 = childCoords.localToRoot(Offset(0f, h)) - bgRoot
+                        }
+                        val srcQ = cache.srcQuadBuf
+                        srcQ[0] = p0.x; srcQ[1] = p0.y
+                        srcQ[2] = p1.x; srcQ[3] = p1.y
+                        srcQ[4] = p2.x; srcQ[5] = p2.y
+                        srcQ[6] = p3.x; srcQ[7] = p3.y
+                        val dstQ = cache.dstQuadBuf
+                        dstQ[0] = padF; dstQ[1] = padF
+                        dstQ[2] = padF + w; dstQ[3] = padF
+                        dstQ[4] = padF + w; dstQ[5] = padF + h
+                        dstQ[6] = padF; dstQ[7] = padF + h
+                        cache.invMatrix.reset()
+                        if (cache.invMatrix.setPolyToPoly(srcQ, 0, dstQ, 0, 4)) {
+                            usePoly = true
+                            for (k in 0 until 8) {
+                                val prev = cache.lastQuad[k]
+                                if (prev.isNaN() || abs(prev - srcQ[k]) > 0.35f) {
+                                    quadChanged = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val bMinX: Float
+                val bMinY: Float
+                val bMaxX: Float
+                val bMaxY: Float
+                if (usePoly) {
+                    val bgW = activeBackdrop.contentSize.width.toFloat()
+                    val bgH = activeBackdrop.contentSize.height.toFloat()
+                    val bgC = cache.bgCornerBuf
+                    bgC[0] = 0f; bgC[1] = 0f
+                    bgC[2] = bgW; bgC[3] = 0f
+                    bgC[4] = bgW; bgC[5] = bgH
+                    bgC[6] = 0f; bgC[7] = bgH
+                    cache.invMatrix.mapPoints(bgC)
+                    bMinX = (max(bgC[0], bgC[6]) + 2f).coerceIn(1f, paddedW - 2f)
+                    bMinY = (max(bgC[1], bgC[3]) + 2f).coerceIn(1f, paddedH - 2f)
+                    bMaxX = (min(bgC[2], bgC[4]) - 2f).coerceIn(bMinX + 1f, paddedW - 1f)
+                    bMaxY = (min(bgC[5], bgC[7]) - 2f).coerceIn(bMinY + 1f, paddedH - 1f)
+                } else {
+                    bMinX = (padF - dx + 2f).coerceIn(1f, paddedW - 2f)
+                    bMinY = (padF - dy + 2f).coerceIn(1f, paddedH - 2f)
+                    bMaxX = (padF - dx + activeBackdrop.contentSize.width.toFloat() - 2f).coerceIn(bMinX + 1f, paddedW - 1f)
+                    bMaxY = (padF - dy + activeBackdrop.contentSize.height.toFloat() - 2f).coerceIn(bMinY + 1f, paddedH - 1f)
+                }
 
                 val effectDirty = cache.cachedEffect == null ||
                     cache.lastSize != intSize ||
@@ -1085,12 +1173,16 @@ fun Modifier.ferricLiquidGlass(
 
                 val recordNeeded = effectDirty ||
                     cache.lastRecordedVersion != activeBackdrop.version ||
-                    abs(cache.lastDx - dx) > 0.5f ||
-                    abs(cache.lastDy - dy) > 0.5f
+                    cache.lastUsedPoly != usePoly ||
+                    (if (usePoly) quadChanged else (abs(cache.lastDx - dx) > 0.5f || abs(cache.lastDy - dy) > 0.5f))
                 if (recordNeeded) {
                     cache.lastRecordedVersion = activeBackdrop.version
+                    cache.lastUsedPoly = usePoly
                     cache.lastDx = dx
                     cache.lastDy = dy
+                    if (usePoly) {
+                        for (k in 0 until 8) cache.lastQuad[k] = cache.srcQuadBuf[k]
+                    }
                     glassLayer.clip = true
                     if (Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2) {
                         // API 31-32 HWUI (notably emulator/GLES drivers) can cache stale blur FBOs
@@ -1101,8 +1193,15 @@ fun Modifier.ferricLiquidGlass(
                     glassLayer.record(size = IntSize(paddedW, paddedH)) {
                         // Solid canvas anchor ensures blur & lens bezel sampling NEVER touch alpha=0 pixels.
                         drawRect(color = palette.canvas)
-                        translate(left = padF - dx, top = padF - dy) {
+                        if (usePoly) {
+                            drawContext.canvas.save()
+                            drawContext.canvas.nativeCanvas.concat(cache.invMatrix)
                             drawLayer(activeBackdrop.graphicsLayer)
+                            drawContext.canvas.restore()
+                        } else {
+                            translate(left = padF - dx, top = padF - dy) {
+                                drawLayer(activeBackdrop.graphicsLayer)
+                            }
                         }
                     }
                 }

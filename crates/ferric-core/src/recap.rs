@@ -1,3 +1,7 @@
+use crate::text::{
+    canonical_album_key, canonical_title_key, clean_album_display, is_single_release,
+    primary_artist_display,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -270,9 +274,13 @@ pub fn build_annual_recap(
         thumbnail_url: Option<String>,
         track_counts: HashMap<String, (u64, Option<String>)>,
     }
+    struct AlbumAccum {
+        stat: RecapAlbumStat,
+        distinct_tracks: HashSet<String>,
+    }
     let mut track_map: HashMap<String, RecapTrackStat> = HashMap::new();
     let mut artist_map: HashMap<String, ArtistAccum> = HashMap::new();
-    let mut album_map: HashMap<(String, String), RecapAlbumStat> = HashMap::new();
+    let mut album_map: HashMap<(String, String), AlbumAccum> = HashMap::new();
     let mut device_map: HashMap<String, (u64, u64)> = HashMap::new();
     let mut era_buckets: [Vec<(&RecapInputRow, usize)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
 
@@ -297,15 +305,24 @@ pub fn build_annual_recap(
         } else {
             row.title.trim()
         };
-        let clean_artist = row.artist.trim();
+        let clean_artist = primary_artist_display(&row.artist);
+        let artist_lower = clean_artist.to_lowercase();
         let clean_album = row.album.trim();
+        let title_key = canonical_title_key(clean_title);
 
+        // Merge identical tracks across Spotify/YTM/compilation variants using canonical `(title, primary_artist)`
+        // so playing the same song from two playlists counts as 1 track instead of inflating track/album totals.
+        let track_key = if clean_title != "Unknown Track" && !title_key.is_empty() && !artist_lower.is_empty() {
+            format!("{title_key}::{artist_lower}")
+        } else {
+            row.track_id.clone()
+        };
         let tr = track_map
-            .entry(row.track_id.clone())
+            .entry(track_key)
             .or_insert_with(|| RecapTrackStat {
                 track_id: row.track_id.clone(),
                 title: clean_title.to_string(),
-                artist: clean_artist.to_string(),
+                artist: clean_artist.clone(),
                 album: clean_album.to_string(),
                 thumbnail_url: row.thumbnail_url.clone(),
                 plays: 0,
@@ -322,9 +339,12 @@ pub fn build_annual_recap(
             tr.title = clean_title.to_string();
         }
         if tr.artist.is_empty() && !clean_artist.is_empty() {
-            tr.artist = clean_artist.to_string();
+            tr.artist = clean_artist.clone();
         }
-        if tr.album.is_empty() && !clean_album.is_empty() {
+        if (tr.album.is_empty() || is_single_release(&tr.album, &tr.title))
+            && !clean_album.is_empty()
+            && !is_single_release(clean_album, clean_title)
+        {
             tr.album = clean_album.to_string();
         }
         if row.played_at < tr.first_played_at {
@@ -334,17 +354,18 @@ pub fn build_annual_recap(
             tr.last_played_at = row.played_at;
         }
 
-        if !clean_artist.is_empty() {
-            let key = clean_artist.to_ascii_lowercase();
-            let entry = artist_map.entry(key).or_insert_with(|| ArtistAccum {
-                display: clean_artist.to_string(),
-                plays: 0,
-                listened_ms: 0,
-                monthly: [0; 12],
-                days: Vec::new(),
-                thumbnail_url: row.thumbnail_url.clone(),
-                track_counts: HashMap::new(),
-            });
+        if !artist_lower.is_empty() {
+            let entry = artist_map
+                .entry(artist_lower.clone())
+                .or_insert_with(|| ArtistAccum {
+                    display: clean_artist.clone(),
+                    plays: 0,
+                    listened_ms: 0,
+                    monthly: [0; 12],
+                    days: Vec::new(),
+                    thumbnail_url: row.thumbnail_url.clone(),
+                    track_counts: HashMap::new(),
+                });
             entry.plays = entry.plays.saturating_add(1);
             entry.listened_ms = entry.listened_ms.saturating_add(row.listened_ms);
             entry.monthly[m_idx] = entry.monthly[m_idx].saturating_add(1);
@@ -364,25 +385,37 @@ pub fn build_annual_recap(
             }
         }
 
-        let album_lower = clean_album.to_ascii_lowercase();
-        let is_generic_album = album_lower.is_empty()
-            || matches!(
-                album_lower.as_str(),
-                "single" | "youtube music" | "unknown album" | "unknown" | "spotify"
-            );
-        if !is_generic_album {
-            let key = (album_lower, clean_artist.to_ascii_lowercase());
-            let al = album_map.entry(key).or_insert_with(|| RecapAlbumStat {
-                album: clean_album.to_string(),
-                artist: clean_artist.to_string(),
-                thumbnail_url: row.thumbnail_url.clone(),
-                plays: 0,
-                listened_ms: 0,
-            });
-            al.plays = al.plays.saturating_add(1);
-            al.listened_ms = al.listened_ms.saturating_add(row.listened_ms);
-            if al.thumbnail_url.is_none() && row.thumbnail_url.is_some() {
-                al.thumbnail_url = row.thumbnail_url.clone();
+        // Spotify-aligned Album grouping: exclude standalone singles / EPs / placeholders, strip
+        // `(Deluxe)` / `(Remastered)` edition noise, and key by `(canonical_album, primary_artist)`
+        // so guest features never shatter a single studio album into multiple fragments.
+        if !is_single_release(clean_album, clean_title) {
+            let album_key = canonical_album_key(clean_album);
+            let album_display = clean_album_display(clean_album);
+            if !album_key.is_empty() {
+                let key = (album_key, artist_lower.clone());
+                let al = album_map.entry(key).or_insert_with(|| AlbumAccum {
+                    stat: RecapAlbumStat {
+                        album: album_display.clone(),
+                        artist: clean_artist.clone(),
+                        thumbnail_url: row.thumbnail_url.clone(),
+                        plays: 0,
+                        listened_ms: 0,
+                    },
+                    distinct_tracks: HashSet::new(),
+                });
+                al.stat.plays = al.stat.plays.saturating_add(1);
+                al.stat.listened_ms = al.stat.listened_ms.saturating_add(row.listened_ms);
+                if !title_key.is_empty() {
+                    al.distinct_tracks.insert(title_key.clone());
+                } else {
+                    al.distinct_tracks.insert(row.track_id.clone());
+                }
+                if album_display.len() < al.stat.album.len() && !album_display.is_empty() {
+                    al.stat.album = album_display;
+                }
+                if al.stat.thumbnail_url.is_none() && row.thumbnail_url.is_some() {
+                    al.stat.thumbnail_url = row.thumbnail_url.clone();
+                }
             }
         }
 
@@ -450,7 +483,23 @@ pub fn build_annual_recap(
 
     let unique_tracks = track_map.len() as u64;
     let unique_artists = artist_map.len() as u64;
-    let unique_albums = album_map.len() as u64;
+    // Spotify Wrapped album qualification: count real multi-track studio albums explored (>=2
+    // distinct tracks) so shuffling 100 songs from playlists never inflates album count to ~100.
+    // Fall back gracefully on tiny histories where no album has 2+ tracks yet.
+    let multi_track_album_count = album_map
+        .values()
+        .filter(|a| a.distinct_tracks.len() >= 2)
+        .count() as u64;
+    let repeated_album_count = album_map.values().filter(|a| a.stat.plays >= 2).count() as u64;
+    let unique_albums = if multi_track_album_count > 0 {
+        multi_track_album_count
+    } else if repeated_album_count > 0 {
+        repeated_album_count
+    } else if total_plays <= 5 {
+        album_map.len() as u64
+    } else {
+        0
+    };
 
     let repeat_plays: u64 = track_map
         .values()
@@ -501,13 +550,33 @@ pub fn build_annual_recap(
     });
     top_artists.truncate(5);
 
-    let mut top_albums: Vec<RecapAlbumStat> = album_map.into_values().collect();
-    top_albums.sort_by(|a, b| {
-        b.plays
-            .cmp(&a.plays)
-            .then_with(|| b.listened_ms.cmp(&a.listened_ms))
-            .then_with(|| a.album.cmp(&b.album))
+    let mut scored_albums: Vec<(bool, u64, RecapAlbumStat)> = album_map
+        .into_values()
+        .filter(|a| {
+            a.distinct_tracks.len() >= 2
+                || (multi_track_album_count < 5 && (a.stat.plays >= 2 || total_plays <= 5))
+        })
+        .map(|a| {
+            let distinct = a.distinct_tracks.len().max(1) as u64;
+            let is_multi = distinct >= 2;
+            let album_score = distinct.saturating_mul(
+                a.stat
+                    .plays
+                    .saturating_mul(2)
+                    .saturating_add(a.stat.listened_ms / 120_000),
+            );
+            (is_multi, album_score, a.stat)
+        })
+        .collect();
+    scored_albums.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.plays.cmp(&a.2.plays))
+            .then_with(|| b.2.listened_ms.cmp(&a.2.listened_ms))
+            .then_with(|| a.2.album.cmp(&b.2.album))
     });
+    let mut top_albums: Vec<RecapAlbumStat> =
+        scored_albums.into_iter().map(|(_, _, s)| s).collect();
     top_albums.truncate(5);
 
     let mut device_mix: Vec<RecapDeviceStat> = device_map
@@ -545,11 +614,11 @@ pub fn build_annual_recap(
             if fallback_thumb.is_none() && row.thumbnail_url.is_some() {
                 fallback_thumb = row.thumbnail_url.as_deref();
             }
-            let artist = row.artist.trim();
+            let artist = primary_artist_display(&row.artist);
             if !artist.is_empty() {
                 let entry = a_cnt
-                    .entry(artist.to_ascii_lowercase())
-                    .or_insert_with(|| (artist.to_string(), 0));
+                    .entry(artist.to_lowercase())
+                    .or_insert_with(|| (artist.clone(), 0));
                 entry.1 = entry.1.saturating_add(1);
             }
             let title = row.title.trim();
@@ -558,13 +627,13 @@ pub fn build_annual_recap(
                     (
                         0,
                         row.track_id.as_str(),
-                        artist,
+                        row.artist.as_str(),
                         row.thumbnail_url.as_deref(),
                     )
                 });
                 te.0 = te.0.saturating_add(1);
-                if te.2.is_empty() && !artist.is_empty() {
-                    te.2 = artist;
+                if te.2.is_empty() && !row.artist.trim().is_empty() {
+                    te.2 = row.artist.as_str();
                 }
                 if te.3.is_none() && row.thumbnail_url.is_some() {
                     te.3 = row.thumbnail_url.as_deref();
@@ -832,5 +901,63 @@ mod tests {
         assert_eq!(recap.device_mix.len(), 2);
         assert_eq!(recap.persona_name, "Night Owl");
         assert_eq!(recap.available_years, vec![2026, 2025]);
+    }
+
+    #[test]
+    fn build_annual_recap_excludes_singles_merges_deluxe_and_splits_collabs() {
+        let mk = |tid: &str, title: &str, artist: &str, album: &str, ts: i64| RecapInputRow {
+            track_id: tid.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            thumbnail_url: None,
+            device_id: "android".to_string(),
+            played_at: ts,
+            listened_ms: 180_000,
+        };
+        let rows = vec![
+            // Same studio album split across standard + Deluxe + featured guest -> must merge into 1 album
+            mk("a1", "Into You", "Ariana Grande", "Dangerous Woman", 1_770_000_000),
+            mk(
+                "a2",
+                "Side To Side",
+                "Ariana Grande, Nicki Minaj",
+                "Dangerous Woman (Deluxe)",
+                1_770_000_300,
+            ),
+            // Same song played from two sources -> must dedup into 1 track with 2 plays
+            mk("d1", "Dandelions", "Ruth B.", "Safe Haven", 1_770_000_600),
+            mk("d2", "Dandelions", "Ruth B.", "Simping Songs", 1_770_000_900),
+            // Standalone singles & YTM placeholders -> must NOT count as studio albums
+            mk("s1", "Attention", "Charlie Puth", "Attention", 1_770_001_200),
+            mk(
+                "s2",
+                "Calling All My Lovelies",
+                "Bruno Mars · Single",
+                "YouTube Music",
+                1_770_001_500,
+            ),
+            mk(
+                "s3",
+                "goodbye to love",
+                "Rex Orange County",
+                "hate this city / goodbye to love",
+                1_770_001_800,
+            ),
+            // Single stray track from another album -> should not inflate qualified multi-track unique_albums
+            mk("x1", "Save Your Tears", "The Weeknd", "After Hours", 1_770_002_100),
+        ];
+        let recap = build_annual_recap(&rows, 2026, 1_798_243_200, 0);
+        // 7 distinct songs (d1 & d2 merged)
+        assert_eq!(recap.unique_tracks, 7);
+        // Only 1 qualified multi-track studio album ("Dangerous Woman")
+        assert_eq!(recap.unique_albums, 1);
+        assert_eq!(recap.top_albums[0].album, "Dangerous Woman");
+        assert_eq!(recap.top_albums[0].artist, "Ariana Grande");
+        assert_eq!(recap.top_albums[0].plays, 2);
+        // "Bruno Mars · Single" cleaned to "Bruno Mars" and Ariana Grande collabs merged (2 plays)
+        assert!(recap.top_artists.iter().any(|a| a.artist == "Ariana Grande" && a.plays == 2));
+        assert!(recap.top_artists.iter().all(|a| !a.artist.contains("Single")));
+        assert!(recap.top_tracks.iter().any(|t| t.title == "Dandelions" && t.plays == 2));
     }
 }

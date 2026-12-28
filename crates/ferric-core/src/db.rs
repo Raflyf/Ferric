@@ -2047,59 +2047,67 @@ impl LibraryDb {
     }
 
     pub fn list_album_tracks(&self, album: &str, artist: Option<&str>) -> CoreResult<Vec<Track>> {
+        let target_album = crate::text::canonical_album_key(album);
+        let target_artist = artist
+            .map(crate::text::primary_artist_display)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase());
+        if target_album.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all = self.list_tracks("")?;
         let mut out = Vec::new();
-        if let Some(artist_name) = artist.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut stmt = self.conn.prepare(
-                r#"
-                SELECT
-                    id, title, artist, album, duration_ms, file_path, source,
-                    codec, sample_rate, bit_depth, bitrate_kbps, isrc,
-                    spotify_id, youtube_video_id, replay_gain_db, liked, thumbnail_url
-                FROM tracks
-                WHERE album = ?1 COLLATE NOCASE AND artist = ?2 COLLATE NOCASE
-                ORDER BY title COLLATE NOCASE ASC
-                "#,
-            )?;
-            for item in stmt.query_map(params![album, artist_name], row_to_track)? {
-                out.push(item?);
+        let mut seen_titles = std::collections::HashSet::new();
+        for t in all {
+            if crate::text::is_single_release(&t.album, &t.title) {
+                continue;
             }
-        } else {
-            let mut stmt = self.conn.prepare(
-                r#"
-                SELECT
-                    id, title, artist, album, duration_ms, file_path, source,
-                    codec, sample_rate, bit_depth, bitrate_kbps, isrc,
-                    spotify_id, youtube_video_id, replay_gain_db, liked, thumbnail_url
-                FROM tracks
-                WHERE album = ?1 COLLATE NOCASE
-                ORDER BY title COLLATE NOCASE ASC
-                "#,
-            )?;
-            for item in stmt.query_map([album], row_to_track)? {
-                out.push(item?);
+            if crate::text::canonical_album_key(&t.album) != target_album {
+                continue;
+            }
+            if let Some(ref want_art) = target_artist {
+                let prim = crate::text::primary_artist_display(&t.artist).to_lowercase();
+                if prim != *want_art {
+                    continue;
+                }
+            }
+            let tk = crate::text::canonical_title_key(&t.title);
+            let dedup_key = if tk.is_empty() { t.id.clone() } else { tk };
+            if seen_titles.insert(dedup_key) {
+                out.push(t);
             }
         }
+        out.sort_by(|a, b| crate::text::cmp_ascii_icase(&a.title, &b.title));
         out.shrink_to_fit();
         Ok(out)
     }
 
     pub fn list_artist_tracks(&self, artist: &str) -> CoreResult<Vec<Track>> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT
-                id, title, artist, album, duration_ms, file_path, source,
-                codec, sample_rate, bit_depth, bitrate_kbps, isrc,
-                spotify_id, youtube_video_id, replay_gain_db, liked, thumbnail_url
-            FROM tracks
-            WHERE artist = ?1 COLLATE NOCASE
-            ORDER BY album COLLATE NOCASE ASC, title COLLATE NOCASE ASC
-            "#,
-        )?;
-        let rows = stmt.query_map([artist], row_to_track)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
+        let target = crate::text::clean_artist_display(artist).to_lowercase();
+        if target.is_empty() {
+            return Ok(Vec::new());
         }
+        let all = self.list_tracks("")?;
+        let mut out = Vec::new();
+        let mut seen_titles = std::collections::HashSet::new();
+        for t in all {
+            let matched = crate::text::split_track_artists(&t.artist)
+                .iter()
+                .any(|a| a.to_lowercase() == target)
+                || crate::text::clean_artist_display(&t.artist).to_lowercase() == target;
+            if !matched {
+                continue;
+            }
+            let tk = crate::text::canonical_title_key(&t.title);
+            let dedup_key = if tk.is_empty() { t.id.clone() } else { tk };
+            if seen_titles.insert(dedup_key) {
+                out.push(t);
+            }
+        }
+        out.sort_by(|a, b| {
+            crate::text::cmp_ascii_icase(&a.album, &b.album)
+                .then_with(|| crate::text::cmp_ascii_icase(&a.title, &b.title))
+        });
         out.shrink_to_fit();
         Ok(out)
     }
@@ -3500,18 +3508,32 @@ impl LibraryDb {
             }
         }
 
-        let mut top_artists = Vec::with_capacity(10);
+        let mut artist_counts: HashMap<String, (String, u64)> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT artist, COUNT(*) AS cnt FROM play_history WHERE artist != '' GROUP BY artist ORDER BY cnt DESC, artist COLLATE NOCASE ASC LIMIT 10",
+                "SELECT artist, COUNT(*) AS cnt FROM play_history WHERE artist != '' GROUP BY artist",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
             })?;
             for row in rows {
-                top_artists.push(row?);
+                let (raw_artist, cnt) = row?;
+                let norm = crate::text::primary_artist_display(&raw_artist);
+                if norm.is_empty() {
+                    continue;
+                }
+                let entry = artist_counts
+                    .entry(norm.to_lowercase())
+                    .or_insert_with(|| (norm, 0));
+                entry.1 = entry.1.saturating_add(cnt);
             }
         }
+        let mut top_artists: Vec<(String, u64)> = artist_counts.into_values().collect();
+        top_artists.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| crate::text::cmp_ascii_icase(&a.0, &b.0))
+        });
+        top_artists.truncate(10);
 
         let mut top_track_ids = Vec::with_capacity(10);
         {

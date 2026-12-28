@@ -312,7 +312,10 @@ pub fn build_annual_recap(
 
         // Merge identical tracks across Spotify/YTM/compilation variants using canonical `(title, primary_artist)`
         // so playing the same song from two playlists counts as 1 track instead of inflating track/album totals.
-        let track_key = if clean_title != "Unknown Track" && !title_key.is_empty() && !artist_lower.is_empty() {
+        let track_key = if clean_title != "Unknown Track"
+            && !title_key.is_empty()
+            && !artist_lower.is_empty()
+        {
             format!("{title_key}::{artist_lower}")
         } else {
             row.track_id.clone()
@@ -392,7 +395,7 @@ pub fn build_annual_recap(
             let album_key = canonical_album_key(clean_album);
             let album_display = clean_album_display(clean_album);
             if !album_key.is_empty() {
-                let key = (album_key, artist_lower.clone());
+                let key = (album_key, artist_lower);
                 let al = album_map.entry(key).or_insert_with(|| AlbumAccum {
                     stat: RecapAlbumStat {
                         album: album_display.clone(),
@@ -406,7 +409,7 @@ pub fn build_annual_recap(
                 al.stat.plays = al.stat.plays.saturating_add(1);
                 al.stat.listened_ms = al.stat.listened_ms.saturating_add(row.listened_ms);
                 if !title_key.is_empty() {
-                    al.distinct_tracks.insert(title_key.clone());
+                    al.distinct_tracks.insert(title_key);
                 } else {
                     al.distinct_tracks.insert(row.track_id.clone());
                 }
@@ -917,7 +920,13 @@ mod tests {
         };
         let rows = vec![
             // Same studio album split across standard + Deluxe + featured guest -> must merge into 1 album
-            mk("a1", "Into You", "Ariana Grande", "Dangerous Woman", 1_770_000_000),
+            mk(
+                "a1",
+                "Into You",
+                "Ariana Grande",
+                "Dangerous Woman",
+                1_770_000_000,
+            ),
             mk(
                 "a2",
                 "Side To Side",
@@ -927,9 +936,21 @@ mod tests {
             ),
             // Same song played from two sources -> must dedup into 1 track with 2 plays
             mk("d1", "Dandelions", "Ruth B.", "Safe Haven", 1_770_000_600),
-            mk("d2", "Dandelions", "Ruth B.", "Simping Songs", 1_770_000_900),
+            mk(
+                "d2",
+                "Dandelions",
+                "Ruth B.",
+                "Simping Songs",
+                1_770_000_900,
+            ),
             // Standalone singles & YTM placeholders -> must NOT count as studio albums
-            mk("s1", "Attention", "Charlie Puth", "Attention", 1_770_001_200),
+            mk(
+                "s1",
+                "Attention",
+                "Charlie Puth",
+                "Attention",
+                1_770_001_200,
+            ),
             mk(
                 "s2",
                 "Calling All My Lovelies",
@@ -945,7 +966,13 @@ mod tests {
                 1_770_001_800,
             ),
             // Single stray track from another album -> should not inflate qualified multi-track unique_albums
-            mk("x1", "Save Your Tears", "The Weeknd", "After Hours", 1_770_002_100),
+            mk(
+                "x1",
+                "Save Your Tears",
+                "The Weeknd",
+                "After Hours",
+                1_770_002_100,
+            ),
         ];
         let recap = build_annual_recap(&rows, 2026, 1_798_243_200, 0);
         // 7 distinct songs (d1 & d2 merged)
@@ -956,8 +983,23 @@ mod tests {
         assert_eq!(recap.top_albums[0].artist, "Ariana Grande");
         assert_eq!(recap.top_albums[0].plays, 2);
         // "Bruno Mars · Single" cleaned to "Bruno Mars" and Ariana Grande collabs merged (2 plays)
-        assert!(recap.top_artists.iter().any(|a| a.artist == "Ariana Grande" && a.plays == 2));
-        assert!(recap.top_artists.iter().all(|a| !a.artist.contains("Single")));
-        assert!(recap.top_tracks.iter().any(|t| t.title == "Dandelions" && t.plays == 2));
+        assert!(
+            recap
+                .top_artists
+                .iter()
+                .any(|a| a.artist == "Ariana Grande" && a.plays == 2)
+        );
+        assert!(
+            recap
+                .top_artists
+                .iter()
+                .all(|a| !a.artist.contains("Single"))
+        );
+        assert!(
+            recap
+                .top_tracks
+                .iter()
+                .any(|t| t.title == "Dandelions" && t.plays == 2)
+        );
     }
 }

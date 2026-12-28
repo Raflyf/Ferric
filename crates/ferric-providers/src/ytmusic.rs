@@ -5136,7 +5136,7 @@ fn compact_match_text(norm: &str) -> String {
 }
 
 fn has_non_ascii_script(s: &str) -> bool {
-    s.chars().any(|c| !c.is_ascii())
+    !s.is_ascii()
 }
 
 const HARD_VARIANT_TAGS: &[&str] = &[

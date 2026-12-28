@@ -386,9 +386,15 @@ mod tests {
             "hate this city / goodbye to love",
             "goodbye to love"
         ));
-        assert!(is_single_release("YouTube Music", "Calling All My Lovelies"));
+        assert!(is_single_release(
+            "YouTube Music",
+            "Calling All My Lovelies"
+        ));
         assert!(!is_single_release("Safe Haven", "Dandelions"));
-        assert!(!is_single_release("Dunia Batas", "Untuk Perempuan Yang Sedang Di Pelukan"));
+        assert!(!is_single_release(
+            "Dunia Batas",
+            "Untuk Perempuan Yang Sedang Di Pelukan"
+        ));
     }
 
     #[test]

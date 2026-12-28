@@ -6474,6 +6474,7 @@ impl Widget for FerricBgPreview {
 }
 
 impl FerricBgPreviewRef {
+    #[allow(clippy::too_many_arguments)]
     pub fn set_preview(
         &self,
         cx: &mut Cx,
@@ -6798,6 +6799,7 @@ impl Widget for FerricCustomBackdrop {
 }
 
 impl FerricCustomBackdropRef {
+    #[allow(clippy::too_many_arguments)]
     pub fn set_backdrop_state(
         &self,
         cx: &mut Cx,
@@ -6821,6 +6823,7 @@ impl FerricCustomBackdropRef {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_custom_bg_texture(
         &self,
         cx: &mut Cx,
@@ -7177,6 +7180,7 @@ impl Widget for FerricGlassStage {
 }
 
 impl FerricGlassStageRef {
+    #[allow(clippy::too_many_arguments)]
     pub fn set_capture_state(
         &self,
         cx: &mut Cx,
@@ -7202,6 +7206,7 @@ impl FerricGlassStageRef {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_custom_bg_texture(
         &self,
         cx: &mut Cx,

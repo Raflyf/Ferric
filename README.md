@@ -5,7 +5,7 @@
 <h1 align="center">Ferric</h1>
 <p align="center">
   <strong>Local-first music player for Windows and Android forged on a shared Rust audio core.</strong><br>
-  Lossless local playback, two-way Spotify &amp; YouTube Music sync, OpenSubsonic servers, optical Liquid Glass UI, Share Studio exports, and E2EE cross-device Connect.
+  Lossless local playback, two-way Spotify &amp; YouTube Music sync, OpenSubsonic servers, iOS 26-style Liquid Glass UI &amp; custom photo backdrops, Ferric Social &amp; Jam, Year in Sound Recap, 3D Share Studio, and E2EE cross-device Connect.
 </p>
 
 <p align="center">
@@ -75,23 +75,27 @@ Ferric pairs a native DirectX 11 desktop client (`makepad-widgets`) and a Jetpac
         <li><strong>Format Coverage:</strong> Lossless &amp; compressed decoding for <code>FLAC</code>, <code>MP3</code>, <code>AAC</code>/<code>M4A</code>, <code>ALAC</code>, <code>Opus</code>, <code>Ogg Vorbis</code>, <code>WAV</code>, and <code>AIFF</code>.</li>
         <li><strong>10-Band EQ &amp; AutoEq:</strong> Real-time frequency response curve plot, searchable headphone profiles, APO preset import/export, preamp trim, playback speed, and loudness normalization (<code>REPLAYGAIN_TRACK_GAIN</code> + YouTube Music <code>loudnessDb</code>).</li>
       </ul>
-      <h3>Optical Liquid Glass &amp; Widgets</h3>
+      <h3>Optical Liquid Glass, Backdrops &amp; Ambient FX</h3>
       <ul>
-        <li><strong>Crystal Lens Refraction:</strong> Single-pass 1:1 AGSL <code>RenderEffect</code> refraction with symmetrical chromatic dispersion, frosted crystal panels, and adaptive cover-derived tinting across <code>AuroraBackdrop</code>.</li>
+        <li><strong>Unified Crystal Refraction:</strong> Pure achromatic full-dome Liquid Glass refraction across both Windows Desktop (DirectX 11) and Android (1:1 GPU pre-blur + zero-FBO AGSL shaders on Android 13+, with automatic frosted glass fallback on Android 9–12).</li>
+        <li><strong>Custom Photo Backdrops &amp; Adaptive Themes:</strong> Use your own photo behind Liquid Glass on Windows and Android with live zoom, pan, dim, and blur framing, alongside cover-derived adaptive palettes, AMOLED Black, Warm Cream, and Native Windows Acrylic.</li>
+        <li><strong>Seasonal Ambient Particles:</strong> 7 native-VSync ambient effects (<code>Snowfall</code>, <code>Sakura Petals</code>, <code>Autumn Maple</code>, <code>Shooting Stars</code>, <code>Fireflies</code>, <code>Gentle Rain</code>, <code>Soft Bokeh</code>) with calendar-aware auto mode, interactive UI ledge accumulation, and tap/cursor scatter.</li>
         <li><strong>Reconfigurable Android Widgets:</strong> Small, Medium, and Large home widgets supporting <code>Glass</code>, <code>Clear glass</code>, <code>Dark</code>, <code>Light</code>, and cover-synced palettes with persistent last-played continuity.</li>
       </ul>
     </td>
     <td valign="top" width="50%">
       <h3>Accounts, Library &amp; Smart Radio</h3>
       <ul>
-        <li><strong>Two-Way Cloud Sync:</strong> Sign in once to synchronize Liked Songs, create/rename/delete playlists, and keep changes mirrored across Spotify (Free &amp; Premium) and YouTube Music.</li>
-        <li><strong>Self-Hosted &amp; Local Libraries:</strong> Full OpenSubsonic / Navidrome streaming plus SQLite-indexed local music folders with zero-allocation instant search.</li>
-        <li><strong>Personalized Up Next:</strong> Habit-weighted Radio sequencing with locale cohesion, recent-track cooldowns, and single-track autoplay continuation.</li>
+        <li><strong>Two-Way Cloud Sync:</strong> Sign in once to synchronize Liked Songs, create/rename/delete playlists, and keep changes mirrored across Spotify (Free &amp; Premium) and YouTube Music, with seamless background token renewal.</li>
+        <li><strong>Self-Hosted &amp; Local Libraries:</strong> Full OpenSubsonic / Navidrome streaming plus SQLite-indexed local music folders with zero-allocation instant search and normalized album/artist grouping.</li>
+        <li><strong>Personalized Up Next:</strong> Habit-weighted Radio sequencing with strict studio track matching, locale cohesion, recent-track cooldowns, and single-track autoplay continuation.</li>
       </ul>
-      <h3>Share Studio &amp; Ferric Connect</h3>
+      <h3>Social, Year in Sound, Share Studio &amp; Connect</h3>
       <ul>
-        <li><strong>Photo, Video &amp; Poster Creation:</strong> Export crystal <code>PNG</code> lyric cards, beat-synced <code>H.264/AAC MP4</code> lyric clips (<code>9:16</code> &amp; <code>1:1</code> with real-time waveform scrubber and verse chips), and multi-card 3D Posters with optional on-device subject depth layering.</li>
-        <li><strong>Ferric Connect (E2EE):</strong> Bidirectional queue, like, and live speaker handoff between Windows and Android via LAN discovery or ChaCha20-Poly1305 encrypted WebSocket relay with 1-click TOFU Device Approval (X25519 per-device key isolation) and QR pairing / scanning.</li>
+        <li><strong>Ferric Social &amp; Jam:</strong> Public <code>@handle</code> profiles, live Friend Activity (<em>Listening Now</em>) with 1-tap Play Along, DMs &amp; group chats with Song Drops, <strong>Ferric Blend</strong> taste mixes, and synchronized <strong>Ferric Jam</strong> rooms.</li>
+        <li><strong>Year in Sound (Annual Recap):</strong> Cinematic multi-slide listening recap with interactive Top Song Quiz, monthly listening charts, Sound Eras, Wrapped Club, Streaks, portable backup, and <code>1080x1920</code> PNG Recap Poster export.</li>
+        <li><strong>3D Share Studio:</strong> Export crystal <code>PNG</code> lyric cards, beat-synced <code>H.264/AAC MP4</code> lyric clips (<code>9:16</code> &amp; <code>1:1</code>), and multi-card 3D Posters with perspective tilt/rotation, 8 responsive templates, 9 editorial overlays, and on-device <em>Behind Subject</em> depth layering.</li>
+        <li><strong>Ferric Connect (E2EE):</strong> Bidirectional queue, like, and live speaker handoff between Windows and Android via LAN discovery or ChaCha20-Poly1305 encrypted WebSocket relay with 1-click TOFU Device Approval and QR pairing.</li>
       </ul>
     </td>
   </tr>
@@ -118,7 +122,7 @@ Ferric isolates platform rendering from core audio, networking, and persistence 
 | `crates/ferric-providers` | Spotify &amp; YouTube Music clients, OpenSubsonic, `LRCLIB`, local folder scanner, release updater |
 | `crates/ferric-sync` | LAN beacon + ChaCha20-Poly1305 E2EE relay transport, Reed-Solomon QR pairing, playback clock skew normalization |
 | `crates/ferric-controller` | Cross-platform playback orchestration, Radio &amp; Up Next sequencing, Connect handoff, offline download manager |
-| `crates/ferric-mobile-ffi` | UniFFI bindings bridging `ferric-controller` to Kotlin (`16 KB` ELF page-aligned for `arm64-v8a`, `armeabi-v7a`, `x86_64`) |
+| `crates/ferric-mobile-ffi` | UniFFI bindings bridging `ferric-controller` to Kotlin (`16 KB` ELF page-aligned for `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `x86`) |
 
 ## Download
 
@@ -127,7 +131,7 @@ Ferric isolates platform rendering from core audio, networking, and persistence 
 | **Windows Installer** | `v0.1.5` | [ferricsetup-v0.1.5.msi](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/ferricsetup-v0.1.5.msi>) | Per-user MSI installer (no admin required) |
 | **Windows Portable** | `v0.1.5` | [Ferric-v0.1.5-windows-x86_64.zip](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/Ferric-v0.1.5-windows-x86_64.zip>) | Standalone portable archive |
 | **Android (`arm64-v8a`)** | `v0.1.5` | [ferric-v0.1.5-android-arm64-v8a.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/ferric-v0.1.5-android-arm64-v8a.apk>) | Recommended for modern 64-bit ARM devices |
-| **Android (Universal)** | `v0.1.5` | [ferric-v0.1.5-android-universal.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/ferric-v0.1.5-android-universal.apk>) | Bundles `arm64-v8a`, `armeabi-v7a`, and `x86_64` |
+| **Android (Universal)** | `v0.1.5` | [ferric-v0.1.5-android-universal.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/ferric-v0.1.5-android-universal.apk>) | Bundles `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `x86` |
 
 Every release includes a unified CI-generated `SHA256SUMS.txt` manifest: [Ferric v0.1.5](<https://github.com/Raflyf/Ferric/releases/tag/v0.1.5>) &middot; [All Releases](<https://github.com/Raflyf/Ferric/releases>) &middot; [Issue Tracker](<https://github.com/Raflyf/Ferric/issues>).
 
@@ -136,8 +140,8 @@ Every release includes a unified CI-generated `SHA256SUMS.txt` manifest: [Ferric
 | Component | Windows Desktop | Android |
 | :--- | :--- | :--- |
 | **OS Version** | Windows 10 or Windows 11 (Native Acrylic optimized for Windows 11) | Android 9.0 (API 28) or higher (AGSL optics enabled on Android 13+) |
-| **CPU Architecture** | 64-bit (`x86_64`) | `arm64-v8a`, `armeabi-v7a`, or `x86_64` |
-| **Graphics / UI** | DirectX 11 compatible GPU | OpenGL ES / Jetpack Compose (`RenderEffect` on API 33+) |
+| **CPU Architecture** | 64-bit (`x86_64`) | `arm64-v8a`, `armeabi-v7a`, `x86_64`, or `x86` |
+| **Graphics / UI** | DirectX 11 compatible GPU (Liquid Glass refraction &amp; seasonal shaders) | OpenGL ES / Jetpack Compose (full-dome AGSL on API 33+, frosted fallback on API 28–32) |
 | **Audio Output** | Windows Audio (`WASAPI`) | Android Audio (`Oboe` / `AudioTrack`) |
 | **Account Sign-In** | Microsoft Edge WebView2 Runtime (built into Windows 11) | Android System WebView |
 | **Privileges** | Standard user account (per-user install) | Standard APK install permission |

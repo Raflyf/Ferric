@@ -5110,6 +5110,35 @@ fn strip_feat_segments(raw: &str) -> String {
     normalize_match_text(base)
 }
 
+/// Strip parenthetical/bracketed cast or role annotations from artist names, e.g.
+/// `"3年E組うた担(渚&茅野&業&磯貝&前原)"` -> `"3年E組うた担"`.
+fn strip_artist_parentheticals(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth: usize = 0;
+    for ch in raw.chars() {
+        match ch {
+            '(' | '（' | '[' | '【' => depth += 1,
+            ')' | '）' | ']' | '】' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        raw.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn compact_match_text(norm: &str) -> String {
+    norm.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn has_non_ascii_script(s: &str) -> bool {
+    s.chars().any(|c| !c.is_ascii())
+}
+
 const HARD_VARIANT_TAGS: &[&str] = &[
     "remix",
     "live",
@@ -5187,6 +5216,8 @@ fn select_best_matching_video_id_scored(
 ) -> Option<(i32, String)> {
     let norm_t = normalize_match_text(target_title);
     let core_t = strip_feat_segments(target_title);
+    let compact_t = compact_match_text(&core_t);
+    let title_non_ascii = has_non_ascii_script(&norm_t);
     let mut title_tokens: Vec<&str> = core_t
         .split_whitespace()
         .filter(|w| w.len() >= 2 && *w != "the" && *w != "and")
@@ -5194,12 +5225,16 @@ fn select_best_matching_video_id_scored(
     if title_tokens.is_empty() {
         title_tokens = core_t.split_whitespace().collect();
     }
-    let norm_a = normalize_match_text(target_artist);
-    let primary_a = target_artist
-        .split([',', '&', '×', ';'])
+    let clean_artist_raw = strip_artist_parentheticals(target_artist);
+    let norm_a = normalize_match_text(&clean_artist_raw);
+    let primary_a = clean_artist_raw
+        .split([',', '&', '×', ';', '、'])
         .next()
         .map(normalize_match_text)
-        .unwrap_or_default();
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| norm_a.clone());
+    let compact_primary_a = compact_match_text(&primary_a);
+    let artist_non_ascii = has_non_ascii_script(&primary_a);
     let mut artist_tokens: Vec<&str> = primary_a
         .split_whitespace()
         .filter(|w| w.len() >= 2 && *w != "the" && *w != "and" && *w != "feat" && *w != "ft")
@@ -5230,21 +5265,38 @@ fn select_best_matching_video_id_scored(
 
         let c_title = normalize_match_text(&cand.title);
         let c_core = strip_feat_segments(&cand.title);
-        let c_artist = normalize_match_text(&cand.artist);
+        let c_compact_core = compact_match_text(&c_core);
+        let c_artist = normalize_match_text(&strip_artist_parentheticals(&cand.artist));
+        let c_compact_artist = compact_match_text(&c_artist);
         let c_album = normalize_match_text(&cand.album);
         let c_meta = format!("{c_title} {c_album}");
 
         let mut score: i32 = (candidates.len().saturating_sub(rank) as i32).min(12) * 2;
 
         // 1. Strict Title fidelity gate: NEVER pick a completely different song title
+        let mut strong_title_match = false;
         if !norm_t.is_empty() {
             let mut title_matched = false;
             if c_title == norm_t {
                 score += 110;
                 title_matched = true;
+                strong_title_match = true;
             } else if !core_t.is_empty() && !c_core.is_empty() && c_core == core_t {
                 score += 95;
                 title_matched = true;
+                strong_title_match = true;
+            } else if (title_non_ascii || has_non_ascii_script(&c_title))
+                && !compact_t.is_empty()
+                && !c_compact_core.is_empty()
+                && (c_compact_core == compact_t
+                    || (compact_t.chars().count() >= 4
+                        && (c_compact_core.contains(&compact_t)
+                            || (c_compact_core.chars().count() >= 4
+                                && compact_t.contains(&c_compact_core)))))
+            {
+                score += if c_compact_core == compact_t { 96 } else { 64 };
+                title_matched = true;
+                strong_title_match = true;
             } else if !core_t.is_empty()
                 && !c_core.is_empty()
                 && (contains_word_phrase(&c_title, &core_t)
@@ -5252,6 +5304,7 @@ fn select_best_matching_video_id_scored(
             {
                 score += 58;
                 title_matched = true;
+                strong_title_match = true;
             } else if !title_tokens.is_empty() {
                 let matched_t = title_tokens
                     .iter()
@@ -5264,6 +5317,7 @@ fn select_best_matching_video_id_scored(
                         24
                     };
                     title_matched = true;
+                    strong_title_match = matched_t == title_tokens.len();
                 }
             }
             if !title_matched {
@@ -5277,7 +5331,12 @@ fn select_best_matching_video_id_scored(
             if !c_artist.is_empty()
                 && (c_artist == primary_a
                     || contains_word_phrase(&c_artist, &primary_a)
-                    || (c_artist.len() >= 3 && contains_word_phrase(&primary_a, &c_artist)))
+                    || (c_artist.len() >= 3 && contains_word_phrase(&primary_a, &c_artist))
+                    || ((artist_non_ascii || has_non_ascii_script(&c_artist))
+                        && compact_primary_a.chars().count() >= 2
+                        && c_compact_artist.chars().count() >= 2
+                        && (c_compact_artist.contains(&compact_primary_a)
+                            || compact_primary_a.contains(&c_compact_artist))))
             {
                 score += 95;
                 artist_matched = true;
@@ -5293,6 +5352,9 @@ fn select_best_matching_video_id_scored(
             }
             if !artist_matched
                 && (contains_word_phrase(&c_title, &primary_a)
+                    || (artist_non_ascii
+                        && compact_primary_a.chars().count() >= 2
+                        && compact_match_text(&c_title).contains(&compact_primary_a))
                     || (!artist_tokens.is_empty()
                         && artist_tokens
                             .iter()
@@ -5300,6 +5362,20 @@ fn select_best_matching_video_id_scored(
             {
                 score += 22;
                 artist_matched = true;
+            }
+            // Cross-script bridge (e.g. Spotify Japanese/Korean artist vs YTM hl=en romanized/label artist):
+            // ONLY allow when title is a strong/exact match, duration matches closely, and no hard variant mismatch exists.
+            if !artist_matched && (artist_non_ascii || title_non_ascii) && strong_title_match {
+                let dur_close = target_duration_ms <= 15_000
+                    || cand.duration_ms <= 15_000
+                    || target_duration_ms.abs_diff(cand.duration_ms) <= 18_000;
+                let has_unwanted_variant = HARD_VARIANT_TAGS.iter().any(|tag| {
+                    !contains_word_phrase(&norm_t, tag) && contains_word_phrase(&c_meta, tag)
+                });
+                if dur_close && !has_unwanted_variant {
+                    score += 28;
+                    artist_matched = true;
+                }
             }
             if !artist_matched {
                 continue;
@@ -5427,7 +5503,8 @@ fn resolve_best_video_id_inner(
     target_duration_ms: u64,
     excluded_video_id: Option<&str>,
 ) -> ProviderResult<Option<String>> {
-    let query = format!("{artist} {title}").trim().to_string();
+    let clean_artist = strip_artist_parentheticals(artist);
+    let query = format!("{clean_artist} {title}").trim().to_string();
     let song_hits = search_music(session, &query, 12)?;
     let song_best = select_best_matching_video_id_excluding(
         &song_hits,
@@ -5474,10 +5551,10 @@ fn resolve_best_video_id_inner(
     }
 
     // Stage 3: Unfiltered YTM search using cleaned primary artist + core title
-    let primary_a = artist
-        .split([',', '&', '×', ';'])
+    let primary_a = clean_artist
+        .split([',', '&', '×', ';', '、'])
         .next()
-        .unwrap_or(artist)
+        .unwrap_or(&clean_artist)
         .trim();
     let core_t = strip_feat_segments(title);
     let alt_query = format!("{primary_a} {core_t}").trim().to_string();
@@ -5497,11 +5574,50 @@ fn resolve_best_video_id_inner(
                 excluded_video_id,
             )
         });
-    match (combined, unfilt_best) {
-        (Some((a_s, a_v)), Some((b_s, b_v))) => Ok(Some(if a_s >= b_s { a_v } else { b_v })),
-        (Some((_, v)), None) | (None, Some((_, v))) => Ok(Some(v)),
-        (None, None) => Ok(None),
+    let stage3 = match (combined, unfilt_best) {
+        (Some((a_s, a_v)), Some((b_s, b_v))) => {
+            Some(if a_s >= b_s { (a_s, a_v) } else { (b_s, b_v) })
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some((_, vid)) = stage3 {
+        return Ok(Some(vid));
     }
+
+    // Stage 4: Non-Latin / anime / cross-script fallback using title-focused Songs + Unfiltered query
+    // (protected by strict exact-title + close-duration + no-variant gate inside the scorer).
+    if (has_non_ascii_script(artist) || has_non_ascii_script(title)) && !title.trim().is_empty() {
+        let title_q = title.trim();
+        let title_songs = search_music(session, title_q, 12).ok().and_then(|hits| {
+            select_best_matching_video_id_excluding(
+                &hits,
+                artist,
+                title,
+                target_duration_ms,
+                excluded_video_id,
+            )
+        });
+        if let Some((_, vid)) = title_songs {
+            return Ok(Some(vid));
+        }
+        let title_unfilt = search_music_unfiltered(session, title_q, 12)
+            .ok()
+            .and_then(|hits| {
+                select_best_matching_video_id_excluding(
+                    &hits,
+                    artist,
+                    title,
+                    target_duration_ms,
+                    excluded_video_id,
+                )
+            });
+        if let Some((_, vid)) = title_unfilt {
+            return Ok(Some(vid));
+        }
+    }
+    Ok(None)
 }
 
 /// Find the best matching YouTube Music `videoId` for a Spotify/local metadata track using strict
@@ -9714,6 +9830,32 @@ mod tests {
             select_best_matching_video_id(&ari_hits, "Ariana Grande", "thank u, next", 207_320)
                 .as_deref(),
             Some("gl1aHhXnN1k")
+        );
+
+        // Non-Latin anime track with parenthetical cast names + romanized YTM hl=en artist
+        let anime_hits = vec![
+            mk(
+                "NIGHTCORE_ID",
+                "バイバイ YESTERDAY (Nightcore)",
+                "3-nen E-gumi Utatan",
+                180_000,
+            ),
+            mk(
+                "STUDIO_JP_ID",
+                "バイバイYESTERDAY",
+                "3-nen E-gumi Utatan",
+                221_000,
+            ),
+        ];
+        assert_eq!(
+            select_best_matching_video_id(
+                &anime_hits,
+                "3年E組うた担(渚&茅野&業&磯貝&前原)",
+                "バイバイ YESTERDAY",
+                221_000,
+            )
+            .as_deref(),
+            Some("STUDIO_JP_ID")
         );
     }
 

@@ -1,4 +1,5 @@
 use {
+    std::cell::RefCell,
     crate::{
         makepad_platform::*,
         draw_list_2d::ManyInstances,
@@ -7,6 +8,16 @@ use {
         turtle::{Walk, Layout}
     },
 };
+
+thread_local! {
+    static GLOBAL_GLASS_BACKDROP: RefCell<Option<(Texture, Vec2, Vec2)>> = const { RefCell::new(None) };
+}
+
+pub fn set_global_glass_backdrop(state: Option<(Texture, Vec2, Vec2)>) {
+    GLOBAL_GLASS_BACKDROP.with(|cell| {
+        *cell.borrow_mut() = state;
+    });
+}
 
 live_design!{
     use link::shaders::*;
@@ -68,13 +79,15 @@ live_design!{
 #[repr(C)]
 pub struct DrawQuad {
     #[rust] pub many_instances: Option<ManyInstances>,
+    #[rust] pub lg_bound_tex_id: Option<TextureId>,
     #[live] pub geometry: GeometryQuad2D,
     #[deref] pub draw_vars: DrawVars,
     #[calc] pub rect_pos: Vec2,
     #[calc] pub rect_size: Vec2,
     #[calc] pub draw_clip: Vec4,
-    #[live(1.0)] pub depth_clip: f32,
-    #[live(1.0)] pub draw_depth: f32,
+    #[live(1.0_f32)] pub depth_clip: f32,
+    #[live(1.0_f32)] pub draw_depth: f32,
+    #[live] pub lg_stage_rect: Vec4,
 }
 
 impl LiveHook for DrawQuad{
@@ -87,7 +100,34 @@ impl LiveHook for DrawQuad{
 }
 
 impl DrawQuad {
+    #[inline]
+    fn sync_global_glass_backdrop(&mut self) {
+        let is_slot0_ours = self.lg_bound_tex_id.is_some()
+            && self
+                .draw_vars
+                .texture_slots[0]
+                .as_ref()
+                .map(|t| t.texture_id())
+                == self.lg_bound_tex_id;
+        if self.draw_vars.texture_slots[0].is_none() || is_slot0_ours {
+            GLOBAL_GLASS_BACKDROP.with(|cell| {
+                if let Some((tex, pos, size)) = cell.borrow().as_ref() {
+                    self.draw_vars.set_texture(0, tex);
+                    self.lg_bound_tex_id = Some(tex.texture_id());
+                    self.lg_stage_rect = vec4(pos.x, pos.y, size.x, size.y);
+                } else if is_slot0_ours {
+                    self.draw_vars.empty_texture(0);
+                    self.lg_bound_tex_id = None;
+                    self.lg_stage_rect = Vec4::default();
+                }
+            });
+        } else {
+            self.lg_bound_tex_id = None;
+        }
+    }
+
     pub fn begin(&mut self, cx: &mut Cx2d, walk: Walk, layout: Layout) {
+        self.sync_global_glass_backdrop();
         cx.begin_turtle(walk, layout);
         if self.draw_vars.draw_shader.is_some() {
             let new_area = cx.add_aligned_instance(&self.draw_vars);
@@ -101,6 +141,7 @@ impl DrawQuad {
     }
     
     pub fn draw_walk(&mut self, cx: &mut Cx2d, walk: Walk) -> Rect {
+        self.sync_global_glass_backdrop();
         let rect = cx.walk_turtle(walk);
         self.rect_pos = rect.pos.into();
         self.rect_size = rect.size.into();
@@ -109,6 +150,7 @@ impl DrawQuad {
     }
     
     pub fn draw(&mut self, cx: &mut Cx2d) {
+        self.sync_global_glass_backdrop();
         if let Some(mi) = &mut self.many_instances {
             mi.instances.extend_from_slice(self.draw_vars.as_slice());
         }

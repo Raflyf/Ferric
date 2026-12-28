@@ -28,6 +28,7 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -470,6 +471,7 @@ fun Modifier.ferricGlassSurface(
     fallbackColor: Color = palette.surface,
     shapeOverride: androidx.compose.ui.graphics.Shape? = null,
     borderColorOverride: Color? = null,
+    anchorAlphaOverride: Float? = null,
 ): Modifier {
     val effShape = shapeOverride ?: RoundedCornerShape(cornerRadius)
     val roundedOverride = shapeOverride as? RoundedCornerShape
@@ -481,14 +483,15 @@ fun Modifier.ferricGlassSurface(
             )
             .ferricLiquidGlass(
                 cornerRadius = cornerRadius,
-                blurRadius = 7.5.dp,
-                refractionHeight = 22.dp,
-                refractionAmount = if (tier == GlassTier.HERO_LENS) 22.dp else 0.dp,
-                chromaticDispersion = if (tier == GlassTier.HERO_LENS) 0.85f else 0f,
-                saturation = 1.56f,
-                veilScale = 0.28f,
+                blurRadius = 2.0.dp,
+                refractionHeight = 18.dp,
+                refractionAmount = 20.dp,
+                chromaticDispersion = 0.75f,
+                saturation = 1.16f,
+                veilScale = 0.34f,
                 tier = tier,
                 accentGlow = accentGlow,
+                anchorAlphaOverride = anchorAlphaOverride,
                 shapeOverride = roundedOverride,
             )
             .then(
@@ -499,9 +502,16 @@ fun Modifier.ferricGlassSurface(
                 },
             )
     } else {
+        // Non-Liquid-Glass themes (AMOLED Black, Obsidian Studio, Warm Cream Light) ALWAYS use
+        // 100% solid opaque surfaces so custom background photos never bleed through cards/pills.
+        val solidFill = if (fallbackColor.alpha < 0.99f) {
+            fallbackColor.compositeOver(palette.surface)
+        } else {
+            fallbackColor
+        }
         this
             .clip(effShape)
-            .background(fallbackColor)
+            .background(solidFill)
             .border(width = 1.dp, color = effBorder, shape = effShape)
     }
 }

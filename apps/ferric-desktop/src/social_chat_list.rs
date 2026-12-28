@@ -34,6 +34,26 @@ live_design! {
                 uniform tint_col: #0B0D14
                 uniform light_mode: 0.0
                 fn pixel(self) -> vec4 {
+                    if (self.acrylic_on > 1.4) {
+                        let peer_tint = mix(vec3(0.048, 0.060, 0.088), vec3(0.96, 0.96, 0.98), self.light_mode);
+                        let mine_tint = mix(
+                            mix(vec3(0.075, 0.092, 0.132), self.accent_col.xyz, 0.42),
+                            mix(vec3(0.95, 0.97, 1.0), self.accent_col.xyz, 0.36),
+                            self.light_mode
+                        );
+                        let tint = mix(peer_tint, mine_tint, self.is_mine);
+                        let ta = mix(
+                            mix(0.34 + 0.08 * self.hover, 0.46 + 0.08 * self.hover, self.light_mode),
+                            mix(0.46 + 0.08 * self.hover, 0.44 + 0.08 * self.hover, self.light_mode),
+                            self.is_mine
+                        );
+                        let glass = self.ferric_lg_refract(
+                            14.0, 14.0, 5.2, 26.0, 4.2,
+                            tint, ta, self.hover * 0.6 + self.selected * 1.0,
+                            self.accent_col.xyz, max(self.is_mine * 0.50, self.selected * 0.65), self.light_mode
+                        );
+                        return mix(glass, vec4(glass.xyz * 0.86, glass.w), self.down * 0.22);
+                    }
                     let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                     let bw = self.rect_size.x - 1.0;
                     let bh = self.rect_size.y - 1.0;
@@ -45,6 +65,8 @@ live_design! {
                     sdf.box_all(0.5, 0.5, bw, bh, r_big, r_big, r_br, r_bl);
 
                     let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
+                    let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                    let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                     let peer_solid = mix(
                         vec4(clamp(self.surface_col.xyz + vec3(0.028 * self.hover), 0.0, 1.0), 0.96),
                         vec4(0.925 - 0.03 * self.hover, 0.900 - 0.03 * self.hover, 0.855 - 0.03 * self.hover, 0.96),
@@ -72,14 +94,37 @@ live_design! {
                     let mine_acr = vec4(mine_acr_rgb, 0.74 + 0.10 * self.hover + 0.12 * self.light_mode);
                     let acr = mix(peer_acr, mine_acr, self.is_mine);
 
-                    let bg = mix(solid, acr, self.acrylic_on);
+                    let lg_top = 1.0 - smoothstep(0.0, 0.36, self.pos.y);
+                    let lg_sheen = lg_top * lg_top * 0.18;
+                    let peer_lg = vec4(
+                        mix(clamp(vec3(0.055, 0.068, 0.098) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                        mix(0.54 + 0.08 * self.hover, 0.58 + 0.14 * lg_top, self.light_mode)
+                    );
+                    let mine_lg = vec4(
+                        mix(clamp(mix(vec3(0.075, 0.092, 0.132), self.accent_col.xyz, 0.42) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), mix(vec3(0.96, 0.98, 1.0), self.accent_col.xyz, 0.42), self.light_mode),
+                        mix(0.62 + 0.08 * self.hover, 0.48 + 0.12 * lg_top, self.light_mode)
+                    );
+                    let lg = mix(peer_lg, mine_lg, self.is_mine);
+
+                    let bg = mix(mix(solid, acr, is_acr), lg, is_lg);
                     let pressed = mix(bg, vec4(ink, 0.20), self.down * 0.16);
                     sdf.fill_keep(pressed);
 
-                    let base_b = mix(
-                        mix(self.border_col, vec4(ink, 0.16 + 0.08 * self.light_mode), self.acrylic_on),
-                        vec4(self.accent_col.xyz, 0.52),
+                    let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                    let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                    let lg_b = mix(
+                        vec4(1.0, 1.0, 1.0, 0.16 + 0.28 * diag * diag * diag),
+                        vec4(mix(vec3(1.0, 1.0, 1.0), self.accent_col.xyz, 0.65), 0.42 + 0.30 * diag * diag),
                         self.is_mine
+                    );
+                    let base_b = mix(
+                        mix(
+                            mix(self.border_col, vec4(ink, 0.16 + 0.08 * self.light_mode), is_acr),
+                            vec4(self.accent_col.xyz, 0.52),
+                            self.is_mine
+                        ),
+                        lg_b,
+                        is_lg
                     );
                     let sel_b = vec4(self.accent_col.xyz, 0.95);
                     sdf.stroke(mix(base_b, sel_b, self.selected), 1.0 + 0.6 * self.selected);

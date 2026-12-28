@@ -802,7 +802,7 @@ object ShareCardRenderer {
                             cornerRadius = corner,
                             glassTintArgb = coverShade.glassTint.toArgb(),
                             sharpDiagonals = false,
-                            blurRadius = if (isFrostedCard) 14 else 3,
+                            blurRadius = if (isFrostedCard) 14 else 4,
                             frosted = isFrostedCard,
                         )
                     } finally {
@@ -3039,7 +3039,7 @@ object ShareCardRenderer {
                         cornerRadius = corner,
                         glassTintArgb = shade.glassTint.toArgb(),
                         sharpDiagonals = sharpDiagonals,
-                        blurRadius = if (isFrosted) 14 else 3,
+                        blurRadius = if (isFrosted) 14 else 4,
                         frosted = isFrosted,
                     )
                 } finally {
@@ -3052,7 +3052,7 @@ object ShareCardRenderer {
                     cornerRadius = corner,
                     glassTintArgb = shade.glassTint.toArgb(),
                     sharpDiagonals = sharpDiagonals,
-                    blurRadius = if (isFrosted) 14 else 3,
+                    blurRadius = if (isFrosted) 14 else 4,
                     frosted = isFrosted,
                 )
             }
@@ -3084,31 +3084,21 @@ object ShareCardRenderer {
         style: ShareCardStyle,
     ) {
         if (isLiquid && style == ShareCardStyle.LIQUID_GLASS) {
-            // 1. Subtle recessed dark refractive trough just inside the outer glass bevel (3D thickness)
-            val innerRect = RectF(cardRect).apply { inset(3.2f, 3.2f) }
-            val innerR = (corner - 3.2f).coerceAtLeast(2f)
-            val innerGroove = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                this.style = Paint.Style.STROKE
-                strokeWidth = 2.6f
-                color = Color.argb(38, 6, 10, 18)
-            }
-            canvas.drawRoundRect(innerRect, innerR, innerR, innerGroove)
-
-            // 2. Crisp opposing twin-arc Apple iOS 26 specular catchlight rim (top-left bright + bottom-right caustic)
+            // Crisp opposing twin-arc Apple iOS 26 specular catchlight rim (zero dark inner groove/seam)
             val outerRim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 this.style = Paint.Style.STROKE
-                strokeWidth = 4.2f
+                strokeWidth = 3.2f
                 shader = LinearGradient(
                     cardRect.left,
                     cardRect.top,
                     cardRect.right,
                     cardRect.bottom,
                     intArrayOf(
-                        Color.argb(242, 255, 255, 255),
-                        Color.argb(122, 240, 248, 255),
-                        Color.argb(34, 255, 255, 255),
-                        Color.argb(105, 218, 240, 255),
-                        Color.argb(196, 242, 248, 255),
+                        Color.argb(232, 255, 255, 255),
+                        Color.argb(114, 240, 248, 255),
+                        Color.argb(30, 255, 255, 255),
+                        Color.argb(96, 218, 240, 255),
+                        Color.argb(184, 242, 248, 255),
                     ),
                     floatArrayOf(0f, 0.22f, 0.50f, 0.78f, 1f),
                     Shader.TileMode.CLAMP,
@@ -3116,12 +3106,12 @@ object ShareCardRenderer {
             }
             canvas.drawRoundRect(cardRect, corner, corner, outerRim)
 
-            // 3. Hairline crystalline top-edge optical specular catchlight
-            val topInner = RectF(cardRect).apply { inset(1.4f, 1.4f) }
-            val topInnerR = (corner - 1.4f).coerceAtLeast(2f)
+            // Hairline crystalline top-edge optical specular catchlight
+            val topInner = RectF(cardRect).apply { inset(1.2f, 1.2f) }
+            val topInnerR = (corner - 1.2f).coerceAtLeast(2f)
             val topCatch = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 this.style = Paint.Style.STROKE
-                strokeWidth = 1.6f
+                strokeWidth = 1.4f
                 shader = LinearGradient(
                     cardRect.left,
                     cardRect.top,
@@ -3211,11 +3201,13 @@ object ShareCardRenderer {
         src: Bitmap,
         radius: Int = 6,
         saturation: Float = 1.55f,
+        scale: Float = 0.25f,
     ): Bitmap {
         val w = src.width.coerceAtLeast(1)
         val h = src.height.coerceAtLeast(1)
-        val bw = (w * 0.25f).roundToInt().coerceAtLeast(12)
-        val bh = (h * 0.25f).roundToInt().coerceAtLeast(12)
+        val clampedScale = scale.coerceIn(0.20f, 0.75f)
+        val bw = (w * clampedScale).roundToInt().coerceAtLeast(12)
+        val bh = (h * clampedScale).roundToInt().coerceAtLeast(12)
 
         val small = createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
         val smallCanvas = Canvas(small)
@@ -3304,10 +3296,13 @@ object ShareCardRenderer {
         val srcH = (cropB - cropT).coerceAtLeast(2)
 
         val rawCrop = Bitmap.createBitmap(backdropBmp, cropL, cropT, srcW, srcH)
+        // Use 0.50x crisp crystal optical blur (radius 3..5 -> ~6dp live preview parity!) for LIQUID_GLASS
+        // so Snell refraction visibly distorts sharp shapes/colors instead of turning into matte frosted blur.
         val blurredCrop = buildVibratedGaussianCrop(
             rawCrop,
-            radius = blurRadius,
-            saturation = if (frosted) 1.32f else 1.78f,
+            radius = if (frosted) blurRadius.coerceIn(12, 20) else blurRadius.coerceIn(3, 5),
+            saturation = if (frosted) 1.32f else 1.56f,
+            scale = if (frosted) 0.25f else 0.50f,
         )
         rawCrop.recycle()
 
@@ -3327,32 +3322,8 @@ object ShareCardRenderer {
         val r = min(cornerRadius, minHalf)
         val innerBoxW = (halfW - r).coerceAtLeast(0f)
         val innerBoxH = (halfH - r).coerceAtLeast(0f)
-        val gradR = min(r * 1.25f, minHalf)
-        val gradBoxW = (halfW - gradR).coerceAtLeast(0f)
-        val gradBoxH = (halfH - gradR).coerceAtLeast(0f)
-        // True iOS 26 Liquid Glass optical lens: crystal-clear magnified center + bold Snell meniscus
-        // refraction & chromatic dispersion ring along the outer curved bezel.
-        val refractionHeight = if (frosted) {
-            min(cardW * 0.085f, minHalf * 0.56f).coerceIn(28f, 76f)
-        } else {
-            min(cardW * 0.145f, minHalf * 0.68f).coerceIn(52f, 122f)
-        }
-        val refractionAmount = if (frosted) {
-            min(cardW * 0.032f, minHalf * 0.24f).coerceIn(12f, 30f)
-        } else {
-            min(cardW * 0.132f, minHalf * 0.58f).coerceIn(46f, 112f)
-        }
-        val dispersion = if (frosted) 0.25f else 1.28f
-        val circleMaxC = 0.945f
-        val circleNorm = 1f - sqrt(1f - circleMaxC * circleMaxC)
-        val invHalfW = 1f / halfW
-        val invHalfH = 1f / halfH
         val maxSrcX = (srcW - 2).coerceAtLeast(0)
         val maxSrcY = (srcH - 2).coerceAtLeast(0)
-        val boxRatio = if (sharpDiagonals) 0f else ((minHalf - r) / max(minHalf * 0.35f, 1f)).coerceIn(0f, 1f)
-        val smoothBand = max(minHalf * 0.55f, 36f)
-        val domeScaleX = if (frosted) 0.028f else 0.042f
-        val domeScaleY = if (frosted) 0.028f else 0.042f
 
         fun sampleBilinear(fx: Float, fy: Float): Int {
             val sx = fx.coerceIn(0f, maxSrcX.toFloat())
@@ -3377,135 +3348,110 @@ object ShareCardRenderer {
             return (rr shl 16) or (gg shl 8) or bb
         }
 
-        val anchorA = if (frosted) 0.30f else 0.045f
-        val anchorR = (0.04f + (Color.red(glassTintArgb) / 255f) * 0.14f) * 255f
-        val anchorG = (0.05f + (Color.green(glassTintArgb) / 255f) * 0.14f) * 255f
-        val anchorB = (0.08f + (Color.blue(glassTintArgb) / 255f) * 0.14f) * 255f
-        val frostA = if (frosted) 0.14f else 0.025f
+        // 1:1 CPU mirror of FerricLiquidGlass's C3-continuous MaterialGlass / Android Home Pill
+        // Snell refraction shader: crisp thick curved optical bevel bending + chromatic prism edge
+        // + mirrored 45-degree Fresnel catchlight rim, with ZERO inner rectangular box seam.
+        val minDim = min(cardW.toFloat(), cardH.toFloat())
+        val bevelWidth = if (frosted) {
+            (minDim * 0.14f).coerceIn(28f, 76f)
+        } else {
+            (minDim * 0.16f).coerceIn(54f, 132f)
+        }
+        val extrusion = if (frosted) {
+            (bevelWidth * 0.26f).coerceIn(8f, 24f)
+        } else {
+            (bevelWidth * 0.34f).coerceIn(14f, 44f)
+        }
+        val refStrength = if (frosted) {
+            (minDim * 0.032f).coerceIn(14f, 32f)
+        } else {
+            (minDim * 0.18f).coerceIn(88f, 175f)
+        }
+        val abStrength = if (frosted) 2.5f else (minDim * 0.030f).coerceIn(14f, 30f)
+        val rimStr = if (frosted) 0.22f else 0.76f
+        val rimFloor = 0.14f
+        val eta = 1f / 1.5f
+        val eps = 2.2f
+
+        fun sdInside(px: Float, py: Float): Float {
+            val qx = abs(px) - innerBoxW
+            val qy = abs(py) - innerBoxH
+            val outLen = hypot(max(qx, 0f), max(qy, 0f))
+            val inDist = min(max(qx, qy), 0f)
+            return -(outLen + inDist - r)
+        }
+
+        fun glassHeight(px: Float, py: Float): Float {
+            val d = sdInside(px, py)
+            val t = (d / bevelWidth).coerceIn(0f, 1f)
+            val q = 1f - t
+            val m = q * q * (2f - q)
+            return extrusion * kotlin.math.sqrt(max(1f - m * m, 0f))
+        }
+
+        fun smoothstep(e0: Float, e1: Float, x: Float): Float {
+            val t = ((x - e0) / (e1 - e0).coerceAtLeast(1e-5f)).coerceIn(0f, 1f)
+            return t * t * (3f - 2f * t)
+        }
+
+        val anchorA = if (frosted) 0.30f else 0.075f
+        val anchorR = (0.04f + (Color.red(glassTintArgb) / 255f) * 0.16f) * 255f
+        val anchorG = (0.05f + (Color.green(glassTintArgb) / 255f) * 0.16f) * 255f
+        val anchorB = (0.08f + (Color.blue(glassTintArgb) / 255f) * 0.16f) * 255f
+        val frostA = if (frosted) 0.14f else 0.015f
 
         for (py in 0 until cardH) {
             val cy = py - halfH
-            val ay = abs(cy)
-            val aspectY = cy * invHalfH
             val tY = py.toFloat() / cardH.toFloat()
-            val sheenA = if (frosted) {
-                when {
-                    tY < 0.32f -> 0.12f * (1f - tY / 0.32f)
-                    tY > 0.76f -> 0.05f * ((tY - 0.76f) / 0.24f)
-                    else -> 0f
-                }
-            } else {
-                val lipDist = (aspectY + 0.86f) * 4.4f
-                kotlin.math.exp(-(lipDist * lipDist)) * 0.16f
-            }
+            val topSheen = (1f - smoothstep(0f, 0.36f, tY)) * (if (frosted) 0.10f else 0.075f)
             val rowOut = py * cardW
 
             for (px in 0 until cardW) {
                 val cx = px - halfW
-                val ax = abs(cx)
-                val qx = ax - innerBoxW
-                val qy = ay - innerBoxH
-                val sd = if (qx > 0f || qy > 0f) {
-                    (hypot(max(qx, 0f), max(qy, 0f)) - r).coerceAtMost(0f)
-                } else {
-                    (max(qx, qy) - r).coerceAtMost(0f)
-                }
-                val distIn = -sd
-                val u = (distIn / minHalf).coerceIn(0f, 1f)
-                val edgeT = (1f - (distIn / refractionHeight)).coerceIn(0f, 1f)
-                val aspectX = cx * invHalfW
-                val ellipseR = hypot(aspectX, aspectY).coerceIn(0f, 1f)
-                val s = (1f - u) + (ellipseR - (1f - u)) * (boxRatio * (1f - edgeT))
-                val fullSurfaceCurve = kotlin.math.sin(s * (PI.toFloat() * 0.5f))
-                val c = edgeT * circleMaxC
-                val rimCurve = (1f - sqrt(1f - c * c)) / circleNorm
-                val combinedCurve = if (frosted) {
-                    fullSurfaceCurve * 0.70f + rimCurve * 0.30f
-                } else {
-                    val meniscus = rimCurve.toDouble().pow(1.32).toFloat()
-                    fullSurfaceCurve * 0.07f + meniscus * 0.80f
-                }
+                val d = sdInside(cx, cy)
 
-                val gqx = ax - gradBoxW
-                val gqy = ay - gradBoxH
-                val axisBand = max(minHalf * 0.42f, 8f)
-                val sxRaw = (cx / axisBand).coerceIn(-1f, 1f)
-                val syRaw = (cy / axisBand).coerceIn(-1f, 1f)
-                val sSmoothX = if (sharpDiagonals) {
-                    if (cx >= 0f) 1f else -1f
-                } else {
-                    val axS = abs(sxRaw)
-                    (if (cx >= 0f) 1f else -1f) * (axS * axS * (3f - 2f * axS))
-                }
-                val sSmoothY = if (sharpDiagonals) {
-                    if (cy >= 0f) 1f else -1f
-                } else {
-                    val ayS = abs(syRaw)
-                    (if (cy >= 0f) 1f else -1f) * (ayS * ayS * (3f - 2f * ayS))
-                }
-                val gbx: Float
-                val gby: Float
-                if (gqx >= 0f || gqy >= 0f) {
-                    val mx = max(gqx, 0f) + 1e-4f
-                    val my = max(gqy, 0f) + 1e-4f
-                    val gl = hypot(mx, my)
-                    gbx = sSmoothX * (mx / gl)
-                    gby = sSmoothY * (my / gl)
-                } else if (sharpDiagonals) {
-                    val stepG = if (gqy <= gqx) 1f else 0f
-                    gbx = sSmoothX * stepG
-                    gby = sSmoothY * (1f - stepG)
-                } else {
-                    val normDiff = ((gqx - gqy + smoothBand) / (2f * smoothBand)).coerceIn(0f, 1f)
-                    val wSmooth = normDiff * normDiff * (3f - 2f * normDiff)
-                    val gl = hypot(wSmooth + 1e-4f, (1f - wSmooth) + 1e-4f)
-                    gbx = sSmoothX * (wSmooth / gl)
-                    gby = sSmoothY * ((1f - wSmooth) / gl)
-                }
+                var refX = px + offX
+                var refY = py + offY
+                var abX = 0f
+                var abY = 0f
+                var rimAdd = 0f
 
-                val radialLen = hypot(aspectX, aspectY).coerceAtLeast(0.25f)
-                val rx = aspectX / radialLen
-                val ry = aspectY / radialLen
-                val pillWeight = 0.28f * (1f - 0.35f * u)
-                val pillX = gbx + rx * pillWeight
-                val pillY = gby + ry * pillWeight
-                val pillLen = hypot(pillX, pillY).coerceAtLeast(1f)
-                val gx: Float
-                val gy: Float
-                if (boxRatio <= 0.001f) {
-                    gx = pillX / pillLen
-                    gy = pillY / pillLen
-                } else {
-                    val boxMix = (0.88f * (1f - edgeT * 0.65f)).coerceIn(0f, 1f)
-                    val boxX = gbx + (rx - gbx) * boxMix
-                    val boxY = gby + (ry - gby) * boxMix
-                    val boxLen = hypot(boxX, boxY).coerceAtLeast(1f)
-                    val mx = (pillX / pillLen) + ((boxX / boxLen) - (pillX / pillLen)) * boxRatio
-                    val my = (pillY / pillLen) + ((boxY / boxLen) - (pillY / pillLen)) * boxRatio
-                    val mLen = hypot(mx, my).coerceAtLeast(1f)
-                    gx = mx / mLen
-                    gy = my / mLen
-                }
+                if (d <= bevelWidth + eps + 1f) {
+                    val hL = glassHeight(cx - eps, cy)
+                    val hR = glassHeight(cx + eps, cy)
+                    val hD = glassHeight(cx, cy - eps)
+                    val hU = glassHeight(cx, cy + eps)
+                    val rawNx = hL - hR
+                    val rawNy = hD - hU
+                    val rawNz = 2f * eps
+                    val nLen = kotlin.math.sqrt(rawNx * rawNx + rawNy * rawNy + rawNz * rawNz).coerceAtLeast(1e-5f)
+                    val nx = rawNx / nLen
+                    val ny = rawNy / nLen
+                    val nz = rawNz / nLen
 
-                val barrelX = cx * (domeScaleX * (0.45f + 0.55f * u))
-                val barrelY = cy * (domeScaleY * (0.35f + 0.65f * u))
-                val bend = combinedCurve * refractionAmount
-                val refX = (px + offX) - (barrelX + gx * bend)
-                val refY = (py + offY) - (barrelY + gy * bend)
+                    val k = max(1f - eta * eta * (1f - nz * nz), 0f)
+                    val factor = -(eta * nz + kotlin.math.sqrt(k))
+                    val refrX = nx * factor
+                    val refrY = ny * factor
 
-                val cornerBias = 0.36f + 0.64f * (abs(aspectX) * abs(aspectY) * 1.35f).coerceIn(0f, 1f)
-                val dispStrength = if (frosted) {
-                    dispersion * (0.32f * fullSurfaceCurve + 0.68f * rimCurve * cornerBias)
-                } else {
-                    dispersion * (0.14f * fullSurfaceCurve + 0.86f * rimCurve.toDouble().pow(1.25).toFloat() * (0.55f + 0.45f * cornerBias))
+                    refX += refrX * refStrength
+                    refY += refrY * refStrength
+                    abX = refrX * abStrength
+                    abY = refrY * abStrength
+
+                    val fresnel = (1f - nz).coerceIn(0f, 1f)
+                    val rimLen = hypot(nx, ny).coerceAtLeast(1e-5f)
+                    val rdx = nx / rimLen
+                    val rdy = ny / rimLen
+                    val axis = abs(rdx * 0.70710677f + rdy * 0.70710677f)
+                    val d2 = axis * axis
+                    val directional = d2 * d2
+                    rimAdd = (fresnel * (rimFloor + (1f - rimFloor) * directional) * rimStr) * 255f
                 }
-                val dispMag = (dispStrength * (refractionAmount * 0.18f + 3.6f)).coerceAtMost(if (frosted) 6.5f else 13.5f)
-                val chX = gx * dispMag
-                val chY = gy * dispMag
 
                 val greenSample = sampleBilinear(refX, refY)
-                val redSample = sampleBilinear(refX + chX, refY + chY)
-                val blueSample = sampleBilinear(refX - chX, refY - chY)
+                val redSample = if (abs(abX) + abs(abY) > 0.15f) sampleBilinear(refX + abX, refY + abY) else greenSample
+                val blueSample = if (abs(abX) + abs(abY) > 0.15f) sampleBilinear(refX - abX, refY - abY) else greenSample
 
                 var red = ((redSample ushr 16) and 0xFF).toFloat()
                 var green = ((greenSample ushr 8) and 0xFF).toFloat()
@@ -3514,38 +3460,19 @@ object ShareCardRenderer {
                 red = red * (1f - anchorA) + anchorR * anchorA
                 green = green * (1f - anchorA) + anchorG * anchorA
                 blue = blue * (1f - anchorA) + anchorB * anchorA
-
                 red = red * (1f - frostA) + 248f * frostA
                 green = green * (1f - frostA) + 250f * frostA
                 blue = blue * (1f - frostA) + 255f * frostA
 
-                if (!frosted) {
-                    // Recessed refractive dark groove just behind outer lip -> physical 3D glass thickness
-                    val t1 = ((edgeT - 0.52f) / 0.30f).coerceIn(0f, 1f)
-                    val s1 = t1 * t1 * (3f - 2f * t1)
-                    val t2 = ((edgeT - 0.84f) / 0.15f).coerceIn(0f, 1f)
-                    val s2 = t2 * t2 * (3f - 2f * t2)
-                    val troughMul = 1f - (s1 * (1f - s2) * 0.14f)
-                    red *= troughMul
-                    green *= troughMul
-                    blue *= troughMul
-
-                    // Twin opposing Fresnel internal-reflection caustic arcs (top-left + bottom-right)
-                    val fresnel = rimCurve.toDouble().pow(2.15).toFloat()
-                    val ld = -gx * 0.7071f - gy * 0.7071f
-                    val topArc = ld.coerceAtLeast(0f).toDouble().pow(1.35).toFloat()
-                    val botArc = (-ld).coerceAtLeast(0f).toDouble().pow(1.55).toFloat()
-                    val caustic = fresnel * (0.28f * topArc + 0.20f * botArc + 0.06f)
-                    val lipAdd = sheenA * (1f - 0.30f * abs(aspectX))
-                    val add = (caustic + lipAdd).coerceIn(0f, 0.45f)
-                    red += (255f - red) * add
-                    green += (255f - green) * add
-                    blue += (255f - blue) * add
-                } else if (sheenA > 0f) {
-                    red += (255f - red) * sheenA
-                    green += (255f - green) * sheenA
-                    blue += (255f - blue) * sheenA
+                if (topSheen > 0.001f) {
+                    red += (255f - red) * topSheen
+                    green += (255f - green) * topSheen
+                    blue += (255f - blue) * topSheen
                 }
+
+                red += rimAdd
+                green += rimAdd
+                blue += rimAdd
 
                 val ri = red.roundToInt().coerceIn(0, 255)
                 val gi = green.roundToInt().coerceIn(0, 255)

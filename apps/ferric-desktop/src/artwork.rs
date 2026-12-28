@@ -651,6 +651,39 @@ pub fn decode_and_downscale_image(bytes: &[u8], max_dim: usize) -> Option<ImageB
     decode_and_downscale(bytes, max_dim)
 }
 
+/// Decode user-picked custom wallpaper/backdrop PNG/JPEG without letterbox cropping,
+/// downscaling smoothly to `max_dim` and returning `(ImageBuffer, aspect_ratio)`.
+pub fn decode_custom_backdrop_image(bytes: &[u8], max_dim: usize) -> Option<(ImageBuffer, f32)> {
+    if bytes.len() < 16 || !check_image_header_dimensions(bytes) {
+        return None;
+    }
+    let decoded = if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
+        ImageBuffer::from_png(bytes).ok()?
+    } else if bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        ImageBuffer::from_jpg(bytes).ok()?
+    } else {
+        ImageBuffer::from_jpg(bytes)
+            .or_else(|_| ImageBuffer::from_png(bytes))
+            .ok()?
+    };
+    if decoded.width == 0
+        || decoded.height == 0
+        || decoded
+            .width
+            .checked_mul(decoded.height)
+            .is_none_or(|expected| decoded.data.len() < expected)
+    {
+        return None;
+    }
+    let scaled = if decoded.width <= max_dim && decoded.height <= max_dim {
+        decoded
+    } else {
+        downscale_area_box(&decoded, max_dim)
+    };
+    let aspect = (scaled.width as f32 / scaled.height.max(1) as f32).clamp(0.25, 4.0);
+    Some((scaled, aspect))
+}
+
 /// Precompute the 4 enriched liquid-aurora pigments once on CPU from decoded cover art.
 /// Matches `FerricAmbientStage`'s 9-tap quadrant sampling + `enrich_tone`, eliminating 36 GPU
 /// texture fetches per pixel at 30 FPS with identical color output.

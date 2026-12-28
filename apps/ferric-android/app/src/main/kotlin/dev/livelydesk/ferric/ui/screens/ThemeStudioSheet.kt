@@ -1,6 +1,9 @@
 package dev.livelydesk.ferric.ui.screens
 
-import android.os.SystemClock
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -10,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -22,8 +26,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Crop
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Upload
+import dev.livelydesk.ferric.ui.components.FerricCustomPhotoBackdrop
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -39,7 +48,6 @@ import dev.livelydesk.ferric.BuildConfig
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -111,6 +119,17 @@ private val AMBIENT_EFFECTS = listOf(
 @Composable
 fun ThemeStudioSheet(
     themeConfig: FfiThemeConfig?,
+    customBgImagePath: String? = null,
+    customBgDim: Float = 0.42f,
+    customBgBlur: Float = 0.0f,
+    customBgScale: Float = 1.0f,
+    customBgOffsetX: Float = 0.0f,
+    customBgOffsetY: Float = 0.0f,
+    onPickCustomBgPhoto: (Uri) -> Unit = {},
+    onClearCustomBgPhoto: () -> Unit = {},
+    onOpenCustomBgFraming: () -> Unit = {},
+    onPreviewCustomBgStyle: (Float, Float, Float, Float, Float) -> Unit = { _, _, _, _, _ -> },
+    onUpdateCustomBgStyle: (Float, Float, Float, Float, Float) -> Unit = { _, _, _, _, _ -> },
     onDismiss: () -> Unit,
     onApplyPreset: (String) -> Unit,
     onUpdateTheme: (FfiThemeConfig) -> Unit,
@@ -120,6 +139,26 @@ fun ThemeStudioSheet(
 ) {
     val palette = LocalFerricPalette.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val bgPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) onPickCustomBgPhoto(uri)
+    }
+    var draftBgDim by remember(customBgImagePath) { mutableFloatStateOf(customBgDim.coerceIn(0f, 0.85f)) }
+    var draftBgBlur by remember(customBgImagePath) { mutableFloatStateOf(customBgBlur.coerceIn(0f, 1.0f)) }
+    var draftBgScale by remember(customBgImagePath) { mutableFloatStateOf(customBgScale.coerceIn(0.5f, 3.0f)) }
+    var draftBgOffsetX by remember(customBgImagePath) { mutableFloatStateOf(customBgOffsetX.coerceIn(-1.0f, 1.0f)) }
+    var draftBgOffsetY by remember(customBgImagePath) { mutableFloatStateOf(customBgOffsetY.coerceIn(-1.0f, 1.0f)) }
+    var draggingBgStyle by remember { mutableStateOf(false) }
+    LaunchedEffect(customBgDim, customBgBlur, customBgScale, customBgOffsetX, customBgOffsetY) {
+        if (!draggingBgStyle) {
+            draftBgDim = customBgDim.coerceIn(0f, 0.85f)
+            draftBgBlur = customBgBlur.coerceIn(0f, 1.0f)
+            draftBgScale = customBgScale.coerceIn(0.5f, 3.0f)
+            draftBgOffsetX = customBgOffsetX.coerceIn(-1.0f, 1.0f)
+            draftBgOffsetY = customBgOffsetY.coerceIn(-1.0f, 1.0f)
+        }
+    }
     var draftOpacity by remember(themeConfig?.name) {
         mutableFloatStateOf((themeConfig?.acrylicOpacity ?: 0.62f).coerceIn(0.15f, 0.95f))
     }
@@ -136,7 +175,6 @@ fun ThemeStudioSheet(
     var draggingRadius by remember { mutableStateOf(false) }
     var draggingAmbInt by remember { mutableStateOf(false) }
     var draggingAmbSpd by remember { mutableStateOf(false) }
-    var lastPreviewEmitMs by remember { mutableLongStateOf(0L) }
     LaunchedEffect(themeConfig?.acrylicOpacity) {
         if (themeConfig != null && !draggingOpacity) {
             draftOpacity = themeConfig.acrylicOpacity.coerceIn(0.15f, 0.95f)
@@ -158,8 +196,12 @@ fun ThemeStudioSheet(
         }
     }
     val latestThemeConfig by rememberUpdatedState(themeConfig)
+    val latestOnUpdateBgStyle by rememberUpdatedState(onUpdateCustomBgStyle)
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose {
+            if (draggingBgStyle) {
+                latestOnUpdateBgStyle(draftBgDim, draftBgBlur, draftBgScale, draftBgOffsetX, draftBgOffsetY)
+            }
             val base = latestThemeConfig
             if (base != null && (draggingOpacity || draggingRadius || draggingAmbInt || draggingAmbSpd)) {
                 onUpdateTheme(
@@ -229,6 +271,230 @@ fun ThemeStudioSheet(
                             Text(preset.tagline, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                         }
                     }
+                }
+            }
+
+            // Custom Photo Background (live backdrop refracted through Liquid Glass across all tabs)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .ferricGlassSurface(
+                        palette = palette,
+                        cornerRadius = palette.cornerRadiusDp,
+                        fallbackColor = palette.elevated,
+                    )
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Custom Background Photo", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                        Text(
+                            if (customBgImagePath != null) "Active across app · refracts through Liquid Glass" else "Use your own photo behind Ferric & Liquid Glass",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary,
+                        )
+                    }
+                    Text(
+                        if (customBgImagePath != null) "Photo" else "Adaptive",
+                        color = palette.accent,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+                if (customBgImagePath != null) {
+                    val thumbShape = RoundedCornerShape(16.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        // Portrait phone-proportion live preview matching exact screen framing 1:1
+                        Box(
+                            modifier = Modifier
+                                .width(104.dp)
+                                .height(196.dp)
+                                .clip(thumbShape)
+                                .border(1.dp, palette.border, thumbShape)
+                                .clickable(onClick = onOpenCustomBgFraming),
+                        ) {
+                            FerricCustomPhotoBackdrop(
+                                imagePath = customBgImagePath,
+                                dim = draftBgDim,
+                                blur = draftBgBlur,
+                                scale = draftBgScale,
+                                offsetX = draftBgOffsetX,
+                                offsetY = draftBgOffsetY,
+                                isLight = palette.isLight,
+                                maxBlurDp = 18f,
+                            )
+                            Text(
+                                String.format(Locale.US, "%.2fx", draftBgScale),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 6.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color(0x99000000))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    bgPhotoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                    )
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.65f)),
+                            ) {
+                                Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.accent)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Change Photo", color = palette.textPrimary)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenCustomBgFraming,
+                                modifier = Modifier.fillMaxWidth(),
+                                border = BorderStroke(1.dp, palette.border),
+                            ) {
+                                Icon(Icons.Rounded.Crop, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.accent)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Pinch & Drag", color = palette.textPrimary)
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        draftBgScale = 1.0f
+                                        draftBgOffsetX = 0.0f
+                                        draftBgOffsetY = 0.0f
+                                        onUpdateCustomBgStyle(draftBgDim, draftBgBlur, 1.0f, 0.0f, 0.0f)
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    border = BorderStroke(1.dp, palette.border),
+                                ) {
+                                    Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(15.dp), tint = palette.textSecondary)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Reset", color = palette.textSecondary)
+                                }
+                                OutlinedButton(
+                                    onClick = onClearCustomBgPhoto,
+                                    modifier = Modifier.weight(1f),
+                                    border = BorderStroke(1.dp, palette.border),
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(15.dp), tint = palette.textSecondary)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Remove", color = palette.textSecondary)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            bgPhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.65f)),
+                    ) {
+                        Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.accent)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Choose Photo", color = palette.textPrimary)
+                    }
+                }
+                if (customBgImagePath != null) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Photo Zoom (<1x Full Fit)", style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
+                        Text(String.format(Locale.US, "%.2fx", draftBgScale), color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                    }
+                    FerricSlimSlider(
+                        value = draftBgScale,
+                        onValueChange = { next ->
+                            draggingBgStyle = true
+                            draftBgScale = next
+                        },
+                        onValueChangeFinished = {
+                            draggingBgStyle = false
+                            onUpdateCustomBgStyle(draftBgDim, draftBgBlur, draftBgScale, draftBgOffsetX, draftBgOffsetY)
+                        },
+                        valueRange = 0.5f..3.0f,
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Horizontal Position", style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
+                        Text("${(draftBgOffsetX * 100).toInt()}%", color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                    }
+                    FerricSlimSlider(
+                        value = draftBgOffsetX,
+                        onValueChange = { next ->
+                            draggingBgStyle = true
+                            draftBgOffsetX = next
+                        },
+                        onValueChangeFinished = {
+                            draggingBgStyle = false
+                            onUpdateCustomBgStyle(draftBgDim, draftBgBlur, draftBgScale, draftBgOffsetX, draftBgOffsetY)
+                        },
+                        valueRange = -1.0f..1.0f,
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Vertical Position", style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
+                        Text("${(draftBgOffsetY * 100).toInt()}%", color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                    }
+                    FerricSlimSlider(
+                        value = draftBgOffsetY,
+                        onValueChange = { next ->
+                            draggingBgStyle = true
+                            draftBgOffsetY = next
+                        },
+                        onValueChangeFinished = {
+                            draggingBgStyle = false
+                            onUpdateCustomBgStyle(draftBgDim, draftBgBlur, draftBgScale, draftBgOffsetX, draftBgOffsetY)
+                        },
+                        valueRange = -1.0f..1.0f,
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Backdrop Dim", style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
+                        Text("${(draftBgDim * 100).toInt()}%", color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                    }
+                    FerricSlimSlider(
+                        value = draftBgDim,
+                        onValueChange = { next ->
+                            draggingBgStyle = true
+                            draftBgDim = next
+                        },
+                        onValueChangeFinished = {
+                            draggingBgStyle = false
+                            onUpdateCustomBgStyle(draftBgDim, draftBgBlur, draftBgScale, draftBgOffsetX, draftBgOffsetY)
+                        },
+                        valueRange = 0f..0.85f,
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Backdrop Blur", style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
+                        Text("${(draftBgBlur * 100).toInt()}%", color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                    }
+                    FerricSlimSlider(
+                        value = draftBgBlur,
+                        onValueChange = { next ->
+                            draggingBgStyle = true
+                            draftBgBlur = next
+                        },
+                        onValueChangeFinished = {
+                            draggingBgStyle = false
+                            onUpdateCustomBgStyle(draftBgDim, draftBgBlur, draftBgScale, draftBgOffsetX, draftBgOffsetY)
+                        },
+                        valueRange = 0f..1.0f,
+                    )
                 }
             }
 
@@ -329,11 +595,6 @@ fun ThemeStudioSheet(
                     onValueChange = { next ->
                         draggingAmbInt = true
                         draftAmbIntensity = next
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastPreviewEmitMs >= 120L) {
-                            lastPreviewEmitMs = now
-                            onPreviewTheme(themeConfig.copy(ambientIntensity = next))
-                        }
                     },
                     onValueChangeFinished = {
                         draggingAmbInt = false
@@ -353,11 +614,6 @@ fun ThemeStudioSheet(
                     onValueChange = { next ->
                         draggingAmbSpd = true
                         draftAmbSpeed = next
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastPreviewEmitMs >= 120L) {
-                            lastPreviewEmitMs = now
-                            onPreviewTheme(themeConfig.copy(ambientSpeed = next))
-                        }
                     },
                     onValueChangeFinished = {
                         draggingAmbSpd = false
@@ -413,11 +669,6 @@ fun ThemeStudioSheet(
                     onValueChange = { next ->
                         draggingOpacity = true
                         draftOpacity = next
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastPreviewEmitMs >= 120L) {
-                            lastPreviewEmitMs = now
-                            onPreviewTheme(themeConfig.copy(acrylicOpacity = next))
-                        }
                     },
                     onValueChangeFinished = {
                         draggingOpacity = false
@@ -438,11 +689,6 @@ fun ThemeStudioSheet(
                     onValueChange = { next ->
                         draggingRadius = true
                         draftRadius = next
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastPreviewEmitMs >= 120L) {
-                            lastPreviewEmitMs = now
-                            onPreviewTheme(themeConfig.copy(cornerRadiusPx = next))
-                        }
                     },
                     onValueChangeFinished = {
                         draggingRadius = false
@@ -452,6 +698,7 @@ fun ThemeStudioSheet(
                 )
 
                 // Live tactile preview reflecting active Font, Corner Radius, Accent, and Frost Opacity
+                // locally at 120 FPS (zero whole-app recomposition or global RenderEffect rebuild while dragging)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -460,6 +707,7 @@ fun ThemeStudioSheet(
                             cornerRadius = draftRadius.dp,
                             accentGlow = palette.accent,
                             fallbackColor = palette.glassTint.copy(alpha = (draftOpacity * 0.90f).coerceIn(0.14f, 0.92f)),
+                            anchorAlphaOverride = (draftOpacity * 0.56f).coerceIn(0.10f, 0.60f),
                         ),
                 ) {
                     Row(

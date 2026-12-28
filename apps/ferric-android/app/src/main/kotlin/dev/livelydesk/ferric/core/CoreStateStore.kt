@@ -262,6 +262,12 @@ data class PlaybackUiState(
     ),
     val themeConfig: FfiThemeConfig? = null,
     val coverShade: CoverShadeColors = CoverShadeColors(),
+    val customBgImagePath: String? = null,
+    val customBgDim: Float = 0.42f,
+    val customBgBlur: Float = 0.0f,
+    val customBgScale: Float = 1.0f,
+    val customBgOffsetX: Float = 0.0f,
+    val customBgOffsetY: Float = 0.0f,
     val eqConfig: FfiEqConfig? = null,
     val eqPresets: List<String> = emptyList(),
     val autoEqProfiles: List<FfiAutoEqProfile> = emptyList(),
@@ -753,7 +759,147 @@ class CoreStateStore(private val appContext: Context) {
     private var registeredNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     init {
+        loadCustomBackgroundPrefs()
         registerConnectNetworkCallback()
+    }
+
+    private fun loadCustomBackgroundPrefs() {
+        val prefs = appContext.getSharedPreferences("ferric_device", Context.MODE_PRIVATE)
+        val rawPath = prefs.getString("custom_bg_path", null)?.takeIf { it.isNotBlank() && File(it).isFile }
+        val dim = prefs.getFloat("custom_bg_dim", 0.42f).coerceIn(0f, 0.85f)
+        val blur = prefs.getFloat("custom_bg_blur", 0.0f).coerceIn(0f, 1.0f)
+        val scale = prefs.getFloat("custom_bg_scale", 1.0f).coerceIn(0.5f, 3.0f)
+        val offsetX = prefs.getFloat("custom_bg_offset_x", 0.0f).coerceIn(-1.0f, 1.0f)
+        val offsetY = prefs.getFloat("custom_bg_offset_y", 0.0f).coerceIn(-1.0f, 1.0f)
+        _uiState.update {
+            it.copy(
+                customBgImagePath = rawPath,
+                customBgDim = dim,
+                customBgBlur = blur,
+                customBgScale = scale,
+                customBgOffsetX = offsetX,
+                customBgOffsetY = offsetY,
+            )
+        }
+    }
+
+    fun setCustomBackgroundPhoto(uri: Uri) {
+        scope.launch(Dispatchers.IO) {
+            runCatchingCancelSafe {
+                val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val src = android.graphics.ImageDecoder.createSource(appContext.contentResolver, uri)
+                    android.graphics.ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                        decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                        val w = info.size.width.coerceAtLeast(1)
+                        val h = info.size.height.coerceAtLeast(1)
+                        val maxSide = maxOf(w, h)
+                        if (maxSide > 1920) {
+                            val ratio = 1920f / maxSide.toFloat()
+                            decoder.setTargetSize(
+                                (w * ratio).toInt().coerceAtLeast(1),
+                                (h * ratio).toInt().coerceAtLeast(1),
+                            )
+                        }
+                    }
+                } else {
+                    appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                        android.graphics.BitmapFactory.decodeStream(stream)
+                    } ?: error("Cannot open selected image")
+                }
+                val outFile = File(appContext.filesDir, "custom_bg_${System.currentTimeMillis()}.jpg")
+                outFile.outputStream().use { out ->
+                    bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, out)
+                }
+                val photoShade = if (_uiState.value.currentTrack == null) {
+                    runCatching { CoverShadeExtractor.extractFromBitmap(bmp) }.getOrNull()
+                } else {
+                    null
+                }
+                bmp.recycle()
+                val prevPath = _uiState.value.customBgImagePath
+                if (!prevPath.isNullOrBlank() && prevPath != outFile.absolutePath) {
+                    runCatching {
+                        val oldFile = File(prevPath)
+                        if (oldFile.parentFile == appContext.filesDir && oldFile.name.startsWith("custom_bg_")) {
+                            oldFile.delete()
+                        }
+                    }
+                }
+                appContext.getSharedPreferences("ferric_device", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("custom_bg_path", outFile.absolutePath)
+                    .putFloat("custom_bg_scale", 1.0f)
+                    .putFloat("custom_bg_offset_x", 0.0f)
+                    .putFloat("custom_bg_offset_y", 0.0f)
+                    .apply()
+                _uiState.update {
+                    it.copy(
+                        customBgImagePath = outFile.absolutePath,
+                        customBgScale = 1.0f,
+                        customBgOffsetX = 0.0f,
+                        customBgOffsetY = 0.0f,
+                        coverShade = photoShade ?: it.coverShade,
+                    )
+                }
+                postToast("Custom background photo applied")
+            }.onFailure { err ->
+                postToast("Could not load photo: ${humanizeUiError(err.message)}")
+            }
+        }
+    }
+
+    fun clearCustomBackgroundPhoto() {
+        scope.launch(Dispatchers.IO) {
+            val prevPath = _uiState.value.customBgImagePath
+            if (!prevPath.isNullOrBlank()) {
+                runCatching {
+                    val oldFile = File(prevPath)
+                    if (oldFile.parentFile == appContext.filesDir && oldFile.name.startsWith("custom_bg_")) {
+                        oldFile.delete()
+                    }
+                }
+            }
+            appContext.getSharedPreferences("ferric_device", Context.MODE_PRIVATE)
+                .edit()
+                .remove("custom_bg_path")
+                .apply()
+            _uiState.update { it.copy(customBgImagePath = null) }
+            postToast("Custom background removed")
+        }
+    }
+
+    fun setCustomBackgroundStyle(
+        dim: Float,
+        blur: Float,
+        scale: Float = _uiState.value.customBgScale,
+        offsetX: Float = _uiState.value.customBgOffsetX,
+        offsetY: Float = _uiState.value.customBgOffsetY,
+        persist: Boolean = true,
+    ) {
+        val cDim = dim.coerceIn(0f, 0.85f)
+        val cBlur = blur.coerceIn(0f, 1.0f)
+        val cScale = scale.coerceIn(0.5f, 3.0f)
+        val cOffX = offsetX.coerceIn(-1.0f, 1.0f)
+        val cOffY = offsetY.coerceIn(-1.0f, 1.0f)
+        _uiState.update {
+            it.copy(
+                customBgDim = cDim,
+                customBgBlur = cBlur,
+                customBgScale = cScale,
+                customBgOffsetX = cOffX,
+                customBgOffsetY = cOffY,
+            )
+        }
+        if (persist) {
+            appContext.getSharedPreferences("ferric_device", Context.MODE_PRIVATE)
+                .edit()
+                .putFloat("custom_bg_dim", cDim)
+                .putFloat("custom_bg_blur", cBlur)
+                .putFloat("custom_bg_scale", cScale)
+                .putFloat("custom_bg_offset_x", cOffX)
+                .putFloat("custom_bg_offset_y", cOffY)
+                .apply()
+        }
     }
 
     private fun registerConnectNetworkCallback() {

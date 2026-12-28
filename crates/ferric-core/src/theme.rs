@@ -46,6 +46,14 @@ fn default_ambient_speed() -> f32 {
     1.0
 }
 
+fn default_custom_bg_dim() -> f32 {
+    0.42
+}
+
+fn default_custom_bg_scale() -> f32 {
+    1.0
+}
+
 /// Resolve automatic seasonal ambient particle effect from calendar month (`1..=12`).
 /// Dec–Feb = Snow, Mar–May = Sakura, Jun–Aug = Shooting Stars, Sep–Nov = Autumn Maple.
 #[must_use]
@@ -169,6 +177,24 @@ pub struct ThemeConfig {
     /// Ambient particle motion speed multiplier (`0.4 ..= 1.8`).
     #[serde(default = "default_ambient_speed")]
     pub ambient_speed: f32,
+    /// Optional user-selected local photo path rendered as the full-window backdrop.
+    #[serde(default)]
+    pub custom_bg_image_path: Option<String>,
+    /// Readability scrim opacity over custom background photo (`0.0 ..= 0.85`).
+    #[serde(default = "default_custom_bg_dim")]
+    pub custom_bg_dim: f32,
+    /// Optional GPU backdrop blur amount for custom background photo (`0.0 ..= 1.0`).
+    #[serde(default)]
+    pub custom_bg_blur: f32,
+    /// Custom background photo zoom scale (`1.0 ..= 3.0`, cover-fit at `1.0`).
+    #[serde(default = "default_custom_bg_scale")]
+    pub custom_bg_scale: f32,
+    /// Custom background horizontal pan offset (`-1.0 ..= 1.0`, clamped to image bounds).
+    #[serde(default)]
+    pub custom_bg_offset_x: f32,
+    /// Custom background vertical pan offset (`-1.0 ..= 1.0`, clamped to image bounds).
+    #[serde(default)]
+    pub custom_bg_offset_y: f32,
 }
 
 impl Default for ThemeConfig {
@@ -200,6 +226,12 @@ impl Default for ThemeConfig {
             ambient_effect: default_ambient_effect(),
             ambient_intensity: default_ambient_intensity(),
             ambient_speed: default_ambient_speed(),
+            custom_bg_image_path: None,
+            custom_bg_dim: default_custom_bg_dim(),
+            custom_bg_blur: 0.0,
+            custom_bg_scale: default_custom_bg_scale(),
+            custom_bg_offset_x: 0.0,
+            custom_bg_offset_y: 0.0,
         }
     }
 }
@@ -596,6 +628,16 @@ impl AdaptivePalette {
                     (6, 7, 11),
                     (52, 58, 74),
                     (8, 10, 14),
+                )
+            } else if acrylic_enabled {
+                (
+                    (255, 255, 255),
+                    (226, 230, 242),
+                    (196, 202, 220),
+                    (220, 224, 238),
+                    (255, 255, 255),
+                    (180, 186, 206),
+                    (255, 255, 255),
                 )
             } else {
                 (

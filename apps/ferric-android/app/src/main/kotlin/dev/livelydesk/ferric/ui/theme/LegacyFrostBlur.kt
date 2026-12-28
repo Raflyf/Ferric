@@ -1,11 +1,14 @@
 package dev.livelydesk.ferric.ui.theme
 
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Shader
 import android.os.Build
 import android.os.SystemClock
 import androidx.compose.runtime.Composable
@@ -336,6 +339,147 @@ fun LegacyStaticBackdropBlurEffect(
                 // Keep rich frosted acrylic fallback on quirky GPU drivers that reject layer readback.
             } finally {
                 lastCaptureEndMs = SystemClock.uptimeMillis()
+            }
+        }
+    }
+}
+
+/**
+ * Captures the native-resolution hardware-blurred [FerricBackdropState.preBlurredLayer] into a
+ * shared `BitmapShader` on Android 13+ (API 33+) whenever [backdrop] updates (custom photo, cover
+ * change, theme change), delivering 1:1 crystal-clear GPU Gaussian optical Liquid Glass across
+ * every card, pill, and list row with 0 per-card GraphicsLayers/FBOs during 120 FPS scroll.
+ */
+@Composable
+fun StaticLiquidGlassShaderEffect(
+    backdrop: FerricBackdropState?,
+    enabled: Boolean = true,
+    paused: Boolean = false,
+    debounceMs: Long = 55L,
+    blurRadius: Int = 2,
+    saturation: Float = 1.56f,
+    maxDim: Int = 1080,
+) {
+    if (!enabled ||
+        backdrop == null ||
+        !backdrop.usesStaticShader ||
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+    ) {
+        return
+    }
+
+    val currentDebounceMs by rememberUpdatedState(debounceMs)
+    val currentPaused by rememberUpdatedState(paused)
+    val signalChannel = remember(backdrop) { Channel<Unit>(Channel.CONFLATED) }
+
+    DisposableEffect(backdrop) {
+        backdrop.staticShaderConsumers++
+        var lastSignaledVersion = -1L
+        val observer = object : FerricBackdropObserver {
+            override fun onBackdropUpdated() {
+                val ver = backdrop.version
+                if (!currentPaused && ver != lastSignaledVersion) {
+                    lastSignaledVersion = ver
+                    signalChannel.trySend(Unit)
+                }
+            }
+        }
+        backdrop.attachObserver(observer)
+        if (!currentPaused && backdrop.hasRecorded) {
+            lastSignaledVersion = backdrop.version
+            signalChannel.trySend(Unit)
+        }
+        onDispose {
+            backdrop.detachObserver(observer)
+            backdrop.staticShaderConsumers = (backdrop.staticShaderConsumers - 1).coerceAtLeast(0)
+            if (backdrop.staticShaderConsumers == 0) {
+                backdrop.staticBlurredShader = null
+                backdrop.staticShaderVersion = -1L
+            }
+        }
+    }
+
+    LaunchedEffect(backdrop, paused) {
+        if (!paused && backdrop.hasRecorded && backdrop.staticShaderVersion != backdrop.version) {
+            signalChannel.trySend(Unit)
+        }
+    }
+
+    LaunchedEffect(backdrop, blurRadius, saturation, maxDim) {
+        if (!backdrop.hasRecorded) {
+            withFrameNanos { }
+        }
+        if (!currentPaused && backdrop.hasRecorded && backdrop.staticBlurredShader == null) {
+            signalChannel.trySend(Unit)
+        }
+        val scratch = LegacyBlurScratch()
+        for (ignored in signalChannel) {
+            if (currentPaused ||
+                !backdrop.hasRecorded ||
+                backdrop.contentSize.width < 4 ||
+                backdrop.contentSize.height < 4
+            ) {
+                continue
+            }
+            if (backdrop.staticBlurredShader != null && backdrop.staticShaderVersion == backdrop.version) {
+                continue
+            }
+            if (backdrop.staticBlurredShader != null && currentDebounceMs > 0L) {
+                delay(currentDebounceMs)
+            }
+            if (currentPaused) {
+                continue
+            }
+            val targetVersion = backdrop.version
+            val targetSize = backdrop.contentSize
+            try {
+                val preLayer = backdrop.preBlurredLayer
+                val hwPreBlurred = backdrop.isPreBlurred && preLayer != null
+                val sourceLayer = if (hwPreBlurred) preLayer else backdrop.graphicsLayer
+                val captured = sourceLayer.toImageBitmap()
+                val shader = withContext(Dispatchers.Default) {
+                    val androidBmp = captured.asAndroidBitmap()
+                    val finalBmp = if (hwPreBlurred) {
+                        // 1:1 native-resolution GPU hardware Gaussian blur + saturation (zero downscale!)
+                        androidBmp
+                    } else {
+                        val blurredBmp = LegacyFrostBlur.blurDownscaled(
+                            src = androidBmp,
+                            maxDim = maxDim,
+                            radius = blurRadius,
+                            saturation = saturation,
+                            scratch = scratch,
+                        )
+                        if (blurredBmp !== androidBmp && !androidBmp.isRecycled) {
+                            androidBmp.recycle()
+                        }
+                        blurredBmp
+                    }
+                    if (finalBmp != null && finalBmp.width > 0 && finalBmp.height > 0) {
+                        val s = BitmapShader(finalBmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                        if (finalBmp.width != targetSize.width || finalBmp.height != targetSize.height) {
+                            val m = Matrix()
+                            m.setScale(
+                                targetSize.width.toFloat() / finalBmp.width.toFloat(),
+                                targetSize.height.toFloat() / finalBmp.height.toFloat(),
+                            )
+                            s.setLocalMatrix(m)
+                        }
+                        s
+                    } else {
+                        null
+                    }
+                }
+                if (shader != null) {
+                    backdrop.staticShaderSize = targetSize
+                    backdrop.staticBlurredShader = shader
+                    backdrop.staticShaderVersion = targetVersion
+                    backdrop.notifyObservers(scheduleDeferred = true)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Keep frosted panel fallback if driver rejects readback.
             }
         }
     }

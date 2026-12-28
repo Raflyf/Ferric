@@ -32,15 +32,21 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -54,6 +60,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -66,13 +73,22 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.clickable
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -100,6 +116,7 @@ import dev.livelydesk.ferric.playback.FerricPlaybackService
 import dev.livelydesk.ferric.playback.OutputRouteHelper
 import dev.livelydesk.ferric.ui.components.AddToPlaylistDialog
 import dev.livelydesk.ferric.ui.components.AuroraBackdrop
+import dev.livelydesk.ferric.ui.components.FerricCustomPhotoBackdrop
 import dev.livelydesk.ferric.ui.components.FerricLaunchSplash
 import dev.livelydesk.ferric.ui.components.FerricSnackbar
 import dev.livelydesk.ferric.ui.components.FerricTab
@@ -138,6 +155,7 @@ import dev.livelydesk.ferric.ui.theme.FerricEaseOut
 import dev.livelydesk.ferric.ui.theme.FerricSheetPortalOverlay
 import dev.livelydesk.ferric.ui.theme.FerricTheme
 import dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect
+import dev.livelydesk.ferric.ui.theme.StaticLiquidGlassShaderEffect
 import dev.livelydesk.ferric.ui.theme.LocalBackdropState
 import dev.livelydesk.ferric.ui.theme.LocalFerricDialogHost
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
@@ -368,6 +386,7 @@ private fun FerricMainShell(
     val snackbarHostState = remember { SnackbarHostState() }
     val sheetHost = rememberFerricSheetHostState()
     val dialogHost = rememberFerricDialogHostState()
+    val bgBackdropState = rememberFerricBackdropState(preBlur = true)
     val sheetBackdrop = rememberFerricBackdropState()
     val fullPlayerBackdrop = rememberFerricBackdropState()
     val popupSceneBackdrop = rememberFerricBackdropState()
@@ -444,6 +463,7 @@ private fun FerricMainShell(
     var showConnectSheet by rememberSaveable { mutableStateOf(false) }
     var showEqSheet by rememberSaveable { mutableStateOf(false) }
     var showThemeSheet by rememberSaveable { mutableStateOf(false) }
+    var showBgFramingEditor by rememberSaveable { mutableStateOf(false) }
     var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
     var showAboutSheet by rememberSaveable { mutableStateOf(false) }
     var showStatsSheet by rememberSaveable { mutableStateOf(false) }
@@ -514,9 +534,43 @@ private fun FerricMainShell(
         }
     }
 
-    val hasFullScreenOverlay = showFullPlayer || showSocialSheet || showShareCardSheet || showRecapSheet
+    val hasFullScreenOverlay = showFullPlayer || showSocialSheet || showShareCardSheet || showRecapSheet || showBgFramingEditor
 
-    LaunchedEffect(activeTab, outgoingTab, state.activeDetail?.id, hasFullScreenOverlay, state.currentTrack?.id, palette.isLiquidGlass) {
+    LaunchedEffect(
+        hasFullScreenOverlay,
+        state.currentTrack?.id,
+        state.coverShade,
+        palette.isLiquidGlass,
+        palette.isLight,
+        state.customBgImagePath,
+        state.customBgDim,
+        state.customBgBlur,
+        state.customBgScale,
+        state.customBgOffsetX,
+        state.customBgOffsetY,
+    ) {
+        if (palette.isLiquidGlass && !hasFullScreenOverlay) {
+            bgBackdropState.requestRefresh()
+            withFrameNanos { }
+            bgBackdropState.requestRefresh()
+            backdropState.requestRefresh()
+        }
+    }
+
+    LaunchedEffect(
+        activeTab,
+        outgoingTab,
+        state.activeDetail?.id,
+        hasFullScreenOverlay,
+        state.currentTrack?.id,
+        palette.isLiquidGlass,
+        state.customBgImagePath,
+        state.customBgDim,
+        state.customBgBlur,
+        state.customBgScale,
+        state.customBgOffsetX,
+        state.customBgOffsetY,
+    ) {
         if (palette.isLiquidGlass && !hasFullScreenOverlay) {
             backdropState.requestRefresh()
             withFrameNanos { }
@@ -528,6 +582,9 @@ private fun FerricMainShell(
         }
     }
 
+    // Keep floating bottom nav pill & mini-player optical refraction live on every frame of a
+    // tab slide so the background inside the glass updates with zero delay (in-page cards run
+    // zero-FBO Direct RuntimeShader, so live dock refraction stays locked at 120 FPS).
     LaunchedEffect(outgoingTab, hasFullScreenOverlay, palette.isLiquidGlass) {
         if (palette.isLiquidGlass && outgoingTab != null && !hasFullScreenOverlay) {
             snapshotFlow { tabAnim.value }.collect {
@@ -535,6 +592,12 @@ private fun FerricMainShell(
             }
         }
     }
+
+    StaticLiquidGlassShaderEffect(
+        backdrop = bgBackdropState,
+        enabled = palette.isLiquidGlass,
+        paused = hasActiveSheets || hasFullScreenOverlay,
+    )
 
     LegacyStaticBackdropBlurEffect(
         backdrop = backdropState,
@@ -856,8 +919,12 @@ private fun FerricMainShell(
         (context as? android.app.Activity)?.moveTaskToBack(true)
     }
 
-    BackHandler(enabled = showSocialSheet || showRecapSheet || showShareCardSheet || showFullPlayer || state.activeDetail != null || hasActiveSearchContent) {
+    BackHandler(enabled = showBgFramingEditor || showSocialSheet || showRecapSheet || showShareCardSheet || showFullPlayer || state.activeDetail != null || hasActiveSearchContent) {
         when {
+            showBgFramingEditor -> {
+                showBgFramingEditor = false
+                showThemeSheet = true
+            }
             showSocialSheet -> showSocialSheet = false
             showRecapSheet -> showRecapSheet = false
             showShareCardSheet -> showShareCardSheet = false
@@ -901,9 +968,47 @@ private fun FerricMainShell(
             ) {
                 val isTabSliding = outgoingTab != null
 
-                // Layer 1: Full-screen scrollable canvas captured into ONE shared backdropState so the
-                // floating Liquid Glass dock & mini-player opt-refract scrolling cards. Inner page cards draw
-                // directly over live AuroraBackdrop as zero-FBO translucent crystal glass.
+                // Layer 1A: Static background (Custom Photo or CoverShade Aurora) captured ONCE and
+                // pre-blurred into bgBackdropState so EVERY card, pill, chip, search bar, and genre
+                // tile inside Home/Search/Library/You/Detail runs 1-pass AGSL optical Liquid Glass
+                // refraction with ZERO redundant per-card blur cost during scroll.
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .ferricBackdropSource(
+                            backdrop = bgBackdropState,
+                            enabled = palette.isLiquidGlass && !hasFullScreenOverlay,
+                            freezeCapture = hasActiveSheets,
+                        ),
+                ) {
+                    val customBgPath = state.customBgImagePath
+                    if (!customBgPath.isNullOrBlank()) {
+                        FerricCustomPhotoBackdrop(
+                            imagePath = customBgPath,
+                            dim = state.customBgDim,
+                            blur = state.customBgBlur,
+                            scale = state.customBgScale,
+                            offsetX = state.customBgOffsetX,
+                            offsetY = state.customBgOffsetY,
+                            isLight = palette.isLight,
+                            onLoaded = {
+                                bgBackdropState.requestRefresh()
+                                backdropState.requestRefresh()
+                            },
+                        )
+                    } else if (palette.isLiquidGlass) {
+                        AuroraBackdrop(
+                            colors = state.coverShade,
+                            baseCanvas = palette.canvas,
+                            isPlaying = false,
+                            intensity = 0.86f,
+                        )
+                    }
+                }
+
+                // Layer 1B: Full-screen scrollable canvas captured into backdropState so the
+                // floating Liquid Glass dock & mini-player refract scrolling album art & cards
+                // AND update immediately during tab transitions with zero delay.
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -914,13 +1019,14 @@ private fun FerricMainShell(
                         ),
                 ) {
                     if (palette.isLiquidGlass) {
-                        // Keep MainShell CoverShade ambient gradient static between track switches so
-                        // music playback never invalidates the full-screen backdrop 12x/sec during scroll.
-                        AuroraBackdrop(
-                            colors = state.coverShade,
-                            baseCanvas = palette.canvas,
-                            isPlaying = false,
-                            intensity = 0.86f,
+                        Spacer(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .drawBehind {
+                                    if (bgBackdropState.hasRecorded) {
+                                        drawLayer(bgBackdropState.graphicsLayer)
+                                    }
+                                },
                         )
                     }
 
@@ -1062,7 +1168,9 @@ private fun FerricMainShell(
                     val openSettingsCb: () -> Unit = remember { { showSettingsSheet = true } }
                     val openAboutCb: () -> Unit = remember { { showAboutSheet = true } }
 
-                    CompositionLocalProvider(LocalBackdropState provides null) {
+                    CompositionLocalProvider(
+                        LocalBackdropState provides if (palette.isLiquidGlass) bgBackdropState else null,
+                    ) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -1288,6 +1396,7 @@ private fun FerricMainShell(
                             currentTrackId = state.currentTrack?.id,
                             offlineTrackIds = state.offlineTrackIds,
                             downloadProgress = state.downloadProgress,
+                            hasCustomBackdrop = !state.customBgImagePath.isNullOrBlank(),
                             listState = detailListState,
                             onBack = {
                                 val closingId = state.activeDetail?.id
@@ -1623,6 +1732,12 @@ private fun FerricMainShell(
                 social = socialState,
                 currentTrack = state.currentTrack,
                 myPlaylists = state.playlists,
+                customBgImagePath = state.customBgImagePath,
+                customBgDim = state.customBgDim,
+                customBgBlur = state.customBgBlur,
+                customBgScale = state.customBgScale,
+                customBgOffsetX = state.customBgOffsetX,
+                customBgOffsetY = state.customBgOffsetY,
                 mySpotifyUserId = state.accountStatus.spotifyUserId.ifBlank {
                     socialState.myProfile?.profile?.spotifyUserId.orEmpty()
                 },
@@ -1700,6 +1815,130 @@ private fun FerricMainShell(
                 onToast = { msg -> store.postToast(msg) },
                 onDismiss = { showSocialSheet = false },
             )
+        }
+
+        // Layer 3e: Full-Screen Interactive Custom Background Framing Editor (Pinch-to-Zoom + Drag-to-Pan)
+        val framingBgPath = state.customBgImagePath
+        AnimatedVisibility(
+            visible = showBgFramingEditor && !framingBgPath.isNullOrBlank(),
+            enter = fadeIn(tween(durationMillis = 220, easing = FerricEaseOut)),
+            exit = fadeOut(tween(durationMillis = 180, easing = FerricEaseOut)),
+        ) {
+            if (!framingBgPath.isNullOrBlank()) {
+                var editScale by remember(framingBgPath) { mutableFloatStateOf(state.customBgScale.coerceIn(0.5f, 3.0f)) }
+                var editOffX by remember(framingBgPath) { mutableFloatStateOf(state.customBgOffsetX.coerceIn(-1.0f, 1.0f)) }
+                var editOffY by remember(framingBgPath) { mutableFloatStateOf(state.customBgOffsetY.coerceIn(-1.0f, 1.0f)) }
+                var editorSize by remember { mutableStateOf(IntSize.Zero) }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black)
+                        .onSizeChanged { editorSize = it }
+                        .pointerInput(framingBgPath) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val nextScale = (editScale * zoom).coerceIn(0.5f, 3.0f)
+                                val w = editorSize.width.toFloat().coerceAtLeast(1f)
+                                val h = editorSize.height.toFloat().coerceAtLeast(1f)
+                                val dx = pan.x / (w * 0.45f)
+                                val dy = pan.y / (h * 0.45f)
+                                editScale = nextScale
+                                editOffX = (editOffX + dx).coerceIn(-1.0f, 1.0f)
+                                editOffY = (editOffY + dy).coerceIn(-1.0f, 1.0f)
+                                store.setCustomBackgroundStyle(
+                                    dim = state.customBgDim,
+                                    blur = state.customBgBlur,
+                                    scale = editScale,
+                                    offsetX = editOffX,
+                                    offsetY = editOffY,
+                                    persist = false,
+                                )
+                            }
+                        },
+                ) {
+                    FerricCustomPhotoBackdrop(
+                        imagePath = framingBgPath,
+                        dim = state.customBgDim,
+                        blur = state.customBgBlur,
+                        scale = editScale,
+                        offsetX = editOffX,
+                        offsetY = editOffY,
+                        isLight = palette.isLight,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 18.dp, start = 20.dp, end = 20.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0xB80E121B))
+                            .padding(horizontal = 16.dp, vertical = 9.dp),
+                    ) {
+                        Text(
+                            text = String.format(
+                                java.util.Locale.US,
+                                "Pinch to zoom · Drag to position · %.2fx",
+                                editScale,
+                            ),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 22.dp)
+                            .fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xC4141824))
+                                .clickable {
+                                    editScale = 1.0f
+                                    editOffX = 0.0f
+                                    editOffY = 0.0f
+                                    store.setCustomBackgroundStyle(
+                                        dim = state.customBgDim,
+                                        blur = state.customBgBlur,
+                                        scale = 1.0f,
+                                        offsetX = 0.0f,
+                                        offsetY = 0.0f,
+                                        persist = false,
+                                    )
+                                }
+                                .padding(vertical = 13.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("Reset", style = MaterialTheme.typography.titleSmall, color = Color.White)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1.4f)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(palette.accent)
+                                .clickable {
+                                    store.setCustomBackgroundStyle(
+                                        dim = state.customBgDim,
+                                        blur = state.customBgBlur,
+                                        scale = editScale,
+                                        offsetX = editOffX,
+                                        offsetY = editOffY,
+                                        persist = true,
+                                    )
+                                    showBgFramingEditor = false
+                                    showThemeSheet = true
+                                }
+                                .padding(vertical = 13.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("Done", style = MaterialTheme.typography.titleSmall, color = palette.onAccent)
+                        }
+                    }
+                }
+            }
         }
 
         // Layer 4: In-Window Optical Liquid Glass Sheet Portal matching Home Pill optics
@@ -1926,6 +2165,24 @@ private fun FerricMainShell(
     if (showThemeSheet) {
         ThemeStudioSheet(
             themeConfig = state.themeConfig,
+            customBgImagePath = state.customBgImagePath,
+            customBgDim = state.customBgDim,
+            customBgBlur = state.customBgBlur,
+            customBgScale = state.customBgScale,
+            customBgOffsetX = state.customBgOffsetX,
+            customBgOffsetY = state.customBgOffsetY,
+            onPickCustomBgPhoto = { uri -> store.setCustomBackgroundPhoto(uri) },
+            onClearCustomBgPhoto = { store.clearCustomBackgroundPhoto() },
+            onOpenCustomBgFraming = {
+                showThemeSheet = false
+                showBgFramingEditor = true
+            },
+            onPreviewCustomBgStyle = { dim, blur, sc, ox, oy ->
+                store.setCustomBackgroundStyle(dim, blur, sc, ox, oy, persist = false)
+            },
+            onUpdateCustomBgStyle = { dim, blur, sc, ox, oy ->
+                store.setCustomBackgroundStyle(dim, blur, sc, ox, oy, persist = true)
+            },
             onDismiss = { showThemeSheet = false },
             onApplyPreset = { name -> store.applyThemePreset(name) },
             onUpdateTheme = { theme -> store.updateTheme(theme) },

@@ -546,9 +546,10 @@ fun LibraryScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
+                                .ferricGlassSurface(palette = palette, cornerRadius = 18.dp, fallbackColor = palette.surface)
+                                .ferricPressableScale(0.97f)
                                 .clickable { onOpenArtist(art.name) }
-                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             ArtworkThumb(url = art.thumbnailUrl, size = 54.dp, cornerRadius = 27.dp)
@@ -646,10 +647,10 @@ private fun CollectionRowItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(itemRadius))
+            .ferricGlassSurface(palette = palette, cornerRadius = 18.dp, fallbackColor = palette.surface)
             .ferricPressableScale(0.97f)
             .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -697,10 +698,10 @@ private fun BorderlessPlaylistRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .ferricGlassSurface(palette = palette, cornerRadius = 18.dp, fallbackColor = palette.surface)
             .ferricPressableScale(0.97f)
             .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ArtworkThumb(url = thumbnailUrl, size = 54.dp, cornerRadius = 10.dp)
@@ -734,23 +735,26 @@ private fun PlaylistGridCard(
 ) {
     val palette = LocalFerricPalette.current
     val cardRadius = palette.cornerRadiusDp
+    val innerArtRadius = (cardRadius.value - 6f).coerceAtLeast(10f).dp
+    val cardMod = modifier
+        .ferricGlassSurface(palette = palette, cornerRadius = cardRadius, fallbackColor = palette.surface)
+        .ferricPressableScale(0.965f)
+        .clickable(onClick = onClick)
+        .padding(8.dp)
     Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(cardRadius))
-            .ferricPressableScale(0.965f)
-            .clickable(onClick = onClick),
+        modifier = cardMod,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
-                .clip(RoundedCornerShape(cardRadius)),
+                .clip(RoundedCornerShape(innerArtRadius)),
         ) {
             ArtworkThumb(
                 url = thumbnailUrl,
                 size = 180.dp,
-                cornerRadius = cardRadius,
+                cornerRadius = innerArtRadius,
                 modifier = Modifier.fillMaxSize(),
             )
         }

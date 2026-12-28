@@ -79,6 +79,7 @@ fun DetailScreen(
     currentTrackId: String?,
     offlineTrackIds: Set<String>,
     downloadProgress: Map<String, Int>,
+    hasCustomBackdrop: Boolean = false,
     listState: LazyListState = rememberLazyListState(),
     onBack: () -> Unit,
     onPlayQueue: (List<FfiTrack>, Int, String) -> Unit,
@@ -117,11 +118,11 @@ fun DetailScreen(
         FfiDetailSort.DURATION -> "Duration"
     }
     val heroBg = if (palette.isLight) {
-        palette.surface.copy(alpha = if (palette.isLiquidGlass) (palette.glassOpacity + 0.16f).coerceIn(0.40f, 0.96f) else 0.92f)
+        if (palette.isLiquidGlass) palette.surface.copy(alpha = (palette.glassOpacity + 0.16f).coerceIn(0.40f, 0.96f)) else palette.surface
     } else if (palette.isLiquidGlass) {
         palette.glassTint.copy(alpha = (palette.glassOpacity * 0.88f).coerceIn(0.10f, 0.88f))
     } else {
-        palette.elevated.copy(alpha = (palette.glassOpacity * 0.92f).coerceIn(0.45f, 0.96f))
+        palette.surface
     }
 
     LazyColumn(
@@ -129,7 +130,7 @@ fun DetailScreen(
         modifier = Modifier
             .fillMaxSize()
             .blockUnderlyingTouches()
-            .background(if (palette.isLiquidGlass) Color.Transparent else palette.canvas),
+            .background(if (palette.isLiquidGlass || hasCustomBackdrop) Color.Transparent else palette.canvas),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 180.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {

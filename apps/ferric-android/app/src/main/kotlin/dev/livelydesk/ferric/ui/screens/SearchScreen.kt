@@ -578,14 +578,19 @@ fun SearchScreen(
                                     .height(78.dp)
                                     .ferricLiquidGlass(
                                         cornerRadius = genreRadius,
-                                        tier = GlassTier.FROSTED_PANEL,
+                                        blurRadius = 6.dp,
+                                        refractionHeight = 20.dp,
+                                        refractionAmount = 22.dp,
+                                        chromaticDispersion = 0.85f,
+                                        tier = GlassTier.HERO_LENS,
                                         accentGlow = genre.startColor,
                                     )
+                                    .clip(RoundedCornerShape(genreRadius))
                                     .background(
                                         Brush.linearGradient(
                                             listOf(
-                                                genre.startColor.copy(alpha = 0.38f),
-                                                genre.endColor.copy(alpha = 0.24f),
+                                                genre.startColor.copy(alpha = 0.34f),
+                                                genre.endColor.copy(alpha = 0.20f),
                                             ),
                                         ),
                                     )
@@ -663,20 +668,25 @@ fun SearchScreen(
                         )
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             itemsIndexed(filteredCards, key = { idx, c -> "sc_${idx}_${c.id}" }) { _, card ->
+                                val cardRadius = palette.cornerRadiusDp
+                                val innerRadius = (cardRadius.value - 6f).coerceAtLeast(10f).dp
+                                val artSize = 124.dp
+                                val cardMod = Modifier
+                                    .width(140.dp)
+                                    .ferricGlassSurface(palette = palette, cornerRadius = cardRadius, fallbackColor = palette.surface)
+                                    .clickable {
+                                        dismissSearchKeyboard()
+                                        onOpenCard(card)
+                                    }
+                                    .padding(8.dp)
                                 Column(
-                                    modifier = Modifier
-                                        .width(136.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable {
-                                            dismissSearchKeyboard()
-                                            onOpenCard(card)
-                                        },
+                                    modifier = cardMod,
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     ArtworkThumb(
                                         url = card.thumbnailUrl,
-                                        size = 136.dp,
-                                        cornerRadius = if (card.kind == FfiCardKind.ARTIST) 68.dp else 14.dp,
+                                        size = artSize,
+                                        cornerRadius = if (card.kind == FfiCardKind.ARTIST) artSize / 2 else innerRadius,
                                     )
                                     Text(
                                         text = card.title,

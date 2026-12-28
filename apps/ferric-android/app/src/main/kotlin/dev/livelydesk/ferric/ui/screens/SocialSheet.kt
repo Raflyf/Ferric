@@ -132,10 +132,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import dev.livelydesk.ferric.core.SocialUiState
+import dev.livelydesk.ferric.ui.components.FerricCustomPhotoBackdrop
 import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
 import dev.livelydesk.ferric.ui.theme.GlassTier
 import dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect
+import dev.livelydesk.ferric.ui.theme.StaticLiquidGlassShaderEffect
 import dev.livelydesk.ferric.ui.theme.LocalBackdropState
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.blockUnderlyingTouches
@@ -256,6 +258,12 @@ fun SocialSheet(
     social: SocialUiState,
     currentTrack: FfiTrack?,
     myPlaylists: List<FfiPlaylist>,
+    customBgImagePath: String? = null,
+    customBgDim: Float = 0.42f,
+    customBgBlur: Float = 0.0f,
+    customBgScale: Float = 1.0f,
+    customBgOffsetX: Float = 0.0f,
+    customBgOffsetY: Float = 0.0f,
     mySpotifyUserId: String = "",
     activeTabIdx: Int = 0,
     onSelectTab: (Int) -> Unit = {},
@@ -374,7 +382,7 @@ fun SocialSheet(
         }
     }
 
-    val socialBackdrop = rememberFerricBackdropState()
+    val socialBackdrop = rememberFerricBackdropState(preBlur = true)
     val surfaceBg = palette.canvas
     val cardBg = if (palette.isLight) {
         palette.surface.copy(alpha = 0.96f)
@@ -392,11 +400,26 @@ fun SocialSheet(
         )
     }
 
-    LaunchedEffect(palette.accent, palette.isLight, palette.isLiquidGlass, surfaceBg) {
+    LaunchedEffect(
+        palette.accent,
+        palette.isLight,
+        palette.isLiquidGlass,
+        surfaceBg,
+        customBgImagePath,
+        customBgDim,
+        customBgBlur,
+        customBgScale,
+        customBgOffsetX,
+        customBgOffsetY,
+    ) {
         if (palette.isLiquidGlass) {
             socialBackdrop.requestRefresh()
         }
     }
+    StaticLiquidGlassShaderEffect(
+        backdrop = socialBackdrop,
+        enabled = palette.isLiquidGlass,
+    )
     LegacyStaticBackdropBlurEffect(
         backdrop = socialBackdrop,
         enabled = palette.isLiquidGlass,
@@ -412,13 +435,24 @@ fun SocialSheet(
             .blockUnderlyingTouches()
             .background(surfaceBg),
     ) {
-        // Isolated luminous ambient backdrop captured solely for SocialSheet's Liquid Glass cards & pills
+        // Isolated luminous ambient or custom photo backdrop captured solely for SocialSheet's Liquid Glass cards & pills
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .ferricBackdropSource(socialBackdrop, enabled = palette.isLiquidGlass),
         ) {
-            if (palette.isLiquidGlass) {
+            if (!customBgImagePath.isNullOrBlank()) {
+                FerricCustomPhotoBackdrop(
+                    imagePath = customBgImagePath,
+                    dim = customBgDim,
+                    blur = customBgBlur,
+                    scale = customBgScale,
+                    offsetX = customBgOffsetX,
+                    offsetY = customBgOffsetY,
+                    isLight = palette.isLight,
+                    onLoaded = { socialBackdrop.requestRefresh() },
+                )
+            } else if (palette.isLiquidGlass) {
                 val accentOrb = palette.accent
                 val isLightMode = palette.isLight
                 Spacer(

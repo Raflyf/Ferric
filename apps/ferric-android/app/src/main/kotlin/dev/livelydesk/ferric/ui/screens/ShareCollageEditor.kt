@@ -782,12 +782,12 @@ fun ShareCollageEditor(
                                     )
                                     .ferricLiquidGlass(
                                         cornerRadius = cornerDp,
-                                        blurRadius = 3.dp,
-                                        refractionHeight = 28.dp,
-                                        refractionAmount = 32.dp,
-                                        chromaticDispersion = 1.28f,
-                                        saturation = 1.78f,
-                                        anchorAlphaOverride = 0.045f,
+                                        blurRadius = 6.dp,
+                                        refractionHeight = 22.dp,
+                                        refractionAmount = 20.dp,
+                                        chromaticDispersion = 0.85f,
+                                        saturation = 1.56f,
+                                        anchorAlphaOverride = 0.08f,
                                         alwaysGlass = true,
                                         tier = GlassTier.HERO_LENS,
                                         sharpDiagonals = false,
@@ -2497,50 +2497,50 @@ private fun computePosterPresetPose(
     val n = total.coerceIn(1, 5)
     return when (preset) {
         PosterLayoutPreset.CORNERS -> when (n) {
-            1 -> PosterCardPose(0f, 0.01f, 0.98f, -3f, 4f, -10f)
+            1 -> PosterCardPose(0f, 0.01f, 1.24f, -3f, 4f, -10f)
             2 -> if (idx == 0) {
-                PosterCardPose(-0.22f, -0.17f, 0.84f, -7f, -5f, 13f)
+                PosterCardPose(-0.21f, -0.17f, 1.08f, -7f, -5f, 13f)
             } else {
-                PosterCardPose(0.22f, 0.16f, 0.84f, 6f, 6f, -13f)
+                PosterCardPose(0.21f, 0.16f, 1.08f, 6f, 6f, -13f)
             }
             3 -> when (idx) {
-                0 -> PosterCardPose(-0.24f, -0.21f, 0.78f, -8f, -6f, 14f)
-                1 -> PosterCardPose(0.24f, -0.16f, 0.78f, 8f, -5f, -14f)
-                else -> PosterCardPose(0f, 0.21f, 0.82f, -2f, 8f, 0f)
+                0 -> PosterCardPose(-0.23f, -0.21f, 1.00f, -8f, -6f, 14f)
+                1 -> PosterCardPose(0.23f, -0.16f, 1.00f, 8f, -5f, -14f)
+                else -> PosterCardPose(0f, 0.21f, 1.04f, -2f, 8f, 0f)
             }
             4 -> when (idx) {
-                0 -> PosterCardPose(-0.25f, -0.23f, 0.74f, -7f, -6f, 14f)
-                1 -> PosterCardPose(0.25f, -0.23f, 0.74f, 7f, -6f, -14f)
-                2 -> PosterCardPose(-0.25f, 0.19f, 0.74f, 6f, 6f, 14f)
-                else -> PosterCardPose(0.25f, 0.19f, 0.74f, -6f, 6f, -14f)
+                0 -> PosterCardPose(-0.24f, -0.23f, 0.96f, -7f, -6f, 14f)
+                1 -> PosterCardPose(0.24f, -0.23f, 0.96f, 7f, -6f, -14f)
+                2 -> PosterCardPose(-0.24f, 0.19f, 0.96f, 6f, 6f, 14f)
+                else -> PosterCardPose(0.24f, 0.19f, 0.96f, -6f, 6f, -14f)
             }
             else -> when (idx) {
-                0 -> PosterCardPose(-0.26f, -0.25f, 0.71f, -8f, -6f, 14f)
-                1 -> PosterCardPose(0.26f, -0.25f, 0.71f, 8f, -6f, -14f)
-                2 -> PosterCardPose(-0.26f, 0.20f, 0.71f, 6f, 6f, 14f)
-                3 -> PosterCardPose(0.26f, 0.20f, 0.71f, -6f, 6f, -14f)
-                else -> PosterCardPose(0f, -0.02f, 0.78f, 0f, 4f, 0f)
+                0 -> PosterCardPose(-0.25f, -0.25f, 0.92f, -8f, -6f, 14f)
+                1 -> PosterCardPose(0.25f, -0.25f, 0.92f, 8f, -6f, -14f)
+                2 -> PosterCardPose(-0.25f, 0.20f, 0.92f, 6f, 6f, 14f)
+                3 -> PosterCardPose(0.25f, 0.20f, 0.92f, -6f, 6f, -14f)
+                else -> PosterCardPose(0f, -0.02f, 1.00f, 0f, 4f, 0f)
             }
         }
 
         PosterLayoutPreset.ORBIT -> when (n) {
-            1 -> PosterCardPose(0f, -0.02f, 0.96f, 4f, -5f, -12f)
+            1 -> PosterCardPose(0f, -0.02f, 1.22f, 4f, -5f, -12f)
             2 -> if (idx == 0) {
-                PosterCardPose(-0.25f, -0.08f, 0.80f, -9f, -4f, 18f)
+                PosterCardPose(-0.24f, -0.08f, 1.04f, -9f, -4f, 18f)
             } else {
-                PosterCardPose(0.25f, 0.08f, 0.80f, 9f, 4f, -18f)
+                PosterCardPose(0.24f, 0.08f, 1.04f, 9f, 4f, -18f)
             }
             else -> {
                 val angleDeg = -90.0 + (360.0 * idx / n.toDouble())
                 val rad = Math.toRadians(angleDeg)
-                val rx = if (n >= 5) 0.28f else 0.26f
-                val ry = if (n >= 5) 0.26f else 0.23f
+                val rx = if (n >= 5) 0.27f else 0.25f
+                val ry = if (n >= 5) 0.25f else 0.22f
                 val cx = (kotlin.math.cos(rad) * rx).toFloat()
                 val cy = (kotlin.math.sin(rad) * ry).toFloat() - 0.02f
                 val sc = when (n) {
-                    3 -> 0.76f
-                    4 -> 0.72f
-                    else -> 0.66f
+                    3 -> 0.98f
+                    4 -> 0.92f
+                    else -> 0.86f
                 }
                 val rotZ = (kotlin.math.sin(rad * 2.0) * 9.0).toFloat()
                 val tiltY = (-kotlin.math.cos(rad) * 18.0).toFloat()
@@ -2550,16 +2550,15 @@ private fun computePosterPresetPose(
         }
 
         PosterLayoutPreset.COVERFLOW -> when (n) {
-            1 -> PosterCardPose(0f, 0f, 1.0f, 0f, 5f, 0f)
+            1 -> PosterCardPose(0f, 0f, 1.26f, 0f, 5f, 0f)
             2 -> if (idx == 0) {
-                PosterCardPose(-0.21f, -0.02f, 0.82f, -3f, 2f, 24f)
+                PosterCardPose(-0.21f, -0.02f, 1.06f, -3f, 2f, 24f)
             } else {
-                PosterCardPose(0.21f, 0.02f, 0.82f, 3f, 2f, -24f)
+                PosterCardPose(0.21f, 0.02f, 1.06f, 3f, 2f, -24f)
             }
             else -> {
-                // Reorder so outer wings render beneath the forward-facing centerpiece
                 val mid = (n - 1) * 0.5f
-                val rel = idx - mid // negative = left wing, 0 = center, positive = right wing
+                val rel = idx - mid
                 val absRel = abs(rel)
                 val stepX = when (n) {
                     3 -> 0.24f
@@ -2568,7 +2567,7 @@ private fun computePosterPresetPose(
                 }
                 val ox = rel * stepX
                 val oy = absRel * 0.045f - 0.03f
-                val sc = (0.88f - absRel * 0.105f).coerceIn(0.62f, 0.90f)
+                val sc = (1.12f - absRel * 0.11f).coerceIn(0.84f, 1.14f)
                 val tiltY = (-rel * 16f).coerceIn(-32f, 32f)
                 val tiltX = (5f - absRel * 2.5f).coerceIn(-4f, 6f)
                 val rotZ = (rel * 3.2f).coerceIn(-8f, 8f)
@@ -2577,20 +2576,20 @@ private fun computePosterPresetPose(
         }
 
         PosterLayoutPreset.SHOWCASE -> when (n) {
-            1 -> PosterCardPose(0f, 0f, 1.02f, 0f, 6f, -8f)
+            1 -> PosterCardPose(0f, 0f, 1.28f, 0f, 6f, -8f)
             2 -> if (idx == 0) {
-                PosterCardPose(-0.04f, -0.15f, 0.88f, -3f, -4f, 6f)
+                PosterCardPose(-0.04f, -0.15f, 1.12f, -3f, -4f, 6f)
             } else {
-                PosterCardPose(0.15f, 0.20f, 0.74f, 7f, 7f, -15f)
+                PosterCardPose(0.15f, 0.20f, 0.96f, 7f, 7f, -15f)
             }
             3 -> when (idx) {
-                0 -> PosterCardPose(0f, -0.17f, 0.86f, 0f, -5f, 0f)
-                1 -> PosterCardPose(-0.23f, 0.19f, 0.70f, -9f, 7f, 15f)
-                else -> PosterCardPose(0.23f, 0.19f, 0.70f, 9f, 7f, -15f)
+                0 -> PosterCardPose(0f, -0.17f, 1.10f, 0f, -5f, 0f)
+                1 -> PosterCardPose(-0.22f, 0.19f, 0.92f, -9f, 7f, 15f)
+                else -> PosterCardPose(0.22f, 0.19f, 0.92f, 9f, 7f, -15f)
             }
             else -> {
                 if (idx == 0) {
-                    PosterCardPose(0f, -0.19f, 0.82f, 0f, -5f, 0f)
+                    PosterCardPose(0f, -0.19f, 1.06f, 0f, -5f, 0f)
                 } else {
                     val subCount = n - 1
                     val subIdx = idx - 1
@@ -2598,7 +2597,7 @@ private fun computePosterPresetPose(
                     val spread = if (subCount >= 4) 0.175f else 0.21f
                     val ox = rel * spread
                     val oy = 0.18f + abs(rel) * 0.032f
-                    val sc = if (subCount >= 4) 0.62f else 0.66f
+                    val sc = if (subCount >= 4) 0.84f else 0.88f
                     val rotZ = rel * 6.5f
                     val tiltY = (-rel * 11f).coerceIn(-20f, 20f)
                     PosterCardPose(ox, oy, sc, rotZ, 7f, tiltY)
@@ -2607,16 +2606,16 @@ private fun computePosterPresetPose(
         }
 
         PosterLayoutPreset.DIAGONAL -> when (n) {
-            1 -> PosterCardPose(0.01f, 0f, 0.96f, -8f, 5f, 14f)
+            1 -> PosterCardPose(0.01f, 0f, 1.22f, -8f, 5f, 14f)
             else -> {
-                val frac = (idx / (n - 1).toFloat()) * 2f - 1f // -1 .. +1
-                val ox = frac * (if (n >= 4) 0.25f else 0.22f)
-                val oy = frac * (if (n >= 4) 0.26f else 0.22f) - 0.02f
+                val frac = (idx / (n - 1).toFloat()) * 2f - 1f
+                val ox = frac * (if (n >= 4) 0.24f else 0.21f)
+                val oy = frac * (if (n >= 4) 0.25f else 0.21f) - 0.02f
                 val sc = when (n) {
-                    2 -> 0.84f
-                    3 -> 0.77f
-                    4 -> 0.71f
-                    else -> 0.65f
+                    2 -> 1.08f
+                    3 -> 1.00f
+                    4 -> 0.92f
+                    else -> 0.86f
                 }
                 val rotZ = if (idx % 2 == 0) -7.5f else 6.5f
                 val tiltY = (-frac * 16f).coerceIn(-18f, 18f)
@@ -2626,7 +2625,7 @@ private fun computePosterPresetPose(
         }
 
         PosterLayoutPreset.STACKED -> when (n) {
-            1 -> PosterCardPose(0f, 0f, 0.98f, 3f, 5f, 9f)
+            1 -> PosterCardPose(0f, 0f, 1.24f, 3f, 5f, 9f)
             else -> {
                 val mid = (n - 1) * 0.5f
                 val rel = idx - mid
@@ -2634,10 +2633,10 @@ private fun computePosterPresetPose(
                 val ox = norm * (if (n >= 4) 0.20f else 0.16f)
                 val oy = (norm * norm) * 0.09f - 0.04f + (idx - mid) * 0.03f
                 val sc = when (n) {
-                    2 -> 0.86f
-                    3 -> 0.80f
-                    4 -> 0.75f
-                    else -> 0.70f
+                    2 -> 1.10f
+                    3 -> 1.02f
+                    4 -> 0.96f
+                    else -> 0.90f
                 }
                 val rotZ = norm * 16f
                 val tiltY = (-norm * 16f).coerceIn(-18f, 18f)
@@ -2647,56 +2646,56 @@ private fun computePosterPresetPose(
         }
 
         PosterLayoutPreset.MAGAZINE -> when (n) {
-            1 -> PosterCardPose(-0.04f, 0.02f, 0.95f, -4f, 5f, 12f)
+            1 -> PosterCardPose(-0.04f, 0.02f, 1.22f, -4f, 5f, 12f)
             2 -> if (idx == 0) {
-                PosterCardPose(-0.15f, -0.10f, 0.90f, -4f, -3f, 10f)
+                PosterCardPose(-0.15f, -0.10f, 1.14f, -4f, -3f, 10f)
             } else {
-                PosterCardPose(0.24f, 0.19f, 0.68f, 8f, 7f, -16f)
+                PosterCardPose(0.23f, 0.19f, 0.90f, 8f, 7f, -16f)
             }
             3 -> when (idx) {
-                0 -> PosterCardPose(-0.16f, -0.06f, 0.88f, -3f, -2f, 10f)
-                1 -> PosterCardPose(0.25f, -0.22f, 0.64f, 7f, -6f, -16f)
-                else -> PosterCardPose(0.24f, 0.20f, 0.66f, -6f, 7f, -15f)
+                0 -> PosterCardPose(-0.16f, -0.06f, 1.12f, -3f, -2f, 10f)
+                1 -> PosterCardPose(0.24f, -0.22f, 0.86f, 7f, -6f, -16f)
+                else -> PosterCardPose(0.23f, 0.20f, 0.88f, -6f, 7f, -15f)
             }
             4 -> when (idx) {
-                0 -> PosterCardPose(-0.17f, -0.12f, 0.84f, -4f, -4f, 11f)
-                1 -> PosterCardPose(0.25f, -0.24f, 0.62f, 8f, -6f, -16f)
-                2 -> PosterCardPose(0.24f, 0.06f, 0.64f, -5f, 3f, -15f)
-                else -> PosterCardPose(-0.12f, 0.24f, 0.66f, 6f, 8f, 9f)
+                0 -> PosterCardPose(-0.17f, -0.12f, 1.08f, -4f, -4f, 11f)
+                1 -> PosterCardPose(0.24f, -0.24f, 0.84f, 8f, -6f, -16f)
+                2 -> PosterCardPose(0.23f, 0.06f, 0.86f, -5f, 3f, -15f)
+                else -> PosterCardPose(-0.12f, 0.24f, 0.88f, 6f, 8f, 9f)
             }
             else -> when (idx) {
-                0 -> PosterCardPose(-0.17f, -0.14f, 0.80f, -4f, -4f, 11f)
-                1 -> PosterCardPose(0.25f, -0.25f, 0.60f, 8f, -6f, -16f)
-                2 -> PosterCardPose(0.26f, 0.01f, 0.60f, -5f, 2f, -16f)
-                3 -> PosterCardPose(0.22f, 0.24f, 0.60f, 7f, 8f, -14f)
-                else -> PosterCardPose(-0.20f, 0.21f, 0.64f, 6f, 7f, 13f)
+                0 -> PosterCardPose(-0.17f, -0.14f, 1.04f, -4f, -4f, 11f)
+                1 -> PosterCardPose(0.24f, -0.25f, 0.82f, 8f, -6f, -16f)
+                2 -> PosterCardPose(0.25f, 0.01f, 0.82f, -5f, 2f, -16f)
+                3 -> PosterCardPose(0.21f, 0.24f, 0.82f, 7f, 8f, -14f)
+                else -> PosterCardPose(-0.20f, 0.21f, 0.86f, 6f, 7f, 13f)
             }
         }
 
         PosterLayoutPreset.POLAROID -> when (n) {
-            1 -> PosterCardPose(0.02f, -0.01f, 0.94f, 6f, 4f, -11f)
+            1 -> PosterCardPose(0.02f, -0.01f, 1.20f, 6f, 4f, -11f)
             2 -> if (idx == 0) {
-                PosterCardPose(-0.20f, -0.14f, 0.82f, -12f, -4f, 12f)
+                PosterCardPose(-0.20f, -0.14f, 1.06f, -12f, -4f, 12f)
             } else {
-                PosterCardPose(0.19f, 0.15f, 0.80f, 11f, 5f, -12f)
+                PosterCardPose(0.19f, 0.15f, 1.04f, 11f, 5f, -12f)
             }
             3 -> when (idx) {
-                0 -> PosterCardPose(-0.24f, -0.20f, 0.76f, -14f, -5f, 14f)
-                1 -> PosterCardPose(0.23f, -0.04f, 0.74f, 12f, 2f, -15f)
-                else -> PosterCardPose(-0.10f, 0.21f, 0.76f, 7f, 7f, 8f)
+                0 -> PosterCardPose(-0.23f, -0.20f, 0.98f, -14f, -5f, 14f)
+                1 -> PosterCardPose(0.22f, -0.04f, 0.96f, 12f, 2f, -15f)
+                else -> PosterCardPose(-0.10f, 0.21f, 0.98f, 7f, 7f, 8f)
             }
             4 -> when (idx) {
-                0 -> PosterCardPose(-0.24f, -0.24f, 0.72f, -13f, -6f, 13f)
-                1 -> PosterCardPose(0.23f, -0.18f, 0.70f, 11f, -4f, -14f)
-                2 -> PosterCardPose(-0.20f, 0.16f, 0.72f, 10f, 6f, 12f)
-                else -> PosterCardPose(0.22f, 0.22f, 0.70f, -11f, 7f, -13f)
+                0 -> PosterCardPose(-0.23f, -0.24f, 0.94f, -13f, -6f, 13f)
+                1 -> PosterCardPose(0.22f, -0.18f, 0.92f, 11f, -4f, -14f)
+                2 -> PosterCardPose(-0.20f, 0.16f, 0.94f, 10f, 6f, 12f)
+                else -> PosterCardPose(0.21f, 0.22f, 0.92f, -11f, 7f, -13f)
             }
             else -> when (idx) {
-                0 -> PosterCardPose(-0.25f, -0.25f, 0.68f, -14f, -6f, 14f)
-                1 -> PosterCardPose(0.25f, -0.22f, 0.67f, 12f, -5f, -14f)
-                2 -> PosterCardPose(-0.24f, 0.18f, 0.68f, 11f, 6f, 13f)
-                3 -> PosterCardPose(0.24f, 0.21f, 0.67f, -10f, 7f, -13f)
-                else -> PosterCardPose(0.02f, -0.02f, 0.74f, -5f, 4f, -4f)
+                0 -> PosterCardPose(-0.24f, -0.25f, 0.88f, -14f, -6f, 14f)
+                1 -> PosterCardPose(0.24f, -0.22f, 0.88f, 12f, -5f, -14f)
+                2 -> PosterCardPose(-0.23f, 0.18f, 0.88f, 11f, 6f, 13f)
+                3 -> PosterCardPose(0.23f, 0.21f, 0.88f, -10f, 7f, -13f)
+                else -> PosterCardPose(0.02f, -0.02f, 0.96f, -5f, 4f, -4f)
             }
         }
     }
@@ -2710,7 +2709,7 @@ private fun buildInitialCollageLayout(
     val limited = tracks.take(5)
     val n = limited.size
     val yFactor = if (aspect == ShareCardAspect.SQUARE_1_1) 0.76f else 1f
-    val sFactor = if (aspect == ShareCardAspect.SQUARE_1_1) 0.90f else 1f
+    val sFactor = if (aspect == ShareCardAspect.SQUARE_1_1) 0.88f else 1f
     val items = limited.mapIndexed { idx, track ->
         val pose = computePosterPresetPose(preset, idx, n)
         ShareCollageItem(
@@ -2719,7 +2718,7 @@ private fun buildInitialCollageLayout(
             variant = CollageCardVariant.WIDGET_PLAYER,
             offsetXNorm = pose.ox.coerceIn(-0.42f, 0.42f),
             offsetYNorm = (pose.oy * yFactor).coerceIn(-0.42f, 0.42f),
-            scale = (pose.scale * sFactor).coerceIn(0.48f, 1.30f),
+            scale = (pose.scale * sFactor).coerceIn(0.54f, 1.38f),
             rotationDeg = pose.rotZ,
             tiltXDeg = pose.tiltX,
             tiltYDeg = pose.tiltY,

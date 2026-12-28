@@ -349,11 +349,14 @@ fun ConnectSheet(
             )
 
             if (connect.peers.isEmpty() && connect.pendingApprovals.isEmpty()) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = palette.elevated,
-                    border = BorderStroke(1.dp, palette.border),
-                    modifier = Modifier.fillMaxWidth(),
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .ferricGlassSurface(
+                            palette = palette,
+                            cornerRadius = 14.dp,
+                            fallbackColor = palette.elevated,
+                        ),
                 ) {
                     Text(
                         text = if (connect.relayConnected) {
@@ -405,14 +408,27 @@ fun ConnectSheet(
             }
 
             // System Audio Output Switcher (Bluetooth / Wired / Phone Speaker)
-            OutlinedButton(
-                onClick = onOpenSystemOutputSwitcher,
-                modifier = Modifier.fillMaxWidth(),
-                border = BorderStroke(1.dp, palette.border),
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .ferricGlassSurface(
+                        palette = palette,
+                        cornerRadius = 22.dp,
+                        fallbackColor = palette.elevated,
+                    )
+                    .clickable(onClick = onOpenSystemOutputSwitcher),
             ) {
-                Icon(Icons.Rounded.Speaker, contentDescription = null, tint = palette.textPrimary)
-                Spacer(Modifier.width(8.dp))
-                Text("System Audio Output (${state.activeOutputRoute})", color = palette.textPrimary)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Icon(Icons.Rounded.Speaker, contentDescription = null, tint = palette.textPrimary)
+                    Spacer(Modifier.width(8.dp))
+                    Text("System Audio Output (${state.activeOutputRoute})", color = palette.textPrimary)
+                }
             }
 
             // Guest Mode QR / Pairing URI fallback (only when Connect is enabled)

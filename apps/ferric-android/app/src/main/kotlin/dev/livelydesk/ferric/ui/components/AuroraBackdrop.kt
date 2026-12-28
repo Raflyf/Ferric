@@ -3,7 +3,13 @@ package dev.livelydesk.ferric.ui.components
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalDensity
+import kotlin.math.abs
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -14,12 +20,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.size.Precision
+import java.io.File
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -164,5 +181,116 @@ private fun DrawScope.drawAuroraGradients(
     }
     translate(left = c3x, top = c3y) {
         drawCircle(brush = orb3Brush, radius = canvasRadius * 0.85f, center = Offset.Zero)
+    }
+}
+
+/**
+ * Memory-efficient user custom background photo renderer shared across MainShell, SocialSheet,
+ * and ThemeStudio framing previews. Applies GPU-only scale + clamped pan (zero black letterbox
+ * gaps at any photo aspect ratio), optional blur, and contrast-preserving dim scrim.
+ */
+@Composable
+fun FerricCustomPhotoBackdrop(
+    imagePath: String,
+    dim: Float,
+    blur: Float,
+    scale: Float,
+    offsetX: Float,
+    offsetY: Float,
+    isLight: Boolean,
+    modifier: Modifier = Modifier,
+    maxBlurDp: Float = 22f,
+    onLoaded: (() -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    var imgAspect by remember(imagePath) { mutableFloatStateOf(0f) }
+    val request = remember(context, imagePath) {
+        ImageRequest.Builder(context)
+            .data(File(imagePath))
+            .size(coil3.size.Size(1440, 2560))
+            .precision(Precision.INEXACT)
+            .build()
+    }
+    val zoom = scale.coerceIn(0.5f, 3.0f)
+    val offX = offsetX.coerceIn(-1.0f, 1.0f)
+    val offY = offsetY.coerceIn(-1.0f, 1.0f)
+    val density = LocalDensity.current
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .clipToBounds()
+            .onSizeChanged { boxSize = it },
+        contentAlignment = Alignment.Center,
+    ) {
+        val hasGeometry = boxSize.width > 0 && boxSize.height > 0 && imgAspect > 0.05f
+        if (hasGeometry && zoom < 0.995f) {
+            // Soft blurred ambient fill behind zoomed-out (<1.0x) photo so full photo stays visible with zero harsh black bars
+            AsyncImage(
+                model = request,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .blur(26.dp),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.28f)),
+            )
+        }
+        val bw = boxSize.width.toFloat().coerceAtLeast(1f)
+        val bh = boxSize.height.toFloat().coerceAtLeast(1f)
+        val boxAsp = bw / bh
+        val asp = if (imgAspect > 0.05f) imgAspect else boxAsp
+        val coverW = if (asp > boxAsp) bh * asp else bw
+        val coverH = if (asp > boxAsp) bh else bw / asp
+        val scaledW = coverW * zoom
+        val scaledH = coverH * zoom
+        val maxPanX = abs(scaledW - bw) * 0.5f
+        val maxPanY = abs(scaledH - bh) * 0.5f
+        val imgModifier = if (hasGeometry) {
+            Modifier
+                .requiredSize(
+                    width = with(density) { scaledW.toDp() },
+                    height = with(density) { scaledH.toDp() },
+                )
+                .graphicsLayer {
+                    translationX = offX * maxPanX
+                    translationY = offY * maxPanY
+                }
+        } else {
+            Modifier.fillMaxSize()
+        }
+        AsyncImage(
+            model = request,
+            contentDescription = null,
+            contentScale = if (hasGeometry) ContentScale.FillBounds else ContentScale.Crop,
+            onSuccess = { res ->
+                val iw = res.result.image.width
+                val ih = res.result.image.height
+                if (iw > 0 && ih > 0) {
+                    imgAspect = iw.toFloat() / ih.toFloat()
+                }
+                onLoaded?.invoke()
+            },
+            modifier = imgModifier
+                .then(if (blur > 0.01f) Modifier.blur((blur * maxBlurDp).dp) else Modifier),
+        )
+        val scrimBase = if (isLight) Color.White else Color.Black
+        val scrimAlpha = if (isLight) {
+            (dim * 0.82f).coerceIn(0f, 0.85f)
+        } else {
+            dim.coerceIn(0f, 0.85f)
+        }
+        if (scrimAlpha > 0.005f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(scrimBase.copy(alpha = scrimAlpha)),
+            )
+        }
     }
 }

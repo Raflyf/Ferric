@@ -2,6 +2,7 @@ package dev.livelydesk.ferric.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,6 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -90,13 +92,17 @@ fun YouScreen(
         state.connectState.peers.filter { it.connected }
     }
     val cardBg = if (palette.isLight) {
-        palette.surface.copy(alpha = if (palette.isLiquidGlass) (palette.glassOpacity + 0.16f).coerceIn(0.35f, 0.96f) else 0.90f)
+        if (palette.isLiquidGlass) {
+            palette.surface.copy(alpha = (palette.glassOpacity + 0.16f).coerceIn(0.35f, 0.96f))
+        } else {
+            palette.surface
+        }
     } else if (palette.isLiquidGlass) {
         palette.glassTint.copy(alpha = (palette.glassOpacity * 0.88f).coerceIn(0.10f, 0.88f))
     } else {
-        palette.elevated.copy(alpha = (palette.glassOpacity * 0.92f).coerceIn(0.45f, 0.96f))
+        palette.surface
     }
-    val dividerColor = palette.border.copy(alpha = if (palette.isLiquidGlass) 0.40f else 0.70f)
+    val dividerColor = if (palette.isLiquidGlass) palette.border.copy(alpha = 0.40f) else palette.border
 
     LazyColumn(
         state = listState,
@@ -421,9 +427,14 @@ private fun BrandedAccountTile(
         modifier
             .ferricLiquidGlass(
                 cornerRadius = palette.cornerRadiusDp,
-                tier = GlassTier.FROSTED_PANEL,
+                blurRadius = 6.dp,
+                refractionHeight = 20.dp,
+                refractionAmount = 22.dp,
+                chromaticDispersion = 0.85f,
+                tier = GlassTier.HERO_LENS,
                 accentGlow = tintColor,
             )
+            .clip(RoundedCornerShape(palette.cornerRadiusDp))
             .background(
                 Brush.verticalGradient(
                     listOf(
@@ -433,16 +444,15 @@ private fun BrandedAccountTile(
                 ),
             )
     } else {
-        val gradient = Brush.verticalGradient(
-            colors = if (palette.isLight) {
-                listOf(tintColor.copy(alpha = 0.15f), palette.surface)
-            } else {
-                listOf(tintColor.copy(alpha = 0.24f), tintColor.copy(alpha = 0.08f))
-            },
-        )
+        val topSolid = lerp(palette.surface, tintColor, if (palette.isLight) 0.16f else 0.24f)
+        val botSolid = lerp(palette.surface, tintColor, if (palette.isLight) 0.04f else 0.08f)
+        val tileBorder = lerp(palette.border, tintColor, 0.34f)
+        val gradient = Brush.verticalGradient(listOf(topSolid, botSolid))
+        val tileShape = RoundedCornerShape(palette.cornerRadiusDp)
         modifier
-            .clip(RoundedCornerShape(palette.cornerRadiusDp))
+            .clip(tileShape)
             .background(gradient)
+            .border(width = 1.dp, color = tileBorder, shape = tileShape)
     }
     Box(
         modifier = tileMod

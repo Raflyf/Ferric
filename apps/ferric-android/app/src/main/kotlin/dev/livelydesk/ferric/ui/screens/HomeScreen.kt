@@ -981,17 +981,21 @@ private fun VisualGoToCell(
     val palette = LocalFerricPalette.current
     val context = LocalContext.current
     val cellRadius = palette.cornerRadiusDp
+    val innerRadius = (cellRadius.value - 6f).coerceAtLeast(10f).dp
+    val cellMod = modifier
+        .ferricGlassSurface(palette = palette, cornerRadius = cellRadius, fallbackColor = palette.surface)
+        .ferricPressableScale(0.965f)
+        .clickable(onClick = tile.onClick)
+        .padding(7.dp)
     Column(
-        modifier = modifier
-            .ferricPressableScale(0.965f)
-            .clickable(onClick = tile.onClick),
+        modifier = cellMod,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
-                .clip(RoundedCornerShape(cellRadius))
+                .clip(RoundedCornerShape(innerRadius))
                 .background(palette.elevated),
             contentAlignment = Alignment.Center,
         ) {
@@ -1036,22 +1040,27 @@ private fun StationShowcaseCard(
 ) {
     val palette = LocalFerricPalette.current
     val cardRadius = palette.cornerRadiusDp
+    val innerRadius = (cardRadius.value - 6f).coerceAtLeast(10f).dp
+    val cardMod = Modifier
+        .width(172.dp)
+        .ferricGlassSurface(palette = palette, cornerRadius = cardRadius, fallbackColor = palette.surface)
+        .ferricPressableScale(0.965f)
+        .clickable(onClick = onClick)
+        .padding(8.dp)
     Column(
-        modifier = Modifier
-            .width(164.dp)
-            .clickable(onClick = onClick),
+        modifier = cardMod,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(164.dp)
-                .clip(RoundedCornerShape(cardRadius))
+                .size(156.dp)
+                .clip(RoundedCornerShape(innerRadius))
                 .background(palette.elevated),
         ) {
             ArtworkThumb(
                 url = station.thumbnailUrl,
-                size = 164.dp,
-                cornerRadius = cardRadius,
+                size = 156.dp,
+                cornerRadius = innerRadius,
             )
             Box(
                 modifier = Modifier
@@ -1122,17 +1131,23 @@ private fun ShelfShowcaseCard(
     val palette = LocalFerricPalette.current
     val isArtist = card.kind == FfiCardKind.ARTIST
     val cardRadius = palette.cornerRadiusDp
+    val innerRadius = (cardRadius.value - 6f).coerceAtLeast(10f).dp
+    val artSize = 140.dp
+    val cardMod = Modifier
+        .width(156.dp)
+        .ferricGlassSurface(palette = palette, cornerRadius = cardRadius, fallbackColor = palette.surface)
+        .ferricPressableScale(0.965f)
+        .clickable(onClick = onClick)
+        .padding(8.dp)
     Column(
-        modifier = Modifier
-            .width(150.dp)
-            .clickable(onClick = onClick),
+        modifier = cardMod,
         horizontalAlignment = if (isArtist) Alignment.CenterHorizontally else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         ArtworkThumb(
             url = card.thumbnailUrl,
-            size = 150.dp,
-            cornerRadius = if (isArtist) 75.dp else cardRadius,
+            size = artSize,
+            cornerRadius = if (isArtist) artSize / 2 else innerRadius,
         )
         Column(
             horizontalAlignment = if (isArtist) Alignment.CenterHorizontally else Alignment.Start,

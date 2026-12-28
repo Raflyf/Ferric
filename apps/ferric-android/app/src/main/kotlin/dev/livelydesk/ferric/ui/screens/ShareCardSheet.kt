@@ -1067,12 +1067,12 @@ fun ShareCardSheet(
                                                 )
                                                 .ferricLiquidGlass(
                                                     cornerRadius = cardCorner,
-                                                    blurRadius = 3.dp,
-                                                    refractionHeight = 32.dp,
-                                                    refractionAmount = 34.dp,
-                                                    chromaticDispersion = 1.28f,
-                                                    saturation = 1.78f,
-                                                    anchorAlphaOverride = 0.045f,
+                                                    blurRadius = 6.dp,
+                                                    refractionHeight = 26.dp,
+                                                    refractionAmount = 22.dp,
+                                                    chromaticDispersion = 0.85f,
+                                                    saturation = 1.56f,
+                                                    anchorAlphaOverride = 0.08f,
                                                     alwaysGlass = true,
                                                     tier = GlassTier.HERO_LENS,
                                                     sharpDiagonals = false,

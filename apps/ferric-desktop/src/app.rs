@@ -1,4 +1,6 @@
-use crate::artwork::{ArtworkCache, CachedArtwork, decode_and_downscale_image};
+use crate::artwork::{
+    ArtworkCache, CachedArtwork, decode_and_downscale_image, decode_custom_backdrop_image,
+};
 use crate::discord_rpc::{
     DiscordRpcBridge, DiscordTrackSnapshot, effective_client_id, is_valid_client_id,
 };
@@ -132,11 +134,16 @@ live_design! {
             uniform is_canvas: 0.0
 
             fn pixel(self) -> vec4 {
-                if (self.acrylic_on < 0.5) {
-                    return self.base_col;
-                }
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                 if (self.is_canvas > 0.5) {
                     return vec4(0.0, 0.0, 0.0, 0.0);
+                }
+                if (is_lg > 0.5) {
+                    return vec4(0.0, 0.0, 0.0, 0.0);
+                }
+                if (is_acr < 0.5) {
+                    return self.base_col;
                 }
                 let a = clamp(self.acrylic_opacity * 0.38, 0.07, 0.48);
                 let tint = clamp(self.acrylic_tint.xyz * 1.18 + vec3(0.014, 0.014, 0.018), 0.0, 1.0);
@@ -213,8 +220,23 @@ live_design! {
             uniform tint_col: #0B0D14
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let tint_card = mix(vec3(0.044, 0.056, 0.084), vec3(0.96, 0.96, 0.98), self.light_mode);
+                    let tint_modal = mix(clamp(vec3(0.048, 0.060, 0.088) + self.accent_col.xyz * 0.035, 0.0, 1.0), vec3(0.97, 0.97, 0.99), self.light_mode);
+                    let m_t = clamp(self.modal_mode * 1.4, 0.0, 1.0);
+                    let tint = mix(tint_card, tint_modal, m_t);
+                    let ta = mix(mix(0.22, 0.36, self.light_mode), mix(0.36, 0.46, self.light_mode), m_t);
+                    return self.ferric_lg_refract(
+                        17.0, 22.0, 6.4, 30.0, 4.8,
+                        tint, ta, 0.05,
+                        self.accent_col.xyz, 0.08, self.light_mode
+                    );
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 8.0);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                let cr = mix(6.0, 8.5, is_lg);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, cr);
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let solid_fill = mix(self.card_col, vec4(0.918, 0.890, 0.835, 1.0), self.light_mode);
                 let acr_tint_rgb = clamp(self.tint_col.xyz * 1.40 + vec3(0.08, 0.08, 0.08), 0.0, 1.0);
@@ -225,21 +247,39 @@ live_design! {
                         + self.accent_col.xyz * 0.06
                         + vec3(0.044, 0.044, 0.046),
                     0.0,
-                    1.0,
+                    1.0
                 );
                 let modal_acr_rgb = mix(modal_acr_dark, vec3(0.958, 0.940, 0.904), self.light_mode);
                 let popup_t = clamp((self.modal_mode - 0.5) * 2.0, 0.0, 1.0);
-                // Windows DWM Acrylic only blurs windows behind the HWND, not internal app widgets:
-                // keep floating modals/popups richly frosted (>=0.84 dark / >=0.92 light) so underlying UI never clashes.
                 let modal_acr_a = mix(0.84 + 0.08 * self.light_mode, 0.92 + 0.04 * self.light_mode, popup_t);
                 let modal_sheen = (1.0 - smoothstep(0.0, 0.28, self.pos.y)) * (0.045 - 0.02 * self.light_mode);
                 let modal_acr_fill = vec4(clamp(modal_acr_rgb + vec3(modal_sheen), 0.0, 1.0), modal_acr_a);
                 let acrylic_fill = mix(card_acr_fill, modal_acr_fill, clamp(self.modal_mode * 2.0, 0.0, 1.0));
-                sdf.fill_keep(mix(solid_fill, acrylic_fill, self.acrylic_on));
+                let lg_top = 1.0 - smoothstep(0.0, 0.34, self.pos.y);
+                let lg_bot = smoothstep(0.80, 1.0, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.18 + lg_bot * 0.05;
+                let lg_c_rgb = mix(
+                    clamp(vec3(0.052, 0.064, 0.094) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0),
+                    vec3(1.0, 1.0, 1.0),
+                    self.light_mode
+                );
+                let lg_card_a = mix(0.44, 0.52 + 0.14 * lg_top, self.light_mode);
+                let lg_modal_rgb = mix(clamp(vec3(0.055, 0.068, 0.098) + self.accent_col.xyz * 0.04, 0.0, 1.0), vec3(0.97, 0.97, 0.99), self.light_mode);
+                let lg_modal_a = mix(0.72, 0.86, self.light_mode);
+                let lg_fill = mix(
+                    vec4(lg_c_rgb, lg_card_a),
+                    vec4(lg_modal_rgb, lg_modal_a),
+                    clamp(self.modal_mode * 1.4, 0.0, 1.0)
+                );
+                sdf.fill_keep(mix(mix(solid_fill, acrylic_fill, is_acr), lg_fill, is_lg));
                 let solid_border = mix(self.border_col, vec4(0.80, 0.76, 0.69, 1.0), self.light_mode);
                 let acr_b_alpha = mix(0.085 + 0.085 * self.light_mode, 0.22 + 0.08 * self.light_mode, clamp(self.modal_mode, 0.0, 1.0));
                 let acrylic_border = vec4(ink, acr_b_alpha);
-                sdf.stroke(mix(solid_border, acrylic_border, self.acrylic_on), 1.0);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let diag3 = diag * diag * diag;
+                let lg_border = vec4(mix(vec3(1.0, 1.0, 1.0), self.accent_col.xyz, 0.10 * diag3), 0.18 + 0.46 * diag3);
+                sdf.stroke(mix(mix(solid_border, acrylic_border, is_acr), lg_border, is_lg), 1.0);
                 return sdf.result;
             }
         }
@@ -258,8 +298,18 @@ live_design! {
             uniform tint_col: #0B0D14
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let tint = mix(vec3(0.042, 0.052, 0.078), vec3(0.96, 0.96, 0.98), self.light_mode);
+                    return self.ferric_lg_refract(
+                        18.0, 22.0, 6.2, 30.0, 4.6,
+                        tint, mix(0.24, 0.38, self.light_mode), 0.05,
+                        self.accent_col.xyz, 0.06, self.light_mode
+                    );
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 10.0);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, mix(10.0, 14.0, is_lg));
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let dark_solid = vec4(clamp(self.card_col.xyz * 0.90 + vec3(0.018, 0.020, 0.028), 0.0, 1.0), 0.96);
                 let light_solid = vec4(0.955, 0.935, 0.895, 0.96);
@@ -267,16 +317,128 @@ live_design! {
                 let acr_dark = clamp(self.tint_col.xyz * 0.85 + vec3(0.04, 0.045, 0.06), 0.0, 1.0);
                 let acr_rgb = mix(acr_dark, vec3(0.975, 0.960, 0.930), self.light_mode);
                 let acrylic_fill = vec4(acr_rgb, 0.34 + 0.18 * self.light_mode);
-                sdf.fill_keep(mix(solid_fill, acrylic_fill, self.acrylic_on));
+                let lg_top = 1.0 - smoothstep(0.0, 0.34, self.pos.y);
+                let lg_bot = smoothstep(0.80, 1.0, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.18 + lg_bot * 0.05;
+                let lg_fill = vec4(
+                    mix(clamp(vec3(0.048, 0.060, 0.088) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.46, 0.54 + 0.14 * lg_top, self.light_mode)
+                );
+                sdf.fill_keep(mix(mix(solid_fill, acrylic_fill, is_acr), lg_fill, is_lg));
                 let solid_b = mix(self.border_col, vec4(0.82, 0.78, 0.72, 1.0), self.light_mode);
                 let acr_b = vec4(ink, 0.12 + 0.08 * self.light_mode);
-                sdf.stroke(mix(solid_b, acr_b, self.acrylic_on), 1.0);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let lg_b = vec4(1.0, 1.0, 1.0, 0.18 + 0.44 * diag * diag * diag);
+                sdf.stroke(mix(mix(solid_b, acr_b, is_acr), lg_b, is_lg), 1.0);
                 return sdf.result;
             }
         }
     }
 
-    SocialRowBtn = <Button> {
+    // Shared refractive Button base (Button::draw_bg is DrawQuad, so it inherits lg_backdrop
+    // + ferric_lg_refract once and powers every pill, chip, nav button, icon button & Social button)
+    FerricRefractBtn = <Button> {
+        draw_bg: {
+            texture lg_backdrop: texture2d
+
+            fn lg_sd_rrect_in(self, p: vec2, hs: vec2, r: float) -> float {
+                let cr = clamp(r, 0.0, min(hs.x, hs.y));
+                let q = abs(p) - hs + vec2(cr, cr);
+                return -(length(max(q, vec2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - cr);
+            }
+
+            fn lg_bevel_h(self, p: vec2, hs: vec2, r: float, bw: float, extr: float) -> float {
+                let d = self.lg_sd_rrect_in(p, hs, r);
+                let t = clamp(d / max(bw, 1.0), 0.0, 1.0);
+                let q = 1.0 - t;
+                let m = q * q * (2.0 - q);
+                return extr * sqrt(max(1.0 - m * m, 0.0));
+            }
+
+            fn lg_sample_bg(self, uv: vec2) -> vec3 {
+                let c_uv = clamp(uv, vec2(0.002, 0.002), vec2(0.998, 0.998));
+                let s = sample2d_rt(self.lg_backdrop, c_uv);
+                return s.xyz / max(s.w, 0.001);
+            }
+
+            fn ferric_lg_refract(
+                self,
+                radius_px: float,
+                bevel_px: float,
+                extr_px: float,
+                strength_px: float,
+                ab_px: float,
+                tint_rgb: vec3,
+                tint_a: float,
+                rim_boost: float,
+                accent_rgb: vec3,
+                accent_mix: float,
+                light_mode: float
+            ) -> vec4 {
+                let sz = max(self.rect_size, vec2(2.0, 2.0));
+                let hs = sz * 0.5;
+                let p = self.pos * sz;
+                let c = p - hs;
+                let rad = min(radius_px, min(hs.x, hs.y));
+                let d = self.lg_sd_rrect_in(c, hs, rad);
+                let mask = smoothstep(-0.85, 0.85, d);
+                if (mask <= 0.001) {
+                    return vec4(0.0, 0.0, 0.0, 0.0);
+                }
+
+                let bw = clamp(bevel_px, 6.0, min(hs.x, hs.y) * 0.88);
+                let extr = clamp(extr_px, 2.5, 14.0);
+                let lg_has = step(0.5, self.lg_stage_rect.z);
+                let inv_stage = vec2(1.0 / max(self.lg_stage_rect.z, 1.0), 1.0 / max(self.lg_stage_rect.w, 1.0));
+                let uv0 = (self.rect_pos + p - self.lg_stage_rect.xy) * inv_stage;
+
+                let eps = 2.0;
+                let hL = self.lg_bevel_h(c - vec2(eps, 0.0), hs, rad, bw, extr);
+                let hR = self.lg_bevel_h(c + vec2(eps, 0.0), hs, rad, bw, extr);
+                let hD = self.lg_bevel_h(c - vec2(0.0, eps), hs, rad, bw, extr);
+                let hU = self.lg_bevel_h(c + vec2(0.0, eps), hs, rad, bw, extr);
+                let n = normalize(vec3(hL - hR, hD - hU, 2.0 * eps));
+
+                let eta = 0.6666667;
+                let cosi = clamp(n.z, 0.0, 1.0);
+                let k = max(1.0 - eta * eta * (1.0 - cosi * cosi), 0.0);
+                let ref_xy = -n.xy * (eta * cosi + sqrt(k));
+                let ref_uv = uv0 + ref_xy * strength_px * inv_stage;
+                let ab_uv = ref_xy * ab_px * inv_stage;
+
+                let mut col = tint_rgb;
+                if (lg_has > 0.5) {
+                    let r_c = self.lg_sample_bg(ref_uv + ab_uv).x;
+                    let g_c = self.lg_sample_bg(ref_uv).y;
+                    let b_c = self.lg_sample_bg(ref_uv - ab_uv).z;
+                    let raw = vec3(r_c, g_c, b_c);
+                    let luma = dot(raw, vec3(0.299, 0.587, 0.114));
+                    let vib = clamp(mix(vec3(luma, luma, luma), raw, 1.54), 0.0, 1.0);
+                    let bright_guard = smoothstep(0.50, 0.86, luma) * 0.22 * (1.0 - light_mode);
+                    col = mix(vib, tint_rgb, clamp(tint_a + bright_guard, 0.0, 0.82));
+                }
+
+                let top_sheen = pow(1.0 - smoothstep(0.0, 0.34, self.pos.y), 2.0) * mix(0.14, 0.22, light_mode);
+                let bot_bounce = smoothstep(0.76, 1.0, self.pos.y) * mix(0.05, 0.08, light_mode);
+                let slope = 1.0 - cosi;
+                col = col + vec3(1.0, 1.0, 1.0) * (top_sheen + bot_bounce + slope * 0.16);
+
+                let rim_band = 1.0 - smoothstep(0.0, 1.45, d);
+                let dir = normalize(c + vec2(0.0001, 0.0));
+                let diag = abs(dot(dir, vec2(0.7071068, 0.7071068)));
+                let diag_pow = diag * diag * diag;
+                let rim_ink = mix(vec3(1.0, 1.0, 1.0), accent_rgb, clamp(accent_mix, 0.0, 0.65));
+                let rim_a = rim_band * clamp((0.18 + 0.58 * diag_pow + 0.20 * rim_boost), 0.0, 0.96);
+                col = clamp(col + rim_ink * rim_a, 0.0, 1.0);
+
+                let a = mask * mix(clamp(tint_a + 0.22, 0.35, 0.92), 1.0, lg_has);
+                return vec4(col * a, a);
+            }
+        }
+    }
+
+    SocialRowBtn = <FerricRefractBtn> {
         width: Fill,
         height: 46,
         padding: { left: 11, right: 11, top: 6, bottom: 6 }
@@ -300,8 +462,26 @@ live_design! {
             uniform tint_col: #0B0D14
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let dark_idle = vec3(0.048, 0.060, 0.088);
+                    let dark_act = mix(vec3(0.075, 0.092, 0.132), self.accent_col.xyz, 0.40);
+                    let tint = mix(
+                        mix(dark_idle, vec3(0.96, 0.96, 0.98), self.light_mode),
+                        mix(dark_act, mix(vec3(0.95, 0.97, 1.0), self.accent_col.xyz, 0.36), self.light_mode),
+                        self.active
+                    );
+                    let ta = mix(mix(0.30 + 0.10 * self.hover, 0.42 + 0.08 * self.hover, self.light_mode), mix(0.44, 0.46, self.light_mode), self.active);
+                    let glass = self.ferric_lg_refract(
+                        14.0, 16.0, 5.4, 28.0, 4.4,
+                        tint, ta, self.hover * 0.7 + self.active * 0.6,
+                        self.accent_col.xyz, self.active * 0.52, self.light_mode
+                    );
+                    return mix(glass, vec4(glass.xyz * 0.85, glass.w), self.down * 0.22);
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 9.0);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, mix(9.0, 12.0, is_lg));
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let hov_dark = vec4(clamp(self.surface_col.xyz + vec3(0.055, 0.058, 0.075), 0.0, 1.0), 1.0);
                 let solid_idle = mix(mix(self.surface_col, hov_dark, self.hover), mix(#EAE3D6, #DFD6C6, self.hover), self.light_mode);
@@ -309,11 +489,32 @@ live_design! {
                 let acr_rgb = mix(clamp(self.tint_col.xyz + vec3(0.08, 0.085, 0.10), 0.0, 1.0), vec3(0.98, 0.96, 0.93), self.light_mode);
                 let acr_idle = vec4(acr_rgb, 0.16 + 0.12 * self.hover + 0.16 * self.light_mode);
                 let acr_act = vec4(mix(acr_rgb, self.accent_col.xyz, 0.34), 0.30 + 0.12 * self.light_mode);
-                let bg = mix(mix(solid_idle, solid_act, self.active), mix(acr_idle, acr_act, self.active), self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.36, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.18;
+                let lg_idle = vec4(
+                    mix(clamp(vec3(0.055, 0.068, 0.098) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.40 + 0.14 * self.hover, 0.48 + 0.14 * lg_top + 0.10 * self.hover, self.light_mode)
+                );
+                let lg_act = vec4(
+                    mix(clamp(mix(vec3(0.08, 0.10, 0.14), self.accent_col.xyz, 0.40) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), mix(vec3(0.96, 0.98, 1.0), self.accent_col.xyz, 0.42), self.light_mode),
+                    mix(0.56 + 0.08 * self.hover, 0.44 + 0.10 * lg_top, self.light_mode)
+                );
+                let bg = mix(
+                    mix(mix(solid_idle, solid_act, self.active), mix(acr_idle, acr_act, self.active), is_acr),
+                    mix(lg_idle, lg_act, self.active),
+                    is_lg
+                );
                 sdf.fill_keep(mix(bg, vec4(ink, 0.16), self.down * 0.18));
                 let solid_b = mix(mix(self.border_col, vec4(0.76, 0.72, 0.65, 1.0), self.light_mode), vec4(self.accent_col.xyz, 0.85), self.active);
                 let acr_b = mix(vec4(ink, 0.10 + 0.09 * self.hover + 0.06 * self.light_mode), vec4(self.accent_col.xyz, 0.88), self.active);
-                sdf.stroke(mix(solid_b, acr_b, self.acrylic_on), 1.0);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let lg_b = mix(
+                    vec4(1.0, 1.0, 1.0, 0.18 + 0.16 * self.hover + 0.42 * diag * diag * diag),
+                    vec4(mix(vec3(1.0, 1.0, 1.0), self.accent_col.xyz, 0.52), 0.78),
+                    self.active
+                );
+                sdf.stroke(mix(mix(solid_b, acr_b, is_acr), lg_b, is_lg), 1.0);
                 if (self.active > 0.5) {
                     sdf.box(2.0, 8.0, 2.8, max(self.rect_size.y - 16.0, 8.0), 1.4);
                     sdf.fill(vec4(self.accent_col.xyz, self.active));
@@ -789,7 +990,7 @@ live_design! {
         }
     }
 
-    SocialBubbleBtn = <Button> {
+    SocialBubbleBtn = <FerricRefractBtn> {
         width: Fill,
         height: Fit,
         padding: { left: 13, right: 13, top: 9, bottom: 9 }
@@ -814,7 +1015,20 @@ live_design! {
             uniform tint_col: #0B0D14
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let peer_t = mix(vec3(0.048, 0.060, 0.088), vec3(0.96, 0.96, 0.98), self.light_mode);
+                    let mine_t = mix(mix(vec3(0.075, 0.092, 0.132), self.accent_col.xyz, 0.42), mix(vec3(0.95, 0.97, 1.0), self.accent_col.xyz, 0.36), self.light_mode);
+                    let tint = mix(peer_t, mine_t, self.is_mine);
+                    let ta = mix(mix(0.36 + 0.08 * self.hover, 0.46, self.light_mode), mix(0.46 + 0.08 * self.hover, 0.44, self.light_mode), self.is_mine);
+                    return self.ferric_lg_refract(
+                        14.0, 14.0, 5.2, 26.0, 4.2,
+                        tint, ta, self.hover * 0.6 + self.selected * 0.9,
+                        self.accent_col.xyz, max(self.is_mine * 0.50, self.selected * 0.65), self.light_mode
+                    );
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 12.0);
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let peer_solid = mix(
@@ -827,11 +1041,20 @@ live_design! {
                 let mine_solid = mix(mine_dark, mine_light, self.light_mode);
                 let peer_acr = vec4(mix(clamp(self.tint_col.xyz + vec3(0.09), 0.0, 1.0), vec3(0.97, 0.95, 0.92), self.light_mode), 0.34 + 0.10 * self.hover + 0.22 * self.light_mode);
                 let mine_acr = vec4(mix(clamp(self.tint_col.xyz + vec3(0.06), 0.0, 1.0), self.accent_col.xyz, 0.44 + 0.08 * self.hover), 0.42 + 0.10 * self.hover + 0.16 * self.light_mode);
-                let bg = mix(mix(peer_solid, mine_solid, self.is_mine), mix(peer_acr, mine_acr, self.is_mine), self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.36, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.18;
+                let peer_lg = vec4(mix(clamp(vec3(0.055, 0.068, 0.098) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode), mix(0.52 + 0.08 * self.hover, 0.56 + 0.14 * lg_top, self.light_mode));
+                let mine_lg = vec4(mix(clamp(mix(vec3(0.075, 0.092, 0.132), self.accent_col.xyz, 0.42) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), mix(vec3(0.96, 0.98, 1.0), self.accent_col.xyz, 0.42), self.light_mode), mix(0.60 + 0.08 * self.hover, 0.48 + 0.12 * lg_top, self.light_mode));
+                let bg = mix(
+                    mix(mix(peer_solid, mine_solid, self.is_mine), mix(peer_acr, mine_acr, self.is_mine), is_acr),
+                    mix(peer_lg, mine_lg, self.is_mine),
+                    is_lg
+                );
                 sdf.fill_keep(mix(bg, vec4(ink, 0.14), self.down * 0.15));
-                let peer_b = mix(mix(self.border_col, vec4(0.76, 0.72, 0.66, 1.0), self.light_mode), vec4(ink, 0.16 + 0.08 * self.light_mode), self.acrylic_on);
+                let peer_b = mix(mix(self.border_col, vec4(0.76, 0.72, 0.66, 1.0), self.light_mode), vec4(ink, 0.16 + 0.08 * self.light_mode), is_acr);
                 let mine_b = vec4(self.accent_col.xyz, 0.56 + 0.16 * self.hover);
-                let base_b = mix(peer_b, mine_b, self.is_mine);
+                let lg_b = mix(vec4(1.0, 1.0, 1.0, 0.34), vec4(mix(vec3(1.0, 1.0, 1.0), self.accent_col.xyz, 0.55), 0.72), self.is_mine);
+                let base_b = mix(mix(peer_b, mine_b, self.is_mine), lg_b, is_lg);
                 let sel_b = vec4(self.accent_col.xyz, 0.98);
                 sdf.stroke(mix(base_b, sel_b, self.selected), 1.0 + 0.8 * self.selected);
                 return sdf.result;
@@ -847,7 +1070,7 @@ live_design! {
         }
     }
 
-    FerricNavItem = <Button> {
+    FerricNavItem = <FerricRefractBtn> {
         width: Fill,
         height: 28,
         padding: { left: 9, right: 8 }
@@ -878,17 +1101,41 @@ live_design! {
             uniform accent_col: #E86A2C
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    if (self.hover < 0.01 && self.active < 0.01) {
+                        return vec4(0.0, 0.0, 0.0, 0.0);
+                    }
+                    let rad = min(self.rect_size.x, self.rect_size.y) * 0.5;
+                    let dark_c = mix(vec3(0.056, 0.070, 0.104), mix(vec3(0.08, 0.10, 0.14), self.accent_col.xyz, 0.38), self.active);
+                    let light_c = mix(vec3(0.96, 0.96, 0.98), mix(vec3(0.95, 0.97, 1.0), self.accent_col.xyz, 0.36), self.active);
+                    let tint = mix(dark_c, light_c, self.light_mode);
+                    let glass = self.ferric_lg_refract(
+                        rad, 12.0, 5.0, 26.0, 4.2,
+                        tint, mix(0.32, 0.44, self.active), self.hover * 0.7 + self.active * 0.6,
+                        self.accent_col.xyz, self.active * 0.52, self.light_mode
+                    );
+                    let vis = clamp(max(self.hover, self.active), 0.0, 1.0);
+                    return glass * vis;
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 6.0);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                let r = mix(6.0, (self.rect_size.y - 2.0) * 0.245, is_lg);
+                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, r);
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
-                let hov = mix(mix(#161822, vec4(0.05, 0.06, 0.10, 0.07), self.light_mode), vec4(ink, 0.085), self.acrylic_on);
+                let hov = mix(mix(#161822, vec4(0.05, 0.06, 0.10, 0.07), self.light_mode), vec4(ink, 0.085), is_acr);
                 let act_solid = mix(mix(#1A1C28, vec4(0.05, 0.06, 0.10, 0.08), self.light_mode), vec4(self.accent_col.xyz, 0.24), 0.28);
                 let act_acr = vec4(mix(ink, self.accent_col.xyz, 0.34), 0.16);
-                let act = mix(act_solid, act_acr, self.acrylic_on);
-                let col = mix(mix(vec4(0.0, 0.0, 0.0, 0.0), hov, self.hover), act, self.active);
-                sdf.fill_keep(col);
-                let idle_rim = vec4(ink, 0.06 * self.hover * self.acrylic_on);
-                let act_rim = vec4(self.accent_col.xyz, 0.42);
+                let act = mix(act_solid, act_acr, is_acr);
+                let base_col = mix(mix(vec4(0.0, 0.0, 0.0, 0.0), hov, self.hover), act, self.active);
+                let lg_top = 1.0 - smoothstep(0.0, 0.38, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.20;
+                let lg_hov = vec4(mix(clamp(vec3(0.065, 0.082, 0.118) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode), mix(0.42, 0.48 + 0.14 * lg_top, self.light_mode));
+                let lg_act = vec4(mix(clamp(mix(vec3(0.08, 0.10, 0.14), self.accent_col.xyz, 0.38) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), mix(vec3(0.96, 0.98, 1.0), self.accent_col.xyz, 0.38), self.light_mode), mix(0.52, 0.44 + 0.10 * lg_top, self.light_mode));
+                let lg_col = mix(mix(vec4(0.0, 0.0, 0.0, 0.0), lg_hov, self.hover), lg_act, self.active);
+                sdf.fill_keep(mix(base_col, lg_col, is_lg));
+                let idle_rim = mix(vec4(ink, 0.06 * self.hover * is_acr), vec4(1.0, 1.0, 1.0, 0.34 * self.hover), is_lg);
+                let act_rim = mix(vec4(self.accent_col.xyz, 0.42), vec4(mix(vec3(1.0, 1.0, 1.0), self.accent_col.xyz, 0.46), 0.72), is_lg);
                 sdf.stroke(mix(idle_rim, act_rim, self.active), 1.0);
                 if (self.active > 0.5) {
                     sdf.box(2.5, 6.0, 2.5, max(self.rect_size.y - 12.0, 6.0), 0.60);
@@ -985,7 +1232,7 @@ live_design! {
         }
     }
 
-    FerricBtn = <Button> {
+    FerricBtn = <FerricRefractBtn> {
         width: Fit,
         height: 27,
         padding: { left: 10, right: 11 }
@@ -1019,11 +1266,30 @@ live_design! {
             uniform tint_col: #0B0D14
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let rad = min(self.rect_size.x, self.rect_size.y) * 0.5;
+                    let dark_idle = vec3(0.048, 0.060, 0.088);
+                    let dark_act = mix(vec3(0.08, 0.10, 0.14), self.accent_col.xyz, 0.44);
+                    let tint = mix(
+                        mix(dark_idle, vec3(0.96, 0.96, 0.98), self.light_mode),
+                        mix(dark_act, mix(vec3(0.95, 0.97, 1.0), self.accent_col.xyz, 0.40), self.light_mode),
+                        self.active
+                    );
+                    let ta = mix(mix(0.28 + 0.12 * self.hover, 0.42 + 0.10 * self.hover, self.light_mode), mix(0.44 + 0.08 * self.hover, 0.46, self.light_mode), self.active);
+                    let glass = self.ferric_lg_refract(
+                        rad, 12.0, 5.2, 28.0, 4.5,
+                        tint, ta, self.hover * 0.8 + self.active * 0.6,
+                        self.accent_col.xyz, self.active * 0.52, self.light_mode
+                    );
+                    return mix(glass, vec4(glass.xyz * 0.84, glass.w), self.down * 0.25);
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                 let inset = 0.5;
                 let bw = self.rect_size.x - inset * 2.0;
                 let bh = self.rect_size.y - inset * 2.0;
-                let br = min(6.0, min(bw, bh) * 0.24);
+                let br = mix(min(6.0, min(bw, bh) * 0.24), min(bw, bh) * 0.245, is_lg);
                 sdf.box(inset, inset, bw, bh, br);
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let hov_dark = vec4(clamp(self.surface_col.xyz + vec3(0.065, 0.068, 0.085), 0.0, 1.0), 1.0);
@@ -1033,13 +1299,36 @@ live_design! {
                 let acr_rgb = mix(ink, acr_tint_rgb, 0.36 * (1.0 - self.light_mode));
                 let acrylic_idle = mix(vec4(acr_rgb, 0.095 + 0.025 * self.light_mode), vec4(acr_rgb, 0.19), self.hover);
                 let acrylic_act = vec4(self.accent_col.xyz, 0.26);
-                let bg = mix(mix(solid_idle, solid_act, self.active), mix(acrylic_idle, acrylic_act, self.active), self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.38, self.pos.y);
+                let lg_bot = smoothstep(0.78, 1.0, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.22 + lg_bot * 0.06;
+                let lg_idle = vec4(
+                    mix(clamp(vec3(0.058, 0.072, 0.104) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.42 + 0.14 * self.hover, 0.50 + 0.16 * lg_top + 0.10 * self.hover, self.light_mode)
+                );
+                let lg_act = vec4(
+                    mix(clamp(mix(vec3(0.08, 0.10, 0.14), self.accent_col.xyz, 0.44) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), mix(vec3(0.96, 0.98, 1.0), self.accent_col.xyz, 0.44), self.light_mode),
+                    mix(0.56 + 0.10 * self.hover, 0.46 + 0.12 * lg_top, self.light_mode)
+                );
+                let bg = mix(
+                    mix(mix(solid_idle, solid_act, self.active), mix(acrylic_idle, acrylic_act, self.active), is_acr),
+                    mix(lg_idle, lg_act, self.active),
+                    is_lg
+                );
                 let pressed = mix(bg, vec4(ink, 0.20), self.down * 0.20);
                 sdf.fill_keep(pressed);
                 let b_dark_hov = vec4(clamp(self.border_col.xyz + vec3(0.13, 0.13, 0.16), 0.0, 1.0), 1.0);
                 let solid_b = mix(mix(mix(self.border_col, b_dark_hov, self.hover), mix(#C8BFA8, #A89E88, self.hover), self.light_mode), vec4(self.accent_col.xyz, 0.88), self.active);
                 let acrylic_b = mix(vec4(ink, 0.12 + 0.07 * self.light_mode + 0.12 * self.hover), vec4(self.accent_col.xyz, 0.90), self.active);
-                sdf.stroke(mix(solid_b, acrylic_b, self.acrylic_on), 1.0);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let diag3 = diag * diag * diag;
+                let lg_b = mix(
+                    vec4(1.0, 1.0, 1.0, 0.22 + 0.18 * self.hover + 0.48 * diag3),
+                    vec4(mix(vec3(1.0, 1.0, 1.0), self.accent_col.xyz, 0.48), 0.68 + 0.28 * diag3),
+                    self.active
+                );
+                sdf.stroke(mix(mix(solid_b, acrylic_b, is_acr), lg_b, is_lg), 1.0);
                 return sdf.result;
             }
         }
@@ -1081,17 +1370,36 @@ live_design! {
             uniform tint_col: #0B0D14
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let tint = mix(vec3(0.048, 0.060, 0.088), vec3(0.96, 0.96, 0.98), self.light_mode);
+                    return self.ferric_lg_refract(
+                        15.0, 16.0, 5.4, 28.0, 4.4,
+                        tint, mix(0.28 + 0.12 * self.hover, 0.42 + 0.08 * self.hover, self.light_mode), self.hover * 0.8,
+                        self.accent_col.xyz, 0.08, self.light_mode
+                    );
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 9.0);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, mix(9.0, 13.0, is_lg));
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let hov_dark = vec4(clamp(self.surface_col.xyz + vec3(0.05, 0.052, 0.068), 0.0, 1.0), 1.0);
                 let solid_bg = mix(mix(self.surface_col, hov_dark, self.hover), mix(#EAE3D6, #DFD6C6, self.hover), self.light_mode);
                 let acr_rgb = mix(clamp(self.tint_col.xyz + vec3(0.075, 0.08, 0.098), 0.0, 1.0), vec3(0.98, 0.96, 0.93), self.light_mode);
                 let acr_bg = vec4(acr_rgb, 0.18 + 0.14 * self.hover + 0.18 * self.light_mode);
-                sdf.fill_keep(mix(solid_bg, acr_bg, self.acrylic_on));
+                let lg_top = 1.0 - smoothstep(0.0, 0.36, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.18;
+                let lg_bg = vec4(
+                    mix(clamp(vec3(0.055, 0.068, 0.098) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.40 + 0.14 * self.hover, 0.48 + 0.14 * lg_top + 0.08 * self.hover, self.light_mode)
+                );
+                sdf.fill_keep(mix(mix(solid_bg, acr_bg, is_acr), lg_bg, is_lg));
                 let solid_b = mix(self.border_col, vec4(0.76, 0.72, 0.65, 1.0), self.light_mode);
                 let acr_b = vec4(ink, 0.10 + 0.10 * self.hover + 0.06 * self.light_mode);
-                sdf.stroke(mix(solid_b, acr_b, self.acrylic_on), 1.0);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let lg_b = vec4(1.0, 1.0, 1.0, 0.18 + 0.16 * self.hover + 0.42 * diag * diag * diag);
+                sdf.stroke(mix(mix(solid_b, acr_b, is_acr), lg_b, is_lg), 1.0);
                 return sdf.result;
             }
         }
@@ -1130,7 +1438,7 @@ live_design! {
         }
     }
 
-    FerricChipBtn = <Button> {
+    FerricChipBtn = <FerricRefractBtn> {
         width: Fit,
         height: 24,
         padding: { left: 9, right: 9 }
@@ -1161,7 +1469,19 @@ live_design! {
             uniform tint_col: #0B0D14
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4 && self.active < 0.5) {
+                    let rad = min(self.rect_size.x, self.rect_size.y) * 0.5;
+                    let tint = mix(vec3(0.048, 0.060, 0.088), vec3(0.96, 0.96, 0.98), self.light_mode);
+                    let glass = self.ferric_lg_refract(
+                        rad, 11.0, 5.0, 28.0, 4.5,
+                        tint, mix(0.26 + 0.12 * self.hover, 0.40 + 0.10 * self.hover, self.light_mode), self.hover * 0.85,
+                        vec3(1.0, 1.0, 1.0), 0.0, self.light_mode
+                    );
+                    return mix(glass, vec4(glass.xyz * 0.84, glass.w), self.down * 0.25);
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                 let inset = 0.5;
                 let r = (self.rect_size.y - inset * 2.0) * 0.25;
                 sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, r);
@@ -1171,13 +1491,29 @@ live_design! {
                 let acr_tint_rgb = clamp(self.tint_col.xyz * 1.35 + vec3(0.10, 0.10, 0.10), 0.0, 1.0);
                 let acr_rgb = mix(ink, acr_tint_rgb, 0.36 * (1.0 - self.light_mode));
                 let acrylic_idle = mix(vec4(acr_rgb, 0.085 + 0.025 * self.light_mode), vec4(acr_rgb, 0.19), self.hover);
-                let idle = mix(solid_idle, acrylic_idle, self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.38, self.pos.y);
+                let lg_bot = smoothstep(0.78, 1.0, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.22 + lg_bot * 0.06;
+                let lg_idle = vec4(
+                    mix(clamp(vec3(0.058, 0.072, 0.104) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.42 + 0.14 * self.hover, 0.50 + 0.16 * lg_top + 0.10 * self.hover, self.light_mode)
+                );
+                let idle = mix(mix(solid_idle, acrylic_idle, is_acr), lg_idle, is_lg);
                 let act_dark = mix(#F4F5FA, #FFFFFF, self.hover);
                 let act_light = mix(#11131A, #222634, self.hover);
-                let bg = mix(idle, mix(act_dark, act_light, self.light_mode), self.active);
+                let act_lg = vec4(mix(vec3(0.96, 0.98, 1.0), vec3(0.09, 0.11, 0.16), self.light_mode), 0.92 + 0.06 * self.hover);
+                let bg = mix(idle, mix(mix(act_dark, act_light, self.light_mode), act_lg, is_lg), self.active);
                 sdf.fill_keep(bg);
                 let b_dark_hov = vec4(clamp(self.border_col.xyz + vec3(0.13, 0.13, 0.16), 0.0, 1.0), 1.0);
-                let idle_b = mix(mix(mix(self.border_col, b_dark_hov, self.hover), mix(#C8BFA8, #A89E88, self.hover), self.light_mode), vec4(ink, 0.12 + 0.08 * self.light_mode + 0.12 * self.hover), self.acrylic_on);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let diag3 = diag * diag * diag;
+                let lg_idle_b = vec4(1.0, 1.0, 1.0, 0.22 + 0.18 * self.hover + 0.48 * diag3);
+                let idle_b = mix(
+                    mix(mix(mix(self.border_col, b_dark_hov, self.hover), mix(#C8BFA8, #A89E88, self.hover), self.light_mode), vec4(ink, 0.12 + 0.08 * self.light_mode + 0.12 * self.hover), is_acr),
+                    lg_idle_b,
+                    is_lg
+                );
                 let act_b = mix(#FFFFFF, #11131A, self.light_mode);
                 sdf.stroke(mix(idle_b, act_b, self.active), 1.0);
                 return sdf.result;
@@ -1202,7 +1538,7 @@ live_design! {
         }
     }
 
-    FerricIconBtn = <Button> {
+    FerricIconBtn = <FerricRefractBtn> {
         width: 28,
         height: 28,
         padding: 0,
@@ -1251,24 +1587,53 @@ live_design! {
             uniform acrylic_on: 0.0
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let rad = min(self.rect_size.x, self.rect_size.y) * 0.5;
+                    let tint = mix(
+                        mix(vec3(0.048, 0.060, 0.088), vec3(0.96, 0.96, 0.98), self.light_mode),
+                        mix(vec3(0.10, 0.13, 0.19), vec3(0.98, 0.98, 1.0), self.light_mode),
+                        self.active
+                    );
+                    let glass = self.ferric_lg_refract(
+                        rad, 11.0, 5.0, 26.0, 4.4,
+                        tint, mix(0.24 + 0.14 * self.hover, 0.42 + 0.10 * self.hover, self.light_mode) + 0.12 * self.active,
+                        self.hover * 0.85 + self.active * 0.6,
+                        vec3(1.0, 1.0, 1.0), 0.0, self.light_mode
+                    );
+                    return mix(glass, vec4(glass.xyz * 0.84, glass.w), self.down * 0.25);
+                }
                 let p = self.pos * self.rect_size;
                 let sdf = Sdf2d::viewport(p);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                 let inset = 1.0 + self.down * 0.25;
                 let bw = self.rect_size.x - inset * 2.0;
                 let bh = self.rect_size.y - inset * 2.0;
-                let br = min(6.0, min(bw, bh) * 0.24);
+                let br = mix(min(6.0, min(bw, bh) * 0.24), min(bw, bh) * 0.245, is_lg);
                 sdf.box(inset, inset, bw, bh, br);
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
-                let hov = mix(mix(#212432, vec4(0.05, 0.06, 0.10, 0.09), self.light_mode), vec4(ink, 0.13), self.acrylic_on);
-                let act = mix(mix(#321E14, vec4(0.05, 0.06, 0.10, 0.14), self.light_mode), vec4(ink, 0.18), self.acrylic_on);
-                let bg = mix(mix(vec4(0.0, 0.0, 0.0, 0.0), hov, self.hover), act, self.active);
+                let hov = mix(mix(#212432, vec4(0.05, 0.06, 0.10, 0.09), self.light_mode), vec4(ink, 0.13), is_acr);
+                let act = mix(mix(#321E14, vec4(0.05, 0.06, 0.10, 0.14), self.light_mode), vec4(ink, 0.18), is_acr);
+                let lg_top = 1.0 - smoothstep(0.0, 0.38, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.22;
+                let lg_idle = vec4(mix(clamp(vec3(0.058, 0.072, 0.104) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode), mix(0.32 + 0.16 * self.hover, 0.46 + 0.14 * lg_top + 0.10 * self.hover, self.light_mode));
+                let lg_act = vec4(mix(clamp(vec3(0.11, 0.14, 0.20) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode), mix(0.50, 0.64 + 0.12 * lg_top, self.light_mode));
+                let bg = mix(
+                    mix(mix(vec4(0.0, 0.0, 0.0, 0.0), hov, self.hover), act, self.active),
+                    mix(lg_idle, lg_act, self.active),
+                    is_lg
+                );
                 let pt = clamp(self.pulse, 0.0, 1.0);
                 let mut soft_glow = 0.0;
                 if (pt > 0.001 && pt < 0.999) {
                     soft_glow = (1.0 - pt) * (1.0 - pt) * 0.10;
                 }
                 sdf.fill_keep(mix(bg, vec4(ink, 0.18), self.down * 0.20 + soft_glow));
-                let rim = vec4(ink, (0.12 * self.hover + 0.16 * self.active));
+                let rim = mix(
+                    vec4(ink, (0.12 * self.hover + 0.16 * self.active)),
+                    vec4(1.0, 1.0, 1.0, 0.20 + 0.24 * self.hover + 0.22 * self.active),
+                    is_lg
+                );
                 sdf.stroke(rim, 1.0);
                 return sdf.result;
             }
@@ -1342,15 +1707,48 @@ live_design! {
             uniform accent_col: #E86A2C
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let dark_idle = vec3(0.044, 0.056, 0.084);
+                    let dark_act = mix(vec3(0.075, 0.092, 0.132), self.accent_col.xyz, 0.42);
+                    let tint = mix(
+                        mix(dark_idle, vec3(0.96, 0.96, 0.98), self.light_mode),
+                        mix(dark_act, mix(vec3(0.95, 0.97, 1.0), self.accent_col.xyz, 0.40), self.light_mode),
+                        self.active
+                    );
+                    let ta = mix(mix(0.18 + 0.10 * self.hover, 0.36 + 0.08 * self.hover, self.light_mode), mix(0.36, 0.40, self.light_mode), self.active);
+                    let glass = self.ferric_lg_refract(
+                        12.0, 16.0, 5.4, 28.0, 4.4,
+                        tint, ta, self.hover * 0.85 + self.active * 0.7,
+                        self.accent_col.xyz, self.active * 0.55, self.light_mode
+                    );
+                    return mix(glass, vec4(glass.xyz * 0.85, glass.w), self.down * 0.22);
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                 let inset = 0.5;
-                sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, 7.0);
+                sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, mix(4.5, 6.0, is_lg));
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let solid_idle = mix(mix(vec4(0.050, 0.054, 0.074, 1.0), vec4(0.112, 0.120, 0.168, 1.0), self.hover), mix(vec4(0.90, 0.87, 0.81, 1.0), vec4(0.84, 0.80, 0.74, 1.0), self.hover), self.light_mode);
                 let solid_act = mix(mix(vec4(0.105, 0.098, 0.175, 1.0), vec4(self.accent_col.xyz, 0.16), self.light_mode), vec4(self.accent_col.xyz, 0.24), 0.36);
                 let acr_idle = mix(vec4(ink, 0.032 + 0.035 * self.light_mode), vec4(ink, 0.10 + 0.03 * self.light_mode), self.hover);
                 let acr_act = vec4(mix(mix(vec3(0.14, 0.14, 0.22), vec3(0.05, 0.06, 0.10), self.light_mode), self.accent_col.xyz, 0.36), 0.28);
-                let col = mix(mix(solid_idle, solid_act, self.active), mix(acr_idle, acr_act, self.active), self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.36, self.pos.y);
+                let lg_bot = smoothstep(0.78, 1.0, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.20 + lg_bot * 0.05;
+                let lg_idle = vec4(
+                    mix(clamp(vec3(0.052, 0.064, 0.094) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.40 + 0.14 * self.hover, 0.50 + 0.14 * lg_top + 0.08 * self.hover, self.light_mode)
+                );
+                let lg_act = vec4(
+                    mix(clamp(mix(vec3(0.08, 0.10, 0.14), self.accent_col.xyz, 0.42) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), mix(vec3(0.96, 0.98, 1.0), self.accent_col.xyz, 0.44), self.light_mode),
+                    mix(0.54 + 0.08 * self.hover, 0.44 + 0.10 * lg_top, self.light_mode)
+                );
+                let col = mix(
+                    mix(mix(solid_idle, solid_act, self.active), mix(acr_idle, acr_act, self.active), is_acr),
+                    mix(lg_idle, lg_act, self.active),
+                    is_lg
+                );
                 let sheen = smoothstep(0.55, 0.0, self.pos.y) * self.hover * 0.055 * (1.0 - self.light_mode);
                 let lifted = vec4(clamp(col.xyz + vec3(sheen), 0.0, 1.0), col.w);
                 let pressed = mix(lifted, vec4(ink, 0.16), self.down * 0.22);
@@ -1358,7 +1756,14 @@ live_design! {
                 let hov_rim = mix(mix(#3D435E, #A89E88, self.light_mode), self.accent_col, 0.24);
                 let solid_b = mix(mix(mix(#1A1C26, #D0C6B2, self.light_mode), hov_rim, self.hover), vec4(self.accent_col.xyz, 0.78), self.active);
                 let acr_b = mix(vec4(ink, 0.06 + 0.07 * self.light_mode + 0.12 * self.hover), vec4(self.accent_col.xyz, 0.72), self.active);
-                sdf.stroke(mix(solid_b, acr_b, self.acrylic_on), 1.0);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let lg_b = mix(
+                    vec4(1.0, 1.0, 1.0, 0.20 + 0.18 * self.hover + 0.46 * diag * diag * diag),
+                    vec4(mix(vec3(1.0, 1.0, 1.0), self.accent_col.xyz, 0.48), 0.82),
+                    self.active
+                );
+                sdf.stroke(mix(mix(solid_b, acr_b, is_acr), lg_b, is_lg), 1.0);
                 return sdf.result;
             }
         }
@@ -1421,13 +1826,31 @@ live_design! {
                 if (self.ghost > 0.5) {
                     return vec4(0.0, 0.0, 0.0, 0.0);
                 }
+                if (self.acrylic_on > 1.4) {
+                    let tint = mix(vec3(0.044, 0.056, 0.084), vec3(0.96, 0.96, 0.98), self.light_mode);
+                    let glass = self.ferric_lg_refract(
+                        17.0, 22.0, 6.2, 30.0, 4.6,
+                        tint, mix(0.28 + 0.12 * self.hover, 0.42 + 0.08 * self.hover, self.light_mode), self.hover * 0.85,
+                        self.accent_col.xyz, 0.12 * self.hover, self.light_mode
+                    );
+                    return mix(glass, vec4(glass.xyz * 0.86, glass.w), self.down * 0.22);
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                 let inset = 0.5;
-                sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, 8.0);
+                sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, mix(6.0, 8.5, is_lg));
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let solid_fill = mix(mix(vec4(0.052, 0.056, 0.076, 1.0), vec4(0.118, 0.126, 0.174, 1.0), self.hover), mix(vec4(0.90, 0.87, 0.81, 1.0), vec4(0.84, 0.80, 0.74, 1.0), self.hover), self.light_mode);
                 let acr_fill = mix(vec4(ink, 0.032 + 0.035 * self.light_mode), vec4(ink, 0.10 + 0.03 * self.light_mode), self.hover);
-                let fill = mix(solid_fill, acr_fill, self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.34, self.pos.y);
+                let lg_bot = smoothstep(0.80, 1.0, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.20 + lg_bot * 0.05;
+                let lg_fill = vec4(
+                    mix(clamp(vec3(0.052, 0.064, 0.094) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.40 + 0.14 * self.hover, 0.50 + 0.16 * lg_top + 0.08 * self.hover, self.light_mode)
+                );
+                let fill = mix(mix(solid_fill, acr_fill, is_acr), lg_fill, is_lg);
                 let sheen = smoothstep(0.45, 0.0, self.pos.y) * self.hover * 0.065 * (1.0 - self.light_mode);
                 let lifted = vec4(clamp(fill.xyz + vec3(sheen), 0.0, 1.0), fill.w);
                 let pressed = mix(lifted, vec4(ink, 0.15), self.down * 0.22);
@@ -1435,7 +1858,10 @@ live_design! {
                 let hov_rim = mix(mix(#434966, #A89E88, self.light_mode), self.accent_col, 0.28);
                 let solid_b = mix(mix(#1B1D27, #D0C6B2, self.light_mode), hov_rim, self.hover);
                 let acr_b = vec4(ink, 0.06 + 0.07 * self.light_mode + 0.14 * self.hover);
-                sdf.stroke(mix(solid_b, acr_b, self.acrylic_on), 1.0);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let lg_b = vec4(1.0, 1.0, 1.0, 0.20 + 0.18 * self.hover + 0.46 * diag * diag * diag);
+                sdf.stroke(mix(mix(solid_b, acr_b, is_acr), lg_b, is_lg), 1.0);
                 return sdf.result;
             }
         }
@@ -1505,13 +1931,31 @@ live_design! {
                 if (self.ghost > 0.5) {
                     return vec4(0.0, 0.0, 0.0, 0.0);
                 }
+                if (self.acrylic_on > 1.4) {
+                    let tint = mix(vec3(0.044, 0.056, 0.084), vec3(0.96, 0.96, 0.98), self.light_mode);
+                    let glass = self.ferric_lg_refract(
+                        17.0, 22.0, 6.2, 30.0, 4.6,
+                        tint, mix(0.28 + 0.12 * self.hover, 0.42 + 0.08 * self.hover, self.light_mode), self.hover * 0.85,
+                        self.accent_col.xyz, 0.12 * self.hover, self.light_mode
+                    );
+                    return mix(glass, vec4(glass.xyz * 0.86, glass.w), self.down * 0.22);
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                 let inset = 0.5;
-                sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, 8.0);
+                sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, mix(6.0, 8.5, is_lg));
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let solid_fill = mix(mix(vec4(0.052, 0.056, 0.076, 1.0), vec4(0.118, 0.126, 0.174, 1.0), self.hover), mix(vec4(0.90, 0.87, 0.81, 1.0), vec4(0.84, 0.80, 0.74, 1.0), self.hover), self.light_mode);
                 let acr_fill = mix(vec4(ink, 0.032 + 0.035 * self.light_mode), vec4(ink, 0.10 + 0.03 * self.light_mode), self.hover);
-                let fill = mix(solid_fill, acr_fill, self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.34, self.pos.y);
+                let lg_bot = smoothstep(0.80, 1.0, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.20 + lg_bot * 0.05;
+                let lg_fill = vec4(
+                    mix(clamp(vec3(0.052, 0.064, 0.094) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.40 + 0.14 * self.hover, 0.50 + 0.16 * lg_top + 0.08 * self.hover, self.light_mode)
+                );
+                let fill = mix(mix(solid_fill, acr_fill, is_acr), lg_fill, is_lg);
                 let sheen = smoothstep(0.45, 0.0, self.pos.y) * self.hover * 0.065 * (1.0 - self.light_mode);
                 let lifted = vec4(clamp(fill.xyz + vec3(sheen), 0.0, 1.0), fill.w);
                 let pressed = mix(lifted, vec4(ink, 0.15), self.down * 0.22);
@@ -1519,7 +1963,10 @@ live_design! {
                 let hov_rim = mix(mix(#434966, #A89E88, self.light_mode), self.accent_col, 0.28);
                 let solid_b = mix(mix(#1B1D27, #D0C6B2, self.light_mode), hov_rim, self.hover);
                 let acr_b = vec4(ink, 0.06 + 0.07 * self.light_mode + 0.14 * self.hover);
-                sdf.stroke(mix(solid_b, acr_b, self.acrylic_on), 1.0);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let lg_b = vec4(1.0, 1.0, 1.0, 0.20 + 0.18 * self.hover + 0.46 * diag * diag * diag);
+                sdf.stroke(mix(mix(solid_b, acr_b, is_acr), lg_b, is_lg), 1.0);
                 return sdf.result;
             }
         }
@@ -1695,13 +2142,31 @@ live_design! {
                 if (self.ghost > 0.5) {
                     return vec4(0.0, 0.0, 0.0, 0.0);
                 }
+                if (self.acrylic_on > 1.4) {
+                    let tint = mix(vec3(0.044, 0.056, 0.084), vec3(0.96, 0.96, 0.98), self.light_mode);
+                    let glass = self.ferric_lg_refract(
+                        17.0, 22.0, 6.2, 30.0, 4.6,
+                        tint, mix(0.28 + 0.12 * self.hover, 0.42 + 0.08 * self.hover, self.light_mode), self.hover * 0.85,
+                        self.accent_col.xyz, 0.12 * self.hover, self.light_mode
+                    );
+                    return mix(glass, vec4(glass.xyz * 0.86, glass.w), self.down * 0.22);
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                 let inset = 0.5;
-                sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, 8.0);
+                sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, mix(6.0, 8.5, is_lg));
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let solid_fill = mix(mix(vec4(0.052, 0.056, 0.076, 1.0), vec4(0.118, 0.126, 0.174, 1.0), self.hover), mix(vec4(0.90, 0.87, 0.81, 1.0), vec4(0.84, 0.80, 0.74, 1.0), self.hover), self.light_mode);
                 let acr_fill = mix(vec4(ink, 0.032 + 0.035 * self.light_mode), vec4(ink, 0.10 + 0.03 * self.light_mode), self.hover);
-                let fill = mix(solid_fill, acr_fill, self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.34, self.pos.y);
+                let lg_bot = smoothstep(0.80, 1.0, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.20 + lg_bot * 0.05;
+                let lg_fill = vec4(
+                    mix(clamp(vec3(0.052, 0.064, 0.094) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.40 + 0.14 * self.hover, 0.50 + 0.16 * lg_top + 0.08 * self.hover, self.light_mode)
+                );
+                let fill = mix(mix(solid_fill, acr_fill, is_acr), lg_fill, is_lg);
                 let sheen = smoothstep(0.45, 0.0, self.pos.y) * self.hover * 0.065 * (1.0 - self.light_mode);
                 let lifted = vec4(clamp(fill.xyz + vec3(sheen), 0.0, 1.0), fill.w);
                 let pressed = mix(lifted, vec4(ink, 0.15), self.down * 0.22);
@@ -1709,7 +2174,10 @@ live_design! {
                 let hov_rim = mix(mix(#434966, #A89E88, self.light_mode), self.accent_col, 0.28);
                 let solid_b = mix(mix(#1C1E28, #D0C6B2, self.light_mode), hov_rim, self.hover);
                 let acr_b = vec4(ink, 0.06 + 0.07 * self.light_mode + 0.14 * self.hover);
-                sdf.stroke(mix(solid_b, acr_b, self.acrylic_on), 1.0);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let lg_b = vec4(1.0, 1.0, 1.0, 0.20 + 0.18 * self.hover + 0.46 * diag * diag * diag);
+                sdf.stroke(mix(mix(solid_b, acr_b, is_acr), lg_b, is_lg), 1.0);
                 return sdf.result;
             }
         }
@@ -1777,17 +2245,50 @@ live_design! {
             uniform acrylic_on: 0.0
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let dark_idle = vec3(0.044, 0.056, 0.084);
+                    let dark_act = mix(vec3(0.075, 0.092, 0.132), self.accent_col.xyz, 0.40);
+                    let tint = mix(
+                        mix(dark_idle, vec3(0.96, 0.96, 0.98), self.light_mode),
+                        mix(dark_act, mix(vec3(0.95, 0.97, 1.0), self.accent_col.xyz, 0.40), self.light_mode),
+                        self.active
+                    );
+                    let ta = mix(mix(0.24 + 0.12 * self.hover, 0.40 + 0.08 * self.hover, self.light_mode), mix(0.40, 0.44, self.light_mode), self.active);
+                    return self.ferric_lg_refract(
+                        11.0, 14.0, 5.0, 26.0, 4.2,
+                        tint, ta, self.hover * 0.8 + self.active * 0.6,
+                        self.accent_col.xyz, self.active * 0.55, self.light_mode
+                    );
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 6.0);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, mix(4.0, 5.5, is_lg));
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let solid_idle = mix(vec4(0.0, 0.0, 0.0, 0.0), mix(vec4(0.095, 0.102, 0.140, 1.0), vec4(0.05, 0.06, 0.10, 0.09), self.light_mode), self.hover);
                 let acr_idle = mix(vec4(ink, 0.028 + 0.032 * self.light_mode), vec4(ink, 0.095 + 0.03 * self.light_mode), self.hover);
-                let idle = mix(solid_idle, acr_idle, self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.36, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.18;
+                let lg_idle = vec4(
+                    mix(clamp(vec3(0.052, 0.064, 0.094) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.36 + 0.14 * self.hover, 0.48 + 0.14 * lg_top + 0.09 * self.hover, self.light_mode)
+                );
+                let idle = mix(mix(solid_idle, acr_idle, is_acr), lg_idle, is_lg);
                 let act_solid = mix(mix(#1A1928, vec4(self.accent_col.xyz, 0.16), self.light_mode), vec4(self.accent_col.xyz, 0.24), 0.34);
                 let act_acr = vec4(mix(mix(vec3(0.14, 0.14, 0.22), vec3(0.05, 0.06, 0.10), self.light_mode), self.accent_col.xyz, 0.36), 0.26);
-                sdf.fill_keep(mix(idle, mix(act_solid, act_acr, self.acrylic_on), self.active));
-                let i_rim = vec4(ink, (0.05 + 0.06 * self.light_mode + 0.08 * self.hover) * self.acrylic_on);
-                let a_rim = vec4(self.accent_col.xyz, 0.68);
+                let act_lg = vec4(
+                    mix(clamp(mix(vec3(0.08, 0.10, 0.14), self.accent_col.xyz, 0.40) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), mix(vec3(0.96, 0.98, 1.0), self.accent_col.xyz, 0.44), self.light_mode),
+                    mix(0.52 + 0.08 * self.hover, 0.44 + 0.10 * lg_top, self.light_mode)
+                );
+                sdf.fill_keep(mix(idle, mix(mix(act_solid, act_acr, is_acr), act_lg, is_lg), self.active));
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let i_rim = mix(
+                    vec4(ink, (0.05 + 0.06 * self.light_mode + 0.08 * self.hover) * is_acr),
+                    vec4(1.0, 1.0, 1.0, 0.18 + 0.18 * self.hover + 0.40 * diag * diag * diag),
+                    is_lg
+                );
+                let a_rim = mix(vec4(self.accent_col.xyz, 0.68), vec4(mix(vec3(1.0, 1.0, 1.0), self.accent_col.xyz, 0.48), 0.80), is_lg);
                 sdf.stroke(mix(i_rim, a_rim, self.active), 1.0);
                 return sdf.result;
             }
@@ -1921,16 +2422,47 @@ live_design! {
             uniform accent_col: #E86A2C
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let dark_idle = vec3(0.044, 0.056, 0.084);
+                    let dark_act = mix(vec3(0.075, 0.092, 0.132), self.accent_col.xyz, 0.40);
+                    let tint = mix(
+                        mix(dark_idle, vec3(0.96, 0.96, 0.98), self.light_mode),
+                        mix(dark_act, mix(vec3(0.95, 0.97, 1.0), self.accent_col.xyz, 0.40), self.light_mode),
+                        self.active
+                    );
+                    let ta = mix(mix(0.24 + 0.12 * self.hover, 0.40 + 0.08 * self.hover, self.light_mode), mix(0.40, 0.44, self.light_mode), self.active);
+                    return self.ferric_lg_refract(
+                        11.0, 14.0, 5.0, 26.0, 4.2,
+                        tint, ta, self.hover * 0.8 + self.active * 0.6,
+                        self.accent_col.xyz, self.active * 0.55, self.light_mode
+                    );
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 6.0);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, mix(4.0, 5.5, is_lg));
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let solid_idle = mix(vec4(0.0, 0.0, 0.0, 0.0), mix(vec4(0.105, 0.112, 0.155, 1.0), vec4(0.05, 0.06, 0.10, 0.08), self.light_mode), self.hover);
                 let acr_idle = mix(vec4(0.0, 0.0, 0.0, 0.0), vec4(ink, 0.095 + 0.025 * self.light_mode), self.hover);
-                let idle = mix(solid_idle, acr_idle, self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.36, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.18;
+                let lg_idle = vec4(
+                    mix(clamp(vec3(0.052, 0.064, 0.094) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.34 + 0.14 * self.hover, 0.46 + 0.14 * lg_top + 0.09 * self.hover, self.light_mode)
+                );
+                let idle = mix(mix(solid_idle, acr_idle, is_acr), lg_idle, is_lg);
                 let act_solid = mix(mix(#191C26, vec4(0.05, 0.06, 0.10, 0.10), self.light_mode), vec4(self.accent_col.xyz, 0.18), 0.30);
                 let act_acr = vec4(mix(ink, self.accent_col.xyz, 0.28), 0.16);
-                sdf.fill_keep(mix(idle, mix(act_solid, act_acr, self.acrylic_on), self.active));
-                let rim = mix(vec4(ink, 0.05 * self.hover * self.acrylic_on), vec4(self.accent_col.xyz, 0.42), self.active);
+                let act_lg = vec4(
+                    mix(clamp(mix(vec3(0.08, 0.10, 0.14), self.accent_col.xyz, 0.40) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), mix(vec3(0.96, 0.98, 1.0), self.accent_col.xyz, 0.44), self.light_mode),
+                    mix(0.50, 0.44 + 0.10 * lg_top, self.light_mode)
+                );
+                sdf.fill_keep(mix(idle, mix(mix(act_solid, act_acr, is_acr), act_lg, is_lg), self.active));
+                let rim = mix(
+                    mix(vec4(ink, 0.05 * self.hover * is_acr), vec4(self.accent_col.xyz, 0.42), self.active),
+                    mix(vec4(1.0, 1.0, 1.0, 0.18 + 0.20 * self.hover), vec4(mix(vec3(1.0, 1.0, 1.0), self.accent_col.xyz, 0.48), 0.74), self.active),
+                    is_lg
+                );
                 sdf.stroke(rim, 1.0);
                 return sdf.result;
             }
@@ -1986,16 +2518,47 @@ live_design! {
             uniform accent_col: #E86A2C
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let dark_idle = vec3(0.044, 0.056, 0.084);
+                    let dark_act = mix(vec3(0.075, 0.092, 0.132), self.accent_col.xyz, 0.40);
+                    let tint = mix(
+                        mix(dark_idle, vec3(0.96, 0.96, 0.98), self.light_mode),
+                        mix(dark_act, mix(vec3(0.95, 0.97, 1.0), self.accent_col.xyz, 0.40), self.light_mode),
+                        self.active
+                    );
+                    let ta = mix(mix(0.24 + 0.12 * self.hover, 0.40 + 0.08 * self.hover, self.light_mode), mix(0.40, 0.44, self.light_mode), self.active);
+                    return self.ferric_lg_refract(
+                        11.0, 14.0, 5.0, 26.0, 4.2,
+                        tint, ta, self.hover * 0.8 + self.active * 0.6,
+                        self.accent_col.xyz, self.active * 0.55, self.light_mode
+                    );
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 6.0);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, mix(4.0, 5.5, is_lg));
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let solid_idle = mix(vec4(0.0, 0.0, 0.0, 0.0), mix(vec4(0.105, 0.112, 0.155, 1.0), vec4(0.05, 0.06, 0.10, 0.08), self.light_mode), self.hover);
                 let acr_idle = mix(vec4(0.0, 0.0, 0.0, 0.0), vec4(ink, 0.095 + 0.025 * self.light_mode), self.hover);
-                let idle = mix(solid_idle, acr_idle, self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.36, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.18;
+                let lg_idle = vec4(
+                    mix(clamp(vec3(0.052, 0.064, 0.094) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.34 + 0.14 * self.hover, 0.46 + 0.14 * lg_top + 0.09 * self.hover, self.light_mode)
+                );
+                let idle = mix(mix(solid_idle, acr_idle, is_acr), lg_idle, is_lg);
                 let act_solid = mix(mix(#191C26, vec4(0.05, 0.06, 0.10, 0.10), self.light_mode), vec4(self.accent_col.xyz, 0.18), 0.30);
                 let act_acr = vec4(mix(ink, self.accent_col.xyz, 0.28), 0.16);
-                sdf.fill_keep(mix(idle, mix(act_solid, act_acr, self.acrylic_on), self.active));
-                let rim = mix(vec4(ink, 0.05 * self.hover * self.acrylic_on), vec4(self.accent_col.xyz, 0.42), self.active);
+                let act_lg = vec4(
+                    mix(clamp(mix(vec3(0.08, 0.10, 0.14), self.accent_col.xyz, 0.40) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), mix(vec3(0.96, 0.98, 1.0), self.accent_col.xyz, 0.44), self.light_mode),
+                    mix(0.50, 0.44 + 0.10 * lg_top, self.light_mode)
+                );
+                sdf.fill_keep(mix(idle, mix(mix(act_solid, act_acr, is_acr), act_lg, is_lg), self.active));
+                let rim = mix(
+                    mix(vec4(ink, 0.05 * self.hover * is_acr), vec4(self.accent_col.xyz, 0.42), self.active),
+                    mix(vec4(1.0, 1.0, 1.0, 0.18 + 0.20 * self.hover), vec4(mix(vec3(1.0, 1.0, 1.0), self.accent_col.xyz, 0.48), 0.74), self.active),
+                    is_lg
+                );
                 sdf.stroke(rim, 1.0);
                 return sdf.result;
             }
@@ -2078,8 +2641,71 @@ live_design! {
                         uniform acrylic_opacity: 0.72
                         uniform acrylic_tint: #0B0D14
                         uniform accent_col: #E86A2C
+                        uniform zone0: #1A1F38
+                        uniform zone1: #28172F
+                        uniform zone2: #12243A
+                        uniform zone3: #1E1832
+                        uniform has_zones: 0.0
+                        uniform adaptive_bg: 1.0
+                        uniform light_mode: 0.0
+
+                        fn enrich_cover(self, c: vec3) -> vec3 {
+                            let luma = dot(c, vec3(0.299, 0.587, 0.114));
+                            let sat = clamp(mix(vec3(luma, luma, luma), c, 1.48), 0.0, 1.0);
+                            let peak = max(sat.x, max(sat.y, sat.z));
+                            let lift = clamp(0.62 / max(peak, 0.18), 0.72, 1.85);
+                            return clamp(sat * lift, 0.0, 1.0);
+                        }
+
                         fn pixel(self) -> vec4 {
-                            if (self.acrylic_on < 0.5) {
+                            let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                            let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                            if (is_lg > 0.5) {
+                                let wuv = self.pos;
+                                let acc = self.enrich_cover(self.accent_col.xyz);
+                                let idle1 = mix(vec3(0.29, 0.125, 0.075), acc * 0.55, 0.40);
+                                let idle2 = vec3(0.102, 0.125, 0.255);
+                                let idle3 = vec3(0.165, 0.092, 0.215);
+                                let c1 = mix(idle1, self.zone0.xyz, self.has_zones);
+                                let c2 = mix(idle2, self.zone1.xyz, self.has_zones);
+                                let c3 = mix(idle3, mix(self.zone2.xyz, self.zone3.xyz, 0.5), self.has_zones);
+
+                                let d1 = length((wuv - vec2(0.26, 0.18)) * vec2(0.96, 1.18));
+                                let d2 = length((wuv - vec2(0.80, 0.54)) * vec2(0.96, 1.14));
+                                let d3 = length((wuv - vec2(0.42, 0.86)) * vec2(0.96, 1.12));
+
+                                let a1 = exp(-d1 * d1 * 2.85) * 0.36 * self.adaptive_bg;
+                                let a2 = exp(-d2 * d2 * 2.65) * 0.30 * self.adaptive_bg;
+                                let a3 = exp(-d3 * d3 * 2.80) * 0.24 * self.adaptive_bg;
+
+                                let mut dark_rgb = vec3(0.018, 0.020, 0.030);
+                                dark_rgb = mix(dark_rgb, c1, clamp(a1, 0.0, 0.48));
+                                dark_rgb = mix(dark_rgb, c2, clamp(a2, 0.0, 0.42));
+                                dark_rgb = mix(dark_rgb, c3, clamp(a3, 0.0, 0.34));
+
+                                let mut light_rgb = vec3(0.952, 0.946, 0.936);
+                                light_rgb = mix(light_rgb, mix(vec3(1.0, 1.0, 1.0), c1, 0.45), clamp(a1 * 0.45, 0.0, 0.24));
+                                light_rgb = mix(light_rgb, mix(vec3(1.0, 1.0, 1.0), c2, 0.42), clamp(a2 * 0.42, 0.0, 0.20));
+
+                                return vec4(clamp(mix(dark_rgb, light_rgb, self.light_mode), 0.0, 1.0), 1.0);
+                            }
+                            if (is_acr < 0.5) {
+                                // Solid themes: AMOLED Black stays pure #000000; other adaptive themes softly radiate cover aurora
+                                if (self.adaptive_bg > 0.5 && (self.canvas_col.x + self.canvas_col.y + self.canvas_col.z) > 0.015) {
+                                    let wuv = self.pos;
+                                    let acc = self.enrich_cover(self.accent_col.xyz);
+                                    let idle1 = mix(vec3(0.29, 0.125, 0.075), acc * 0.55, 0.40);
+                                    let idle2 = vec3(0.102, 0.125, 0.255);
+                                    let c1 = mix(idle1, self.zone0.xyz, self.has_zones);
+                                    let c2 = mix(idle2, self.zone1.xyz, self.has_zones);
+                                    let d1 = length((wuv - vec2(0.26, 0.18)) * vec2(0.96, 1.18));
+                                    let d2 = length((wuv - vec2(0.80, 0.54)) * vec2(0.96, 1.14));
+                                    let s_scale = mix(0.24, 0.12, self.light_mode);
+                                    let mut rgb = self.canvas_col.xyz;
+                                    rgb = mix(rgb, c1, clamp(exp(-d1 * d1 * 2.85) * s_scale, 0.0, 0.28));
+                                    rgb = mix(rgb, c2, clamp(exp(-d2 * d2 * 2.65) * s_scale * 0.80, 0.0, 0.22));
+                                    return vec4(clamp(rgb, 0.0, 1.0), 1.0);
+                                }
                                 return self.canvas_col;
                             }
                             let d1 = length((self.pos - vec2(0.14, 0.14)) * vec2(0.95, 1.15));
@@ -2088,6 +2714,11 @@ live_design! {
                             let rgb = clamp(self.acrylic_tint.xyz + subtle, 0.0, 1.0);
                             return vec4(rgb * a, a);
                         }
+                    }
+
+                    custom_bg_backdrop = <FerricCustomBackdrop> {
+                        width: Fill,
+                        height: Fill,
                     }
 
                     // ================================================================
@@ -2169,19 +2800,44 @@ live_design! {
                                         draw_bg: {
                                             active: 1.0
                                             fn pixel(self) -> vec4 {
+                                                if (self.acrylic_on > 1.4) {
+                                                    let rad = min(self.rect_size.x, self.rect_size.y) * 0.5;
+                                                    let tint = mix(
+                                                        mix(vec3(0.048, 0.060, 0.088), vec3(0.96, 0.96, 0.98), self.light_mode),
+                                                        mix(vec3(0.10, 0.13, 0.19), vec3(0.98, 0.98, 1.0), self.light_mode),
+                                                        self.active
+                                                    );
+                                                    let glass = self.ferric_lg_refract(
+                                                        rad, 11.0, 5.0, 28.0, 4.5,
+                                                        tint, mix(0.28 + 0.12 * self.hover, 0.44 + 0.08 * self.hover, self.light_mode) + 0.12 * self.active,
+                                                        self.hover * 0.8 + self.active * 0.6,
+                                                        vec3(1.0, 1.0, 1.0), 0.0, self.light_mode
+                                                    );
+                                                    return mix(glass, vec4(glass.xyz * 0.84, glass.w), self.down * 0.25);
+                                                }
                                                 let p = self.pos * self.rect_size;
                                                 let sdf = Sdf2d::viewport(p);
+                                                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                                                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                                                 let inset = 0.75 + self.down * 0.55;
                                                 let rad = min(self.rect_size.x, self.rect_size.y) * 0.5 - inset;
                                                 sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, rad);
                                                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                                                 let solid_idle = mix(mix(#14151D, #222533, self.hover), mix(#E4DDD0, #D8CFC0, self.hover), self.light_mode);
                                                 let acr_idle = mix(vec4(ink, 0.08 + 0.025 * self.light_mode), vec4(ink, 0.16), self.hover);
-                                                let idle = mix(solid_idle, acr_idle, self.acrylic_on);
+                                                let lg_top = 1.0 - smoothstep(0.0, 0.38, self.pos.y);
+                                                let lg_sheen = lg_top * lg_top * 0.22;
+                                                let lg_idle = vec4(mix(clamp(vec3(0.058, 0.072, 0.104) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode), mix(0.42 + 0.14 * self.hover, 0.50 + 0.14 * lg_top + 0.08 * self.hover, self.light_mode));
+                                                let idle = mix(mix(solid_idle, acr_idle, is_acr), lg_idle, is_lg);
                                                 let solid_act = mix(#252838, #DDD5C5, self.light_mode);
                                                 let acr_act = vec4(ink, 0.21);
-                                                sdf.fill_keep(mix(idle, mix(solid_act, acr_act, self.acrylic_on), self.active));
-                                                let rim = mix(vec4(ink, 0.10 + 0.09 * self.hover), vec4(ink, 0.24), self.active);
+                                                let lg_act = vec4(mix(clamp(vec3(0.11, 0.14, 0.20) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode), mix(0.56, 0.64 + 0.12 * lg_top, self.light_mode));
+                                                sdf.fill_keep(mix(idle, mix(mix(solid_act, acr_act, is_acr), lg_act, is_lg), self.active));
+                                                let rim = mix(
+                                                    mix(vec4(ink, 0.10 + 0.09 * self.hover), vec4(ink, 0.24), self.active),
+                                                    vec4(1.0, 1.0, 1.0, 0.28 + 0.18 * self.hover + 0.22 * self.active),
+                                                    is_lg
+                                                );
                                                 sdf.stroke(rim, 1.0);
                                                 return sdf.result;
                                             }
@@ -2206,14 +2862,38 @@ live_design! {
                                             uniform accent_col: #E86A2C
                                             uniform light_mode: 0.0
                                             fn pixel(self) -> vec4 {
+                                                if (self.acrylic_on > 1.4) {
+                                                    let rad = min(self.rect_size.x, self.rect_size.y) * 0.5;
+                                                    let tint = mix(vec3(0.046, 0.058, 0.086), vec3(0.96, 0.96, 0.98), self.light_mode);
+                                                    return self.ferric_lg_refract(
+                                                        rad, 12.0, 5.2, 28.0, 4.5,
+                                                        tint, mix(0.32 + 0.10 * self.hover, 0.44 + 0.08 * self.hover, self.light_mode), self.hover * 0.8,
+                                                        self.accent_col.xyz, 0.08 * self.hover, self.light_mode
+                                                    );
+                                                }
                                                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                                                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                                                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                                                 let r = (self.rect_size.y - 1.0) * 0.25;
                                                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, r);
                                                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                                                 let solid_c = mix(mix(#11131B, #1A1D2B, self.hover), mix(#E4DDD0, #DAD1C1, self.hover), self.light_mode);
                                                 let acr_c = mix(vec4(ink, 0.075 + 0.03 * self.light_mode), vec4(ink, 0.145), self.hover);
-                                                sdf.fill_keep(mix(solid_c, acr_c, self.acrylic_on));
-                                                let b_col = mix(mix(mix(#242736, #3E445E, self.hover), mix(#C8BFA8, #A89E88, self.hover), self.light_mode), vec4(ink, 0.15 + 0.06 * self.light_mode + 0.08 * self.hover), self.acrylic_on);
+                                                let lg_top = 1.0 - smoothstep(0.0, 0.38, self.pos.y);
+                                                let lg_sheen = lg_top * lg_top * 0.20;
+                                                let lg_c = vec4(
+                                                    mix(clamp(vec3(0.055, 0.068, 0.098) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                                                    mix(0.46 + 0.12 * self.hover, 0.54 + 0.16 * lg_top + 0.08 * self.hover, self.light_mode)
+                                                );
+                                                sdf.fill_keep(mix(mix(solid_c, acr_c, is_acr), lg_c, is_lg));
+                                                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                                                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                                                let lg_b = vec4(1.0, 1.0, 1.0, 0.22 + 0.16 * self.hover + 0.46 * diag * diag * diag);
+                                                let b_col = mix(
+                                                    mix(mix(mix(#242736, #3E445E, self.hover), mix(#C8BFA8, #A89E88, self.hover), self.light_mode), vec4(ink, 0.15 + 0.06 * self.light_mode + 0.08 * self.hover), is_acr),
+                                                    lg_b,
+                                                    is_lg
+                                                );
                                                 sdf.stroke(b_col, 1.0);
                                                 return sdf.result;
                                             }
@@ -2289,19 +2969,44 @@ live_design! {
                                         icon_walk: { width: Fit, height: 14 }
                                         draw_bg: {
                                             fn pixel(self) -> vec4 {
+                                                if (self.acrylic_on > 1.4) {
+                                                    let rad = min(self.rect_size.x, self.rect_size.y) * 0.5;
+                                                    let tint = mix(
+                                                        mix(vec3(0.048, 0.060, 0.088), vec3(0.96, 0.96, 0.98), self.light_mode),
+                                                        mix(vec3(0.10, 0.13, 0.19), vec3(0.98, 0.98, 1.0), self.light_mode),
+                                                        self.active
+                                                    );
+                                                    let glass = self.ferric_lg_refract(
+                                                        rad, 11.0, 5.0, 28.0, 4.5,
+                                                        tint, mix(0.28 + 0.12 * self.hover, 0.44 + 0.08 * self.hover, self.light_mode) + 0.12 * self.active,
+                                                        self.hover * 0.8 + self.active * 0.6,
+                                                        vec3(1.0, 1.0, 1.0), 0.0, self.light_mode
+                                                    );
+                                                    return mix(glass, vec4(glass.xyz * 0.84, glass.w), self.down * 0.25);
+                                                }
                                                 let p = self.pos * self.rect_size;
                                                 let sdf = Sdf2d::viewport(p);
+                                                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                                                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
                                                 let inset = 0.75 + self.down * 0.55;
                                                 let rad = min(self.rect_size.x, self.rect_size.y) * 0.5 - inset;
                                                 sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, rad);
                                                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                                                 let solid_idle = mix(mix(#14151D, #222533, self.hover), mix(#E4DDD0, #D8CFC0, self.hover), self.light_mode);
                                                 let acr_idle = mix(vec4(ink, 0.08 + 0.025 * self.light_mode), vec4(ink, 0.16), self.hover);
-                                                let idle = mix(solid_idle, acr_idle, self.acrylic_on);
+                                                let lg_top = 1.0 - smoothstep(0.0, 0.38, self.pos.y);
+                                                let lg_sheen = lg_top * lg_top * 0.22;
+                                                let lg_idle = vec4(mix(clamp(vec3(0.058, 0.072, 0.104) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode), mix(0.42 + 0.14 * self.hover, 0.50 + 0.14 * lg_top + 0.08 * self.hover, self.light_mode));
+                                                let idle = mix(mix(solid_idle, acr_idle, is_acr), lg_idle, is_lg);
                                                 let solid_act = mix(#252838, #DDD5C5, self.light_mode);
                                                 let acr_act = vec4(ink, 0.21);
-                                                sdf.fill_keep(mix(idle, mix(solid_act, acr_act, self.acrylic_on), self.active));
-                                                let rim = mix(vec4(ink, 0.10 + 0.09 * self.hover), vec4(ink, 0.24), self.active);
+                                                let lg_act = vec4(mix(clamp(vec3(0.11, 0.14, 0.20) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode), mix(0.56, 0.64 + 0.12 * lg_top, self.light_mode));
+                                                sdf.fill_keep(mix(idle, mix(mix(solid_act, acr_act, is_acr), lg_act, is_lg), self.active));
+                                                let rim = mix(
+                                                    mix(vec4(ink, 0.10 + 0.09 * self.hover), vec4(ink, 0.24), self.active),
+                                                    vec4(1.0, 1.0, 1.0, 0.28 + 0.18 * self.hover + 0.22 * self.active),
+                                                    is_lg
+                                                );
                                                 sdf.stroke(rim, 1.0);
                                                 return sdf.result;
                                             }
@@ -2370,8 +3075,17 @@ live_design! {
 
                         div_h_top = <FerricDividerH> {}
 
-                        // 2. THREE-PANE WORKSPACE (Collapsible Left Nav + Center Stage + Docked Right Queue/Lyrics)
-                        workspace_row = <View> {
+                        workspace_and_bar = <View> {
+                            width: Fill,
+                            height: Fill,
+                            flow: Down,
+
+                            glass_backdrop_stage = <FerricGlassStage> {
+                                width: Fill,
+                                height: Fill,
+
+                                // 2. THREE-PANE WORKSPACE (Collapsible Left Nav + Center Stage + Docked Right Queue/Lyrics)
+                                workspace_row = <View> {
                             width: Fill,
                             height: Fill,
                             flow: Right,
@@ -2463,13 +3177,35 @@ live_design! {
                                             uniform acrylic_on: 0.0
                                             uniform light_mode: 0.0
                                             fn pixel(self) -> vec4 {
+                                                if (self.acrylic_on > 1.4) {
+                                                    let rad = min(self.rect_size.x, self.rect_size.y) * 0.5;
+                                                    let tint = mix(vec3(0.046, 0.058, 0.086), vec3(0.96, 0.96, 0.98), self.light_mode);
+                                                    return self.ferric_lg_refract(
+                                                        rad, 10.0, 4.8, 26.0, 4.2,
+                                                        tint, mix(0.34, 0.44, self.light_mode), 0.1,
+                                                        vec3(1.0, 1.0, 1.0), 0.0, self.light_mode
+                                                    );
+                                                }
                                                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                                                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0);
+                                                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                                                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                                                let r = mix(5.0, (self.rect_size.y - 1.0) * 0.245, is_lg);
+                                                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, r);
                                                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                                                 let solid_c = mix(#11131B, #E6DFD2, self.light_mode);
                                                 let acr_c = vec4(ink, 0.055 + 0.025 * self.light_mode);
-                                                sdf.fill_keep(mix(solid_c, acr_c, self.acrylic_on));
-                                                let b_col = mix(mix(#1E2130, #CBC2AC, self.light_mode), vec4(ink, 0.09 + 0.04 * self.light_mode), self.acrylic_on);
+                                                let lg_top = 1.0 - smoothstep(0.0, 0.38, self.pos.y);
+                                                let lg_sheen = lg_top * lg_top * 0.18;
+                                                let lg_c = vec4(
+                                                    mix(clamp(vec3(0.055, 0.068, 0.098) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                                                    mix(0.46, 0.52 + 0.14 * lg_top, self.light_mode)
+                                                );
+                                                sdf.fill_keep(mix(mix(solid_c, acr_c, is_acr), lg_c, is_lg));
+                                                let b_col = mix(
+                                                    mix(mix(#1E2130, #CBC2AC, self.light_mode), vec4(ink, 0.09 + 0.04 * self.light_mode), is_acr),
+                                                    vec4(1.0, 1.0, 1.0, 0.28),
+                                                    is_lg
+                                                );
                                                 sdf.stroke(b_col, 1.0);
                                                 return sdf.result;
                                             }
@@ -2608,6 +3344,7 @@ live_design! {
                                     pin_slot_37 = <SidebarLibraryRow> { visible: false }
                                     pin_slot_38 = <SidebarLibraryRow> { visible: false }
                                     pin_slot_39 = <SidebarLibraryRow> { visible: false }
+                                    lg_sp_left = <View> { width: Fill, height: 0 }
                                 }
                             }
 
@@ -2841,6 +3578,7 @@ live_design! {
                                         home_load_more_btn = <FerricBtn> { height: 28, padding: { left: 14, right: 14 }, text: "Load More Recommendations" }
                                         home_shuffle_feed_btn = <FerricBtn> { height: 28, padding: { left: 12, right: 12 }, text: "Discover Fresh Mix" }
                                     }
+                                    lg_sp_home = <View> { width: Fill, height: 0 }
                                 }
 
                                 // --------------------------------------------------------
@@ -3040,6 +3778,7 @@ live_design! {
                                         alb_18 = <GridCard> {}
                                         alb_19 = <GridCard> {}
                                     }
+                                    lg_sp_albums = <View> { width: Fill, height: 0 }
                                 }
 
                                 // --------------------------------------------------------
@@ -3095,6 +3834,7 @@ live_design! {
                                         art_18 = <GridCard> {}
                                         art_19 = <GridCard> {}
                                     }
+                                    lg_sp_artists = <View> { width: Fill, height: 0 }
                                 }
 
                                 // --------------------------------------------------------
@@ -3209,6 +3949,7 @@ live_design! {
                                         plc_18 = <GridCard> {}
                                         plc_19 = <GridCard> {}
                                     }
+                                    lg_sp_playlists = <View> { width: Fill, height: 0 }
                                 }
 
                                 // --------------------------------------------------------
@@ -3626,6 +4367,7 @@ live_design! {
                                                 width: Fill, height: Fit, flow: Right, spacing: 8,
                                                 pal_amoled_btn = <FerricBtn> { height: 30, padding: { left: 13, right: 13 }, text: "AMOLED Black" }
                                                 pal_acrylic_btn = <FerricBtn> { height: 30, padding: { left: 13, right: 13 }, text: "Native Acrylic" }
+                                                pal_liquid_glass_btn = <FerricBtn> { height: 30, padding: { left: 13, right: 13 }, text: "Liquid Glass" }
                                                 pal_obsidian_btn = <FerricBtn> { height: 30, padding: { left: 13, right: 13 }, text: "Obsidian Studio" }
                                                 pal_cream_btn = <FerricBtn> { height: 30, padding: { left: 13, right: 13 }, text: "Warm Cream" }
                                             }
@@ -3741,6 +4483,67 @@ live_design! {
                                             }
                                         }
 
+                                        // CARD 2A: CUSTOM BACKGROUND PHOTO & FRAMING
+                                        card_app_custom_bg = <FerricCard> {
+                                            flow: Down, spacing: 8,
+                                            <View> {
+                                                width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 8,
+                                                <View> {
+                                                    width: Fill, height: Fit, flow: Down, spacing: 2,
+                                                    lbl_t_app_cbg = <Label> { width: Fill, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_BOLD> { font_size: 10.0 } }, text: "Custom Background Photo" }
+                                                    lbl_m_app_cbg = <Label> { width: Fill, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_REGULAR> { font_size: 8.3 } }, text: "Use your own photo behind Ferric & Liquid Glass optical refraction." }
+                                                }
+                                                custom_bg_status_lbl = <Label> { draw_text: { color: #E86A2C, text_style: <THEME_FONT_MEDIUM> { font_size: 8.4 } }, text: "Adaptive Aurora" }
+                                            }
+                                            <View> {
+                                                width: Fill, height: Fit, flow: Right, spacing: 6,
+                                                custom_bg_pick_btn = <FerricBtn> { height: 28, padding: { left: 12, right: 12 }, text: "Choose Photo" }
+                                                custom_bg_reset_btn = <FerricBtn> { visible: false, height: 28, padding: { left: 12, right: 12 }, text: "Reset Position" }
+                                                custom_bg_clear_btn = <FerricBtn> { visible: false, height: 28, padding: { left: 12, right: 12 }, text: "Remove Photo" }
+                                            }
+                                            custom_bg_sliders_wrap = <View> {
+                                                visible: false,
+                                                width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 14,
+                                                custom_bg_preview = <FerricBgPreview> {
+                                                    width: 224,
+                                                    height: 126,
+                                                }
+                                                <View> {
+                                                    width: Fill, height: Fit, flow: Down, spacing: 7,
+                                                    <View> {
+                                                        width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 10,
+                                                        lbl_cbg_scale = <Label> { width: 84, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "Photo Zoom" }
+                                                        custom_bg_scale_slider = <FerricBarSlider> { width: Fill, min: 0.5, max: 3.0, value: 1.0, wheel_adjust: true, wheel_step: 0.08 }
+                                                        custom_bg_scale_lbl = <Label> { width: 42, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "1.00x" }
+                                                    }
+                                                    <View> {
+                                                        width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 10,
+                                                        lbl_cbg_offx = <Label> { width: 84, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "Horizontal" }
+                                                        custom_bg_offx_slider = <FerricBarSlider> { width: Fill, min: -1.0, max: 1.0, value: 0.0, wheel_adjust: true, wheel_step: 0.05 }
+                                                        custom_bg_offx_lbl = <Label> { width: 42, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "0%" }
+                                                    }
+                                                    <View> {
+                                                        width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 10,
+                                                        lbl_cbg_offy = <Label> { width: 84, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "Vertical" }
+                                                        custom_bg_offy_slider = <FerricBarSlider> { width: Fill, min: -1.0, max: 1.0, value: 0.0, wheel_adjust: true, wheel_step: 0.05 }
+                                                        custom_bg_offy_lbl = <Label> { width: 42, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "0%" }
+                                                    }
+                                                    <View> {
+                                                        width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 10,
+                                                        lbl_cbg_dim = <Label> { width: 84, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "Backdrop Dim" }
+                                                        custom_bg_dim_slider = <FerricBarSlider> { width: Fill, min: 0.0, max: 0.85, value: 0.42, wheel_adjust: true, wheel_step: 0.05 }
+                                                        custom_bg_dim_lbl = <Label> { width: 42, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "42%" }
+                                                    }
+                                                    <View> {
+                                                        width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 10,
+                                                        lbl_cbg_blur = <Label> { width: 84, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "Backdrop Blur" }
+                                                        custom_bg_blur_slider = <FerricBarSlider> { width: Fill, min: 0.0, max: 1.0, value: 0.0, wheel_adjust: true, wheel_step: 0.05 }
+                                                        custom_bg_blur_lbl = <Label> { width: 42, draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 8.3 } }, text: "0%" }
+                                                    }
+                                                }
+                                            }
+                                        }
+
                                         // CARD 2B: SEASONAL AMBIENT EFFECTS
                                         card_app_ambient = <FerricCard> {
                                             flow: Down, spacing: 8,
@@ -3819,12 +4622,17 @@ live_design! {
                                                     uniform light_mode: 0.0
                                                     fn pixel(self) -> vec4 {
                                                         let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                                                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 9.0);
+                                                        let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                                                        let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                                                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, mix(9.0, 13.0, is_lg));
                                                         let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                                                         let solid_bg = mix(vec4(0.085, 0.088, 0.112, 1.0), vec4(0.87, 0.84, 0.78, 1.0), self.light_mode);
                                                         let acr_bg = vec4(ink, 0.052 + 0.04 * self.light_mode);
-                                                        sdf.fill_keep(mix(solid_bg, acr_bg, self.acrylic_on));
-                                                        sdf.stroke(vec4(ink, 0.10 + 0.08 * self.light_mode), 1.0);
+                                                        let lg_top = 1.0 - smoothstep(0.0, 0.36, self.pos.y);
+                                                        let lg_sheen = lg_top * lg_top * 0.18;
+                                                        let lg_bg = vec4(mix(clamp(vec3(0.055, 0.068, 0.098) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode), mix(0.44, 0.50 + 0.14 * lg_top, self.light_mode));
+                                                        sdf.fill_keep(mix(mix(solid_bg, acr_bg, is_acr), lg_bg, is_lg));
+                                                        sdf.stroke(mix(vec4(ink, 0.10 + 0.08 * self.light_mode), vec4(1.0, 1.0, 1.0, 0.28), is_lg), 1.0);
                                                         return sdf.result;
                                                     }
                                                 }
@@ -4043,6 +4851,7 @@ live_design! {
                                             }
                                         }
                                     }
+                                    lg_sp_settings = <View> { width: Fill, height: 0 }
                                 }
                             }
 
@@ -4160,6 +4969,7 @@ live_design! {
                                     qu_7 = <QueueMiniRow> { visible: false }
                                     qu_8 = <QueueMiniRow> { visible: false }
                                     qu_9 = <QueueMiniRow> { visible: false }
+                                    lg_sp_queue = <View> { width: Fill, height: 0 }
                                 }
 
                                 // TAB 2: DOCKED LIVE 60 FPS SPRING SYNCED LYRICS (Click any line to seek)
@@ -4287,14 +5097,30 @@ live_design! {
 
                                     rs_conn_toggle_btn = <FerricBtn> { width: Fill, height: 28, text: "Turn Off Ferric Connect" }
                                     rs_conn_qr_btn = <FerricBtn> { width: Fill, height: 28, text: "QR Pairing & Network Info" }
+                                    lg_sp_connect = <View> { width: Fill, height: 0 }
                                 }
                             }
                         }
+                            }
 
-                        // ============================================================
-                        // 3. CENTERED 2-ROW AMBIENT BOTTOM PLAYER BAR (74px, GEOMETRIC SYMMETRY)
-                        // ============================================================
-                        bottom_bar = <AmbientBottomBar> {
+                            // ============================================================
+                            // 3. CENTERED 2-ROW AMBIENT BOTTOM PLAYER BAR (74px, GEOMETRIC SYMMETRY)
+                            // ============================================================
+                            bottom_bar_wrap = <View> {
+                                width: Fill,
+                                height: Fit,
+                                bottom_bar_glass = <FerricGlassPanel> {
+                                    width: Fill,
+                                    height: Fit,
+                                    draw_glass: {
+                                        radius: 28.0,
+                                        bevel_width: 28.0,
+                                        extrusion: 8.4,
+                                        strength: 38.0,
+                                        aberration: 6.5,
+                                        is_pill: 0.0,
+                                    }
+                                    bottom_bar = <AmbientBottomBar> {
                             // Left: 44x44 Cover Art + Title/Artist + Heart + Add Playlist + Copy Link
                             bottom_left_grp = <View> {
                                 width: 300,
@@ -4487,6 +5313,9 @@ live_design! {
                                     width: 28, height: 28,
                                     icon_walk: { width: Fit, height: 15 }
                                     draw_icon: { svg_path: "M7 14H5V19H10V17H7V14ZM5 10H7V7H10V5H5V10ZM17 17H14V19H19V14H17V17ZM14 5V7H17V10H19V5H14Z" }
+                                }
+                            }
+                        }
                                 }
                             }
                         }
@@ -5358,12 +6187,23 @@ live_design! {
                         visible: false,
                         width: Fill,
                         height: Fill,
-                        padding: { left: 32, right: 32, top: 24, bottom: 24 }
+                        padding: { left: 28, right: 28, top: 44, bottom: 24 }
                         align: { x: 0.5, y: 0.5 }
                         show_bg: true,
                         draw_bg: { color: #000000C4 }
 
-                        card_social_modal = <FerricCard> {
+                        social_glass = <FerricGlassPanel> {
+                            width: Fill,
+                            height: Fill,
+                            draw_glass: {
+                                radius: 22.0,
+                                bevel_width: 30.0,
+                                extrusion: 8.6,
+                                strength: 36.0,
+                                aberration: 6.2,
+                                is_pill: 0.0,
+                            }
+                            card_social_modal = <FerricCard> {
                             width: Fill,
                             height: Fill,
                             padding: { left: 20, right: 20, top: 16, bottom: 16 }
@@ -5873,6 +6713,7 @@ live_design! {
                                 }
                             }
                         }
+                        }
                     }
 
                     // ================================================================
@@ -5886,7 +6727,18 @@ live_design! {
                         show_bg: true,
                         draw_bg: { color: #000000A8 }
 
-                        card_cmdk = <FerricCard> {
+                        cmdk_glass = <FerricGlassPanel> {
+                            width: Fit,
+                            height: Fit,
+                            draw_glass: {
+                                radius: 20.0,
+                                bevel_width: 26.0,
+                                extrusion: 7.8,
+                                strength: 34.0,
+                                aberration: 5.5,
+                                is_pill: 0.0,
+                            }
+                            card_cmdk = <FerricCard> {
                             width: 510,
                             padding: 14,
                             flow: Down,
@@ -5925,6 +6777,7 @@ live_design! {
                                 cmdk_about_btn = <FerricBtn> { height: 26, text: "About & Updates" }
                             }
                         }
+                        }
                     }
 
                     // ================================================================
@@ -5936,7 +6789,18 @@ live_design! {
                         height: Fill,
                         padding: { right: 18, bottom: 92 }
                         align: { x: 1.0, y: 1.0 }
-                        toast_pill = <View> {
+                        toast_pill_glass = <FerricGlassPanel> {
+                            width: Fit,
+                            height: Fit,
+                            draw_glass: {
+                                radius: 18.0,
+                                bevel_width: 18.0,
+                                extrusion: 5.4,
+                                strength: 30.0,
+                                aberration: 5.0,
+                                is_pill: 1.0,
+                            }
+                            toast_pill = <View> {
                             width: Fit,
                             height: Fit,
                             padding: { left: 22, right: 15, top: 6.5, bottom: 6.5 }
@@ -6006,6 +6870,7 @@ live_design! {
                                 text: ""
                             }
                         }
+                        }
                     }
 
                     // ================================================================
@@ -6019,7 +6884,18 @@ live_design! {
                         show_bg: true,
                         draw_bg: { color: #000000B8 }
 
-                        card_update_popup = <FerricCard> {
+                        update_popup_glass = <FerricGlassPanel> {
+                            width: Fit,
+                            height: Fit,
+                            draw_glass: {
+                                radius: 20.0,
+                                bevel_width: 26.0,
+                                extrusion: 7.8,
+                                strength: 34.0,
+                                aberration: 5.5,
+                                is_pill: 0.0,
+                            }
+                            card_update_popup = <FerricCard> {
                             width: 440,
                             padding: 18,
                             flow: Down,
@@ -6034,6 +6910,7 @@ live_design! {
                                 update_popup_close_btn = <FerricBtn> { height: 28, text: "Later" }
                             }
                         }
+                        }
                     }
 
                     // ================================================================
@@ -6047,7 +6924,18 @@ live_design! {
                         show_bg: true,
                         draw_bg: { color: #000000A4 }
 
-                        card_track_menu = <FerricCard> {
+                        track_menu_glass = <FerricGlassPanel> {
+                            width: Fit,
+                            height: Fit,
+                            draw_glass: {
+                                radius: 20.0,
+                                bevel_width: 26.0,
+                                extrusion: 7.8,
+                                strength: 34.0,
+                                aberration: 5.5,
+                                is_pill: 0.0,
+                            }
+                            card_track_menu = <FerricCard> {
                             width: 480,
                             padding: 16,
                             flow: Down,
@@ -6120,6 +7008,7 @@ live_design! {
                                 }
                             }
                         }
+                        }
                     }
 
                     // ================================================================
@@ -6133,7 +7022,18 @@ live_design! {
                         show_bg: true,
                         draw_bg: { color: #000000A4 }
 
-                        card_quality_menu = <FerricCard> {
+                        quality_menu_glass = <FerricGlassPanel> {
+                            width: Fit,
+                            height: Fit,
+                            draw_glass: {
+                                radius: 20.0,
+                                bevel_width: 26.0,
+                                extrusion: 7.8,
+                                strength: 34.0,
+                                aberration: 5.5,
+                                is_pill: 0.0,
+                            }
+                            card_quality_menu = <FerricCard> {
                             width: 372,
                             padding: 16,
                             flow: Down,
@@ -6161,6 +7061,7 @@ live_design! {
                                 draw_text: { color: #9A9CA8, text_style: <THEME_FONT_REGULAR> { font_size: 8.0 } }
                                 text: "Local FLAC & Subsonic always play native lossless."
                             }
+                        }
                         }
                     }
                 }
@@ -6702,6 +7603,10 @@ pub struct App {
     #[rust]
     social_edit_public: bool,
     #[rust]
+    custom_bg_tex: Option<(Texture, f32)>,
+    #[rust]
+    custom_bg_loaded_path: Option<String>,
+    #[rust]
     social_edit_activity: bool,
     #[rust]
     social_edit_private: bool,
@@ -7002,7 +7907,13 @@ impl App {
             let ease = 1.0 - (1.0 - f64::from(self.social_reveal_t)).powi(3);
             let top_pad = 24.0 + 18.0 * (1.0 - ease);
             let bot_pad = 24.0 - 18.0 * (1.0 - ease);
-            let scrim_a = if self.theme.acrylic_enabled {
+            let scrim_a = if self.is_liquid_glass_theme() {
+                if self.theme.is_light_surface() {
+                    0.24
+                } else {
+                    0.36
+                }
+            } else if self.theme.acrylic_enabled {
                 0.0
             } else if self.theme.is_light_surface() {
                 0.42
@@ -7095,7 +8006,12 @@ impl App {
             }
             let ease = 1.0 - (1.0 - f64::from(self.toast_reveal_t)).powi(3);
             let bar_h = (74.0 * f64::from(self.theme.ui_zoom.clamp(0.65, 1.40))).max(64.0);
-            let b_pad = (bar_h + 6.0) + 12.0 * ease;
+            let lg_lift = if self.is_liquid_glass_theme() {
+                10.0
+            } else {
+                0.0
+            };
+            let b_pad = (bar_h + 6.0 + lg_lift) + 12.0 * ease;
             self.ui
                 .view(id!(toast_wrap))
                 .apply_over(cx, live! { padding: { right: 18.0, bottom: (b_pad) } });
@@ -7203,11 +8119,7 @@ impl App {
 
     fn style_chip_btn(&self, cx: &mut Cx, btn_id: &[LiveId], active: bool) {
         let a = if active { 1.0_f32 } else { 0.0_f32 };
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let pal = self.adaptive_palette();
         let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
         let txt = rgba_to_vec4(pal.text_secondary);
@@ -7223,11 +8135,7 @@ impl App {
     /// Fullscreen stage chips always sit over the dark blurred aurora backdrop and must never invert into light mode.
     fn style_fs_chip_btn(&self, cx: &mut Cx, btn_id: &[LiveId], active: bool) {
         let a = if active { 1.0_f32 } else { 0.0_f32 };
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         self.ui.button(btn_id).apply_over(
             cx,
             live! {
@@ -7288,6 +8196,181 @@ impl App {
         }
     }
 
+    fn is_liquid_glass_theme(&self) -> bool {
+        self.theme.acrylic_enabled && self.theme.name.eq_ignore_ascii_case("Liquid Glass")
+    }
+
+    fn dwm_acrylic_active(&self) -> bool {
+        self.theme.acrylic_enabled && !self.is_liquid_glass_theme()
+    }
+
+    /// Shader surface mode: `0.0` = solid, `1.0` = Native Windows 11 Acrylic, `2.0` = iOS Liquid Glass.
+    fn glass_surface_mode(&self) -> f32 {
+        if self.is_liquid_glass_theme() {
+            2.0_f32
+        } else if self.theme.acrylic_enabled {
+            1.0_f32
+        } else {
+            0.0_f32
+        }
+    }
+
+    fn sync_liquid_glass_chrome(
+        &self,
+        cx: &mut Cx,
+        accent: Vec4,
+        acrylic_tint: Vec4,
+        op: f32,
+        lm: f32,
+    ) {
+        let is_lg = self.is_liquid_glass_theme();
+        let show_solid = !is_lg;
+        let adaptive_bg = self.theme.adaptive_album_art || self.theme.adaptive_acrylic_tint;
+        self.ui
+            .ferric_custom_backdrop(id!(custom_bg_backdrop))
+            .set_backdrop_state(cx, is_lg, accent, acrylic_tint, op, lm, adaptive_bg);
+        self.ui
+            .ferric_custom_backdrop(id!(custom_bg_backdrop))
+            .set_custom_bg_texture(
+                cx,
+                self.custom_bg_tex.clone(),
+                self.theme.custom_bg_dim,
+                self.theme.custom_bg_blur,
+                self.theme.custom_bg_scale,
+                self.theme.custom_bg_offset_x,
+                self.theme.custom_bg_offset_y,
+                lm,
+            );
+        self.ui
+            .ferric_glass_stage(id!(glass_backdrop_stage))
+            .set_capture_state(cx, is_lg, accent, acrylic_tint, op, lm, adaptive_bg);
+        self.ui
+            .ferric_glass_stage(id!(glass_backdrop_stage))
+            .set_custom_bg_texture(
+                cx,
+                self.custom_bg_tex.clone(),
+                self.theme.custom_bg_dim,
+                self.theme.custom_bg_blur,
+                self.theme.custom_bg_scale,
+                self.theme.custom_bg_offset_x,
+                self.theme.custom_bg_offset_y,
+            );
+        self.ui
+            .ferric_bg_preview(id!(custom_bg_preview))
+            .set_preview(
+                cx,
+                self.custom_bg_tex.clone(),
+                self.theme.custom_bg_dim,
+                self.theme.custom_bg_blur,
+                self.theme.custom_bg_scale,
+                self.theme.custom_bg_offset_x,
+                self.theme.custom_bg_offset_y,
+                lm,
+            );
+        let dock_tint_a = if lm > 0.5 { 0.36_f32 } else { 0.20_f32 };
+        let pill_tint_a = if lm > 0.5 { 0.38_f32 } else { 0.22_f32 };
+        let modal_tint_a = if lm > 0.5 { 0.48_f32 } else { 0.38_f32 };
+        self.ui
+            .ferric_glass_panel(id!(bottom_bar_glass))
+            .set_glass_style(cx, is_lg, accent, acrylic_tint, dock_tint_a, lm);
+        self.ui
+            .ferric_glass_panel(id!(toast_pill_glass))
+            .set_glass_style(cx, is_lg, accent, acrylic_tint, pill_tint_a, lm);
+        for modal_glass_id in [
+            id!(social_glass),
+            id!(cmdk_glass),
+            id!(update_popup_glass),
+            id!(track_menu_glass),
+            id!(quality_menu_glass),
+        ] {
+            self.ui.ferric_glass_panel(modal_glass_id).set_glass_style(
+                cx,
+                is_lg,
+                accent,
+                acrylic_tint,
+                modal_tint_a,
+                lm,
+            );
+        }
+        self.ui
+            .view(id!(bottom_bar))
+            .apply_over(cx, live! { show_bg: (show_solid) });
+        self.ui
+            .view(id!(toast_pill))
+            .apply_over(cx, live! { show_bg: (show_solid) });
+        for modal_card_id in [
+            id!(card_social_modal),
+            id!(card_cmdk),
+            id!(card_update_popup),
+            id!(card_track_menu),
+            id!(card_quality_menu),
+        ] {
+            self.ui
+                .view(modal_card_id)
+                .apply_over(cx, live! { show_bg: (show_solid) });
+        }
+    }
+
+    fn sync_custom_bg_texture(&mut self, cx: &mut Cx) {
+        let wanted = self
+            .theme
+            .custom_bg_image_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if wanted != self.custom_bg_loaded_path {
+            self.custom_bg_loaded_path = wanted.clone();
+            self.custom_bg_tex = wanted.and_then(|path_str| {
+                let bytes = std::fs::read(&path_str).ok()?;
+                let (buf, aspect) = decode_custom_backdrop_image(&bytes, 1920)?;
+                let tex = buf.into_new_texture(cx);
+                tex.set_release_cpu_after_upload(cx, true);
+                Some((tex, aspect))
+            });
+        }
+        let lm = if self.theme.is_light_surface() {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        self.ui
+            .ferric_custom_backdrop(id!(custom_bg_backdrop))
+            .set_custom_bg_texture(
+                cx,
+                self.custom_bg_tex.clone(),
+                self.theme.custom_bg_dim,
+                self.theme.custom_bg_blur,
+                self.theme.custom_bg_scale,
+                self.theme.custom_bg_offset_x,
+                self.theme.custom_bg_offset_y,
+                lm,
+            );
+        self.ui
+            .ferric_glass_stage(id!(glass_backdrop_stage))
+            .set_custom_bg_texture(
+                cx,
+                self.custom_bg_tex.clone(),
+                self.theme.custom_bg_dim,
+                self.theme.custom_bg_blur,
+                self.theme.custom_bg_scale,
+                self.theme.custom_bg_offset_x,
+                self.theme.custom_bg_offset_y,
+            );
+        self.ui
+            .ferric_bg_preview(id!(custom_bg_preview))
+            .set_preview(
+                cx,
+                self.custom_bg_tex.clone(),
+                self.theme.custom_bg_dim,
+                self.theme.custom_bg_blur,
+                self.theme.custom_bg_scale,
+                self.theme.custom_bg_offset_x,
+                self.theme.custom_bg_offset_y,
+                lm,
+            );
+    }
+
     fn show_toast(&mut self, cx: &mut Cx, message: &str) {
         self.toast_until = Some(Instant::now() + Duration::from_secs(3));
         self.toast_reveal_t = 0.0;
@@ -7295,11 +8378,7 @@ impl App {
         let accent = rgba_to_vec4(pal.accent);
         let text_primary = rgba_to_vec4(pal.text_primary);
         let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let op = self.theme.acrylic_opacity.clamp(0.18, 0.94);
         let acrylic_tint = self.current_acrylic_tint();
         let surface = rgba_vec4(&self.theme.surface_hex);
@@ -7318,6 +8397,7 @@ impl App {
                 }
             },
         );
+        self.sync_liquid_glass_chrome(cx, accent, acrylic_tint, op, lm);
         self.ui
             .label(id!(toast_lbl))
             .apply_over(cx, live! { draw_text: { color: (text_primary) } });
@@ -7387,9 +8467,15 @@ impl App {
                 spacing: ((10.0 * z).max(6.0))
             },
         );
+        let toast_bottom = bar_h
+            + if self.is_liquid_glass_theme() {
+                28.0
+            } else {
+                18.0
+            };
         self.ui.view(id!(toast_wrap)).apply_over(
             cx,
-            live! { padding: { right: 18.0, bottom: (bar_h + 18.0) } },
+            live! { padding: { right: 18.0, bottom: (toast_bottom) } },
         );
         self.ui
             .view(id!(bottom_left_grp))
@@ -8158,13 +9244,13 @@ impl App {
 
         if let Some(store) = &mut db {
             self.theme = store.load_theme().unwrap_or_default();
-            // Upgrade deprecated Liquid Glass preset or corrupted hex configs while preserving valid custom themes
+            // Reset corrupted hex configs while preserving valid presets (including Liquid Glass)
             let core_hex_ok = parse_hex_rgb(&self.theme.canvas_hex).is_ok()
                 && parse_hex_rgb(&self.theme.surface_hex).is_ok()
                 && parse_hex_rgb(&self.theme.border_hex).is_ok()
                 && parse_hex_rgb(&self.theme.text_primary_hex).is_ok()
                 && parse_hex_rgb(&self.theme.text_secondary_hex).is_ok();
-            if self.theme.name == "Liquid Glass" || !core_hex_ok {
+            if !core_hex_ok {
                 self.theme = ThemeConfig::default();
                 let _ = store.save_theme(&self.theme);
             }
@@ -8187,9 +9273,11 @@ impl App {
 
         // Seed DWM Acrylic state BEFORE window creation (`Win32Window::init`) and BEFORE installing
         // Win32 window hooks so frame 0 renders with native blur immediately on cold launch.
-        cx.set_win32_initial_acrylic(self.theme.acrylic_enabled);
+        // Liquid Glass uses its own self-contained DX11 refraction stage, never stacked over DWM Acrylic.
+        let dwm_acr = self.dwm_acrylic_active();
+        cx.set_win32_initial_acrylic(dwm_acr);
         win32_set_native_acrylic(
-            self.theme.acrylic_enabled,
+            dwm_acr,
             self.theme.acrylic_opacity,
             self.theme.acrylic_tint_rgb(),
             self.theme.is_light_surface(),
@@ -8332,6 +9420,7 @@ impl App {
         if !self.all_tracks.is_empty() {
             self.queue.set_tracks(self.all_tracks.clone(), None);
         }
+        self.sync_custom_bg_texture(cx);
         self.sync_controls_from_state(cx);
         self.apply_theme_live(cx);
         self.apply_ui_zoom(cx);
@@ -8587,11 +9676,7 @@ impl App {
         } else {
             vec4(0.32, 0.34, 0.40, 1.0)
         };
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
         for (p, btn_id) in [
             (MainPage::Home, id!(nav_home)),
@@ -8970,11 +10055,7 @@ impl App {
         let pal = self.adaptive_palette();
         let accent = rgba_to_vec4(pal.accent);
         let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let (card_col, btn_col, card_border, acrylic_tint) = self.theme_surface_tokens();
         let is_amoled = self.theme.canvas_hex.eq_ignore_ascii_case("#000000");
         let popup_backdrop_alpha = if self.theme.acrylic_enabled {
@@ -8984,7 +10065,9 @@ impl App {
         } else {
             0.68_f32
         };
-        let social_backdrop_alpha = if self.theme.acrylic_enabled {
+        let social_backdrop_alpha = if self.is_liquid_glass_theme() {
+            if pal.is_light { 0.24_f32 } else { 0.36_f32 }
+        } else if self.theme.acrylic_enabled {
             0.0_f32
         } else if pal.is_light {
             0.42_f32
@@ -9492,7 +10575,14 @@ impl App {
             );
         }
         let text_muted = rgba_to_vec4(pal.text_muted);
-        let inp_bg = if self.theme.acrylic_enabled {
+        let is_lg = self.is_liquid_glass_theme();
+        let inp_bg = if is_lg {
+            if pal.is_light {
+                vec4(1.0, 1.0, 1.0, 0.56)
+            } else {
+                vec4(0.048, 0.060, 0.088, 0.56)
+            }
+        } else if self.theme.acrylic_enabled {
             if pal.is_light {
                 vec4(0.95, 0.93, 0.89, 0.62)
             } else {
@@ -9508,7 +10598,13 @@ impl App {
         } else {
             vec4(0.055, 0.058, 0.075, 1.0)
         };
-        let inp_hov = if self.theme.acrylic_enabled {
+        let inp_hov = if is_lg {
+            if pal.is_light {
+                vec4(1.0, 1.0, 1.0, 0.68)
+            } else {
+                vec4(0.068, 0.082, 0.118, 0.66)
+            }
+        } else if self.theme.acrylic_enabled {
             if pal.is_light {
                 vec4(0.97, 0.95, 0.91, 0.74)
             } else {
@@ -9524,7 +10620,13 @@ impl App {
         } else {
             vec4(0.075, 0.078, 0.10, 1.0)
         };
-        let inp_foc = if self.theme.acrylic_enabled {
+        let inp_foc = if is_lg {
+            if pal.is_light {
+                vec4(1.0, 1.0, 1.0, 0.76)
+            } else {
+                vec4(0.078, 0.094, 0.135, 0.74)
+            }
+        } else if self.theme.acrylic_enabled {
             if pal.is_light {
                 vec4(0.98, 0.96, 0.93, 0.84)
             } else {
@@ -9597,11 +10699,7 @@ impl App {
             self.ui.view(id!(shell_col)).set_visible(cx, true);
         }
         let accent = self.current_accent();
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let pos_ms = self.audio.as_ref().map_or(0, |a| a.telemetry().position_ms);
         self.ui
             .ferric_ambient_stage(id!(fs_backdrop))
@@ -9636,11 +10734,7 @@ impl App {
         }
         self.ui.view(id!(fullscreen_overlay)).set_visible(cx, true);
         let accent = self.current_accent();
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let (is_playing, pos_ms) = if let Some(peer) = self.active_remote_peer() {
             (peer.is_playing, peer.interpolated_position_ms())
         } else {
@@ -9885,6 +10979,9 @@ impl App {
             .set_texture(cx, None, 1.0);
         self.ui
             .ferric_ambient_stage(id!(fs_backdrop))
+            .set_aurora_zones(cx, None);
+        self.ui
+            .ferric_glass_stage(id!(glass_backdrop_stage))
             .set_aurora_zones(cx, None);
         for qid in [
             id!(qp_0),
@@ -10200,6 +11297,53 @@ impl App {
         self.ui
             .ferric_ambient_stage(id!(fs_backdrop))
             .set_aurora_zones(cx, zones);
+        self.ui
+            .ferric_custom_backdrop(id!(custom_bg_backdrop))
+            .set_aurora_zones(cx, zones);
+        self.ui
+            .ferric_glass_stage(id!(glass_backdrop_stage))
+            .set_aurora_zones(cx, zones);
+        let adaptive_bg = if self.theme.adaptive_album_art || self.theme.adaptive_acrylic_tint {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let lm = if self.adaptive_palette().is_light {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        if let Some(z) = zones {
+            let z0 = vec4(z[0][0], z[0][1], z[0][2], 1.0);
+            let z1 = vec4(z[1][0], z[1][1], z[1][2], 1.0);
+            let z2 = vec4(z[2][0], z[2][1], z[2][2], 1.0);
+            let z3 = vec4(z[3][0], z[3][1], z[3][2], 1.0);
+            self.ui.view(id!(body)).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        zone0: (z0),
+                        zone1: (z1),
+                        zone2: (z2),
+                        zone3: (z3),
+                        has_zones: 1.0,
+                        adaptive_bg: (adaptive_bg),
+                        light_mode: (lm)
+                    }
+                },
+            );
+        } else {
+            self.ui.view(id!(body)).apply_over(
+                cx,
+                live! {
+                    draw_bg: {
+                        has_zones: 0.0,
+                        adaptive_bg: (adaptive_bg),
+                        light_mode: (lm)
+                    }
+                },
+            );
+        }
     }
 
     fn sync_transport_mode_icons(&self, cx: &mut Cx) {
@@ -10209,11 +11353,7 @@ impl App {
         let muted = rgba_to_vec4(pal.icon_idle);
         let icon_hover = rgba_to_vec4(pal.icon_hover);
         let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         // Fullscreen always sits over its luminous liquid-aurora backdrop -> unified translucent white
         // idle icons and frosted-glass active pills across Shuffle, Prev, Next, Repeat, Volume, and Like.
         let fs_muted = vec4(1.0, 1.0, 1.0, 0.72);
@@ -10352,11 +11492,7 @@ impl App {
         let accent = rgba_to_vec4(pal.accent);
         let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
         let acrylic_tint = self.current_acrylic_tint();
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let op = self.theme.acrylic_opacity.clamp(0.18, 0.94);
         let z = self.theme.ui_zoom.clamp(0.65, 1.40);
         let is_playing = self.active_remote_peer().map_or_else(
@@ -10367,6 +11503,11 @@ impl App {
             },
             |p| p.is_playing,
         );
+        let adaptive_bg = if self.theme.adaptive_album_art || self.theme.adaptive_acrylic_tint {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
         self.ui.view(id!(body)).apply_over(
             cx,
             live! {
@@ -10374,7 +11515,9 @@ impl App {
                     accent_col: (accent),
                     acrylic_on: (acr),
                     acrylic_opacity: (op),
-                    acrylic_tint: (acrylic_tint)
+                    acrylic_tint: (acrylic_tint),
+                    adaptive_bg: (adaptive_bg),
+                    light_mode: (lm)
                 }
             },
         );
@@ -10440,6 +11583,7 @@ impl App {
                 }
             },
         );
+        self.sync_liquid_glass_chrome(cx, accent, acrylic_tint, op, lm);
         if self.active_page == MainPage::Home {
             for qid in [
                 id!(qp_0),
@@ -10725,11 +11869,7 @@ impl App {
         let brand_accent = rgba_to_vec4(pal.brand_accent);
         let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
         let (card_col, btn_col, card_border, acrylic_tint) = self.theme_surface_tokens();
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let op = self.theme.acrylic_opacity.clamp(0.18, 0.94);
         let z = self.theme.ui_zoom.clamp(0.65, 1.40);
         let is_playing = self.active_remote_peer().map_or_else(
@@ -10740,6 +11880,11 @@ impl App {
             },
             |p| p.is_playing,
         );
+        let adaptive_bg = if self.theme.adaptive_album_art || self.theme.adaptive_acrylic_tint {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
         self.ui.view(id!(body)).apply_over(
             cx,
             live! {
@@ -10747,7 +11892,9 @@ impl App {
                     accent_col: (accent),
                     acrylic_on: (acr),
                     acrylic_opacity: (op),
-                    acrylic_tint: (acrylic_tint)
+                    acrylic_tint: (acrylic_tint),
+                    adaptive_bg: (adaptive_bg),
+                    light_mode: (lm)
                 }
             },
         );
@@ -10932,11 +12079,17 @@ impl App {
                 }
             },
         );
+        self.sync_liquid_glass_chrome(cx, accent, acrylic_tint, op, lm);
         for sid in [
             id!(xfade_slider),
             id!(fadein_slider),
             id!(eq_preamp_slider),
             id!(acrylic_opacity_slider),
+            id!(custom_bg_scale_slider),
+            id!(custom_bg_offx_slider),
+            id!(custom_bg_offy_slider),
+            id!(custom_bg_dim_slider),
+            id!(custom_bg_blur_slider),
             id!(ambient_intensity_slider),
             id!(ambient_speed_slider),
         ] {
@@ -10984,6 +12137,7 @@ impl App {
             id!(fadein_val_lbl),
             id!(detail_kind_lbl),
             id!(update_popup_sub),
+            id!(custom_bg_status_lbl),
             id!(ambient_status_lbl),
         ] {
             self.ui
@@ -11124,6 +12278,7 @@ impl App {
             id!(card_eq_main),
             id!(card_app_theme),
             id!(card_app_acrylic),
+            id!(card_app_custom_bg),
             id!(card_app_ambient),
             id!(card_app_profiles),
             id!(card_discord_rpc),
@@ -11684,11 +12839,7 @@ impl App {
             }
         }
         let pal = self.adaptive_palette();
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
         let accent = rgba_to_vec4(pal.accent);
         let title_col = rgba_to_vec4(pal.text_primary);
@@ -11935,11 +13086,7 @@ impl App {
         let active_track = self.effective_display_track();
         let active_id = active_track.as_ref().map(|t| t.id.as_str());
         let is_playing = self.effective_is_playing();
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let accent = rgba_to_vec4(self.adaptive_palette().accent);
         let qp_ids = [
             id!(qp_0),
@@ -12283,11 +13430,7 @@ impl App {
                 .is_some_and(|a| a.telemetry().is_playing)
         };
         let accent = rgba_to_vec4(self.adaptive_palette().accent);
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
 
         let remote_queue: Vec<Track> = if is_remote {
             self.connect_snap
@@ -12908,11 +14051,7 @@ impl App {
             .cloned()
             .collect();
         self.request_artwork_for_cards(&filtered_cards);
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let accent = self.current_accent();
         self.ui
             .view(id!(search_cards_wrap))
@@ -13748,12 +14887,14 @@ impl App {
         }
 
         // Theme buttons active indicator
+        let is_lg = self.is_liquid_glass_theme();
         for (btn, active) in [
             (
                 id!(pal_amoled_btn),
                 self.theme.name == "AMOLED Black" && !self.theme.acrylic_enabled,
             ),
-            (id!(pal_acrylic_btn), self.theme.acrylic_enabled),
+            (id!(pal_acrylic_btn), self.theme.acrylic_enabled && !is_lg),
+            (id!(pal_liquid_glass_btn), is_lg),
             (
                 id!(pal_obsidian_btn),
                 self.theme.name == "Obsidian Studio" && !self.theme.acrylic_enabled,
@@ -13777,7 +14918,7 @@ impl App {
             .set_active(cx, self.theme.adaptive_album_art);
         self.ui
             .ferric_toggle(id!(acrylic_toggle))
-            .set_active(cx, self.theme.acrylic_enabled);
+            .set_active(cx, self.dwm_acrylic_active());
         self.ui
             .ferric_toggle(id!(adaptive_acrylic_tint_toggle))
             .set_active(cx, self.theme.adaptive_acrylic_tint);
@@ -13799,6 +14940,86 @@ impl App {
         self.ui
             .ferric_color_picker(id!(acrylic_color_picker))
             .set_hex(cx, &tint_hex);
+        let has_cbg = self
+            .theme
+            .custom_bg_image_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        let cbg_status = self
+            .theme
+            .custom_bg_image_path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_name().and_then(|n| n.to_str()))
+            .filter(|s| !s.is_empty())
+            .map(|n| format!("Photo · {n}"))
+            .unwrap_or_else(|| "Adaptive Aurora".to_string());
+        self.ui
+            .label(id!(custom_bg_status_lbl))
+            .set_text(cx, &cbg_status);
+        self.ui.button(id!(custom_bg_pick_btn)).set_text(
+            cx,
+            if has_cbg {
+                "Change Photo"
+            } else {
+                "Choose Photo"
+            },
+        );
+        self.ui
+            .button(id!(custom_bg_reset_btn))
+            .set_visible(cx, has_cbg);
+        self.ui
+            .button(id!(custom_bg_clear_btn))
+            .set_visible(cx, has_cbg);
+        self.ui
+            .view(id!(custom_bg_sliders_wrap))
+            .set_visible(cx, has_cbg);
+        self.ui
+            .ferric_bar_slider(id!(custom_bg_scale_slider))
+            .set_value(cx, f64::from(self.theme.custom_bg_scale.clamp(0.5, 3.0)));
+        self.ui.label(id!(custom_bg_scale_lbl)).set_text(
+            cx,
+            &format!("{:.2}x", self.theme.custom_bg_scale.clamp(0.5, 3.0)),
+        );
+        self.ui
+            .ferric_bar_slider(id!(custom_bg_offx_slider))
+            .set_value(
+                cx,
+                f64::from(self.theme.custom_bg_offset_x.clamp(-1.0, 1.0)),
+            );
+        self.ui.label(id!(custom_bg_offx_lbl)).set_text(
+            cx,
+            &format!(
+                "{:.0}%",
+                self.theme.custom_bg_offset_x.clamp(-1.0, 1.0) * 100.0
+            ),
+        );
+        self.ui
+            .ferric_bar_slider(id!(custom_bg_offy_slider))
+            .set_value(
+                cx,
+                f64::from(self.theme.custom_bg_offset_y.clamp(-1.0, 1.0)),
+            );
+        self.ui.label(id!(custom_bg_offy_lbl)).set_text(
+            cx,
+            &format!(
+                "{:.0}%",
+                self.theme.custom_bg_offset_y.clamp(-1.0, 1.0) * 100.0
+            ),
+        );
+        self.ui
+            .ferric_bar_slider(id!(custom_bg_dim_slider))
+            .set_value(cx, f64::from(self.theme.custom_bg_dim.clamp(0.0, 0.85)));
+        self.ui.label(id!(custom_bg_dim_lbl)).set_text(
+            cx,
+            &format!("{:.0}%", self.theme.custom_bg_dim.clamp(0.0, 0.85) * 100.0),
+        );
+        self.ui
+            .ferric_bar_slider(id!(custom_bg_blur_slider))
+            .set_value(cx, f64::from(self.theme.custom_bg_blur.clamp(0.0, 1.0)));
+        self.ui.label(id!(custom_bg_blur_lbl)).set_text(
+            cx,
+            &format!("{:.0}%", self.theme.custom_bg_blur.clamp(0.0, 1.0) * 100.0),
+        );
         let cur_month = current_local_month(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -13990,7 +15211,12 @@ impl App {
             }
             return;
         }
-        let l0 = rect_to_ledge(self.ui.view(id!(bottom_bar)).area().rect(cx), 6.0);
+        let bar_corner = if self.is_liquid_glass_theme() {
+            28.0_f32
+        } else {
+            6.0_f32
+        };
+        let l0 = rect_to_ledge(self.ui.view(id!(bottom_bar)).area().rect(cx), bar_corner);
         let l1 = rect_to_ledge(self.ui.view(id!(top_search_box)).area().rect(cx), 10.0);
         let l2 = rect_to_ledge(self.ui.view(id!(left_sidebar)).area().rect(cx), 8.0);
         let l3 = if self.right_sidebar_open {
@@ -14725,8 +15951,11 @@ impl App {
         self.social_reveal_t = 0.0;
         self.social_reveal_target = 1.0;
         self.apply_modal_theme_live(cx);
-        // Hide the main shell behind full-stage Social so Windows 11 Acrylic stays crisp with zero text bleed.
-        self.ui.view(id!(shell_col)).set_visible(cx, false);
+        // Keep shell_col visible under Liquid Glass so social_glass refracts live Home/Library + Custom Photo!
+        // Hide shell_col on Solid/Windows Acrylic so DWM blur stays crisp with zero underlying text bleed.
+        if !self.is_liquid_glass_theme() {
+            self.ui.view(id!(shell_col)).set_visible(cx, false);
+        }
         self.ui.view(id!(social_modal)).set_visible(cx, true);
         self.start_motion(cx);
         self.sync_video_bounds(cx);
@@ -18494,14 +19723,11 @@ impl App {
     }
 
     fn apply_theme_live_inner(&self, cx: &mut Cx, save_db: bool) {
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
-        cx.set_win32_initial_acrylic(self.theme.acrylic_enabled);
+        let acr = self.glass_surface_mode();
+        let dwm_acr = self.dwm_acrylic_active();
+        cx.set_win32_initial_acrylic(dwm_acr);
         win32_set_native_acrylic(
-            self.theme.acrylic_enabled,
+            dwm_acr,
             self.theme.acrylic_opacity,
             self.theme.acrylic_tint_rgb(),
             self.theme.is_light_surface(),
@@ -18525,6 +19751,11 @@ impl App {
         let (card_col, btn_col, card_border, acrylic_tint) = self.theme_surface_tokens();
 
         let op = self.theme.acrylic_opacity.clamp(0.18, 0.94);
+        let adaptive_bg = if self.theme.adaptive_album_art || self.theme.adaptive_acrylic_tint {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
         self.ui.view(id!(body)).apply_over(
             cx,
             live! {
@@ -18533,7 +19764,9 @@ impl App {
                     acrylic_on: (acr),
                     acrylic_opacity: (op),
                     acrylic_tint: (acrylic_tint),
-                    accent_col: (accent)
+                    accent_col: (accent),
+                    adaptive_bg: (adaptive_bg),
+                    light_mode: (lm)
                 }
             },
         );
@@ -18570,6 +19803,88 @@ impl App {
                 }
             },
         );
+        let is_lg = self.is_liquid_glass_theme();
+        if is_lg {
+            self.ui
+                .view(id!(workspace_and_bar))
+                .apply_over(cx, live! { flow: Overlay });
+            self.ui.view(id!(bottom_bar_wrap)).apply_over(
+                cx,
+                live! {
+                    width: Fill,
+                    height: Fill,
+                    align: { x: 0.5, y: 1.0 },
+                    padding: { left: 16.0, right: 16.0, top: 0.0, bottom: 12.0 }
+                },
+            );
+        } else {
+            self.ui
+                .view(id!(workspace_and_bar))
+                .apply_over(cx, live! { flow: Down });
+            self.ui.view(id!(bottom_bar_wrap)).apply_over(
+                cx,
+                live! {
+                    width: Fill,
+                    height: Fit,
+                    align: { x: 0.0, y: 0.0 },
+                    padding: { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 }
+                },
+            );
+        }
+        let scroll_bot = if is_lg { 104.0_f64 } else { 26.0_f64 };
+        self.ui.view(id!(page_home)).apply_over(
+            cx,
+            live! { padding: { left: 18.0, right: 18.0, top: 12.0, bottom: (scroll_bot) } },
+        );
+        for pg_id in [
+            id!(page_albums),
+            id!(page_artists),
+            id!(page_playlists),
+            id!(page_settings),
+        ] {
+            self.ui.view(pg_id).apply_over(
+                cx,
+                live! { padding: { left: 18.0, right: 18.0, top: 14.0, bottom: (scroll_bot) } },
+            );
+        }
+        let list_bot = 12.0_f64;
+        for pg_id in [
+            id!(page_search),
+            id!(page_recents),
+            id!(page_songs),
+            id!(page_detail),
+        ] {
+            self.ui.view(pg_id).apply_over(
+                cx,
+                live! { padding: { left: 18.0, right: 18.0, top: 14.0, bottom: (list_bot) } },
+            );
+        }
+        let side_bot = if is_lg { 104.0_f64 } else { 8.0_f64 };
+        self.ui.view(id!(left_sidebar)).apply_over(
+            cx,
+            live! { padding: { left: 8.0, right: 8.0, top: 8.0, bottom: (side_bot) } },
+        );
+        self.ui.view(id!(right_sidebar)).apply_over(
+            cx,
+            live! { padding: { left: 8.0, right: 10.0, top: 8.0, bottom: (side_bot) } },
+        );
+        let lg_spacer_h = if is_lg { 116.0_f64 } else { 0.0_f64 };
+        for sp_id in [
+            id!(lg_sp_home),
+            id!(lg_sp_albums),
+            id!(lg_sp_artists),
+            id!(lg_sp_playlists),
+            id!(lg_sp_settings),
+            id!(lg_sp_left),
+            id!(lg_sp_queue),
+            id!(lg_sp_connect),
+        ] {
+            self.ui
+                .view(sp_id)
+                .apply_over(cx, live! { height: (lg_spacer_h) });
+        }
+        self.sync_liquid_glass_chrome(cx, accent, acrylic_tint, op, lm);
+        self.sync_fullscreen_backdrop_artwork(cx);
 
         // Propagate clean Native Acrylic / AMOLED / Light surface polarity to all cards
         for card_id in [
@@ -18585,6 +19900,7 @@ impl App {
             id!(card_eq_main),
             id!(card_app_theme),
             id!(card_app_acrylic),
+            id!(card_app_custom_bg),
             id!(card_app_ambient),
             id!(card_app_profiles),
             id!(card_discord_rpc),
@@ -18860,7 +20176,25 @@ impl App {
                 },
             );
 
-        let (inp_bg, inp_hov, inp_foc, inp_b, inp_bh) = if self.theme.acrylic_enabled {
+        let (inp_bg, inp_hov, inp_foc, inp_b, inp_bh) = if self.is_liquid_glass_theme() {
+            if pal.is_light {
+                (
+                    vec4(1.0, 1.0, 1.0, 0.54),
+                    vec4(1.0, 1.0, 1.0, 0.66),
+                    vec4(1.0, 1.0, 1.0, 0.74),
+                    vec4(1.0, 1.0, 1.0, 0.72),
+                    vec4(1.0, 1.0, 1.0, 0.90),
+                )
+            } else {
+                (
+                    vec4(0.048, 0.060, 0.088, 0.54),
+                    vec4(0.068, 0.082, 0.118, 0.64),
+                    vec4(0.078, 0.094, 0.135, 0.72),
+                    vec4(1.0, 1.0, 1.0, 0.28),
+                    vec4(1.0, 1.0, 1.0, 0.48),
+                )
+            }
+        } else if self.theme.acrylic_enabled {
             if pal.is_light {
                 (
                     vec4(0.05, 0.06, 0.10, 0.085),
@@ -19044,9 +20378,13 @@ impl App {
             id!(eq_export_btn),
             id!(pal_amoled_btn),
             id!(pal_acrylic_btn),
+            id!(pal_liquid_glass_btn),
             id!(pal_obsidian_btn),
             id!(pal_cream_btn),
             id!(acrylic_tint_apply_btn),
+            id!(custom_bg_pick_btn),
+            id!(custom_bg_reset_btn),
+            id!(custom_bg_clear_btn),
             id!(discord_format_btn),
             id!(discord_portal_btn),
             id!(theme_import_btn),
@@ -19395,6 +20733,8 @@ impl App {
         // Sliders, Toggles & EQ graph surfaces adapt to light/dark background
         let slider_track = if pal.is_light {
             vec4(0.06, 0.07, 0.11, 0.24)
+        } else if is_lg {
+            vec4(1.0, 1.0, 1.0, 0.28)
         } else {
             rgba_vec4("#3E404C")
         };
@@ -19411,6 +20751,11 @@ impl App {
             id!(fadein_slider),
             id!(eq_preamp_slider),
             id!(acrylic_opacity_slider),
+            id!(custom_bg_scale_slider),
+            id!(custom_bg_offx_slider),
+            id!(custom_bg_offy_slider),
+            id!(custom_bg_dim_slider),
+            id!(custom_bg_blur_slider),
             id!(ambient_intensity_slider),
             id!(ambient_speed_slider),
         ] {
@@ -19421,8 +20766,8 @@ impl App {
         }
         let (vert_track, vert_tick) = if pal.is_light {
             (vec4(0.06, 0.07, 0.11, 0.20), vec4(0.06, 0.07, 0.11, 0.34))
-        } else if self.theme.acrylic_enabled {
-            (vec4(1.0, 1.0, 1.0, 0.16), vec4(1.0, 1.0, 1.0, 0.30))
+        } else if is_lg || self.theme.acrylic_enabled {
+            (vec4(1.0, 1.0, 1.0, 0.22), vec4(1.0, 1.0, 1.0, 0.38))
         } else {
             (rgba_vec4("#262834"), rgba_vec4("#323544"))
         };
@@ -19434,6 +20779,8 @@ impl App {
         }
         let (tog_off, tog_border) = if pal.is_light {
             (vec4(0.06, 0.07, 0.11, 0.44), vec4(0.06, 0.07, 0.11, 0.52))
+        } else if is_lg {
+            (vec4(1.0, 1.0, 1.0, 0.16), vec4(1.0, 1.0, 1.0, 0.34))
         } else {
             (rgba_vec4("#222430"), rgba_vec4("#323544"))
         };
@@ -19478,7 +20825,16 @@ impl App {
             },
         );
 
-        // Dividers adapt cleanly to light/dark background
+        // Dividers adapt cleanly to light/dark background (ultra-subtle hairlines in Liquid Glass)
+        let eff_div_col = if is_lg {
+            if pal.is_light {
+                vec4(0.05, 0.06, 0.10, 0.10)
+            } else {
+                vec4(1.0, 1.0, 1.0, 0.08)
+            }
+        } else {
+            divider_col
+        };
         for div_id in [
             id!(div_top_l),
             id!(div_top_search),
@@ -19499,7 +20855,7 @@ impl App {
         ] {
             self.ui
                 .widget(div_id)
-                .apply_over(cx, live! { draw_bg: { color: (divider_col) } });
+                .apply_over(cx, live! { draw_bg: { color: (eff_div_col) } });
         }
 
         // All primary shell labels -> WCAG-verified primary ink
@@ -19561,6 +20917,12 @@ impl App {
             id!(lbl_t_app_acr_adaptive),
             id!(lbl_t_app_tint),
             id!(lbl_t_app_adaptive),
+            id!(lbl_t_app_cbg),
+            id!(custom_bg_scale_lbl),
+            id!(custom_bg_offx_lbl),
+            id!(custom_bg_offy_lbl),
+            id!(custom_bg_dim_lbl),
+            id!(custom_bg_blur_lbl),
             id!(lbl_t_app_ambient),
             id!(ambient_intensity_lbl),
             id!(ambient_speed_lbl),
@@ -19631,6 +20993,12 @@ impl App {
             id!(lbl_m_app_opacity),
             id!(lbl_m_app_acr_adaptive_hint),
             id!(lbl_m_app_presets),
+            id!(lbl_m_app_cbg),
+            id!(lbl_cbg_scale),
+            id!(lbl_cbg_offx),
+            id!(lbl_cbg_offy),
+            id!(lbl_cbg_dim),
+            id!(lbl_cbg_blur),
             id!(lbl_m_app_ambient),
             id!(lbl_amb_int),
             id!(lbl_amb_spd),
@@ -23460,11 +24828,7 @@ impl App {
             self.ui
                 .ferric_play_btn(id!(fs_play_pause_btn))
                 .set_playing(cx, peer.is_playing);
-            let acr = if self.theme.acrylic_enabled {
-                1.0_f32
-            } else {
-                0.0_f32
-            };
+            let acr = self.glass_surface_mode();
             let fs_active = self.fs_backdrop_active();
             self.ui.ferric_ambient_stage(id!(fs_backdrop)).set_state(
                 cx,
@@ -23602,11 +24966,7 @@ impl App {
                 && self.last_fs_backdrop_playing != Some(peer.is_playing)
             {
                 self.last_fs_backdrop_playing = Some(peer.is_playing);
-                let acr = if self.theme.acrylic_enabled {
-                    1.0_f32
-                } else {
-                    0.0_f32
-                };
+                let acr = self.glass_surface_mode();
                 self.ui.ferric_ambient_stage(id!(fs_backdrop)).set_state(
                     cx,
                     true,
@@ -23745,11 +25105,7 @@ impl App {
         let txt_primary = rgba_to_vec4(pal.text_primary);
         let txt_secondary = rgba_to_vec4(pal.text_secondary);
         let (card_col, btn_col, card_border, acrylic_tint) = self.theme_surface_tokens();
-        let acr = if self.theme.acrylic_enabled {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
+        let acr = self.glass_surface_mode();
         let lm = if pal.is_light { 1.0_f32 } else { 0.0_f32 };
 
         self.ui.button(id!(rs_conn_toggle_btn)).set_text(
@@ -24959,11 +26315,7 @@ impl App {
                     }
                     self.last_fs_backdrop_playing = None;
                     let accent = self.current_accent();
-                    let acr = if self.theme.acrylic_enabled {
-                        1.0_f32
-                    } else {
-                        0.0_f32
-                    };
+                    let acr = self.glass_surface_mode();
                     self.ui
                         .ferric_ambient_stage(id!(fs_backdrop))
                         .set_state(cx, false, false, accent, acr);
@@ -25005,11 +26357,7 @@ impl App {
                     self.last_fs_backdrop_playing = None;
                     // Immediately halt hidden 60 FPS lyrics/ambient GPU frames so DX11 stays completely asleep in tray
                     let accent = self.current_accent();
-                    let acr = if self.theme.acrylic_enabled {
-                        1.0_f32
-                    } else {
-                        0.0_f32
-                    };
+                    let acr = self.glass_surface_mode();
                     self.ui
                         .ferric_ambient_stage(id!(fs_backdrop))
                         .set_state(cx, false, false, accent, acr);
@@ -25074,11 +26422,7 @@ impl App {
                     if self.fullscreen_open {
                         let fs_active = self.fs_backdrop_active();
                         let accent = self.current_accent();
-                        let acr = if self.theme.acrylic_enabled {
-                            1.0_f32
-                        } else {
-                            0.0_f32
-                        };
+                        let acr = self.glass_surface_mode();
                         self.ui.ferric_ambient_stage(id!(fs_backdrop)).set_state(
                             cx,
                             fs_active,
@@ -27847,11 +29191,7 @@ impl App {
                     && self.last_fs_backdrop_playing != Some(snap.is_playing)
                 {
                     self.last_fs_backdrop_playing = Some(snap.is_playing);
-                    let acr = if self.theme.acrylic_enabled {
-                        1.0_f32
-                    } else {
-                        0.0_f32
-                    };
+                    let acr = self.glass_surface_mode();
                     self.ui.ferric_ambient_stage(id!(fs_backdrop)).set_state(
                         cx,
                         true,
@@ -30274,6 +31614,176 @@ impl App {
                 .label(id!(ambient_speed_lbl))
                 .set_text(cx, &format!("{:.1}x", self.theme.ambient_speed));
             self.apply_theme_live_inner(cx, false);
+        }
+        if self.ui.button(id!(custom_bg_pick_btn)).clicked(actions)
+            && let Some(file) = rfd::FileDialog::new()
+                .add_filter("Images", &["png", "jpg", "jpeg"])
+                .pick_file()
+        {
+            match std::fs::read(&file) {
+                Ok(bytes) if decode_custom_backdrop_image(&bytes, 1920).is_some() => {
+                    let ext = file
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .filter(|e| {
+                            matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg")
+                        })
+                        .unwrap_or("img");
+                    let dest = app_data_dir().join(format!("custom_backdrop.{ext}"));
+                    match std::fs::write(&dest, &bytes) {
+                        Ok(()) => {
+                            self.theme.custom_bg_image_path =
+                                Some(dest.to_string_lossy().into_owned());
+                            self.theme.custom_bg_scale = 1.0;
+                            self.theme.custom_bg_offset_x = 0.0;
+                            self.theme.custom_bg_offset_y = 0.0;
+                            self.custom_bg_loaded_path = None;
+                            self.sync_custom_bg_texture(cx);
+                            self.sync_controls_from_state(cx);
+                            self.apply_theme_live(cx);
+                            self.show_toast(cx, "Custom background photo applied");
+                        }
+                        Err(err) => self.show_toast(cx, &format!("Could not save photo: {err}")),
+                    }
+                }
+                Ok(_) => self.show_toast(cx, "Unsupported image format (use PNG or JPEG)"),
+                Err(err) => self.show_toast(cx, &format!("Could not read photo: {err}")),
+            }
+        }
+        if self.ui.button(id!(custom_bg_reset_btn)).clicked(actions) {
+            self.theme.custom_bg_scale = 1.0;
+            self.theme.custom_bg_offset_x = 0.0;
+            self.theme.custom_bg_offset_y = 0.0;
+            self.sync_custom_bg_texture(cx);
+            self.sync_controls_from_state(cx);
+            self.apply_theme_live(cx);
+            self.show_toast(cx, "Background position & zoom reset");
+        }
+        if self.ui.button(id!(custom_bg_clear_btn)).clicked(actions) {
+            self.theme.custom_bg_image_path = None;
+            self.sync_custom_bg_texture(cx);
+            self.sync_controls_from_state(cx);
+            self.apply_theme_live(cx);
+            self.show_toast(cx, "Custom background removed");
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(custom_bg_scale_slider))
+            .changed(actions)
+        {
+            self.theme.custom_bg_scale = (v as f32).clamp(0.5, 3.0);
+            self.ui
+                .label(id!(custom_bg_scale_lbl))
+                .set_text(cx, &format!("{:.2}x", self.theme.custom_bg_scale));
+            self.sync_custom_bg_texture(cx);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(custom_bg_scale_slider))
+            .released(actions)
+        {
+            self.theme.custom_bg_scale = (v as f32).clamp(0.5, 3.0);
+            self.ui
+                .label(id!(custom_bg_scale_lbl))
+                .set_text(cx, &format!("{:.2}x", self.theme.custom_bg_scale));
+            self.sync_custom_bg_texture(cx);
+            self.apply_theme_live(cx);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(custom_bg_offx_slider))
+            .changed(actions)
+        {
+            self.theme.custom_bg_offset_x = (v as f32).clamp(-1.0, 1.0);
+            self.ui.label(id!(custom_bg_offx_lbl)).set_text(
+                cx,
+                &format!("{:.0}%", self.theme.custom_bg_offset_x * 100.0),
+            );
+            self.sync_custom_bg_texture(cx);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(custom_bg_offx_slider))
+            .released(actions)
+        {
+            self.theme.custom_bg_offset_x = (v as f32).clamp(-1.0, 1.0);
+            self.ui.label(id!(custom_bg_offx_lbl)).set_text(
+                cx,
+                &format!("{:.0}%", self.theme.custom_bg_offset_x * 100.0),
+            );
+            self.sync_custom_bg_texture(cx);
+            self.apply_theme_live(cx);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(custom_bg_offy_slider))
+            .changed(actions)
+        {
+            self.theme.custom_bg_offset_y = (v as f32).clamp(-1.0, 1.0);
+            self.ui.label(id!(custom_bg_offy_lbl)).set_text(
+                cx,
+                &format!("{:.0}%", self.theme.custom_bg_offset_y * 100.0),
+            );
+            self.sync_custom_bg_texture(cx);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(custom_bg_offy_slider))
+            .released(actions)
+        {
+            self.theme.custom_bg_offset_y = (v as f32).clamp(-1.0, 1.0);
+            self.ui.label(id!(custom_bg_offy_lbl)).set_text(
+                cx,
+                &format!("{:.0}%", self.theme.custom_bg_offset_y * 100.0),
+            );
+            self.sync_custom_bg_texture(cx);
+            self.apply_theme_live(cx);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(custom_bg_dim_slider))
+            .changed(actions)
+        {
+            self.theme.custom_bg_dim = (v as f32).clamp(0.0, 0.85);
+            self.ui
+                .label(id!(custom_bg_dim_lbl))
+                .set_text(cx, &format!("{:.0}%", self.theme.custom_bg_dim * 100.0));
+            self.sync_custom_bg_texture(cx);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(custom_bg_dim_slider))
+            .released(actions)
+        {
+            self.theme.custom_bg_dim = (v as f32).clamp(0.0, 0.85);
+            self.ui
+                .label(id!(custom_bg_dim_lbl))
+                .set_text(cx, &format!("{:.0}%", self.theme.custom_bg_dim * 100.0));
+            self.sync_custom_bg_texture(cx);
+            self.apply_theme_live(cx);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(custom_bg_blur_slider))
+            .changed(actions)
+        {
+            self.theme.custom_bg_blur = (v as f32).clamp(0.0, 1.0);
+            self.ui
+                .label(id!(custom_bg_blur_lbl))
+                .set_text(cx, &format!("{:.0}%", self.theme.custom_bg_blur * 100.0));
+            self.sync_custom_bg_texture(cx);
+        }
+        if let Some(v) = self
+            .ui
+            .ferric_bar_slider(id!(custom_bg_blur_slider))
+            .released(actions)
+        {
+            self.theme.custom_bg_blur = (v as f32).clamp(0.0, 1.0);
+            self.ui
+                .label(id!(custom_bg_blur_lbl))
+                .set_text(cx, &format!("{:.0}%", self.theme.custom_bg_blur * 100.0));
+            self.sync_custom_bg_texture(cx);
+            self.apply_theme_live(cx);
         }
         if let Some(v) = self
             .ui
@@ -32905,7 +34415,15 @@ impl App {
             }
         }
 
-        // Appearance Tab (AMOLED Black, Native Windows 11 Acrylic, Obsidian Studio, Warm Cream)
+        // Appearance Tab (AMOLED Black, Native Windows 11 Acrylic, Liquid Glass, Obsidian Studio, Warm Cream)
+        let preserve_cbg = (
+            self.theme.custom_bg_image_path.clone(),
+            self.theme.custom_bg_dim,
+            self.theme.custom_bg_blur,
+            self.theme.custom_bg_scale,
+            self.theme.custom_bg_offset_x,
+            self.theme.custom_bg_offset_y,
+        );
         if self.ui.button(id!(pal_amoled_btn)).clicked(actions) {
             let z = self.theme.ui_zoom;
             let (ae, ai, asp) = (
@@ -32918,8 +34436,15 @@ impl App {
             self.theme.ambient_effect = ae;
             self.theme.ambient_intensity = ai;
             self.theme.ambient_speed = asp;
+            self.theme.custom_bg_image_path = preserve_cbg.0.clone();
+            self.theme.custom_bg_dim = preserve_cbg.1;
+            self.theme.custom_bg_blur = preserve_cbg.2;
+            self.theme.custom_bg_scale = preserve_cbg.3;
+            self.theme.custom_bg_offset_x = preserve_cbg.4;
+            self.theme.custom_bg_offset_y = preserve_cbg.5;
             self.displayed_accent = self.target_accent();
             self.displayed_acrylic_tint = self.target_acrylic_tint();
+            self.sync_custom_bg_texture(cx);
             self.sync_controls_from_state(cx);
             self.apply_theme_live(cx);
         }
@@ -32935,11 +34460,43 @@ impl App {
             self.theme.ambient_effect = ae;
             self.theme.ambient_intensity = ai;
             self.theme.ambient_speed = asp;
+            self.theme.custom_bg_image_path = preserve_cbg.0.clone();
+            self.theme.custom_bg_dim = preserve_cbg.1;
+            self.theme.custom_bg_blur = preserve_cbg.2;
+            self.theme.custom_bg_scale = preserve_cbg.3;
+            self.theme.custom_bg_offset_x = preserve_cbg.4;
+            self.theme.custom_bg_offset_y = preserve_cbg.5;
             self.displayed_accent = self.target_accent();
             self.displayed_acrylic_tint = self.target_acrylic_tint();
+            self.sync_custom_bg_texture(cx);
             self.sync_controls_from_state(cx);
             self.apply_theme_live(cx);
             self.show_toast(cx, "Native Windows 11 Acrylic enabled");
+        }
+        if self.ui.button(id!(pal_liquid_glass_btn)).clicked(actions) {
+            let z = self.theme.ui_zoom;
+            let (ae, ai, asp) = (
+                self.theme.ambient_effect.clone(),
+                self.theme.ambient_intensity,
+                self.theme.ambient_speed,
+            );
+            self.theme = ThemeConfig::liquid_glass();
+            self.theme.ui_zoom = z;
+            self.theme.ambient_effect = ae;
+            self.theme.ambient_intensity = ai;
+            self.theme.ambient_speed = asp;
+            self.theme.custom_bg_image_path = preserve_cbg.0.clone();
+            self.theme.custom_bg_dim = preserve_cbg.1;
+            self.theme.custom_bg_blur = preserve_cbg.2;
+            self.theme.custom_bg_scale = preserve_cbg.3;
+            self.theme.custom_bg_offset_x = preserve_cbg.4;
+            self.theme.custom_bg_offset_y = preserve_cbg.5;
+            self.displayed_accent = self.target_accent();
+            self.displayed_acrylic_tint = self.target_acrylic_tint();
+            self.sync_custom_bg_texture(cx);
+            self.sync_controls_from_state(cx);
+            self.apply_theme_live(cx);
+            self.show_toast(cx, "Liquid Glass refraction enabled");
         }
         if self.ui.button(id!(pal_obsidian_btn)).clicked(actions) {
             let z = self.theme.ui_zoom;
@@ -32953,8 +34510,15 @@ impl App {
             self.theme.ambient_effect = ae;
             self.theme.ambient_intensity = ai;
             self.theme.ambient_speed = asp;
+            self.theme.custom_bg_image_path = preserve_cbg.0.clone();
+            self.theme.custom_bg_dim = preserve_cbg.1;
+            self.theme.custom_bg_blur = preserve_cbg.2;
+            self.theme.custom_bg_scale = preserve_cbg.3;
+            self.theme.custom_bg_offset_x = preserve_cbg.4;
+            self.theme.custom_bg_offset_y = preserve_cbg.5;
             self.displayed_accent = self.target_accent();
             self.displayed_acrylic_tint = self.target_acrylic_tint();
+            self.sync_custom_bg_texture(cx);
             self.sync_controls_from_state(cx);
             self.apply_theme_live(cx);
         }
@@ -32970,8 +34534,15 @@ impl App {
             self.theme.ambient_effect = ae;
             self.theme.ambient_intensity = ai;
             self.theme.ambient_speed = asp;
+            self.theme.custom_bg_image_path = preserve_cbg.0.clone();
+            self.theme.custom_bg_dim = preserve_cbg.1;
+            self.theme.custom_bg_blur = preserve_cbg.2;
+            self.theme.custom_bg_scale = preserve_cbg.3;
+            self.theme.custom_bg_offset_x = preserve_cbg.4;
+            self.theme.custom_bg_offset_y = preserve_cbg.5;
             self.displayed_accent = self.target_accent();
             self.displayed_acrylic_tint = self.target_acrylic_tint();
+            self.sync_custom_bg_texture(cx);
             self.sync_controls_from_state(cx);
             self.apply_theme_live(cx);
         }
@@ -33011,7 +34582,9 @@ impl App {
                 } else if self.theme.acrylic_tint_hex.eq_ignore_ascii_case("#0B0D14") {
                     self.theme.acrylic_tint_hex = "#EFE8DA".to_string();
                 }
-            } else if self.theme.name == "Native Acrylic" {
+            } else if self.theme.name == "Native Acrylic"
+                || self.theme.name.eq_ignore_ascii_case("Liquid Glass")
+            {
                 self.theme.name = if self.theme.canvas_hex.eq_ignore_ascii_case("#F3EEE3") {
                     "Warm Cream Light".to_string()
                 } else if self.theme.canvas_hex.eq_ignore_ascii_case("#0D0E12") {
@@ -33266,6 +34839,7 @@ impl App {
                     self.theme = loaded;
                     self.displayed_accent = self.target_accent();
                     self.displayed_acrylic_tint = self.target_acrylic_tint();
+                    self.sync_custom_bg_texture(cx);
                     self.sync_controls_from_state(cx);
                     self.apply_theme_live(cx);
                     self.show_toast(cx, &format!("Imported theme '{}'", self.theme.name));
@@ -34379,7 +35953,7 @@ impl AppMain for App {
             is_playing: self.effective_is_playing(),
             audio_level: avg_lvl,
             accent: rgba_to_vec4(pal.accent),
-            acrylic_on: if self.theme.acrylic_enabled { 1.0 } else { 0.0 },
+            acrylic_on: self.glass_surface_mode(),
             light_mode: if pal.is_light { 1.0 } else { 0.0 },
             text_primary: rgba_to_vec4(pal.text_primary),
             text_secondary: rgba_to_vec4(pal.text_secondary),

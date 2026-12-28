@@ -277,36 +277,31 @@ fun TrackRow(
     val palette = LocalFerricPalette.current
     var menuExpanded by remember { mutableStateOf(false) }
 
-    val rowBg = if (isActive) {
-        palette.accent.copy(alpha = if (palette.isLight) 0.12f else 0.16f)
+    val solidRowFill = if (isActive) {
+        androidx.compose.ui.graphics.lerp(palette.surface, palette.accent, if (palette.isLight) 0.14f else 0.20f)
     } else {
-        Color.Transparent
+        palette.surface
     }
-    val activeModifier = if (isActive && palette.isLiquidGlass) {
-        modifier
-            .fillMaxWidth()
-            .ferricGlassSurface(
-                palette = palette,
-                cornerRadius = 14.dp,
-                tier = GlassTier.FROSTED_PANEL,
-                accentGlow = palette.accent,
-            )
-    } else {
-        modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(rowBg)
-    }
+    val activeModifier = modifier
+        .fillMaxWidth()
+        .padding(vertical = 2.dp)
+        .ferricGlassSurface(
+            palette = palette,
+            cornerRadius = if (compact) 14.dp else 16.dp,
+            accentGlow = if (isActive) palette.accent else Color.Unspecified,
+            fallbackColor = solidRowFill,
+            borderColorOverride = if (!palette.isLiquidGlass && isActive) palette.accent.copy(alpha = 0.65f) else null,
+        )
 
     Row(
         modifier = activeModifier
             .ferricPressableScale(0.975f)
             .clickable(onClick = onPlay)
             .padding(
-                start = if (compact) 4.dp else 6.dp,
-                end = 2.dp,
-                top = if (compact) 5.dp else 7.dp,
-                bottom = if (compact) 5.dp else 7.dp,
+                start = 8.dp,
+                end = 4.dp,
+                top = if (compact) 6.dp else 8.dp,
+                bottom = if (compact) 6.dp else 8.dp,
             ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -961,12 +956,12 @@ private fun FloatingNavPill(
                 )
                 .ferricLiquidGlass(
                     cornerRadius = glassRadius,
-                    blurRadius = 7.5.dp,
-                    refractionHeight = 24.dp,
-                    refractionAmount = 22.dp,
-                    chromaticDispersion = 0.85f,
-                    saturation = 1.56f,
-                    veilScale = 0.28f,
+                    blurRadius = 2.4.dp,
+                    refractionHeight = 22.dp,
+                    refractionAmount = 20.dp,
+                    chromaticDispersion = 0.78f,
+                    saturation = 1.16f,
+                    veilScale = 0.34f,
                     tier = GlassTier.HERO_LENS,
                     alwaysGlass = palette.isLiquidGlass,
                 ),
@@ -1565,12 +1560,12 @@ private fun FloatingMiniPlayerPill(
                     .matchParentSize()
                     .ferricLiquidGlass(
                         cornerRadius = 30.dp,
-                        blurRadius = 7.5.dp,
-                        refractionHeight = 22.dp,
-                        refractionAmount = 22.dp,
-                        chromaticDispersion = 0.85f,
-                        saturation = 1.56f,
-                        veilScale = 0.28f,
+                        blurRadius = 2.4.dp,
+                        refractionHeight = 20.dp,
+                        refractionAmount = 20.dp,
+                        chromaticDispersion = 0.78f,
+                        saturation = 1.16f,
+                        veilScale = 0.34f,
                         tier = GlassTier.HERO_LENS,
                         alwaysGlass = palette.isLiquidGlass,
                     ),
@@ -1841,12 +1836,12 @@ fun FerricSnackbar(
             if (palette.isLiquidGlass) {
                 base.ferricLiquidGlass(
                     cornerRadius = snackCorner,
-                    blurRadius = 7.5.dp,
-                    refractionHeight = 22.dp,
-                    refractionAmount = 22.dp,
-                    chromaticDispersion = 0.85f,
-                    saturation = 1.56f,
-                    veilScale = 0.28f,
+                    blurRadius = 2.4.dp,
+                    refractionHeight = 20.dp,
+                    refractionAmount = 20.dp,
+                    chromaticDispersion = 0.78f,
+                    saturation = 1.16f,
+                    veilScale = 0.36f,
                     alwaysGlass = true,
                     tier = GlassTier.HERO_LENS,
                 )
@@ -2030,12 +2025,12 @@ fun FerricUpdateDialogOverlay(
                             .matchParentSize()
                             .ferricLiquidGlass(
                                 cornerRadius = cardCorner,
-                                blurRadius = 7.5.dp,
-                                refractionHeight = 24.dp,
-                                refractionAmount = 22.dp,
-                                chromaticDispersion = 0.85f,
-                                saturation = 1.56f,
-                                veilScale = 0.28f,
+                                blurRadius = 2.6.dp,
+                                refractionHeight = 22.dp,
+                                refractionAmount = 20.dp,
+                                chromaticDispersion = 0.78f,
+                                saturation = 1.16f,
+                                veilScale = 0.42f,
                                 alwaysGlass = true,
                                 tier = GlassTier.HERO_LENS,
                                 accentGlow = palette.accent,

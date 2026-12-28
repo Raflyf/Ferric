@@ -37,18 +37,50 @@ live_design! {
             uniform light_mode: 0.0
 
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let dark_idle = vec3(0.044, 0.056, 0.084);
+                    let dark_act = mix(vec3(0.075, 0.092, 0.132), self.accent_col.xyz, 0.40);
+                    let light_idle = vec3(0.96, 0.96, 0.98);
+                    let light_act = mix(vec3(0.95, 0.97, 1.0), self.accent_col.xyz, 0.36);
+                    let tint = mix(
+                        mix(dark_idle, light_idle, self.light_mode),
+                        mix(dark_act, light_act, self.light_mode),
+                        self.active
+                    );
+                    let ta = mix(
+                        mix(0.18 + 0.10 * self.hover, 0.36 + 0.08 * self.hover, self.light_mode),
+                        mix(0.34 + 0.08 * self.hover, 0.40 + 0.08 * self.hover, self.light_mode),
+                        self.active
+                    );
+                    let glass = self.ferric_lg_refract(
+                        12.0, 14.0, 5.2, 26.0, 4.2,
+                        tint, ta, self.hover * 0.8 + self.active * 0.6,
+                        self.accent_col.xyz, self.active * 0.55, self.light_mode
+                    );
+                    return mix(glass, vec4(glass.xyz * 0.85, glass.w), self.down * 0.25);
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 7.0);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, mix(7.0, 10.0, is_lg));
 
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.04, 0.05, 0.09), self.light_mode);
-                let solid_hov = mix(self.hover_col, vec4(0.04, 0.05, 0.09, 0.08), self.light_mode);
-                let solid_idle = mix(self.base_col, solid_hov, self.hover);
+                let solid_rest = mix(vec4(0.047, 0.051, 0.071, 1.0), vec4(0.922, 0.898, 0.851, 1.0), self.light_mode);
+                let solid_hov = mix(self.hover_col, vec4(0.865, 0.832, 0.774, 1.0), self.light_mode);
+                let solid_idle = mix(solid_rest, solid_hov, self.hover);
                 let acrylic_idle = mix(
                     vec4(ink, 0.025 + 0.015 * self.light_mode),
                     vec4(ink, 0.09 + 0.02 * self.light_mode),
                     self.hover
                 );
-                let idle_or_hover = mix(solid_idle, acrylic_idle, self.acrylic_on);
+                let lg_top = 1.0 - smoothstep(0.0, 0.36, self.pos.y);
+                let lg_top_sheen = lg_top * lg_top * 0.16;
+                let lg_dark = clamp(vec3(0.055, 0.068, 0.098) + vec3(lg_top_sheen, lg_top_sheen, lg_top_sheen), 0.0, 1.0);
+                let lg_idle = vec4(
+                    mix(lg_dark, vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.32 + 0.16 * self.hover, 0.44 + 0.14 * lg_top + 0.09 * self.hover, self.light_mode)
+                );
+                let idle_or_hover = mix(mix(solid_idle, acrylic_idle, is_acr), lg_idle, is_lg);
 
                 let active_solid = mix(
                     mix(self.active_col, vec4(self.accent_col.xyz, 0.16), self.light_mode),
@@ -59,12 +91,23 @@ live_design! {
                     mix(mix(vec3(0.14, 0.14, 0.20), vec3(0.05, 0.06, 0.10), self.light_mode), self.accent_col.xyz, 0.34),
                     0.26 + 0.06 * self.hover
                 );
-                let bg = mix(idle_or_hover, mix(active_solid, active_acrylic, self.acrylic_on), self.active);
+                let active_lg = vec4(
+                    clamp(mix(vec3(0.08, 0.10, 0.14), self.accent_col.xyz, 0.38) + vec3(lg_top_sheen, lg_top_sheen, lg_top_sheen), 0.0, 1.0),
+                    mix(0.46 + 0.10 * self.hover, 0.42 + 0.10 * lg_top, self.light_mode)
+                );
+                let bg = mix(idle_or_hover, mix(mix(active_solid, active_acrylic, is_acr), active_lg, is_lg), self.active);
                 let pressed = mix(bg, vec4(ink, 0.16), self.down * 0.22);
                 sdf.fill_keep(pressed);
 
-                let idle_border = vec4(ink, (0.055 * self.acrylic_on) + (0.09 * self.hover));
-                let act_border = vec4(self.accent_col.xyz, 0.60);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let solid_idle_b = mix(vec4(0.11, 0.12, 0.165, 1.0), vec4(0.82, 0.78, 0.71, 1.0), self.light_mode);
+                let idle_border = mix(
+                    mix(solid_idle_b, vec4(ink, 0.06 + 0.10 * self.hover), is_acr),
+                    vec4(1.0, 1.0, 1.0, 0.18 + 0.18 * self.hover + 0.36 * diag * diag * diag),
+                    is_lg
+                );
+                let act_border = mix(vec4(self.accent_col.xyz, 0.60), vec4(mix(vec3(1.0, 1.0, 1.0), self.accent_col.xyz, 0.55), 0.72), is_lg);
                 sdf.stroke(mix(idle_border, act_border, self.active), 1.0);
                 return sdf.result;
             }
@@ -332,15 +375,34 @@ live_design! {
             uniform acrylic_on: 0.0
             uniform light_mode: 0.0
             fn pixel(self) -> vec4 {
+                if (self.acrylic_on > 1.4) {
+                    let tint = mix(vec3(0.044, 0.056, 0.084), vec3(0.96, 0.96, 0.98), self.light_mode);
+                    return self.ferric_lg_refract(
+                        18.0, 22.0, 6.4, 30.0, 4.6,
+                        tint, mix(0.30, 0.44, self.light_mode), 0.1,
+                        vec3(1.0, 1.0, 1.0), 0.0, self.light_mode
+                    );
+                }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 8.0);
+                let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
+                let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
+                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, mix(8.0, 13.0, is_lg));
                 let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                 let solid_fill = mix(vec4(0.071, 0.078, 0.110, 1.0), vec4(0.91, 0.88, 0.83, 1.0), self.light_mode);
                 let acr_fill = vec4(ink, 0.045 + 0.045 * self.light_mode);
-                sdf.fill_keep(mix(solid_fill, acr_fill, self.acrylic_on));
+                let lg_top = 1.0 - smoothstep(0.0, 0.36, self.pos.y);
+                let lg_sheen = lg_top * lg_top * 0.18;
+                let lg_fill = vec4(
+                    mix(clamp(vec3(0.055, 0.068, 0.098) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
+                    mix(0.42, 0.52 + 0.14 * lg_top, self.light_mode)
+                );
+                sdf.fill_keep(mix(mix(solid_fill, acr_fill, is_acr), lg_fill, is_lg));
                 let solid_b = mix(vec4(0.137, 0.145, 0.188, 1.0), vec4(0.08, 0.09, 0.14, 0.20), self.light_mode);
                 let acr_b = vec4(ink, 0.09 + 0.08 * self.light_mode);
-                sdf.stroke(mix(solid_b, acr_b, self.acrylic_on), 1.0);
+                let rim_dir = normalize(self.pos - vec2(0.5, 0.5) + vec2(0.0001, 0.0));
+                let diag = abs(dot(rim_dir, vec2(0.7071068, 0.7071068)));
+                let lg_b = vec4(1.0, 1.0, 1.0, 0.20 + 0.44 * diag * diag * diag);
+                sdf.stroke(mix(mix(solid_b, acr_b, is_acr), lg_b, is_lg), 1.0);
                 return sdf.result;
             }
         }
@@ -558,6 +620,7 @@ live_design! {
             capture_overload: false,
             Row = <TrackRow> {}
             Empty = <EmptyLibraryState> {}
+            BottomSpacer = <View> { width: Fill, height: 118 }
         }
     }
 }
@@ -890,8 +953,15 @@ impl Widget for TrackList {
                     }
                 } else {
                     self.drawn_item_ids.clear();
-                    list.set_item_range(cx, 0, count);
+                    let has_bottom_spacer = acrylic_on > 1.4;
+                    let total_items = if has_bottom_spacer { count + 1 } else { count };
+                    list.set_item_range(cx, 0, total_items);
                     while let Some(item_id) = list.next_visible_item(cx) {
+                        if has_bottom_spacer && item_id == count {
+                            let sp = list.item(cx, item_id, live_id!(BottomSpacer));
+                            sp.draw_all(cx, scope);
+                            continue;
+                        }
                         let Some(track) = tracks.get(item_id) else {
                             continue;
                         };

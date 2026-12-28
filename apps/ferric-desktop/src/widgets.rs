@@ -4590,6 +4590,7 @@ impl FerricSeasonalOverlayRef {
             let next_lm = if params.light_mode { 1.0_f32 } else { 0.0_f32 };
             let accent = params.accent;
             let changed = inner.active != params.active
+                || inner.paused != params.paused
                 || (inner.draw_bg.effect_id - next_id).abs() > 0.1
                 || (inner.draw_bg.intensity - next_int).abs() > 0.005
                 || (inner.speed - next_spd).abs() > 0.005

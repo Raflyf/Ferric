@@ -712,6 +712,16 @@ private class GlassCache {
     var lastBMaxX: Float = Float.NaN
     var lastBMaxY: Float = Float.NaN
     var cachedEffect: androidx.compose.ui.graphics.RenderEffect? = null
+    var cachedBaseBlur: Any? = null
+    var lastBaseBlurPx: Float = -1f
+    var lastBaseSat: Float = -1f
+    var allocW: Int = 0
+    var allocH: Int = 0
+    var peakAllocW: Int = 0
+    var peakAllocH: Int = 0
+    var shrinkStableFrames: Int = 0
+    var lastAllocW: Int = -1
+    var lastAllocH: Int = -1
     var refractionShader: Any? = null
     var directShader: Any? = null
     var lastDirectBgShader: BitmapShader? = null
@@ -814,17 +824,27 @@ private object GlassApi31Bridge {
                 brightGuard = brightGuard,
             )
         }
-        val satMatrix = ColorMatrix().apply {
-            setSaturation(saturation.coerceIn(1.0f, 2.2f))
-        }
-        val satEffect = RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(satMatrix))
+        val clampedSat = saturation.coerceIn(1.0f, 2.2f)
         val clampedBlur = blurPx.coerceIn(1f, 64f)
-        val blurEffect = RenderEffect.createBlurEffect(
-            clampedBlur,
-            clampedBlur,
-            satEffect,
-            Shader.TileMode.CLAMP,
-        )
+        val blurEffect = (cache.cachedBaseBlur as? RenderEffect)?.takeIf {
+            abs(cache.lastBaseBlurPx - clampedBlur) <= 0.15f &&
+                abs(cache.lastBaseSat - clampedSat) <= 0.01f
+        } ?: run {
+            val satMatrix = ColorMatrix().apply {
+                setSaturation(clampedSat)
+            }
+            val satEffect = RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(satMatrix))
+            RenderEffect.createBlurEffect(
+                clampedBlur,
+                clampedBlur,
+                satEffect,
+                Shader.TileMode.CLAMP,
+            ).also {
+                cache.cachedBaseBlur = it
+                cache.lastBaseBlurPx = clampedBlur
+                cache.lastBaseSat = clampedSat
+            }
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             refractionAmountPx <= 0.5f ||
             refractionHeightPx <= 0.5f
@@ -1433,8 +1453,40 @@ fun Modifier.ferricLiquidGlass(
                     ceil(max(blurPx * 1.5f, refAmountPx * 2.2f).toDouble()).toInt().coerceIn(24, 112)
                 }
                 val padF = padPx.toFloat()
-                val paddedW = (intSize.width + 2 * padPx).coerceAtLeast(1)
-                val paddedH = (intSize.height + 2 * padPx).coerceAtLeast(1)
+                val rawPaddedW = (intSize.width + 2 * padPx).coerceAtLeast(1)
+                val rawPaddedH = (intSize.height + 2 * padPx).coerceAtLeast(1)
+                // Pool GPU FBO allocation dimensions across morph animations (zero per-frame FBO
+                // reallocations during expand/collapse, shrinking once after settling for low fill-rate).
+                val bucketW = ((rawPaddedW + 63) and 63.inv()).coerceAtLeast(64)
+                val bucketH = ((rawPaddedH + 63) and 63.inv()).coerceAtLeast(64)
+                if (cache.allocW == 0 || cache.allocH == 0) {
+                    cache.allocW = bucketW
+                    cache.allocH = bucketH
+                    cache.peakAllocW = bucketW
+                    cache.peakAllocH = bucketH
+                    cache.shrinkStableFrames = 0
+                } else if (bucketW > cache.allocW || bucketH > cache.allocH) {
+                    cache.peakAllocW = max(cache.peakAllocW, bucketW)
+                    cache.peakAllocH = max(cache.peakAllocH, bucketH)
+                    cache.allocW = max(bucketW, cache.peakAllocW)
+                    cache.allocH = max(bucketH, cache.peakAllocH)
+                    cache.shrinkStableFrames = 0
+                } else if (bucketW < cache.allocW || bucketH < cache.allocH) {
+                    if (cache.lastSize == intSize) {
+                        cache.shrinkStableFrames++
+                        if (cache.shrinkStableFrames >= 6) {
+                            cache.allocW = bucketW
+                            cache.allocH = bucketH
+                            cache.shrinkStableFrames = 0
+                        }
+                    } else {
+                        cache.shrinkStableFrames = 0
+                    }
+                } else {
+                    cache.shrinkStableFrames = 0
+                }
+                val paddedW = cache.allocW.coerceAtLeast(rawPaddedW)
+                val paddedH = cache.allocH.coerceAtLeast(rawPaddedH)
 
                 var usePoly = false
                 var quadChanged = false
@@ -1509,6 +1561,8 @@ fun Modifier.ferricLiquidGlass(
                 val bTol = if (usePoly) 0.5f else 2f
                 val effectDirty = cache.cachedEffect == null ||
                     cache.lastSize != intSize ||
+                    cache.lastAllocW != paddedW ||
+                    cache.lastAllocH != paddedH ||
                     cache.lastPadPx != padPx ||
                     abs(cache.lastBMinX - bMinX) > bTol ||
                     abs(cache.lastBMinY - bMinY) > bTol ||
@@ -1531,6 +1585,8 @@ fun Modifier.ferricLiquidGlass(
 
                 if (effectDirty) {
                     cache.lastSize = intSize
+                    cache.lastAllocW = paddedW
+                    cache.lastAllocH = paddedH
                     cache.lastPadPx = padPx
                     cache.lastBMinX = bMinX
                     cache.lastBMinY = bMinY

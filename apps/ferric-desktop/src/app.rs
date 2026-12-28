@@ -7417,6 +7417,8 @@ pub struct App {
     #[rust]
     motion_frame: NextFrame,
     #[rust]
+    ledge_sync_frame: NextFrame,
+    #[rust]
     motion_last_t: f64,
     #[rust]
     page_reveal_t: f32,
@@ -15160,13 +15162,16 @@ impl App {
         let visible = !self.window_hidden_or_minimized && !win32_is_window_hidden_or_minimized();
         let pal = self.adaptive_palette();
         let accent = rgba_to_vec4(pal.accent);
+        // Keep `active = fx != "off"` across taskbar minimize while setting `paused = true` so
+        // NextFrame stops completely (0% CPU/GPU while minimized), yet snow accumulation & ledges
+        // remain immediately present on Frame 0 when restoring the window with zero pop-in delay!
         self.ui
             .ferric_seasonal_overlay(id!(seasonal_overlay))
             .set_config(
                 cx,
                 SeasonalOverlayParams {
-                    active: visible && fx != "off",
-                    paused: self.app_unfocused,
+                    active: fx != "off",
+                    paused: self.app_unfocused || !visible,
                     effect_key: fx,
                     intensity: self.theme.ambient_intensity,
                     speed: self.theme.ambient_speed,
@@ -15181,14 +15186,17 @@ impl App {
         let ov_ref = self.ui.ferric_seasonal_overlay(id!(seasonal_overlay));
         let ov = ov_ref.overlay_rect(cx);
         let zero = vec4(0.0, 0.0, 0.0, 0.0);
-        if ov.size.x < 40.0
-            || ov.size.y < 40.0
-            || self.social_open
+        if self.social_open
             || self.recap_open
             || self.social_reveal_t > 0.01
             || self.recap_reveal_t > 0.01
         {
             ov_ref.set_ledges(cx, [zero, zero, zero, zero]);
+            return;
+        }
+        // Preserve last valid ledge coordinates while minimized or before first post-restore layout
+        // so snow/petal/leaf piles never vanish on minimize or wait for tick_timer to reappear.
+        if ov.size.x < 40.0 || ov.size.y < 40.0 {
             return;
         }
         let rect_to_ledge = |r: Rect, corner: f32| -> Vec4 {
@@ -15226,6 +15234,9 @@ impl App {
         } else {
             zero
         };
+        if l0 == zero && l1 == zero && l2 == zero && l3 == zero {
+            return;
+        }
         ov_ref.set_ledges(cx, [l0, l1, l2, l3]);
     }
 
@@ -35248,8 +35259,13 @@ impl AppMain for App {
                 .ferric_win_btn(id!(win_max_btn))
                 .set_maximized(cx, is_max);
             self.sync_maximized_chrome_padding(cx, is_max);
+            if self.window_hidden_or_minimized && !win32_is_window_hidden_or_minimized() {
+                self.window_hidden_or_minimized = false;
+                self.sync_seasonal_overlay(cx);
+            }
             self.sync_video_bounds(cx);
             self.sync_seasonal_ledges(cx);
+            self.ledge_sync_frame = cx.new_next_frame();
         }
 
         if matches!(event, Event::AppLostFocus) {
@@ -35266,7 +35282,11 @@ impl AppMain for App {
         }
         if matches!(event, Event::AppGotFocus) {
             self.app_unfocused = false;
+            if self.window_hidden_or_minimized && !win32_is_window_hidden_or_minimized() {
+                self.window_hidden_or_minimized = false;
+            }
             self.sync_seasonal_overlay(cx);
+            self.ledge_sync_frame = cx.new_next_frame();
             if self.recap_open {
                 self.render_recap_slide(cx);
             }
@@ -35423,6 +35443,9 @@ impl AppMain for App {
 
         if let Some(nf) = self.motion_frame.is_event(event) {
             self.step_motion(cx, nf.time);
+        }
+        if self.ledge_sync_frame.is_event(event).is_some() {
+            self.sync_seasonal_ledges(cx);
         }
 
         if self.tick_timer.is_event(event).is_some() || matches!(event, Event::Signal) {

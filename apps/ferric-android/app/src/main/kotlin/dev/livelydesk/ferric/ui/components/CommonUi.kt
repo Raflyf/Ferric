@@ -6,6 +6,7 @@ import android.graphics.Shader
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -120,6 +122,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
@@ -128,6 +131,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -564,81 +568,103 @@ fun FloatingLiquidGlassDock(
             (!state.connectState.isLocalActiveSpeaker && state.connectState.peers.any { it.connected })
         )
     // Collapse works uniformly across all tabs AND Detail / Radio Station screens with one unified curve.
+    // Drive morph & visibility via Animatable read strictly in layout/draw phases so scrolling up/down
+    // triggers ZERO Compose recompositions or BoxWithConstraints subcompositions across the dock!
     val compactMode = isCollapsed
-    val morphFraction by animateFloatAsState(
-        targetValue = if (compactMode) 1f else 0f,
-        animationSpec = dev.livelydesk.ferric.ui.theme.FerricDockSpring,
-        label = "dock_morph_fraction",
-    )
-    val miniVisible by animateFloatAsState(
-        targetValue = if (hasActiveTrack) 1f else 0f,
-        animationSpec = dev.livelydesk.ferric.ui.theme.FerricDockSpring,
-        label = "mini_player_visible",
-    )
+    val morphAnim = remember { Animatable(if (compactMode) 1f else 0f) }
+    val miniAnim = remember { Animatable(if (hasActiveTrack) 1f else 0f) }
+    LaunchedEffect(compactMode) {
+        morphAnim.animateTo(
+            targetValue = if (compactMode) 1f else 0f,
+            animationSpec = dev.livelydesk.ferric.ui.theme.FerricDockSpring,
+        )
+    }
+    LaunchedEffect(hasActiveTrack) {
+        miniAnim.animateTo(
+            targetValue = if (hasActiveTrack) 1f else 0f,
+            animationSpec = dev.livelydesk.ferric.ui.theme.FerricDockSpring,
+        )
+    }
+    val showMini by remember { derivedStateOf { miniAnim.value > 0.01f } }
+    val miniCompact by remember { derivedStateOf { morphAnim.value > 0.45f } }
+    val isSettledExpanded by remember(compactMode) {
+        derivedStateOf { !compactMode && morphAnim.value < 0.02f }
+    }
+    val morphProvider = remember(morphAnim) { { morphAnim.value } }
+    val miniAlphaProvider = remember(miniAnim) { { miniAnim.value } }
 
-    BoxWithConstraints(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .height(134.dp),
     ) {
-        val fullW = maxWidth
-        val shrinkT = (morphFraction * 1.25f).coerceIn(0f, 1f)
-        val slideT = ((morphFraction - 0.12f) / 0.88f).coerceIn(0f, 1f)
-        val navW = lerp(fullW, 58.dp, shrinkT)
-        val navH = lerp(64.dp, 58.dp, morphFraction)
-        val extraMiniH = lerp(70.dp, 0.dp, slideT) * miniVisible
-        val dockHeight = navH + extraMiniH
-        val miniX = lerp(0.dp, 68.dp, slideT)
-        val miniBottom = lerp(74.dp, 0.dp, slideT)
-        val hideOffsetY = 86.dp * (1f - miniVisible)
-        val miniW = (fullW - miniX).coerceAtLeast(120.dp)
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(dockHeight),
-        ) {
-            if (miniVisible > 0.01f) {
-                val miniXDp = miniX
-                val miniYDp = -miniBottom + hideOffsetY
-                FloatingMiniPlayerPill(
-                    state = state,
-                    progressFlow = progressFlow,
-                    compact = morphFraction > 0.45f,
-                    ledgeAlphaProvider = { miniVisible },
-                    onTogglePlayPause = onTogglePlayPause,
-                    onNext = onNext,
-                    onPrev = onPrev,
-                    onDismissStop = onDismissStop,
-                    onToggleLike = onToggleLike,
-                    onOpenFullPlayer = onOpenFullPlayer,
-                    onOpenConnect = onOpenConnect,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .offset {
-                            IntOffset(
-                                x = miniXDp.roundToPx(),
-                                y = miniYDp.roundToPx(),
-                            )
-                        }
-                        .width(miniW),
-                )
-            }
-
-            FloatingNavPill(
-                activeTab = activeTab,
-                isDetailOpen = isDetailOpen,
-                compactMode = compactMode,
-                morphFraction = morphFraction,
-                onSelectTab = onSelectTab,
-                onExpandDock = onExpandDock,
+        if (showMini) {
+            FloatingMiniPlayerPill(
+                state = state,
+                progressFlow = progressFlow,
+                compact = miniCompact,
+                ledgeAlphaProvider = miniAlphaProvider,
+                onTogglePlayPause = onTogglePlayPause,
+                onNext = onNext,
+                onPrev = onPrev,
+                onDismissStop = onDismissStop,
+                onToggleLike = onToggleLike,
+                onOpenFullPlayer = onOpenFullPlayer,
+                onOpenConnect = onOpenConnect,
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .width(navW)
-                    .height(navH)
-                    .reportSeasonalLedge("nav_pill", cornerRadius = 32.dp),
+                    .layout { measurable, constraints ->
+                        val morph = morphAnim.value
+                        val miniVis = miniAnim.value
+                        val slideT = ((morph - 0.12f) / 0.88f).coerceIn(0f, 1f)
+                        val fullWPx = constraints.maxWidth
+                        val dockHPx = constraints.maxHeight
+                        val miniXPx = (68.dp.toPx() * slideT).roundToInt()
+                        val miniBottomPx = (74.dp.toPx() * (1f - slideT)).roundToInt()
+                        val hideOffsetYPx = (86.dp.toPx() * (1f - miniVis)).roundToInt()
+                        val miniWPx = (fullWPx - miniXPx).coerceAtLeast(120.dp.roundToPx())
+                        val placeable = measurable.measure(
+                            Constraints.fixedWidth(miniWPx).copy(
+                                minHeight = 0,
+                                maxHeight = dockHPx,
+                            ),
+                        )
+                        layout(fullWPx, dockHPx) {
+                            val y = dockHPx - placeable.height - miniBottomPx + hideOffsetYPx
+                            placeable.placeRelative(miniXPx, y)
+                        }
+                    },
             )
         }
+
+        FloatingNavPill(
+            activeTab = activeTab,
+            isDetailOpen = isDetailOpen,
+            compactMode = compactMode,
+            isSettledExpanded = isSettledExpanded,
+            morphProvider = morphProvider,
+            onSelectTab = onSelectTab,
+            onExpandDock = onExpandDock,
+            modifier = Modifier
+                .layout { measurable, constraints ->
+                    val morph = morphAnim.value
+                    val shrinkT = (morph * 1.25f).coerceIn(0f, 1f)
+                    val fullWPx = constraints.maxWidth
+                    val dockHPx = constraints.maxHeight
+                    val minOrbPx = 58.dp.toPx()
+                    val navWPx = (fullWPx + (minOrbPx - fullWPx) * shrinkT)
+                        .roundToInt()
+                        .coerceAtLeast(minOrbPx.roundToInt())
+                    val navHPx = (64.dp.toPx() + (minOrbPx - 64.dp.toPx()) * morph)
+                        .roundToInt()
+                        .coerceAtLeast(minOrbPx.roundToInt())
+                    val placeable = measurable.measure(Constraints.fixed(navWPx, navHPx))
+                    layout(fullWPx, dockHPx) {
+                        placeable.placeRelative(0, dockHPx - navHPx)
+                    }
+                }
+                .reportSeasonalLedge("nav_pill", cornerRadius = 32.dp),
+        )
     }
 }
 
@@ -733,7 +759,8 @@ private fun FloatingNavPill(
     activeTab: FerricTab,
     isDetailOpen: Boolean,
     compactMode: Boolean,
-    morphFraction: Float,
+    isSettledExpanded: Boolean,
+    morphProvider: () -> Float,
     onSelectTab: (FerricTab) -> Unit,
     onExpandDock: () -> Unit,
     modifier: Modifier = Modifier,
@@ -745,7 +772,7 @@ private fun FloatingNavPill(
     val currentOnSelectTab by rememberUpdatedState(onSelectTab)
     val currentOnExpandDock by rememberUpdatedState(onExpandDock)
     val isCompactNow by rememberUpdatedState(compactMode)
-    val currentMorph by rememberUpdatedState(morphFraction)
+    val currentMorphProvider by rememberUpdatedState(morphProvider)
     val tabs = FerricTab.entries
 
     val pillContentLayer = rememberGraphicsLayer()
@@ -827,11 +854,12 @@ private fun FloatingNavPill(
     } else {
         Color.White.copy(alpha = 0.14f)
     }
-    val glassRadius = lerp(32.dp, 29.dp, morphFraction)
-    val expandedAlpha = (1f - morphFraction * 2.15f).coerceIn(0f, 1f)
-    val compactAlpha = ((morphFraction - 0.35f) / 0.50f).coerceIn(0f, 1f)
-    val magnifierActive = expandedAlpha > 0.2f && dragFocus > 0.02f && slotWidthPx > 0f && barHeightPx > 0
-    val idleLensActive = palette.isLiquidGlass && expandedAlpha > 0.2f && slotWidthPx > 0f && barHeightPx > 0 && !isDetailOpen
+    val glassRadius = 32.dp
+    val glassShape = remember { RoundedCornerShape(32.dp) }
+    val showExpandedTabs by remember(morphProvider) { derivedStateOf { morphProvider() < 0.48f } }
+    val showCompactIcon by remember(morphProvider) { derivedStateOf { morphProvider() > 0.34f } }
+    val magnifierActive = isSettledExpanded && dragFocus > 0.02f && slotWidthPx > 0f && barHeightPx > 0
+    val idleLensActive = palette.isLiquidGlass && isSettledExpanded && slotWidthPx > 0f && barHeightPx > 0 && !isDetailOpen
     val lensActive = magnifierActive || idleLensActive
 
     Box(
@@ -839,7 +867,7 @@ private fun FloatingNavPill(
             .onGloballyPositioned { coords -> barRootOffset = coords.positionInRoot() }
             .onSizeChanged {
                 barHeightPx = it.height
-                if (!isCompactNow && currentMorph < 0.05f && it.width > 0) {
+                if (isSettledExpanded && it.width > 0) {
                     expandedWidthPx = it.width
                 } else if (expandedWidthPx == 0 && it.width > 0) {
                     expandedWidthPx = it.width
@@ -849,7 +877,7 @@ private fun FloatingNavPill(
                 awaitEachGesture {
                     try {
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        if (isCompactNow || currentMorph > 0.55f) {
+                        if (isCompactNow || currentMorphProvider() > 0.55f) {
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id }
@@ -950,7 +978,7 @@ private fun FloatingNavPill(
                 .matchParentSize()
                 .shadow(
                     elevation = 10.dp,
-                    shape = RoundedCornerShape(glassRadius),
+                    shape = glassShape,
                     ambientColor = Color.Black.copy(alpha = 0.22f),
                     spotColor = Color.Black.copy(alpha = 0.30f),
                 )
@@ -967,54 +995,58 @@ private fun FloatingNavPill(
                 ),
         )
 
-        if (expandedAlpha > 0.01f) {
-            val glassTextShadow = if (palette.isLiquidGlass && !palette.isLight) {
-                Shadow(color = Color.Black.copy(alpha = 0.55f), offset = Offset(0f, 1f), blurRadius = 4f)
-            } else {
-                null
-            }
+        val glassTextShadow = if (palette.isLiquidGlass && !palette.isLight) {
+            Shadow(color = Color.Black.copy(alpha = 0.55f), offset = Offset(0f, 1f), blurRadius = 4f)
+        } else {
+            null
+        }
 
-            // Render flat rest bubble ONLY for non-Liquid-Glass themes; Liquid Glass keeps the
-            // real 3D optical dome lens visible both at rest and during hold/drag.
-            if (!idleLensActive && slotWidthPx > 0f && (!isDetailOpen || isDragging) && dragFocus < 0.96f) {
-                val restBubbleW = with(density) { (slotWidthPx * 0.92f).toDp() }
-                val halfBubblePx = slotWidthPx * 0.46f
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .width(restBubbleW)
-                        .height(54.dp)
-                        .graphicsLayer {
-                            translationX = animatedCenterPx - halfBubblePx
-                            alpha = (expandedAlpha * (1f - dragFocus * 1.15f)).coerceIn(0f, 1f)
-                        }
-                        .clip(RoundedCornerShape(27.dp))
-                        .background(
-                            Brush.verticalGradient(
-                                0.0f to Color.White.copy(alpha = if (palette.isLight) 0.74f else 0.22f),
-                                0.45f to restPillBg.copy(alpha = if (palette.isLight) 0.44f else 0.08f),
-                                1.0f to (if (palette.isLight) Color.White.copy(alpha = 0.36f) else Color.White.copy(alpha = 0.13f)),
-                            ),
-                        )
-                        .border(
-                            width = 0.85.dp,
-                            brush = Brush.linearGradient(
-                                colors = listOf(
-                                    Color.White.copy(alpha = if (palette.isLight) 0.88f else 0.48f),
-                                    Color.White.copy(alpha = 0.12f),
-                                    Color.White.copy(alpha = if (palette.isLight) 0.42f else 0.28f),
-                                ),
-                            ),
-                            shape = RoundedCornerShape(27.dp),
+        // Render lightweight rest bubble when non-Liquid-Glass OR while actively morphing
+        // (avoids 3 extra GPU FBO passes during scroll collapse/expand!).
+        if (!idleLensActive && slotWidthPx > 0f && (!isDetailOpen || isDragging) && dragFocus < 0.96f) {
+            val restBubbleW = with(density) { (slotWidthPx * 0.92f).toDp() }
+            val halfBubblePx = slotWidthPx * 0.46f
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(restBubbleW)
+                    .height(54.dp)
+                    .graphicsLayer {
+                        val ea = (1f - morphProvider() * 2.15f).coerceIn(0f, 1f)
+                        translationX = animatedCenterPx - halfBubblePx
+                        alpha = (ea * (1f - dragFocus * 1.15f)).coerceIn(0f, 1f)
+                    }
+                    .clip(RoundedCornerShape(27.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.White.copy(alpha = if (palette.isLight) 0.74f else 0.22f),
+                            0.45f to restPillBg.copy(alpha = if (palette.isLight) 0.44f else 0.08f),
+                            1.0f to (if (palette.isLight) Color.White.copy(alpha = 0.36f) else Color.White.copy(alpha = 0.13f)),
                         ),
-                )
-            }
+                    )
+                    .border(
+                        width = 0.85.dp,
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = if (palette.isLight) 0.88f else 0.48f),
+                                Color.White.copy(alpha = 0.12f),
+                                Color.White.copy(alpha = if (palette.isLight) 0.42f else 0.28f),
+                            ),
+                        ),
+                        shape = RoundedCornerShape(27.dp),
+                    ),
+            )
+        }
 
-            // Record crystal tab items when optical dome lens is active (idle Liquid Glass or held/dragged).
+        // Record crystal tab items ONLY when settled optical dome lens is active (zero FBOs during morph).
+        // Lock Row width via requiredWidth so 4 tab labels NEVER reflow/re-measure while pill shrinks!
+        if (showExpandedTabs) {
+            val fixedRowW = if (expandedWidthPx > 0) with(density) { expandedWidthPx.toDp() } else Dp.Unspecified
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { alpha = expandedAlpha }
+                    .clip(glassShape)
+                    .graphicsLayer { alpha = (1f - morphProvider() * 2.15f).coerceIn(0f, 1f) }
                     .drawWithContent {
                         if (lensActive) {
                             pillContentLayer.record {
@@ -1025,10 +1057,11 @@ private fun FloatingNavPill(
                             drawContent()
                         }
                     },
+                contentAlignment = Alignment.CenterStart,
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxSize()
+                    modifier = (if (fixedRowW != Dp.Unspecified) Modifier.requiredWidth(fixedRowW) else Modifier.fillMaxWidth())
+                        .fillMaxHeight()
                         .padding(horizontal = 6.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1085,18 +1118,14 @@ private fun FloatingNavPill(
                     }
                 }
             }
+        }
 
-            // Optical 3D convex glass lens: gently domed at rest for Liquid Glass, expanding during hold & slide.
+        // Optical 3D convex glass lens: gently domed at rest for Liquid Glass, expanding during hold & slide.
             if (lensActive) {
                 val lensWidthDp = with(density) { (slotWidthPx * (0.92f + 0.16f * dragFocus)).toDp() }
                 val lensHeightDp = lerp(54.dp, 74.dp, dragFocus)
                 val lensShape = RoundedCornerShape(999.dp)
                 val lensOffsetPx = with(density) { (animatedCenterPx - lensWidthDp.toPx() * 0.5f).roundToInt() }
-                val lensAlpha = if (idleLensActive) {
-                    expandedAlpha
-                } else {
-                    (expandedAlpha * (dragFocus * 1.6f)).coerceIn(0f, 1f)
-                }
                 val lensScale = if (idleLensActive) 1f else (0.92f + 0.08f * dragFocus)
                 val lensElevationDp = if (idleLensActive) (4f + 10f * dragFocus).dp else (14f * dragFocus).dp
                 val sheenAlpha = if (idleLensActive) (0.68f + 0.32f * dragFocus) else dragFocus
@@ -1109,7 +1138,8 @@ private fun FloatingNavPill(
                         .width(lensWidthDp)
                         .height(lensHeightDp)
                         .graphicsLayer {
-                            alpha = lensAlpha
+                            val ea = (1f - morphProvider() * 2.15f).coerceIn(0f, 1f)
+                            alpha = if (idleLensActive) ea else (ea * (dragFocus * 1.6f)).coerceIn(0f, 1f)
                             scaleX = lensScale
                             scaleY = lensScale
                         }
@@ -1211,7 +1241,7 @@ private fun FloatingNavPill(
                             val halfH = h * 0.5f
                             val zoomPower = if (idleLensActive) (0.085f + 0.095f * dragFocus) else (0.18f * dragFocus)
                             val rimPx = 18.dp.toPx()
-                            val chromaAberration = if (idleLensActive) (0.55f + 0.45f * dragFocus) else (1.0f * dragFocus)
+                            val chromaAberration = 0f
                             val lensDirty = drawCache.cachedLensEffect == null ||
                                 drawCache.lastLensBufW != bufW ||
                                 drawCache.lastLensBufH != bufH ||
@@ -1387,15 +1417,15 @@ private fun FloatingNavPill(
                     )
                 }
             }
-        }
 
-        if (compactAlpha > 0.01f) {
+        if (showCompactIcon) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        alpha = compactAlpha
-                        val s = 0.72f + 0.28f * compactAlpha
+                        val ca = ((morphProvider() - 0.35f) / 0.50f).coerceIn(0f, 1f)
+                        alpha = ca
+                        val s = 0.72f + 0.28f * ca
                         scaleX = s
                         scaleY = s
                     },

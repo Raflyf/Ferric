@@ -11,6 +11,7 @@ import android.graphics.Path as AndroidPath
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.os.PowerManager
 import androidx.compose.animation.core.animateFloatAsState
@@ -187,6 +188,8 @@ class SeasonalLedgeRegistry(
         var snowCacheCornerBucket: Int = -1
         var snowCacheLight: Boolean = false
         var snowCacheIntensityBucket: Int = -1
+        var snowLastW: Float = 0f
+        var snowStableFrames: Int = 0
         val bins = FloatArray(LEDGE_BINS) { idx ->
             val u = idx.toFloat() / (LEDGE_BINS - 1).toFloat()
             (seedFill + 0.14f * sin(u * PI.toFloat() * 3.0f + id.hashCode() * 0.7f))
@@ -627,6 +630,7 @@ fun SeasonalAmbientOverlay(
     val ledgeCrestPath = remember { AndroidPath() }
     val ledgeAoPath = remember { AndroidPath() }
     val snowShaderMatrix = remember { Matrix() }
+    val snowDstRect = remember { RectF() }
     val snowXs = remember { FloatArray(LEDGE_BINS) }
     val snowBaseYs = remember { FloatArray(LEDGE_BINS) }
     val snowTopYs = remember { FloatArray(LEDGE_BINS) }
@@ -804,6 +808,7 @@ fun SeasonalAmbientOverlay(
                 snowBodyPaint = snowBodyPaint,
                 snowContactAoPaint = snowContactAoPaint,
                 snowCrestPaint = snowCrestPaint,
+                snowDstRect = snowDstRect,
                 xsBuf = snowXs,
                 baseYsBuf = snowBaseYs,
                 topYsBuf = snowTopYs,
@@ -967,6 +972,7 @@ private fun DrawScope.drawSeasonalLedges(
     snowBodyPaint: AndroidPaint,
     snowContactAoPaint: AndroidPaint,
     snowCrestPaint: AndroidPaint,
+    snowDstRect: RectF,
     xsBuf: FloatArray,
     baseYsBuf: FloatArray,
     topYsBuf: FloatArray,
@@ -1011,14 +1017,23 @@ private fun DrawScope.drawSeasonalLedges(
                 val intensityBucket = (baseAlphaScale * 20f).roundToInt()
 
                 val activeBmp = ledge.snowCacheBmps[ledge.snowCacheSlot]
-                val needsRebake = activeBmp == null ||
-                    ledge.snowCacheW != bmpW ||
-                    ledge.snowCacheH != bmpH ||
-                    ledge.snowCacheCornerBucket != cornerBucket ||
-                    ledge.snowCacheLight != isLight ||
-                    ledge.snowCacheIntensityBucket != intensityBucket ||
-                    ledge.snowBinsDirty ||
-                    ledge.snowBinsDelta >= 0.045f
+                if (abs(w - ledge.snowLastW) > 1.5f) {
+                    ledge.snowLastW = w
+                    ledge.snowStableFrames = 0
+                } else if (ledge.snowStableFrames < 4) {
+                    ledge.snowStableFrames++
+                }
+                val isActivelyResizing = ledge.snowStableFrames < 4 && activeBmp != null
+                val needsRebake = !isActivelyResizing && (
+                    activeBmp == null ||
+                        ledge.snowCacheW != bmpW ||
+                        ledge.snowCacheH != bmpH ||
+                        ledge.snowCacheCornerBucket != cornerBucket ||
+                        ledge.snowCacheLight != isLight ||
+                        ledge.snowCacheIntensityBucket != intensityBucket ||
+                        ledge.snowBinsDirty ||
+                        ledge.snowBinsDelta >= 0.045f
+                    )
 
                 if (needsRebake) {
                     val nextSlot = (ledge.snowCacheSlot + 1) and 1
@@ -1136,16 +1151,23 @@ private fun DrawScope.drawSeasonalLedges(
                     offCanvas.drawPath(crestPath, snowCrestPaint)
                 }
 
-                // Single GPU quad blit (0 BlurMaskFilter work per frame; moves cleanly with dragged pills!)
+                // Single GPU quad blit (0 BlurMaskFilter work per frame; scales cleanly during dock morph!)
                 val cachedBmp = ledge.snowCacheBmps[ledge.snowCacheSlot]
                 if (cachedBmp != null) {
                     paint.alpha = (visAlpha * 255f).roundToInt().coerceIn(0, 255)
-                    canvas.drawBitmap(
-                        cachedBmp,
-                        left - ledge.snowCachePadX.toFloat(),
-                        top - ledge.snowCachePadTop.toFloat(),
-                        paint,
-                    )
+                    if (ledge.snowCacheW == bmpW && ledge.snowCacheH == bmpH) {
+                        canvas.drawBitmap(
+                            cachedBmp,
+                            left - ledge.snowCachePadX.toFloat(),
+                            top - ledge.snowCachePadTop.toFloat(),
+                            paint,
+                        )
+                    } else {
+                        val dstLeft = left - padX.toFloat()
+                        val dstTop = top - padTop.toFloat()
+                        snowDstRect.set(dstLeft, dstTop, dstLeft + bmpW.toFloat(), dstTop + bmpH.toFloat())
+                        canvas.drawBitmap(cachedBmp, null, snowDstRect, paint)
+                    }
                 }
 
                 // Subtle micro frost sparkles embedded inside the snow crest

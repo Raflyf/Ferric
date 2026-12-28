@@ -2692,7 +2692,8 @@ pub fn fetch_spotify_quick_picks(
 }
 
 /// Fetch the full tracklist (up to 2,000 songs) of any Spotify Radio Station or playlist by its
-/// playlist ID / URI via Pathfinder `fetchPlaylist`.
+/// playlist ID / URI via Pathfinder `fetchPlaylist`, with authenticated Spotify REST `/v1/playlists/{id}`
+/// fallback for algorithmic `37i9dQZF1E...` Radio / Mix playlists that Pathfinder omits.
 pub fn fetch_spotify_playlist_by_id(
     access_token: &str,
     playlist_id: &str,
@@ -2702,76 +2703,228 @@ pub fn fetch_spotify_playlist_by_id(
         SpotifyWebSyncError::FallbackToRest("Invalid Spotify playlist ID".to_string())
     })?;
     let agent = pathfinder_agent();
-    let mut client_token = fetch_client_token(&agent)?;
     let uri = format!("spotify:playlist:{pid}");
-    let pl_val = call_pathfinder(
-        &agent,
-        access_token,
-        &mut client_token,
-        "fetchPlaylist",
-        HASH_FETCH_PLAYLIST,
-        json!({
-            "uri": uri,
-            "offset": 0,
-            "limit": 100,
-            "enableWatchFeedEntrypoint": false
-        }),
-    )?;
-    let stub = PathfinderPlaylistStub {
-        id: pid.to_string(),
-        uri: uri.clone(),
-        name: "Spotify Playlist".to_string(),
-        description: String::new(),
-        revision_id: None,
-        thumbnail_url: None,
-    };
-    let mut bundle = parse_playlist_v2_bundle(&stub, &pl_val, liked_ids);
-    let first_node = pl_val.pointer("/data/playlistV2").unwrap_or(&pl_val);
-    let first_raw_count = first_node
-        .pointer("/content/items")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let total_pl_tracks = first_node
-        .pointer("/content/totalCount")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize);
-    if first_raw_count >= 100 && total_pl_tracks.is_none_or(|tot| tot > 100) {
-        for page in 1..20_usize {
-            let offset = page * 100;
-            if total_pl_tracks.is_some_and(|tot| offset >= tot) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(140));
-            let next_val = match call_pathfinder(
-                &agent,
-                access_token,
-                &mut client_token,
-                "fetchPlaylist",
-                HASH_FETCH_PLAYLIST,
-                json!({
-                    "uri": uri,
-                    "offset": offset,
-                    "limit": 100,
-                    "enableWatchFeedEntrypoint": false
-                }),
-            ) {
-                Ok(v) => v,
-                Err(SpotifyWebSyncError::AuthExpired) => {
-                    return Err(SpotifyWebSyncError::AuthExpired);
+
+    let pathfinder_res: Result<SyncedPlaylistBundle, SpotifyWebSyncError> = (|| {
+        let mut client_token = fetch_client_token(&agent)?;
+        let pl_val = call_pathfinder(
+            &agent,
+            access_token,
+            &mut client_token,
+            "fetchPlaylist",
+            HASH_FETCH_PLAYLIST,
+            json!({
+                "uri": uri,
+                "offset": 0,
+                "limit": 100,
+                "enableWatchFeedEntrypoint": false
+            }),
+        )?;
+        let stub = PathfinderPlaylistStub {
+            id: pid.to_string(),
+            uri: uri.clone(),
+            name: "Spotify Playlist".to_string(),
+            description: String::new(),
+            revision_id: None,
+            thumbnail_url: None,
+        };
+        let mut bundle = parse_playlist_v2_bundle(&stub, &pl_val, liked_ids);
+        let first_node = pl_val.pointer("/data/playlistV2").unwrap_or(&pl_val);
+        let first_raw_count = first_node
+            .pointer("/content/items")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let total_pl_tracks = first_node
+            .pointer("/content/totalCount")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        if first_raw_count >= 100 && total_pl_tracks.is_none_or(|tot| tot > 100) {
+            for page in 1..20_usize {
+                let offset = page * 100;
+                if total_pl_tracks.is_some_and(|tot| offset >= tot) {
+                    break;
                 }
-                Err(_) => break,
-            };
-            let next_node = next_val.pointer("/data/playlistV2").unwrap_or(&next_val);
-            let (more_tracks, _, raw_count) = parse_playlist_v2_items(next_node, liked_ids);
-            bundle.tracks.extend(more_tracks);
-            if raw_count < 100 || total_pl_tracks.is_some_and(|tot| offset + raw_count >= tot) {
-                break;
+                thread::sleep(Duration::from_millis(140));
+                let next_val = match call_pathfinder(
+                    &agent,
+                    access_token,
+                    &mut client_token,
+                    "fetchPlaylist",
+                    HASH_FETCH_PLAYLIST,
+                    json!({
+                        "uri": uri,
+                        "offset": offset,
+                        "limit": 100,
+                        "enableWatchFeedEntrypoint": false
+                    }),
+                ) {
+                    Ok(v) => v,
+                    Err(SpotifyWebSyncError::AuthExpired) => {
+                        return Err(SpotifyWebSyncError::AuthExpired);
+                    }
+                    Err(_) => break,
+                };
+                let next_node = next_val.pointer("/data/playlistV2").unwrap_or(&next_val);
+                let (more_tracks, _, raw_count) = parse_playlist_v2_items(next_node, liked_ids);
+                bundle.tracks.extend(more_tracks);
+                if raw_count < 100 || total_pl_tracks.is_some_and(|tot| offset + raw_count >= tot) {
+                    break;
+                }
+            }
+            bundle.playlist.track_count = bundle.tracks.len();
+        }
+        bundle.playlist.description = strip_html_tags(&bundle.playlist.description);
+        Ok(bundle)
+    })();
+
+    match pathfinder_res {
+        Ok(b) if !b.tracks.is_empty() => Ok(b),
+        Err(SpotifyWebSyncError::AuthExpired) => Err(SpotifyWebSyncError::AuthExpired),
+        fallback_trigger => {
+            match fetch_spotify_playlist_via_rest(&agent, access_token, pid, liked_ids) {
+                Ok(rest_bundle) if !rest_bundle.tracks.is_empty() => Ok(rest_bundle),
+                Err(SpotifyWebSyncError::AuthExpired) => Err(SpotifyWebSyncError::AuthExpired),
+                _ => fallback_trigger,
             }
         }
-        bundle.playlist.track_count = bundle.tracks.len();
     }
-    bundle.playlist.description = strip_html_tags(&bundle.playlist.description);
-    Ok(bundle)
+}
+
+fn fetch_spotify_playlist_via_rest(
+    agent: &ureq::Agent,
+    access_token: &str,
+    pid: &str,
+    liked_ids: &HashSet<String>,
+) -> Result<SyncedPlaylistBundle, SpotifyWebSyncError> {
+    let url = format!("https://api.spotify.com/v1/playlists/{pid}?market=from_token");
+    let resp = agent
+        .get(&url)
+        .header("Authorization", &format!("Bearer {access_token}"))
+        .header("Accept", "application/json")
+        .header("User-Agent", SPOTIFY_WEB_UA)
+        .call()
+        .map_err(|e| {
+            SpotifyWebSyncError::FallbackToRest(format!("Spotify REST playlist failed: {e}"))
+        })?;
+    let status = resp.status().as_u16();
+    if status == 401 {
+        return Err(SpotifyWebSyncError::AuthExpired);
+    }
+    if status != 200 {
+        return Err(SpotifyWebSyncError::FallbackToRest(format!(
+            "Spotify REST playlist HTTP {status}"
+        )));
+    }
+    let bytes = resp
+        .into_body()
+        .into_with_config()
+        .limit(MAX_PATHFINDER_JSON_BYTES)
+        .read_to_vec()
+        .map_err(|e| {
+            SpotifyWebSyncError::FallbackToRest(format!("Spotify REST read failed: {e}"))
+        })?;
+    let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
+        SpotifyWebSyncError::FallbackToRest(format!("Spotify REST JSON failed: {e}"))
+    })?;
+
+    let name = val
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Spotify Playlist")
+        .to_string();
+    let description = strip_html_tags(val.get("description").and_then(Value::as_str).unwrap_or(""));
+    let thumbnail_url = val
+        .get("images")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|img| img.get("url"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let mut tracks = Vec::new();
+    if let Some(items) = val.pointer("/tracks/items").and_then(Value::as_array) {
+        for item in items {
+            let Some(t) = item.get("track").filter(|v| v.is_object()) else {
+                continue;
+            };
+            let title = t.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            if title.is_empty() {
+                continue;
+            }
+            let sid = t
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let artist = t
+                .get("artists")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("name").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Unknown Artist".to_string());
+            let album = t
+                .pointer("/album/name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&name)
+                .to_string();
+            let art = t
+                .pointer("/album/images/0/url")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| thumbnail_url.clone());
+            let duration_ms = t.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+            let isrc = t
+                .pointer("/external_ids/isrc")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let id = sid
+                .map(|s| format!("spotify:{s}"))
+                .unwrap_or_else(|| format!("spotify:playlist:{pid}:{}", tracks.len()));
+            let liked = sid.is_some_and(|s| liked_ids.contains(s));
+            tracks.push(Track {
+                id,
+                title: title.to_string(),
+                artist,
+                album,
+                duration_ms,
+                path: None,
+                source: TrackSource::Spotify,
+                codec: "SPOTIFY".to_string(),
+                sample_rate: 0,
+                bit_depth: 0,
+                bitrate_kbps: 0,
+                isrc,
+                spotify_id: sid.map(ToOwned::to_owned),
+                youtube_video_id: None,
+                thumbnail_url: art,
+                replay_gain_db: 0,
+                liked,
+            });
+        }
+    }
+    let playlist = Playlist {
+        id: format!("spotify:playlist:{pid}"),
+        name,
+        source: TrackSource::Spotify,
+        etag: val
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        track_count: tracks.len(),
+        description,
+        thumbnail_url,
+    };
+    Ok(SyncedPlaylistBundle { playlist, tracks })
 }
 
 pub fn clean_spotify_playlist_id(raw: &str) -> Option<&str> {

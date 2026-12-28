@@ -393,17 +393,29 @@ float2 safeNormalize(float2 v) {
     return lenSq > 1e-6 ? v * inversesqrt(lenSq) : float2(0.0);
 }
 
-float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius, float useSharpDiagonals) {
+// Smoothly preserves unit length near the rim while letting vectors vanish continuously across
+// medial axes (y=0 on wide pills, x=0 on tall cards) instead of creating a step crease.
+float2 softUnit(float2 v) {
+    return v / max(length(v), 1.0);
+}
+
+float2 smoothAxisSign(float2 coord, float axisBand) {
+    float2 t = clamp(coord / max(axisBand, 4.0), float2(-1.0), float2(1.0));
+    float2 a = abs(t);
+    return safeSign(coord) * (a * a * (3.0 - 2.0 * a));
+}
+
+float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius, float useSharpDiagonals, float axisBand) {
     float2 cornerCoord = abs(coord) - (halfSize - float2(radius));
-    float2 s = safeSign(coord);
+    float2 s = useSharpDiagonals > 0.5 ? safeSign(coord) : smoothAxisSign(coord, axisBand);
     if (cornerCoord.x >= 0.0 || cornerCoord.y >= 0.0) {
         return s * safeNormalize(max(cornerCoord, 0.0) + float2(1e-4));
     } else if (useSharpDiagonals > 0.5) {
         float gradX = step(cornerCoord.y, cornerCoord.x);
         return s * float2(gradX, 1.0 - gradX);
     } else {
-        // Smooth C1 transition across diagonal skeleton prevents sharp "X" creases on square cards & sheets,
-        // while capsule pills (radius >= halfH) stay strictly in the upper branch and remain identical.
+        // Smooth C1 transition across diagonal skeleton and medial axes prevents creases on
+        // wide pills, toast banners, square cards, and sheets alike.
         float band = max(min(halfSize.x, halfSize.y) * 0.55, 28.0);
         float w = smoothstep(-band, band, cornerCoord.x - cornerCoord.y);
         return s * safeNormalize(float2(w, 1.0 - w) + float2(1e-4));
@@ -428,7 +440,8 @@ half4 main(float2 coord) {
     float2 aspectCoord = centeredCoord / max(halfSize, float2(1.0));
     float ellipseR = clamp(length(aspectCoord), 0.0, 1.0);
     float u = clamp(distIn / max(minHalf, 1.0), 0.0, 1.0);
-    float edgeT = clamp(1.0 - (distIn / max(refractionHeight, 1.0)), 0.0, 1.0);
+    float effRefractionH = max(min(refractionHeight, minHalf * 0.92), 1.0);
+    float edgeT = clamp(1.0 - (distIn / effRefractionH), 0.0, 1.0);
 
     // Default panels/sheets blend smoothly into a radial dome; Share Cards opt into sharpDiagonals > 0.5
     // for crisp facet lens distortion; capsule pills (radius ~ minHalf) already have boxRatio = 0.
@@ -441,14 +454,15 @@ half4 main(float2 coord) {
     float rimCurve = smoothCircleMap(edgeT);
     float combinedCurve = mix(fullSurfaceCurve, rimCurve, 0.30);
 
-    // Symmetrical boundary normal: pills & Share Card facets keep pillGrad; cards/sheets smoothly eliminate diagonals.
+    // Symmetrical boundary normal with C1-continuous medial-axis vanishing (zero centerline crease).
     float gradRadius = min(radius * 1.25, minHalf);
-    float2 gradBase = gradSdRoundedRect(centeredCoord, halfSize, gradRadius, sharpDiagonals);
-    float2 radialDir = safeNormalize(aspectCoord);
-    float2 pillGrad = safeNormalize(gradBase + radialDir * (0.28 * (1.0 - 0.35 * u)));
-    float2 boxGrad = safeNormalize(mix(gradBase, radialDir, clamp(0.88 * (1.0 - edgeT * 0.65), 0.0, 1.0)));
+    float axisBand = max(minHalf * 0.42, 8.0);
+    float2 gradBase = gradSdRoundedRect(centeredCoord, halfSize, gradRadius, sharpDiagonals, axisBand);
+    float2 radialDir = aspectCoord / max(length(aspectCoord), 0.25);
+    float2 pillGrad = softUnit(gradBase + radialDir * (0.28 * (1.0 - 0.35 * u)));
+    float2 boxGrad = softUnit(mix(gradBase, radialDir, clamp(0.88 * (1.0 - edgeT * 0.65), 0.0, 1.0)));
     float2 grad = depthEffect > 0.5
-        ? safeNormalize(mix(pillGrad, boxGrad, boxRatio))
+        ? softUnit(mix(pillGrad, boxGrad, boxRatio))
         : gradBase;
 
     // Inward convex barrel dome + full-surface lens bend: normalize dome amplitude against large

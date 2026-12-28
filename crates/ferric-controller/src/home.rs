@@ -1002,7 +1002,7 @@ impl FerricController {
             } else {
                 HashSet::new()
             };
-            let lib = if needs_fetch && !is_spotify_fetch {
+            let lib = if needs_fetch {
                 crate::sample_library_pool_bounded(&st.db, &st.session.recent_track_ids, 240)
             } else {
                 Vec::new()
@@ -1034,37 +1034,20 @@ impl FerricController {
                     ) {
                         share_url = Some(format!("https://open.spotify.com/playlist/{pid}"));
                         match fetch_spotify_playlist_by_id(tok, pid, &liked_ids) {
-                            Ok(bundle) => {
+                            Ok(bundle) if !bundle.tracks.is_empty() => {
                                 tracks = bundle.tracks;
                             }
                             Err(SpotifyWebSyncError::AuthExpired) => {
                                 this.sink.on_spotify_auth_expired();
-                                let still_active = {
-                                    let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                                    st.detail_gen == gen_id
-                                };
-                                if still_active {
-                                    this.sink.on_toast(
-                                        "Spotify session expired; refreshing token...".to_string(),
-                                    );
-                                }
-                                return;
+                                // Fall through to local/YTM radio expansion so tapping a station still opens cleanly.
                             }
-                            Err(SpotifyWebSyncError::FallbackToRest(err)) => {
-                                let still_active = {
-                                    let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                                    st.detail_gen == gen_id
-                                };
-                                if still_active {
-                                    this.sink.on_toast(ferric_core::errors::humanize_error(
-                                        &err,
-                                        Some("load Spotify station"),
-                                    ));
-                                }
-                                return;
+                            _ => {
+                                // Algorithmic Spotify Radio playlists sometimes return empty via Pathfinder/REST;
+                                // seamlessly expand via seed/YTM radio below instead of erroring out.
                             }
                         }
-                    } else {
+                    }
+                    if tracks.is_empty() {
                         match expand_recommended_station_tracks(&session, &station, &library_pool) {
                             Ok(exp) => {
                                 tracks = exp.tracks;
@@ -1135,7 +1118,7 @@ impl FerricController {
                 "browse_id cannot be empty".to_string(),
             ));
         }
-        let (session, spotify_token, liked_ids, gen_id) = {
+        let (session, spotify_token, liked_ids, home_card_hint, library_pool, gen_id) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.detail_gen = st.detail_gen.wrapping_add(1);
             let sp_tok = active_spotify_token(&st.accounts);
@@ -1144,10 +1127,44 @@ impl FerricController {
             } else {
                 HashSet::new()
             };
+            let card_hint = if bid.starts_with("sp:playlist:") {
+                st.home_cache
+                    .shelves
+                    .iter()
+                    .flat_map(|sh| sh.cards.iter())
+                    .find(|c| c.browse_id.as_deref() == Some(bid.as_str()))
+                    .map(|c| (c.title.clone(), c.subtitle.clone(), c.thumbnail_url.clone()))
+                    .or_else(|| {
+                        let pid_only = bid.strip_prefix("sp:playlist:");
+                        st.stations_cache
+                            .iter()
+                            .find(|s| {
+                                s.id == bid
+                                    || (pid_only.is_some()
+                                        && s.spotify_playlist_id.as_deref() == pid_only)
+                            })
+                            .map(|s| {
+                                (
+                                    s.title.clone(),
+                                    s.subtitle.clone(),
+                                    s.center_art_url.clone(),
+                                )
+                            })
+                    })
+            } else {
+                None
+            };
+            let lib = if bid.starts_with("sp:playlist:") {
+                crate::sample_library_pool_bounded(&st.db, &st.session.recent_track_ids, 240)
+            } else {
+                Vec::new()
+            };
             (
                 active_ytm_session(&st.accounts),
                 sp_tok,
                 liked,
+                card_hint,
+                lib,
                 st.detail_gen,
             )
         };
@@ -1222,10 +1239,12 @@ impl FerricController {
                         )
                         .map_err(|e| e.to_string())
                     };
+                    let mut auth_expired = false;
                     let res = if let Some(tok) = spotify_token.as_deref() {
                         match fetch_spotify_playlist_by_id(tok, pid, &liked_ids) {
                             Ok(b) if !b.tracks.is_empty() => Ok(b),
                             Err(SpotifyWebSyncError::AuthExpired) => {
+                                auth_expired = true;
                                 this.sink.on_spotify_auth_expired();
                                 public_playlist()
                             }
@@ -1252,10 +1271,79 @@ impl FerricController {
                                     tracks: b.tracks,
                                 });
                             }
-                            Err(err) => this.sink.on_toast(ferric_core::errors::humanize_error(
-                                &err,
-                                Some("load Spotify playlist"),
-                            )),
+                            Err(err) => {
+                                // Personalized Spotify Radio/Mix playlists (37i9dQZF1E...) cannot be read
+                                // via public /embed when Pathfinder/REST omits them — seamlessly expand a
+                                // live Radio mix from the card title so tapping any Radio card always works.
+                                if let Some((card_title, card_sub, card_art)) = home_card_hint {
+                                    let seed_name = card_title
+                                        .trim_end_matches(" Radio")
+                                        .trim_end_matches(" radio")
+                                        .trim_end_matches(" Mix")
+                                        .trim()
+                                        .to_string();
+                                    let synth_station = RecommendedStation {
+                                        id: bid.clone(),
+                                        title: card_title.clone(),
+                                        display_name: seed_name.clone(),
+                                        subtitle: card_sub,
+                                        palette_idx: 0,
+                                        is_spotify_prebuilt_art: card_art.is_some(),
+                                        center_art_url: card_art.clone(),
+                                        left_art_url: None,
+                                        right_art_url: None,
+                                        spotify_playlist_id: Some(pid.to_string()),
+                                        seed_video_id: None,
+                                        seed_artist: seed_name.clone(),
+                                        seed_title: seed_name,
+                                        is_spotify_origin: true,
+                                        cached_tracks: Vec::new(),
+                                    };
+                                    if let Ok(exp) = expand_recommended_station_tracks(
+                                        &session,
+                                        &synth_station,
+                                        &library_pool,
+                                    ) && !exp.tracks.is_empty()
+                                    {
+                                        let n = exp.tracks.len();
+                                        let sub = if !exp.subtitle.trim().is_empty() {
+                                            exp.subtitle
+                                        } else {
+                                            format!("Personalized Radio · {n} songs")
+                                        };
+                                        this.sink.on_detail_loaded(CollectionDetailSnapshot {
+                                            id: bid,
+                                            title: card_title,
+                                            subtitle: sub,
+                                            description: format!("Personalized Radio ({n} tracks)"),
+                                            kind: CardKind::Playlist,
+                                            source: TrackSource::YouTubeMusic,
+                                            thumbnail_url: card_art,
+                                            share_url,
+                                            can_sync_to_account: false,
+                                            is_editable_playlist: false,
+                                            tracks: exp.tracks,
+                                        });
+                                        return;
+                                    }
+                                }
+                                if auth_expired {
+                                    this.sink.on_toast(
+                                        "Spotify session expired; refreshing token — tap again in a moment"
+                                            .to_string(),
+                                    );
+                                } else if err.contains("No public tracks found in Spotify embed payload") {
+                                    this.sink.on_toast(
+                                        "This Spotify playlist is private or unavailable right now"
+                                            .to_string(),
+                                    );
+                                } else {
+                                    this.sink.on_toast(ferric_core::errors::humanize_error(
+                                        &err,
+                                        Some("load Spotify playlist"),
+                                    ));
+                                }
+                            }
                         }
                     }
                     return;

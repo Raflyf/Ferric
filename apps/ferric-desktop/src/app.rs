@@ -220,11 +220,14 @@ live_design! {
                 let acr_tint_rgb = clamp(self.tint_col.xyz * 1.40 + vec3(0.08, 0.08, 0.08), 0.0, 1.0);
                 let acr_rgb = mix(ink, acr_tint_rgb, 0.42 * (1.0 - self.light_mode));
                 let card_acr_fill = vec4(acr_rgb, 0.075 + 0.035 * self.light_mode);
-                let modal_acr_dark = clamp(self.tint_col.xyz * 0.90 + vec3(0.048, 0.052, 0.068), 0.0, 1.0);
+                let modal_acr_dark = clamp(self.tint_col.xyz * 0.90 + vec3(0.052, 0.056, 0.072), 0.0, 1.0);
                 let modal_acr_rgb = mix(modal_acr_dark, vec3(0.958, 0.940, 0.904), self.light_mode);
                 let popup_t = clamp((self.modal_mode - 0.5) * 2.0, 0.0, 1.0);
-                let modal_acr_a = mix(0.56 + 0.16 * self.light_mode, 0.88 + 0.06 * self.light_mode, popup_t);
-                let modal_acr_fill = vec4(modal_acr_rgb, modal_acr_a);
+                // Windows DWM Acrylic only blurs windows behind the HWND, not internal app widgets:
+                // keep floating modals/popups richly frosted (>=0.84 dark / >=0.92 light) so underlying UI never clashes.
+                let modal_acr_a = mix(0.84 + 0.08 * self.light_mode, 0.92 + 0.04 * self.light_mode, popup_t);
+                let modal_sheen = (1.0 - smoothstep(0.0, 0.28, self.pos.y)) * (0.045 - 0.02 * self.light_mode);
+                let modal_acr_fill = vec4(clamp(modal_acr_rgb + vec3(modal_sheen), 0.0, 1.0), modal_acr_a);
                 let acrylic_fill = mix(card_acr_fill, modal_acr_fill, clamp(self.modal_mode * 2.0, 0.0, 1.0));
                 sdf.fill_keep(mix(solid_fill, acrylic_fill, self.acrylic_on));
                 let solid_border = mix(self.border_col, vec4(0.80, 0.76, 0.69, 1.0), self.light_mode);
@@ -5925,12 +5928,12 @@ live_design! {
                         visible: false,
                         width: Fill,
                         height: Fill,
-                        padding: { right: 16, bottom: 68 }
+                        padding: { right: 18, bottom: 78 }
                         align: { x: 1.0, y: 1.0 }
                         toast_pill = <View> {
                             width: Fit,
                             height: Fit,
-                            padding: { left: 12, right: 14, top: 7, bottom: 7 }
+                            padding: { left: 14, right: 16, top: 8, bottom: 8 }
                             show_bg: true,
                             draw_bg: {
                                 uniform acrylic_on: 0.0
@@ -5942,16 +5945,23 @@ live_design! {
                                 uniform light_mode: 0.0
                                 fn pixel(self) -> vec4 {
                                     let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                                    sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 8.0);
+                                    let rad = min(self.rect_size.y * 0.48, 12.0);
+                                    sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, rad);
                                     let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
                                     if (self.acrylic_on > 0.5) {
-                                        let a = clamp(self.acrylic_opacity * 0.72 + 0.20, 0.48, 0.90);
-                                        let lift = mix(vec3(0.055, 0.058, 0.068), vec3(-0.04, -0.04, -0.04), self.light_mode);
-                                        let glass = clamp(self.acrylic_tint.xyz + lift, 0.0, 1.0);
+                                        // Smoked frosted pill: matches the active Acrylic tint without letting
+                                        // underlying in-app buttons (e.g. Video Clip) bleed through unblurred.
+                                        let a = clamp(0.92 + self.acrylic_opacity * 0.05 + 0.03 * self.light_mode, 0.92, 0.97);
+                                        let dark_glass = clamp(self.acrylic_tint.xyz * 0.88 + vec3(0.065, 0.070, 0.088), 0.0, 1.0);
+                                        let light_glass = vec3(0.955, 0.942, 0.916);
+                                        let base_glass = mix(dark_glass, light_glass, self.light_mode);
+                                        let top_sheen = (1.0 - smoothstep(0.0, 0.42, self.pos.y)) * (0.065 - 0.03 * self.light_mode);
+                                        let glass = clamp(base_glass + vec3(top_sheen), 0.0, 1.0);
                                         sdf.fill_keep(vec4(glass, a));
-                                        sdf.stroke(vec4(ink, 0.18 + 0.08 * self.light_mode), 1.0);
+                                        let rim = mix(vec4(ink, 0.24 + 0.08 * self.light_mode), vec4(self.accent_col.xyz, 0.50), 0.22);
+                                        sdf.stroke(rim, 1.0);
                                     } else {
-                                        let solid_fill = vec4(clamp(mix(self.surface_col.xyz * 1.15 + vec3(0.02, 0.02, 0.024), self.surface_col.xyz, self.light_mode), 0.0, 1.0), 0.96);
+                                        let solid_fill = vec4(clamp(mix(self.surface_col.xyz * 1.15 + vec3(0.02, 0.02, 0.024), self.surface_col.xyz, self.light_mode), 0.0, 1.0), 0.97);
                                         sdf.fill_keep(solid_fill);
                                         sdf.stroke(mix(self.border_col, vec4(self.accent_col.xyz, 0.45), 0.25), 1.0);
                                     }

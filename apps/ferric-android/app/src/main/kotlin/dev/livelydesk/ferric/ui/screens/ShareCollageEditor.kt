@@ -60,36 +60,26 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
-import androidx.compose.material.icons.rounded.Album
-import androidx.compose.material.icons.rounded.AspectRatio
-import androidx.compose.material.icons.rounded.Block
-import androidx.compose.material.icons.rounded.CameraRoll
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.CropFree
-import androidx.compose.material.icons.rounded.Diamond
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.FavoriteBorder
-import androidx.compose.material.icons.rounded.FilterFrames
 import androidx.compose.material.icons.rounded.FlipToBack
 import androidx.compose.material.icons.rounded.FlipToFront
-import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.LensBlur
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -262,8 +252,11 @@ fun ShareCollageEditor(
     val trackLyricsCache = remember { mutableStateMapOf<String, List<String>>() }
     val lyricsLoadingIds = remember { mutableStateMapOf<String, Boolean>() }
 
-    // Foreground subject cutout bitmap cached on (photo, aspect, mode, sensitivity, crop transform)
+    // Foreground subject cutout cached on raw extraction so Sensitivity changes re-matte in <15ms
+    // without re-running ML Kit or causing concurrent native segmenter overlap.
     var cutoutEffect by remember { mutableStateOf(SubjectCutoutEffect.NONE) }
+    var cachedCroppedForCutout by remember { mutableStateOf<Bitmap?>(null) }
+    var cachedRawExtraction by remember { mutableStateOf<SubjectCutoutHelper.RawSubjectExtraction?>(null) }
     var subjectCutoutBmp by remember { mutableStateOf<Bitmap?>(null) }
     var stylizedCutoutBmp by remember { mutableStateOf<Bitmap?>(null) }
     var cutoutSource by remember { mutableStateOf<SubjectCutoutSource?>(null) }
@@ -314,55 +307,49 @@ fun ShareCollageEditor(
     val effBgOy = if (customBgUri != null) bgOffsetY else 0f
     val effBgScale = if (customBgUri != null) bgScale else 1f
 
-    // Run multi-stage subject segmentation whenever the Poster photo, aspect, mode, sensitivity, or crop framing changes.
+    // Stage 1: Run isolated ML Kit + fallback subject segmentation only when photo, aspect, mode, or crop changes.
     LaunchedEffect(
         bgModel,
         aspect,
         subjectCutoutEnabled,
         subjectDetectionMode,
-        subjectSensitivity,
         effBgOx,
         effBgOy,
         effBgScale,
     ) {
         if (!subjectCutoutEnabled || bgModel == null) {
+            cachedCroppedForCutout = null
+            cachedRawExtraction = null
             subjectCutoutBmp = null
             cutoutSource = null
             extractingCutout = false
             return@LaunchedEffect
         }
-        delay(150L)
+        if (customBgUri != null && (abs(effBgOx) > 0.001f || abs(effBgOy) > 0.001f || effBgScale > 1.005f)) {
+            delay(180L)
+        }
         extractingCutout = true
         cutoutStatusText = "Detecting subject..."
-        val detailed = try {
+        val fetched = try {
             val rawPhoto = ShareCardRenderer.fetchBitmap(context, bgModel, maxSize = 1080)
             if (rawPhoto != null && !rawPhoto.isRecycled) {
                 val targetW = 720
                 val targetH = if (aspect == ShareCardAspect.STORY_9_16) 1280 else 720
-                val cropped = try {
-                    SubjectCutoutHelper.cropCenterToTarget(
-                        src = rawPhoto,
-                        targetW = targetW,
-                        targetH = targetH,
-                        offsetX = effBgOx,
-                        offsetY = effBgOy,
-                        bgScale = effBgScale,
-                    )
-                } finally {
-                    rawPhoto.recycle()
-                }
-                try {
-                    SubjectCutoutHelper.extractSubjectCutoutDetailed(
-                        context = context,
-                        croppedBackdrop = cropped,
-                        darkenFraction = 0f,
-                        mode = subjectDetectionMode,
-                        sensitivity = subjectSensitivity,
-                        onStatus = { msg -> mainHandler.post { cutoutStatusText = msg } },
-                    )
-                } finally {
-                    cropped.recycle()
-                }
+                val cropped = SubjectCutoutHelper.cropCenterToTarget(
+                    src = rawPhoto,
+                    targetW = targetW,
+                    targetH = targetH,
+                    offsetX = effBgOx,
+                    offsetY = effBgOy,
+                    bgScale = effBgScale,
+                )
+                val rawMask = SubjectCutoutHelper.extractRawSubjectMask(
+                    context = context,
+                    croppedBackdrop = cropped,
+                    mode = subjectDetectionMode,
+                    onStatus = { msg -> mainHandler.post { cutoutStatusText = msg } },
+                )
+                if (rawMask != null) cropped to rawMask else null
             } else {
                 null
             }
@@ -371,14 +358,39 @@ fun ShareCollageEditor(
         } catch (_: Throwable) {
             null
         }
-        if (detailed == null && !cutoutFailureNotified) {
+        if (fetched == null && !cutoutFailureNotified) {
             cutoutFailureNotified = true
             onMessage("No clear subject detected — try Full Subject or raise Sensitivity")
         }
-        subjectCutoutBmp = detailed?.bitmap
-        cutoutSource = detailed?.source
+        cachedCroppedForCutout = fetched?.first
+        cachedRawExtraction = fetched?.second
+        cutoutSource = fetched?.second?.rawMask?.source
         cutoutTransform = Triple(effBgOx, effBgOy, effBgScale)
         extractingCutout = false
+    }
+
+    // Stage 2: Pure-CPU matte refinement runs instantaneously whenever Subject Sensitivity adjusts.
+    LaunchedEffect(cachedCroppedForCutout, cachedRawExtraction, subjectSensitivity) {
+        val cropped = cachedCroppedForCutout
+        val raw = cachedRawExtraction
+        if (cropped == null || cropped.isRecycled || raw == null) {
+            subjectCutoutBmp = null
+            return@LaunchedEffect
+        }
+        val rendered = withContext(Dispatchers.Default) {
+            runCatching {
+                SubjectCutoutHelper.renderMatteFromRaw(
+                    croppedBackdrop = cropped,
+                    raw = raw,
+                    darkenFraction = 0f,
+                    sensitivity = subjectSensitivity,
+                )
+            }.getOrNull()
+        }
+        subjectCutoutBmp = rendered?.bitmap
+        if (rendered != null) {
+            cutoutSource = rendered.source
+        }
     }
 
     LaunchedEffect(subjectCutoutBmp, cutoutEffect, coverShade.accent) {
@@ -404,6 +416,8 @@ fun ShareCollageEditor(
         onDispose {
             stylizedCutoutBmp = null
             subjectCutoutBmp = null
+            cachedRawExtraction = null
+            cachedCroppedForCutout = null
         }
     }
 
@@ -595,8 +609,9 @@ fun ShareCollageEditor(
                         val cornerDp = cardW * baseCornerRatio
                         val isSelected = selectedCard?.id == item.id
                         val currentItemState by rememberUpdatedState(item)
-                        val tiltY = (-currentItemState.offsetXNorm * 22f).coerceIn(-10f, 10f)
-                        val tiltX = (currentItemState.offsetYNorm * 13f).coerceIn(-6f, 6f)
+                        val tiltY = currentItemState.tiltYDeg.coerceIn(-36f, 36f)
+                        val tiltX = currentItemState.tiltXDeg.coerceIn(-30f, 30f)
+                        val tiltMag = kotlin.math.hypot(tiltX.toDouble(), tiltY.toDouble()).toFloat()
 
                         Box(
                             modifier = with(stageScope) {
@@ -610,7 +625,7 @@ fun ShareCollageEditor(
                                     )
                                 }
                                 .graphicsLayer {
-                                    cameraDistance = 12f * density.density
+                                    cameraDistance = 11f * density.density
                                     scaleX = currentItemState.scale
                                     scaleY = currentItemState.scale
                                     rotationZ = currentItemState.rotationDeg
@@ -702,6 +717,24 @@ fun ShareCollageEditor(
                                     }
                                 },
                         ) {
+                            // Subtle sculptural 3D crystal edge thickness rim (vanishes cleanly when tilt is 0°)
+                            if (tiltMag >= 1.5f) {
+                                val edgeScale = (tiltMag / 26f).coerceIn(0f, 1f)
+                                val rimDx = ((-tiltY / 28f).coerceIn(-1f, 1f) * (4.2f * edgeScale)).dp
+                                val rimDy = ((tiltX / 24f).coerceIn(-1f, 1f) * (4.2f * edgeScale)).dp
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .offset(x = rimDx, y = rimDy)
+                                        .clip(RoundedCornerShape(cornerDp))
+                                        .background(Color(0xFF0A0E18).copy(alpha = 0.28f * edgeScale))
+                                        .border(
+                                            1.1.dp,
+                                            Color(0xFFE4F0FF).copy(alpha = 0.42f * edgeScale),
+                                            RoundedCornerShape(cornerDp),
+                                        ),
+                                )
+                            }
                             val surfaceMod = when (cardStyle) {
                                 ShareCardStyle.LIQUID_GLASS -> Modifier
                                     .fillMaxSize()
@@ -764,6 +797,24 @@ fun ShareCollageEditor(
                                 ),
                             ) {
                                 PosterCardContentPreview(item = item)
+                                if (tiltMag >= 1.2f) {
+                                    val glareIntensity = (tiltMag / 26f).coerceIn(0.18f, 1f)
+                                    val shiftFrac = (0.5f + tiltY / 56f - tiltX / 64f).coerceIn(0.14f, 0.86f)
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(cornerDp))
+                                            .background(
+                                                Brush.linearGradient(
+                                                    colorStops = arrayOf(
+                                                        (shiftFrac - 0.34f).coerceIn(0f, 0.88f) to Color.Transparent,
+                                                        shiftFrac to Color.White.copy(alpha = 0.28f * glareIntensity),
+                                                        (shiftFrac + 0.34f).coerceIn(0.12f, 1f) to Color.Transparent,
+                                                    ),
+                                                ),
+                                            ),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1373,6 +1424,26 @@ fun ShareCollageEditor(
                                                 if (idx >= 0) cardItems[idx] = cardItems[idx].copy(scale = newScale)
                                             },
                                         )
+                                        BackdropSliderRow(
+                                            label = "3D Tilt Horizontal",
+                                            percentText = "${selectedCard.tiltYDeg.roundToInt()}°",
+                                            value = selectedCard.tiltYDeg,
+                                            valueRange = -32f..32f,
+                                            onValueChange = { newTiltY ->
+                                                val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
+                                                if (idx >= 0) cardItems[idx] = cardItems[idx].copy(tiltYDeg = newTiltY)
+                                            },
+                                        )
+                                        BackdropSliderRow(
+                                            label = "3D Tilt Vertical",
+                                            percentText = "${selectedCard.tiltXDeg.roundToInt()}°",
+                                            value = selectedCard.tiltXDeg,
+                                            valueRange = -28f..28f,
+                                            onValueChange = { newTiltX ->
+                                                val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
+                                                if (idx >= 0) cardItems[idx] = cardItems[idx].copy(tiltXDeg = newTiltX)
+                                            },
+                                        )
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             verticalAlignment = Alignment.CenterVertically,
@@ -1380,13 +1451,32 @@ fun ShareCollageEditor(
                                         ) {
                                             Box(modifier = Modifier.weight(1f)) {
                                                 BackdropSliderRow(
-                                                    label = "Tilt",
+                                                    label = "Rotate",
                                                     percentText = "${selectedCard.rotationDeg.roundToInt()}°",
                                                     value = selectedCard.rotationDeg,
                                                     valueRange = -55f..55f,
                                                     onValueChange = { newRot ->
                                                         val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
                                                         if (idx >= 0) cardItems[idx] = cardItems[idx].copy(rotationDeg = newRot)
+                                                    },
+                                                )
+                                            }
+                                            if (abs(selectedCard.tiltXDeg) > 0.5f ||
+                                                abs(selectedCard.tiltYDeg) > 0.5f ||
+                                                abs(selectedCard.rotationDeg) > 0.5f
+                                            ) {
+                                                PosterChip(
+                                                    label = "Flat",
+                                                    selected = false,
+                                                    onClick = {
+                                                        val idx = cardItems.indexOfFirst { it.id == selectedCard.id }
+                                                        if (idx >= 0) {
+                                                            cardItems[idx] = cardItems[idx].copy(
+                                                                tiltXDeg = 0f,
+                                                                tiltYDeg = 0f,
+                                                                rotationDeg = 0f,
+                                                            )
+                                                        }
                                                     },
                                                 )
                                             }
@@ -1545,22 +1635,10 @@ fun ShareCollageEditor(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     items(PosterParticleEffect.entries, key = { it.name }) { fx ->
-                                        val fxIcon = when (fx) {
-                                            PosterParticleEffect.NONE -> Icons.Rounded.Block
-                                            PosterParticleEffect.STARDUST -> Icons.Rounded.FilterFrames
-                                            PosterParticleEffect.FILM_GRAIN -> Icons.Rounded.CameraRoll
-                                            PosterParticleEffect.LIGHT_LEAKS -> Icons.Rounded.WbSunny
-                                            PosterParticleEffect.PRISM_SHARDS -> Icons.Rounded.Diamond
-                                            PosterParticleEffect.NEON_BEAMS -> Icons.Rounded.AspectRatio
-                                            PosterParticleEffect.AURORA_BOKEH -> Icons.Rounded.LensBlur
-                                            PosterParticleEffect.HEARTS -> Icons.Rounded.Album
-                                            PosterParticleEffect.EMBERS -> Icons.Rounded.CropFree
-                                            PosterParticleEffect.CONFETTI -> Icons.Rounded.GridOn
-                                        }
                                         PosterActionPill(
                                             label = fx.label,
                                             selected = particleEffect == fx,
-                                            icon = fxIcon,
+                                            icon = fx.studioIcon(),
                                             onClick = { particleEffect = fx },
                                         )
                                     }
@@ -2416,6 +2494,8 @@ private fun buildInitialCollageLayout(
             offsetYNorm = oy,
             scale = sr.first,
             rotationDeg = sr.second,
+            tiltXDeg = (oy * 22f).coerceIn(-8f, 8f),
+            tiltYDeg = (-ox * 38f).coerceIn(-12f, 12f),
             behindSubject = true,
         )
     }

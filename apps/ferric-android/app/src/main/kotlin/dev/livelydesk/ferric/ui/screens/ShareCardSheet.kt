@@ -66,9 +66,12 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
-import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.BlurOn
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CameraRoll
+import androidx.compose.material.icons.rounded.Celebration
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -80,9 +83,11 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FilterFrames
+import androidx.compose.material.icons.rounded.Grain
 import androidx.compose.material.icons.rounded.GridOn
-import androidx.compose.material.icons.rounded.LensBlur
+import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Remove
@@ -194,6 +199,24 @@ enum class ShareStudioMode(val label: String) {
     POSTER("Poster"),
 }
 
+internal fun PosterParticleEffect.studioIcon(): androidx.compose.ui.graphics.vector.ImageVector = when (this) {
+    PosterParticleEffect.NONE -> Icons.Rounded.Block
+    PosterParticleEffect.STARDUST -> Icons.Rounded.AutoAwesome
+    PosterParticleEffect.HEARTS -> Icons.Rounded.Favorite
+    PosterParticleEffect.EMBERS -> Icons.Rounded.LocalFireDepartment
+    PosterParticleEffect.AURORA_BOKEH -> Icons.Rounded.BlurOn
+    PosterParticleEffect.LIGHT_LEAKS -> Icons.Rounded.WbSunny
+    PosterParticleEffect.PRISM_SHARDS -> Icons.Rounded.Diamond
+    PosterParticleEffect.FILM_GRAIN -> Icons.Rounded.Grain
+    PosterParticleEffect.NEON_BEAMS -> Icons.Rounded.Bolt
+    PosterParticleEffect.CONFETTI -> Icons.Rounded.Celebration
+    PosterParticleEffect.GALLERY_MAT -> Icons.Rounded.FilterFrames
+    PosterParticleEffect.FILM_35MM -> Icons.Rounded.CameraRoll
+    PosterParticleEffect.VINYL_PRESS -> Icons.Rounded.Album
+    PosterParticleEffect.INSTANT_MOUNT -> Icons.Rounded.CropFree
+    PosterParticleEffect.SWISS_GRID -> Icons.Rounded.GridOn
+}
+
 internal fun computeSharePreviewAudioGain(
     localVolume: Float,
     eqEnabled: Boolean,
@@ -298,6 +321,9 @@ fun ShareCardSheet(
     var bgOffsetY by remember { mutableFloatStateOf(0f) }
     var bgScale by remember { mutableFloatStateOf(1f) }
     var cardScale by remember { mutableFloatStateOf(1f) }
+    var cardTiltYDeg by remember { mutableFloatStateOf(0f) }
+    var cardTiltXDeg by remember { mutableFloatStateOf(0f) }
+    var cardRotationDeg by remember { mutableFloatStateOf(0f) }
     var bgIntrinsicSize by remember { mutableStateOf(Size.Unspecified) }
     var exporting by remember { mutableStateOf(false) }
 
@@ -1023,33 +1049,19 @@ fun ShareCardSheet(
                                         )
                                         val effCardScale = cardScale.coerceIn(0.65f, 1.05f)
                                         val baseCardW = (stageW - cardSidePad * 2).coerceAtLeast(160.dp)
-                                        val scaledCardW by animateDpAsState(
-                                            targetValue = baseCardW * effCardScale,
-                                            animationSpec = tween(180, easing = FerricEaseOut),
-                                            label = "scScaledCardW",
-                                        )
-                                        val scaledCardH by animateDpAsState(
-                                            targetValue = fixedCardH * effCardScale,
-                                            animationSpec = tween(180, easing = FerricEaseOut),
-                                            label = "scScaledCardH",
-                                        )
-                                        val scaledCorner = (cardCorner.value * effCardScale).coerceIn(8f, 24f).dp
-                                        val scaledInnerPad = (14f * effCardScale).coerceIn(8f, 15f).dp
-                                        val scaledArtSize = (38f * effCardScale).coerceIn(24f, 40f).dp
-                                        val scaledItemSpacing = (10f * effCardScale).coerceIn(5f, 11f).dp
+                                        // Keep layout dimensions fixed and apply cardScale via GPU graphicsLayer so dragging
+                                        // the Card Size slider runs at 120 FPS with zero relayout, text reflow, or shader flicker.
                                         val cardModifier = when (style) {
                                             ShareCardStyle.LIQUID_GLASS -> Modifier
-                                                .padding(top = cardTopPad, bottom = cardBottomPad)
-                                                .width(scaledCardW)
-                                                .height(scaledCardH)
+                                                .fillMaxSize()
                                                 .shadow(
                                                     elevation = 14.dp,
-                                                    shape = RoundedCornerShape(scaledCorner),
+                                                    shape = RoundedCornerShape(cardCorner),
                                                     ambientColor = Color.Black.copy(alpha = 0.42f),
                                                     spotColor = Color.Black.copy(alpha = 0.52f),
                                                 )
                                                 .ferricLiquidGlass(
-                                                    cornerRadius = scaledCorner,
+                                                    cornerRadius = cardCorner,
                                                     blurRadius = 8.dp,
                                                     refractionHeight = 24.dp,
                                                     refractionAmount = 22.dp,
@@ -1061,17 +1073,15 @@ fun ShareCardSheet(
                                                     sharpDiagonals = false,
                                                 )
                                             ShareCardStyle.FROSTED -> Modifier
-                                                .padding(top = cardTopPad, bottom = cardBottomPad)
-                                                .width(scaledCardW)
-                                                .height(scaledCardH)
+                                                .fillMaxSize()
                                                 .shadow(
                                                     elevation = 14.dp,
-                                                    shape = RoundedCornerShape(scaledCorner),
+                                                    shape = RoundedCornerShape(cardCorner),
                                                     ambientColor = Color.Black.copy(alpha = 0.42f),
                                                     spotColor = Color.Black.copy(alpha = 0.50f),
                                                 )
                                                 .ferricLiquidGlass(
-                                                    cornerRadius = scaledCorner,
+                                                    cornerRadius = cardCorner,
                                                     blurRadius = 15.dp,
                                                     refractionHeight = 10.dp,
                                                     refractionAmount = 8.dp,
@@ -1083,19 +1093,15 @@ fun ShareCardSheet(
                                                     sharpDiagonals = false,
                                                 )
                                             ShareCardStyle.AMOLED -> Modifier
-                                                .padding(top = cardTopPad, bottom = cardBottomPad)
-                                                .width(scaledCardW)
-                                                .height(scaledCardH)
-                                                .clip(RoundedCornerShape(scaledCorner))
+                                                .fillMaxSize()
+                                                .clip(RoundedCornerShape(cardCorner))
                                                 .background(Color(0xFF0C0C10))
-                                                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(scaledCorner))
+                                                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(cardCorner))
                                             ShareCardStyle.ADAPTIVE_GRADIENT -> Modifier
-                                                .padding(top = cardTopPad, bottom = cardBottomPad)
-                                                .width(scaledCardW)
-                                                .height(scaledCardH)
-                                                .clip(RoundedCornerShape(scaledCorner))
+                                                .fillMaxSize()
+                                                .clip(RoundedCornerShape(cardCorner))
                                                 .background(Color.Black.copy(alpha = 0.44f))
-                                                .border(1.dp, Color.White.copy(alpha = 0.26f), RoundedCornerShape(scaledCorner))
+                                                .border(1.dp, Color.White.copy(alpha = 0.26f), RoundedCornerShape(cardCorner))
                                         }
 
                                         val glassTextShadow = if (usesOpticalGlass) {
@@ -1108,21 +1114,53 @@ fun ShareCardSheet(
                                             null
                                         }
 
+                                        val tiltMag = kotlin.math.hypot(cardTiltXDeg.toDouble(), cardTiltYDeg.toDouble()).toFloat()
+                                        Box(
+                                            modifier = Modifier
+                                                .padding(top = cardTopPad, bottom = cardBottomPad)
+                                                .width(baseCardW)
+                                                .height(fixedCardH)
+                                                .graphicsLayer {
+                                                    cameraDistance = 12f * density.density
+                                                    scaleX = effCardScale
+                                                    scaleY = effCardScale
+                                                    rotationY = cardTiltYDeg
+                                                    rotationX = cardTiltXDeg
+                                                    rotationZ = cardRotationDeg
+                                                },
+                                        ) {
+                                        if (tiltMag >= 1.5f) {
+                                            val edgeScale = (tiltMag / 26f).coerceIn(0f, 1f)
+                                            val rimDx = ((-cardTiltYDeg / 28f).coerceIn(-1f, 1f) * (4.5f * edgeScale)).dp
+                                            val rimDy = ((cardTiltXDeg / 24f).coerceIn(-1f, 1f) * (4.5f * edgeScale)).dp
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .offset(x = rimDx, y = rimDy)
+                                                    .clip(RoundedCornerShape(cardCorner))
+                                                    .background(Color(0xFF0A0E18).copy(alpha = 0.28f * edgeScale))
+                                                    .border(
+                                                        1.1.dp,
+                                                        Color(0xFFE4F0FF).copy(alpha = 0.42f * edgeScale),
+                                                        RoundedCornerShape(cardCorner),
+                                                    ),
+                                            )
+                                        }
                                         Box(modifier = cardModifier) {
                                             Column(
                                                 modifier = Modifier
                                                     .fillMaxSize()
-                                                    .padding(scaledInnerPad),
-                                                verticalArrangement = Arrangement.spacedBy(scaledItemSpacing),
+                                                    .padding(14.dp),
+                                                verticalArrangement = Arrangement.spacedBy(10.dp),
                                             ) {
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    ArtworkThumb(url = track.thumbnailUrl, size = scaledArtSize, cornerRadius = (8f * effCardScale).coerceIn(5f, 9f).dp)
-                                                    Spacer(Modifier.width((9f * effCardScale).coerceIn(5f, 10f).dp))
+                                                    ArtworkThumb(url = track.thumbnailUrl, size = 38.dp, cornerRadius = 8.dp)
+                                                    Spacer(Modifier.width(9.dp))
                                                     Column(modifier = Modifier.weight(1f)) {
                                                         Text(
                                                             text = track.title,
                                                             style = MaterialTheme.typography.titleSmall.copy(shadow = glassTextShadow),
-                                                            fontSize = (13f * effCardScale).coerceIn(9.5f, 14f).sp,
+                                                            fontSize = 13.sp,
                                                             fontWeight = FontWeight.Bold,
                                                             color = Color.White,
                                                             maxLines = 1,
@@ -1131,7 +1169,7 @@ fun ShareCardSheet(
                                                         Text(
                                                             text = track.artist,
                                                             style = MaterialTheme.typography.labelSmall.copy(shadow = glassTextShadow),
-                                                            fontSize = (11f * effCardScale).coerceIn(8f, 12f).sp,
+                                                            fontSize = 11.sp,
                                                             color = Color(0xFFDCE1EC),
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis,
@@ -1148,7 +1186,7 @@ fun ShareCardSheet(
                                                             totalChars > 110 -> 13f
                                                             else -> 14.5f
                                                         }
-                                                        val photoFontSize = (basePhotoSp * effCardScale).coerceIn(8.5f, 16f).sp
+                                                        val photoFontSize = basePhotoSp.sp
                                                         Box(
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
@@ -1158,14 +1196,14 @@ fun ShareCardSheet(
                                                             Column(
                                                                 modifier = Modifier.fillMaxWidth(),
                                                                 horizontalAlignment = if (centerAlignLyrics) Alignment.CenterHorizontally else Alignment.Start,
-                                                                verticalArrangement = Arrangement.spacedBy((6f * effCardScale).coerceIn(3f, 7f).dp),
+                                                                verticalArrangement = Arrangement.spacedBy(6.dp),
                                                             ) {
                                                                 previewLines.forEach { line ->
                                                                     Text(
                                                                         text = line,
                                                                         style = MaterialTheme.typography.titleMedium.copy(shadow = glassTextShadow),
                                                                         fontSize = photoFontSize,
-                                                                        lineHeight = (photoFontSize.value + 3.5f * effCardScale).sp,
+                                                                        lineHeight = (basePhotoSp + 3.5f).sp,
                                                                         fontWeight = FontWeight.Bold,
                                                                         textAlign = if (centerAlignLyrics) TextAlign.Center else TextAlign.Start,
                                                                         color = Color.White,
@@ -1191,7 +1229,7 @@ fun ShareCardSheet(
                                                                 currentPosMs = photoPosMs,
                                                                 totalDurationMs = photoDurMs,
                                                                 isPlaying = state.isPlaying,
-                                                                cardScale = effCardScale,
+                                                                cardScale = 1f,
                                                             )
                                                         }
                                                     }
@@ -1204,11 +1242,30 @@ fun ShareCardSheet(
                                                         showPlayerControls = effectiveVideoLayout == ShareVideoLayout.PLAYER_LYRICS,
                                                         totalTrackDurMs = track.durationMs.toLong().coerceAtLeast((videoStartMs + videoDurationSec * 1_000L).coerceAtLeast(15_000L)),
                                                         videoPreviewPlaying = videoPreviewPlaying,
-                                                        cardScale = effCardScale,
+                                                        cardScale = 1f,
                                                         modifier = Modifier.fillMaxSize(),
                                                     )
                                                 }
                                             }
+                                            if (tiltMag >= 1.2f) {
+                                                val glareIntensity = (tiltMag / 26f).coerceIn(0.18f, 1f)
+                                                val shiftFrac = (0.5f + cardTiltYDeg / 56f - cardTiltXDeg / 64f).coerceIn(0.14f, 0.86f)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .clip(RoundedCornerShape(cardCorner))
+                                                        .background(
+                                                            Brush.linearGradient(
+                                                                colorStops = arrayOf(
+                                                                    (shiftFrac - 0.34f).coerceIn(0f, 0.88f) to Color.Transparent,
+                                                                    shiftFrac to Color.White.copy(alpha = 0.26f * glareIntensity),
+                                                                    (shiftFrac + 0.34f).coerceIn(0.12f, 1f) to Color.Transparent,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                )
+                                            }
+                                        }
                                         }
                                     }
 
@@ -1339,18 +1396,7 @@ fun ShareCardSheet(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     items(PosterParticleEffect.entries, key = { it.name }) { fx ->
-                                        val fxIcon = when (fx) {
-                                            PosterParticleEffect.NONE -> Icons.Rounded.Block
-                                            PosterParticleEffect.STARDUST -> Icons.Rounded.FilterFrames
-                                            PosterParticleEffect.FILM_GRAIN -> Icons.Rounded.CameraRoll
-                                            PosterParticleEffect.LIGHT_LEAKS -> Icons.Rounded.WbSunny
-                                            PosterParticleEffect.PRISM_SHARDS -> Icons.Rounded.Diamond
-                                            PosterParticleEffect.NEON_BEAMS -> Icons.Rounded.AspectRatio
-                                            PosterParticleEffect.AURORA_BOKEH -> Icons.Rounded.LensBlur
-                                            PosterParticleEffect.HEARTS -> Icons.Rounded.Album
-                                            PosterParticleEffect.EMBERS -> Icons.Rounded.CropFree
-                                            PosterParticleEffect.CONFETTI -> Icons.Rounded.GridOn
-                                        }
+                                        val fxIcon = fx.studioIcon()
                                         val active = frameOverlay == fx
                                         val onAcc = if (palette.accent.luminance() > 0.45f) Color.Black else Color.White
                                         Row(
@@ -1468,16 +1514,25 @@ fun ShareCardSheet(
                                     )
                                 }
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    if (abs(cardScale - 1f) > 0.01f) {
+                                    val hasCardTransform = abs(cardScale - 1f) > 0.01f ||
+                                        abs(cardTiltYDeg) > 0.5f ||
+                                        abs(cardTiltXDeg) > 0.5f ||
+                                        abs(cardRotationDeg) > 0.5f
+                                    if (hasCardTransform) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.End,
                                         ) {
                                             SharePillOption(
-                                                label = "Reset Card Size",
+                                                label = "Reset 3D & Size",
                                                 selected = false,
-                                                onClick = { cardScale = 1f },
-                                                modifier = Modifier.width(126.dp),
+                                                onClick = {
+                                                    cardScale = 1f
+                                                    cardTiltYDeg = 0f
+                                                    cardTiltXDeg = 0f
+                                                    cardRotationDeg = 0f
+                                                },
+                                                modifier = Modifier.width(136.dp),
                                             )
                                         }
                                     }
@@ -1487,6 +1542,27 @@ fun ShareCardSheet(
                                         value = cardScale,
                                         valueRange = 0.65f..1.05f,
                                         onValueChange = { cardScale = it },
+                                    )
+                                    BackdropSliderRow(
+                                        label = "3D Tilt Horizontal",
+                                        percentText = "${cardTiltYDeg.roundToInt()}°",
+                                        value = cardTiltYDeg,
+                                        valueRange = -28f..28f,
+                                        onValueChange = { cardTiltYDeg = it },
+                                    )
+                                    BackdropSliderRow(
+                                        label = "3D Tilt Vertical",
+                                        percentText = "${cardTiltXDeg.roundToInt()}°",
+                                        value = cardTiltXDeg,
+                                        valueRange = -22f..22f,
+                                        onValueChange = { cardTiltXDeg = it },
+                                    )
+                                    BackdropSliderRow(
+                                        label = "Rotate",
+                                        percentText = "${cardRotationDeg.roundToInt()}°",
+                                        value = cardRotationDeg,
+                                        valueRange = -20f..20f,
+                                        onValueChange = { cardRotationDeg = it },
                                     )
                                 }
                             }
@@ -1788,6 +1864,9 @@ fun ShareCardSheet(
                                                 bgOffsetY = bgOffsetY,
                                                 bgScale = bgScale,
                                                 cardScale = cardScale,
+                                                cardTiltXDeg = cardTiltXDeg,
+                                                cardTiltYDeg = cardTiltYDeg,
+                                                cardRotationDeg = cardRotationDeg,
                                                 frameOverlay = frameOverlay,
                                                 overlayIntensity = overlayIntensity,
                                                 centerAlignLyrics = centerAlignLyrics,
@@ -1849,6 +1928,9 @@ fun ShareCardSheet(
                                                     bgOffsetY = bgOffsetY,
                                                     bgScale = bgScale,
                                                     cardScale = cardScale,
+                                                    cardTiltXDeg = cardTiltXDeg,
+                                                    cardTiltYDeg = cardTiltYDeg,
+                                                    cardRotationDeg = cardRotationDeg,
                                                     frameOverlay = frameOverlay,
                                                     overlayIntensity = overlayIntensity,
                                                     centerAlignLyrics = centerAlignLyrics,
@@ -1936,6 +2018,9 @@ fun ShareCardSheet(
                                                 bgOffsetY = bgOffsetY,
                                                 bgScale = bgScale,
                                                 cardScale = cardScale,
+                                                cardTiltXDeg = cardTiltXDeg,
+                                                cardTiltYDeg = cardTiltYDeg,
+                                                cardRotationDeg = cardRotationDeg,
                                                 frameOverlay = frameOverlay,
                                                 overlayIntensity = overlayIntensity,
                                                 onProgress = { p ->
@@ -1966,6 +2051,9 @@ fun ShareCardSheet(
                                                 bgOffsetY = bgOffsetY,
                                                 bgScale = bgScale,
                                                 cardScale = cardScale,
+                                                cardTiltXDeg = cardTiltXDeg,
+                                                cardTiltYDeg = cardTiltYDeg,
+                                                cardRotationDeg = cardRotationDeg,
                                                 frameOverlay = frameOverlay,
                                                 overlayIntensity = overlayIntensity,
                                                 onProgress = { p ->

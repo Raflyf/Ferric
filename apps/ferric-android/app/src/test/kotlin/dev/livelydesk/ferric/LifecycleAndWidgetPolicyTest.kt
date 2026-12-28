@@ -585,7 +585,21 @@ class LifecycleAndWidgetPolicyTest {
 
     @Test
     fun posterParticleAndCutoutEffectEnumsExposeExpectedLabels() {
-        assertEquals(10, PosterParticleEffect.entries.size)
+        assertEquals(15, PosterParticleEffect.entries.size)
+        assertEquals("Stars", PosterParticleEffect.STARDUST.label)
+        assertEquals("Hearts", PosterParticleEffect.HEARTS.label)
+        assertEquals("Embers", PosterParticleEffect.EMBERS.label)
+        assertEquals("Bokeh", PosterParticleEffect.AURORA_BOKEH.label)
+        assertEquals("Leaks", PosterParticleEffect.LIGHT_LEAKS.label)
+        assertEquals("Prism", PosterParticleEffect.PRISM_SHARDS.label)
+        assertEquals("Grain", PosterParticleEffect.FILM_GRAIN.label)
+        assertEquals("Beams", PosterParticleEffect.NEON_BEAMS.label)
+        assertEquals("Confetti", PosterParticleEffect.CONFETTI.label)
+        assertEquals("Gallery", PosterParticleEffect.GALLERY_MAT.label)
+        assertEquals("35mm Film", PosterParticleEffect.FILM_35MM.label)
+        assertEquals("Vinyl", PosterParticleEffect.VINYL_PRESS.label)
+        assertEquals("Instant", PosterParticleEffect.INSTANT_MOUNT.label)
+        assertEquals("Swiss Grid", PosterParticleEffect.SWISS_GRID.label)
         assertEquals(6, SubjectCutoutEffect.entries.size)
         assertEquals(4, ShareCardStyle.entries.size)
         assertEquals(4, CollageCardVariant.entries.size)

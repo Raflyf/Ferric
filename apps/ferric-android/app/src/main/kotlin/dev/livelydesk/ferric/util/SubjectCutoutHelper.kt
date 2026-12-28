@@ -32,6 +32,7 @@ import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -72,12 +73,25 @@ data class SubjectCutoutResult(
  *    and foreground color defringing for clean hair/shoulder mattes without halos.
  */
 object SubjectCutoutHelper {
+    private val mlKitMutex = Mutex()
+
     internal data class MaskGrid(
         val width: Int,
         val height: Int,
         val alpha: FloatArray,
         val source: SubjectCutoutSource,
     )
+
+    internal data class RawSubjectExtraction(
+        val croppedWidth: Int,
+        val croppedHeight: Int,
+        val workW: Int,
+        val workH: Int,
+        val workPixels: IntArray,
+        val rawMask: MaskGrid,
+    )
+
+    private fun align16(value: Int): Int = ((value + 8) and 15.inv()).coerceAtLeast(64)
 
     suspend fun extractSubjectCutout(
         context: Context,
@@ -119,32 +133,31 @@ object SubjectCutoutHelper {
         }
     }
 
-    private suspend fun extractSubjectCutoutUnsafe(
+    internal suspend fun extractRawSubjectMask(
         context: Context,
         croppedBackdrop: Bitmap,
-        darkenFraction: Float,
-        mode: SubjectDetectionMode,
-        sensitivity: Float,
-        onStatus: ((String) -> Unit)?,
-    ): SubjectCutoutResult? = withContext(Dispatchers.Default) {
-        if (croppedBackdrop.isRecycled) return@withContext null
-        val srcW = croppedBackdrop.width.coerceAtLeast(1)
-        val srcH = croppedBackdrop.height.coerceAtLeast(1)
-        val maxSegDim = if (Runtime.getRuntime().maxMemory() <= 256L * 1024L * 1024L) 720 else 960
-        val scale = if (maxOf(srcW, srcH) > maxSegDim) {
-            maxSegDim.toFloat() / maxOf(srcW, srcH).toFloat()
-        } else {
-            1f
-        }
-        val workW = (srcW * scale).roundToInt().coerceAtLeast(64)
-        val workH = (srcH * scale).roundToInt().coerceAtLeast(64)
-        val workBmp = if (workW != srcW || workH != srcH) {
-            Bitmap.createScaledBitmap(croppedBackdrop, workW, workH, true)
-        } else {
-            croppedBackdrop
-        }
-
+        mode: SubjectDetectionMode = SubjectDetectionMode.FULL_SUBJECT,
+        onStatus: ((String) -> Unit)? = null,
+    ): RawSubjectExtraction? = withContext(Dispatchers.Default) {
         try {
+            if (croppedBackdrop.isRecycled) return@withContext null
+            val srcW = croppedBackdrop.width.coerceAtLeast(1)
+            val srcH = croppedBackdrop.height.coerceAtLeast(1)
+            // Keep dimensions <= 768px and strictly 16-pixel aligned so MediaPipe's native
+            // drishti_gl_runn shader/TFLite buffers never overrun row strides on ARM64 GPUs.
+            val maxSegDim = 768
+            val scale = if (maxOf(srcW, srcH) > maxSegDim) {
+                maxSegDim.toFloat() / maxOf(srcW, srcH).toFloat()
+            } else {
+                1f
+            }
+            val workW = align16((srcW * scale).roundToInt())
+            val workH = align16((srcH * scale).roundToInt())
+            val workBmp = if (workW != srcW || workH != srcH) {
+                Bitmap.createScaledBitmap(croppedBackdrop, workW, workH, true)
+            } else {
+                croppedBackdrop.copy(Bitmap.Config.ARGB_8888, false) ?: croppedBackdrop
+            }
             val workPixels = IntArray(workW * workH)
             workBmp.getPixels(workPixels, 0, workW, 0, 0, workW, workH)
 
@@ -163,121 +176,164 @@ object SubjectCutoutHelper {
                 grid = extractOfflineSaliencyMask(workPixels, workW, workH, mode)
             }
             val resolvedGrid = grid ?: return@withContext null
-
-            val refinedMask = refineMaskGrid(
-                width = resolvedGrid.width,
-                height = resolvedGrid.height,
-                rawAlpha = resolvedGrid.alpha,
-                sensitivity = sensitivity,
+            RawSubjectExtraction(
+                croppedWidth = srcW,
+                croppedHeight = srcH,
+                workW = workW,
+                workH = workH,
+                workPixels = workPixels,
+                rawMask = resolvedGrid,
             )
-            val guidedMask = if (resolvedGrid.width == workW && resolvedGrid.height == workH) {
-                guidedEdgeRefine(workPixels, refinedMask, workW, workH)
-            } else {
-                refinedMask
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
-            // Adaptive ramp driven by user sensitivity (default 0.58 => smoothstep 0.30..0.72)
-            val lowEdge = (0.48f - sensitivity * 0.28f).coerceIn(0.18f, 0.48f)
-            val highEdge = (lowEdge + 0.36f + (1f - sensitivity) * 0.08f).coerceIn(lowEdge + 0.24f, 0.88f)
-            val fgCount = guidedMask.count { it >= lowEdge + 0.08f }
-            val fgRatio = fgCount.toFloat() / guidedMask.size.coerceAtLeast(1).toFloat()
-            if (fgRatio < 0.012f || fgRatio > 0.965f) {
-                return@withContext null
-            }
+    internal fun renderMatteFromRaw(
+        croppedBackdrop: Bitmap,
+        raw: RawSubjectExtraction,
+        darkenFraction: Float = 0f,
+        sensitivity: Float = 0.58f,
+    ): SubjectCutoutResult? {
+        if (croppedBackdrop.isRecycled) return null
+        val srcW = croppedBackdrop.width.coerceAtLeast(1)
+        val srcH = croppedBackdrop.height.coerceAtLeast(1)
+        val effSensitivity = sensitivity.coerceIn(0f, 1f)
+        val resolvedGrid = raw.rawMask
 
-            val outBmp = createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888)
-            val srcPixels = IntArray(srcW * srcH)
-            croppedBackdrop.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
-            val mw = resolvedGrid.width
-            val mh = resolvedGrid.height
-            val dimScale = (1f - darkenFraction.coerceIn(0f, 0.85f) * 0.40f).coerceIn(0.45f, 1f)
-            val outAlpha = FloatArray(srcW * srcH)
+        val refinedMask = refineMaskGrid(
+            width = resolvedGrid.width,
+            height = resolvedGrid.height,
+            rawAlpha = resolvedGrid.alpha,
+            sensitivity = effSensitivity,
+        )
+        val guidedMask = if (resolvedGrid.width == raw.workW && resolvedGrid.height == raw.workH) {
+            guidedEdgeRefine(raw.workPixels, refinedMask, raw.workW, raw.workH)
+        } else {
+            refinedMask
+        }
 
-            for (y in 0 until srcH) {
-                val fy = if (srcH <= 1) 0f else (y.toFloat() / (srcH - 1).toFloat()) * (mh - 1).toFloat()
-                val y0 = fy.toInt().coerceIn(0, mh - 1)
-                val y1 = (y0 + 1).coerceIn(0, mh - 1)
-                val wy = fy - y0
-                val rowOff = y * srcW
-                val mRow0 = y0 * mw
-                val mRow1 = y1 * mw
-                for (x in 0 until srcW) {
-                    val fx = if (srcW <= 1) 0f else (x.toFloat() / (srcW - 1).toFloat()) * (mw - 1).toFloat()
-                    val x0 = fx.toInt().coerceIn(0, mw - 1)
-                    val x1 = (x0 + 1).coerceIn(0, mw - 1)
-                    val wx = fx - x0
+        // Adaptive ramp driven by user sensitivity (default 0.58 => smoothstep 0.30..0.72)
+        val lowEdge = (0.48f - effSensitivity * 0.28f).coerceIn(0.18f, 0.48f)
+        val highEdge = (lowEdge + 0.36f + (1f - effSensitivity) * 0.08f).coerceIn(lowEdge + 0.24f, 0.88f)
+        val fgCount = guidedMask.count { it >= lowEdge + 0.08f }
+        val fgRatio = fgCount.toFloat() / guidedMask.size.coerceAtLeast(1).toFloat()
+        if (fgRatio < 0.012f || fgRatio > 0.965f) {
+            return null
+        }
 
-                    val a00 = guidedMask[mRow0 + x0]
-                    val a10 = guidedMask[mRow0 + x1]
-                    val a01 = guidedMask[mRow1 + x0]
-                    val a11 = guidedMask[mRow1 + x1]
-                    val rawConf = (a00 * (1f - wx) + a10 * wx) * (1f - wy) +
-                        (a01 * (1f - wx) + a11 * wx) * wy
-                    outAlpha[rowOff + x] = smoothstep(lowEdge, highEdge, rawConf)
-                }
-            }
+        val outBmp = createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888)
+        val srcPixels = IntArray(srcW * srcH)
+        croppedBackdrop.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
+        val mw = resolvedGrid.width
+        val mh = resolvedGrid.height
+        val dimScale = (1f - darkenFraction.coerceIn(0f, 0.85f) * 0.40f).coerceIn(0.45f, 1f)
+        val outAlpha = FloatArray(srcW * srcH)
 
-            // Foreground edge color decontamination (defringing): pull semi-transparent hair/clothing
-            // perimeter RGB toward adjacent solid interior pixels so bright skies leave zero white halo.
-            val finalPixels = IntArray(srcW * srcH)
-            for (y in 0 until srcH) {
-                val rowOff = y * srcW
-                for (x in 0 until srcW) {
-                    val idx = rowOff + x
-                    val aNorm = outAlpha[idx]
-                    if (aNorm <= 0.01f) {
-                        finalPixels[idx] = Color.TRANSPARENT
-                        continue
-                    }
-                    val px = srcPixels[idx]
-                    var r = ((px ushr 16) and 0xFF).toFloat()
-                    var g = ((px ushr 8) and 0xFF).toFloat()
-                    var b = (px and 0xFF).toFloat()
+        for (y in 0 until srcH) {
+            val fy = if (srcH <= 1) 0f else (y.toFloat() / (srcH - 1).toFloat()) * (mh - 1).toFloat()
+            val y0 = fy.toInt().coerceIn(0, mh - 1)
+            val y1 = (y0 + 1).coerceIn(0, mh - 1)
+            val wy = fy - y0
+            val rowOff = y * srcW
+            val mRow0 = y0 * mw
+            val mRow1 = y1 * mw
+            for (x in 0 until srcW) {
+                val fx = if (srcW <= 1) 0f else (x.toFloat() / (srcW - 1).toFloat()) * (mw - 1).toFloat()
+                val x0 = fx.toInt().coerceIn(0, mw - 1)
+                val x1 = (x0 + 1).coerceIn(0, mw - 1)
+                val wx = fx - x0
 
-                    if (aNorm < 0.88f) {
-                        var bestA = aNorm
-                        var bestPx = px
-                        val step = if (srcW >= 640) 2 else 1
-                        for (dy in -1..1) {
-                            val ny = (y + dy * step).coerceIn(0, srcH - 1)
-                            val nRow = ny * srcW
-                            for (dx in -1..1) {
-                                if (dx == 0 && dy == 0) continue
-                                val nx = (x + dx * step).coerceIn(0, srcW - 1)
-                                val na = outAlpha[nRow + nx]
-                                if (na > bestA) {
-                                    bestA = na
-                                    bestPx = srcPixels[nRow + nx]
-                                }
-                            }
-                        }
-                        if (bestA > aNorm + 0.14f) {
-                            val blend = ((1f - aNorm) * 0.52f).coerceIn(0f, 0.48f)
-                            r = r * (1f - blend) + ((bestPx ushr 16) and 0xFF) * blend
-                            g = g * (1f - blend) + ((bestPx ushr 8) and 0xFF) * blend
-                            b = b * (1f - blend) + (bestPx and 0xFF) * blend
-                        }
-                    }
-
-                    val aOut = (aNorm * 255f).roundToInt().coerceIn(0, 255)
-                    val rOut = (r * dimScale).roundToInt().coerceIn(0, 255)
-                    val gOut = (g * dimScale).roundToInt().coerceIn(0, 255)
-                    val bOut = (b * dimScale).roundToInt().coerceIn(0, 255)
-                    finalPixels[idx] = (aOut shl 24) or (rOut shl 16) or (gOut shl 8) or bOut
-                }
-            }
-
-            outBmp.setPixels(finalPixels, 0, srcW, 0, 0, srcW, srcH)
-            SubjectCutoutResult(
-                bitmap = outBmp,
-                source = resolvedGrid.source,
-                coverageRatio = fgRatio,
-            )
-        } finally {
-            if (workBmp !== croppedBackdrop) {
-                workBmp.recycle()
+                val a00 = guidedMask[mRow0 + x0]
+                val a10 = guidedMask[mRow0 + x1]
+                val a01 = guidedMask[mRow1 + x0]
+                val a11 = guidedMask[mRow1 + x1]
+                val rawConf = (a00 * (1f - wx) + a10 * wx) * (1f - wy) +
+                    (a01 * (1f - wx) + a11 * wx) * wy
+                outAlpha[rowOff + x] = smoothstep(lowEdge, highEdge, rawConf)
             }
         }
+
+        // Foreground edge color decontamination (defringing): pull semi-transparent hair/clothing
+        // perimeter RGB toward adjacent solid interior pixels so bright skies leave zero white halo.
+        val finalPixels = IntArray(srcW * srcH)
+        for (y in 0 until srcH) {
+            val rowOff = y * srcW
+            for (x in 0 until srcW) {
+                val idx = rowOff + x
+                val aNorm = outAlpha[idx]
+                if (aNorm <= 0.01f) {
+                    finalPixels[idx] = Color.TRANSPARENT
+                    continue
+                }
+                val px = srcPixels[idx]
+                var r = ((px ushr 16) and 0xFF).toFloat()
+                var g = ((px ushr 8) and 0xFF).toFloat()
+                var b = (px and 0xFF).toFloat()
+
+                if (aNorm < 0.88f) {
+                    var bestA = aNorm
+                    var bestPx = px
+                    val step = if (srcW >= 640) 2 else 1
+                    for (dy in -1..1) {
+                        val ny = (y + dy * step).coerceIn(0, srcH - 1)
+                        val nRow = ny * srcW
+                        for (dx in -1..1) {
+                            if (dx == 0 && dy == 0) continue
+                            val nx = (x + dx * step).coerceIn(0, srcW - 1)
+                            val na = outAlpha[nRow + nx]
+                            if (na > bestA) {
+                                bestA = na
+                                bestPx = srcPixels[nRow + nx]
+                            }
+                        }
+                    }
+                    if (bestA > aNorm + 0.14f) {
+                        val blend = ((1f - aNorm) * 0.52f).coerceIn(0f, 0.48f)
+                        r = r * (1f - blend) + ((bestPx ushr 16) and 0xFF) * blend
+                        g = g * (1f - blend) + ((bestPx ushr 8) and 0xFF) * blend
+                        b = b * (1f - blend) + (bestPx and 0xFF) * blend
+                    }
+                }
+
+                val aOut = (aNorm * 255f).roundToInt().coerceIn(0, 255)
+                val rOut = (r * dimScale).roundToInt().coerceIn(0, 255)
+                val gOut = (g * dimScale).roundToInt().coerceIn(0, 255)
+                val bOut = (b * dimScale).roundToInt().coerceIn(0, 255)
+                finalPixels[idx] = (aOut shl 24) or (rOut shl 16) or (gOut shl 8) or bOut
+            }
+        }
+
+        outBmp.setPixels(finalPixels, 0, srcW, 0, 0, srcW, srcH)
+        return SubjectCutoutResult(
+            bitmap = outBmp,
+            source = resolvedGrid.source,
+            coverageRatio = fgRatio,
+        )
+    }
+
+    private suspend fun extractSubjectCutoutUnsafe(
+        context: Context,
+        croppedBackdrop: Bitmap,
+        darkenFraction: Float,
+        mode: SubjectDetectionMode,
+        sensitivity: Float,
+        onStatus: ((String) -> Unit)?,
+    ): SubjectCutoutResult? = withContext(Dispatchers.Default) {
+        val raw = extractRawSubjectMask(
+            context = context,
+            croppedBackdrop = croppedBackdrop,
+            mode = mode,
+            onStatus = onStatus,
+        ) ?: return@withContext null
+        renderMatteFromRaw(
+            croppedBackdrop = croppedBackdrop,
+            raw = raw,
+            darkenFraction = darkenFraction,
+            sensitivity = sensitivity,
+        )
     }
 
     /** Center-crops [src] cleanly to exact `[targetW x targetH]` proportions before segmentation. */
@@ -324,15 +380,76 @@ object SubjectCutoutHelper {
         mode: SubjectDetectionMode,
         onStatus: ((String) -> Unit)?,
     ): MaskGrid? {
-        var segmenter: SubjectSegmenter? = null
-        val closed = java.util.concurrent.atomic.AtomicBoolean(false)
-        var deferredCloseOnComplete = false
-        val releaseSegmenter = {
-            if (closed.compareAndSet(false, true)) {
-                runCatching { segmenter?.close() }
-            }
+        // Each ML Kit pass runs inside its own isolated, mutex-serialized SubjectSegmenter
+        // lifecycle without ever manually recycling Bitmaps passed to MediaPipe's AndroidPacketCreator.
+        val primaryMask = runIsolatedMlKitPass(
+            context = context,
+            bmp = workBmp,
+            mode = mode,
+            source = SubjectCutoutSource.MLKIT,
+            ensureInstalled = true,
+            onStatus = onStatus,
+        )
+
+        val stats = computeLumaStats(workPixels)
+        val primaryRatio = primaryMask?.let { maskCoverage(it.alpha, 0.38f) } ?: 0f
+        val needsEnhancedPass = primaryMask == null ||
+            primaryRatio < 0.03f ||
+            primaryRatio > 0.94f ||
+            (primaryRatio < 0.22f && (stats.mean < 0.34f || stats.contrast < 0.16f))
+
+        if (!needsEnhancedPass) {
+            return primaryMask
         }
 
+        onStatus?.invoke("Enhancing low-contrast edges...")
+        val enhancedBmp = buildContrastEnhancedCopy(workPixels, workBmp.width, workBmp.height, stats)
+        val enhancedMask = runIsolatedMlKitPass(
+            context = context,
+            bmp = enhancedBmp,
+            mode = mode,
+            source = SubjectCutoutSource.MLKIT_ENHANCED,
+            ensureInstalled = false,
+            onStatus = null,
+        )
+        if (enhancedMask == null) return primaryMask
+        val enhancedRatio = maskCoverage(enhancedMask.alpha, 0.38f)
+        if (primaryMask == null || primaryRatio < 0.02f) {
+            return if (enhancedRatio in 0.015f..0.95f) enhancedMask else null
+        }
+        if (enhancedRatio in 0.02f..0.88f && enhancedRatio > primaryRatio * 1.12f) {
+            val fused = FloatArray(primaryMask.alpha.size) { i ->
+                max(primaryMask.alpha[i], enhancedMask.alpha[i] * 0.96f)
+            }
+            return MaskGrid(
+                width = primaryMask.width,
+                height = primaryMask.height,
+                alpha = fused,
+                source = SubjectCutoutSource.MLKIT_ENHANCED,
+            )
+        }
+        return primaryMask
+    }
+
+    private suspend fun runIsolatedMlKitPass(
+        context: Context,
+        bmp: Bitmap,
+        mode: SubjectDetectionMode,
+        source: SubjectCutoutSource,
+        ensureInstalled: Boolean,
+        onStatus: ((String) -> Unit)?,
+    ): MaskGrid? {
+        // Private software ARGB_8888 copy owned exclusively by this ML Kit pass.
+        // Do NOT call .recycle() manually on `mlCopy`: MediaPipe's AndroidPacketCreator reads
+        // Bitmap.mNativePtr asynchronously on drishti_gl_runn; letting GC finalize prevents SEGV_ACCERR.
+        val mlCopy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+        val w = mlCopy.width
+        val h = mlCopy.height
+        val count = w * h
+
+        mlKitMutex.lock()
+        var unlockHandledByCallback = false
+        var client: SubjectSegmenter? = null
         return try {
             val subjectResultOpts = SubjectSegmenterOptions.SubjectResultOptions.Builder()
                 .enableConfidenceMask()
@@ -341,71 +458,55 @@ object SubjectCutoutHelper {
                 .enableForegroundConfidenceMask()
                 .enableMultipleSubjects(subjectResultOpts)
                 .build()
-            val client = SubjectSegmentation.getClient(options)
-            segmenter = client
+            val segmenter = SubjectSegmentation.getClient(options)
+            client = segmenter
 
-            // Proactively ensure the dynamic Google Play Services model is ready before inference
-            // instead of silently failing on the very first run.
-            ensureModuleInstalled(context, client, onStatus)
-
-            val (primaryMask, deferred1) = runSingleMlKitPass(client, workBmp, mode, SubjectCutoutSource.MLKIT)
-            if (deferred1) {
-                deferredCloseOnComplete = true
-                return null
+            if (ensureInstalled) {
+                ensureModuleInstalled(context, segmenter, onStatus)
             }
 
-            val stats = computeLumaStats(workPixels)
-            val primaryRatio = primaryMask?.let { maskCoverage(it.alpha, 0.38f) } ?: 0f
-            val needsEnhancedPass = primaryMask == null ||
-                primaryRatio < 0.035f ||
-                primaryRatio > 0.94f ||
-                (primaryRatio < 0.24f && (stats.mean < 0.34f || stats.contrast < 0.16f))
-
-            if (!needsEnhancedPass) {
-                return primaryMask
+            val input = InputImage.fromBitmap(mlCopy, 0)
+            val task = segmenter.process(input)
+            val result = try {
+                task.awaitTask()
+            } catch (e: CancellationException) {
+                // Keep the mutex held and segmenter open until drishti_gl_runn settles!
+                unlockHandledByCallback = true
+                task.addOnCompleteListener {
+                    runCatching { segmenter.close() }
+                    mlKitMutex.unlock()
+                }
+                throw e
             }
 
-            onStatus?.invoke("Enhancing low-contrast edges...")
-            val enhancedBmp = buildContrastEnhancedCopy(workPixels, workBmp.width, workBmp.height, stats)
-            try {
-                val (enhancedMask, deferred2) = runSingleMlKitPass(
-                    client = client,
-                    bmp = enhancedBmp,
-                    mode = mode,
-                    source = SubjectCutoutSource.MLKIT_ENHANCED,
-                )
-                if (deferred2) {
-                    deferredCloseOnComplete = true
-                    return primaryMask
+            val fgAlpha = result.foregroundConfidenceMask?.let { buf ->
+                buf.rewind()
+                val arr = FloatArray(count)
+                val lim = minOf(count, buf.remaining())
+                for (i in 0 until lim) {
+                    arr[i] = buf.get().coerceIn(0f, 1f)
                 }
-                if (enhancedMask == null) return primaryMask
-                val enhancedRatio = maskCoverage(enhancedMask.alpha, 0.38f)
-                if (primaryMask == null || primaryRatio < 0.02f) {
-                    return if (enhancedRatio in 0.015f..0.95f) enhancedMask else null
-                }
-                // If the enhanced pass recovered missing shadowed regions without blowing out the background, fuse!
-                if (enhancedRatio in 0.02f..0.88f && enhancedRatio > primaryRatio * 1.12f) {
-                    val fused = FloatArray(primaryMask.alpha.size) { i ->
-                        max(primaryMask.alpha[i], enhancedMask.alpha[i] * 0.96f)
-                    }
-                    return MaskGrid(
-                        width = primaryMask.width,
-                        height = primaryMask.height,
-                        alpha = fused,
-                        source = SubjectCutoutSource.MLKIT_ENHANCED,
-                    )
-                }
-                return primaryMask
-            } finally {
-                enhancedBmp.recycle()
+                arr
             }
+
+            val fused = fuseMlKitMasks(
+                fgAlpha = fgAlpha,
+                subjects = result.subjects,
+                w = w,
+                h = h,
+                mode = mode,
+            )
+            runCatching { segmenter.close() }
+            client = null
+            fused?.let { MaskGrid(w, h, it, source) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
+            runCatching { client?.close() }
             null
         } finally {
-            if (!deferredCloseOnComplete) {
-                releaseSegmenter()
+            if (!unlockHandledByCallback) {
+                mlKitMutex.unlock()
             }
         }
     }
@@ -468,60 +569,6 @@ object SubjectCutoutHelper {
                         runCatching { installer.unregisterListener(statusListener) }
                         if (cont.isActive) cont.resume(false)
                     }
-            }
-        }
-    }
-
-    private suspend fun runSingleMlKitPass(
-        client: SubjectSegmenter,
-        bmp: Bitmap,
-        mode: SubjectDetectionMode,
-        source: SubjectCutoutSource,
-    ): Pair<MaskGrid?, Boolean> {
-        val copy = bmp.copy(Bitmap.Config.ARGB_8888, false) ?: return null to false
-        var deferred = false
-        return try {
-            val input = InputImage.fromBitmap(copy, 0)
-            val task = client.process(input)
-            val result = try {
-                task.awaitTask()
-            } catch (e: CancellationException) {
-                deferred = true
-                task.addOnCompleteListener {
-                    runCatching { copy.recycle() }
-                    runCatching { client.close() }
-                }
-                throw e
-            }
-            val w = bmp.width
-            val h = bmp.height
-            val count = w * h
-
-            val fgAlpha = result.foregroundConfidenceMask?.let { buf ->
-                buf.rewind()
-                val arr = FloatArray(count)
-                val lim = minOf(count, buf.remaining())
-                for (i in 0 until lim) {
-                    arr[i] = buf.get().coerceIn(0f, 1f)
-                }
-                arr
-            }
-
-            val fused = fuseMlKitMasks(
-                fgAlpha = fgAlpha,
-                subjects = result.subjects,
-                w = w,
-                h = h,
-                mode = mode,
-            )
-            (fused?.let { MaskGrid(w, h, it, source) }) to false
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            null to deferred
-        } finally {
-            if (!deferred) {
-                runCatching { copy.recycle() }
             }
         }
     }

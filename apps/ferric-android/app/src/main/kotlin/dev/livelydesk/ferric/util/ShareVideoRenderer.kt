@@ -41,6 +41,7 @@ import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -72,6 +73,9 @@ object ShareVideoRenderer {
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
         cardScale: Float = 1f,
+        cardTiltXDeg: Float = 0f,
+        cardTiltYDeg: Float = 0f,
+        cardRotationDeg: Float = 0f,
         frameOverlay: PosterParticleEffect = PosterParticleEffect.NONE,
         overlayIntensity: Float = 0.85f,
         audioWavFile: File,
@@ -98,6 +102,9 @@ object ShareVideoRenderer {
                 bgOffsetY = bgOffsetY,
                 bgScale = bgScale,
                 cardScale = cardScale,
+                cardTiltXDeg = cardTiltXDeg,
+                cardTiltYDeg = cardTiltYDeg,
+                cardRotationDeg = cardRotationDeg,
                 frameOverlay = frameOverlay,
                 overlayIntensity = overlayIntensity,
                 audioWavFile = audioWavFile,
@@ -135,6 +142,9 @@ object ShareVideoRenderer {
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
         cardScale: Float = 1f,
+        cardTiltXDeg: Float = 0f,
+        cardTiltYDeg: Float = 0f,
+        cardRotationDeg: Float = 0f,
         frameOverlay: PosterParticleEffect = PosterParticleEffect.NONE,
         overlayIntensity: Float = 0.85f,
         audioWavFile: File,
@@ -161,6 +171,9 @@ object ShareVideoRenderer {
                 bgOffsetY = bgOffsetY,
                 bgScale = bgScale,
                 cardScale = cardScale,
+                cardTiltXDeg = cardTiltXDeg,
+                cardTiltYDeg = cardTiltYDeg,
+                cardRotationDeg = cardRotationDeg,
                 frameOverlay = frameOverlay,
                 overlayIntensity = overlayIntensity,
                 audioWavFile = audioWavFile,
@@ -196,6 +209,9 @@ object ShareVideoRenderer {
         bgOffsetY: Float = 0f,
         bgScale: Float = 1f,
         cardScale: Float = 1f,
+        cardTiltXDeg: Float = 0f,
+        cardTiltYDeg: Float = 0f,
+        cardRotationDeg: Float = 0f,
         frameOverlay: PosterParticleEffect = PosterParticleEffect.NONE,
         overlayIntensity: Float = 0.85f,
         audioWavFile: File,
@@ -282,6 +298,20 @@ object ShareVideoRenderer {
         val corner = (if (isLiquid) 48f else 34f) * effCardScale
 
         // Pre-render the entire static stage once per export (eliminates per-frame Gaussian & shader math).
+        val has3dCardTransform = abs(cardTiltXDeg) > 0.05f || abs(cardTiltYDeg) > 0.05f || abs(cardRotationDeg) > 0.05f
+        val card3dMatrix = if (has3dCardTransform) {
+            ShareCardRenderer.build3dPerspectiveMatrix(
+                cx = rawCenterX,
+                cy = rawCenterY,
+                tiltXDeg = cardTiltXDeg,
+                tiltYDeg = cardTiltYDeg,
+                rotationDeg = cardRotationDeg,
+                cameraZ = -19f,
+            )
+        } else {
+            null
+        }
+
         val staticStage = createBitmap(w, h, Bitmap.Config.ARGB_8888)
         try {
             var artBitmap: Bitmap? = null
@@ -311,20 +341,37 @@ object ShareVideoRenderer {
                     if (backdropBmp != null) {
                         staticCanvas.drawBitmap(backdropBmp, 0f, 0f, null)
                     }
-                    ShareCardRenderer.drawShareCardShell(
-                        canvas = staticCanvas,
-                        cardRect = scaledCardRect,
-                        corner = corner,
-                        style = style,
-                        backdropBmp = backdropBmp,
-                        shade = coverShade,
-                        sharpDiagonals = false,
-                    )
+                    staticCanvas.withSave {
+                        if (card3dMatrix != null) {
+                            concat(card3dMatrix)
+                            ShareCardRenderer.draw3dGlassExtrusionRim(
+                                canvas = this,
+                                rect = scaledCardRect,
+                                corner = corner,
+                                tiltXDeg = cardTiltXDeg,
+                                tiltYDeg = cardTiltYDeg,
+                                isLiquid = isLiquid,
+                            )
+                        }
+                        ShareCardRenderer.drawShareCardShell(
+                            canvas = this,
+                            cardRect = scaledCardRect,
+                            corner = corner,
+                            style = style,
+                            backdropBmp = backdropBmp,
+                            shade = coverShade,
+                            sharpDiagonals = false,
+                        )
+                        ShareCardRenderer.draw3dCardDynamicSpecular(this, scaledCardRect, corner, cardTiltXDeg, cardTiltYDeg)
+                    }
                 } finally {
                     backdropBmp?.recycle()
                 }
 
                 staticCanvas.save()
+                if (card3dMatrix != null) {
+                    staticCanvas.concat(card3dMatrix)
+                }
                 if (effCardScale != 1f) {
                     staticCanvas.scale(effCardScale, effCardScale, rawCenterX, rawCenterY)
                 }
@@ -408,6 +455,9 @@ object ShareVideoRenderer {
                     val timelinePosMs = startTimeMs + elapsedMs
                     frameCanvas.drawBitmap(staticStage, 0f, 0f, null)
                     frameCanvas.save()
+                    if (card3dMatrix != null) {
+                        frameCanvas.concat(card3dMatrix)
+                    }
                     if (effCardScale != 1f) {
                         frameCanvas.scale(effCardScale, effCardScale, rawCenterX, rawCenterY)
                     }

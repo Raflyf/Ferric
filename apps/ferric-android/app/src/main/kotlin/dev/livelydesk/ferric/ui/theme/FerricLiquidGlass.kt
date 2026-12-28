@@ -361,6 +361,7 @@ fun Modifier.ferricBackdropSource(
     freezeCapture: Boolean = false,
 ): Modifier =
     this
+        .graphicsLayer()
         .onGloballyPositioned { coords ->
             if (enabled) {
                 backdrop.sourceCoords = coords
@@ -482,7 +483,7 @@ float3 meniscusNormal(float d, float2 gradIn, float bw, float extr) {
     float t = clamp(d / safeBw, 0.0, 1.0);
     float u = 1.0 - t;
     float m = u * u * (2.0 - u);
-    float dhdd = (extr / safeBw) * m * u * (4.0 - 3.0 * u) / sqrt(max(1.0 - m * m, 0.04));
+    float dhdd = (extr / safeBw) * m * u * (4.0 - 3.0 * u) / sqrt(max(1.0 - m * m, 0.028));
     return normalize(float3(-dhdd * gradIn.x, -dhdd * gradIn.y, 1.0));
 }
 
@@ -501,9 +502,15 @@ half4 main(float2 coord) {
     float2 safeMin = max(float2(0.5), backdropBounds.xy);
     float2 safeMax = min(max(bufferSize - float2(0.5), float2(1.0)), max(backdropBounds.zw, safeMin + float2(1.0)));
 
+    // Smooth C-infinity isotropic convex lens magnification across the ENTIRE glass body so the
+    // center feels like genuine curved liquid crystal rather than flat transparent glass.
+    float refRad = max(min(halfSize.x, halfSize.y), 16.0);
+    float2 uDom = centered / (refRad * 1.40);
+    float2 domeOffset = -(uDom / (1.0 + 0.42 * dot(uDom, uDom))) * min(refRad * 0.24, 18.0);
+
     if (d >= bevelWidth) {
-        half4 flatS = content.eval(clamp(coord, safeMin, safeMax));
-        return half4(applyBrightGuard(flatS.rgb), flatS.a);
+        half4 domeS = content.eval(clamp(coord + domeOffset, safeMin, safeMax));
+        return half4(applyBrightGuard(domeS.rgb), domeS.a);
     }
 
     float3 n = meniscusNormal(d, gradIn, bevelWidth, extrusion);
@@ -511,7 +518,7 @@ half4 main(float2 coord) {
     float eta = 1.0 / 1.5;
     float3 refracted = refract(viewDir, n, eta);
 
-    float2 refOffset = refracted.xy * refractionStrength;
+    float2 refOffset = domeOffset + refracted.xy * refractionStrength;
     float2 abOffset = refracted.xy * chromaticAberration;
 
     half4 refrG = content.eval(clamp(coord + refOffset, safeMin, safeMax));
@@ -578,7 +585,7 @@ float3 meniscusNormal(float d, float2 gradIn, float bw, float extr) {
     float t = clamp(d / safeBw, 0.0, 1.0);
     float u = 1.0 - t;
     float m = u * u * (2.0 - u);
-    float dhdd = (extr / safeBw) * m * u * (4.0 - 3.0 * u) / sqrt(max(1.0 - m * m, 0.04));
+    float dhdd = (extr / safeBw) * m * u * (4.0 - 3.0 * u) / sqrt(max(1.0 - m * m, 0.028));
     return normalize(float3(-dhdd * gradIn.x, -dhdd * gradIn.y, 1.0));
 }
 
@@ -597,9 +604,15 @@ half4 main(float2 coord) {
     float2 safeMax = max(backdropSize - float2(1.0), float2(2.0));
     float2 screenCoord = cardOrigin + coord;
 
+    // Smooth C-infinity isotropic convex lens magnification across the ENTIRE glass body so the
+    // center feels like genuine curved liquid crystal rather than flat transparent glass.
+    float refRad = max(min(halfSize.x, halfSize.y), 16.0);
+    float2 uDom = centered / (refRad * 1.40);
+    float2 domeOffset = -(uDom / (1.0 + 0.42 * dot(uDom, uDom))) * min(refRad * 0.24, 18.0);
+
     if (d >= bevelWidth) {
-        half4 flatS = content.eval(clamp(screenCoord, safeMin, safeMax));
-        return half4(applyBrightGuard(flatS.rgb), flatS.a);
+        half4 domeS = content.eval(clamp(screenCoord + domeOffset, safeMin, safeMax));
+        return half4(applyBrightGuard(domeS.rgb), domeS.a);
     }
 
     float3 n = meniscusNormal(d, gradIn, bevelWidth, extrusion);
@@ -607,7 +620,7 @@ half4 main(float2 coord) {
     float eta = 1.0 / 1.5;
     float3 refracted = refract(viewDir, n, eta);
 
-    float2 refOffset = refracted.xy * refractionStrength;
+    float2 refOffset = domeOffset + refracted.xy * refractionStrength;
     float2 abOffset = refracted.xy * chromaticAberration;
 
     half4 refrG = content.eval(clamp(screenCoord + refOffset, safeMin, safeMax));
@@ -905,25 +918,20 @@ private object GlassApi33Bridge {
             brRadiusPx.coerceAtMost(minHalf),
             blRadiusPx.coerceAtMost(minHalf),
         )
-        // Crystal-clear iOS 26 / MaterialGlass curved optical bevel across ALL sizes:
-        // keeps the interior razor-sharp and undistorted while the sculpted outer bevel lip
-        // bends background light smoothly with refined, jewel-like dispersion (zero S-curve
-        // zigzag warping or wide cyan/yellow rainbow smudges).
+        // Crystal-clear achromatic iOS 26 / MaterialGlass convex optical bevel across ALL sizes:
+        // full-surface dome magnification + sculpted curved edge refraction with chromaticAberration=0
+        // for 100% pure crystal color fidelity (zero rainbow color fringe & 3x fewer bevel texture taps).
         val minDim = min(widthPx, heightPx)
-        val bevelPx = (refractionHeightPx * 0.72f).coerceIn(minDim * 0.10f, minHalf * 0.46f)
-        val extrusionPx = (bevelPx * 0.34f).coerceIn(3.5f, 14f)
-        val refStrengthPx = (refractionAmountPx * 0.56f).coerceIn(14f, 36f)
-        val aberrationPx = if (dispersion <= 0.01f) {
-            0f
-        } else {
-            (dispersion * 5.2f).coerceIn(1.5f, 6.0f)
-        }
+        val bevelPx = (refractionHeightPx * 0.95f).coerceIn(minDim * 0.16f, minHalf * 0.62f)
+        val extrusionPx = (bevelPx * 0.40f).coerceIn(4.5f, 16f)
+        val refStrengthPx = (refractionAmountPx * 0.90f).coerceIn(26f, 48f)
+        val aberrationPx = 0f
         shader.setFloatUniform("bevelWidth", bevelPx)
         shader.setFloatUniform("extrusion", extrusionPx)
         shader.setFloatUniform("refractionStrength", refStrengthPx)
         shader.setFloatUniform("chromaticAberration", aberrationPx)
-        shader.setFloatUniform("rimStrength", 0.62f)
-        shader.setFloatUniform("rimFloor", 0.16f)
+        shader.setFloatUniform("rimStrength", 0.70f)
+        shader.setFloatUniform("rimFloor", 0.15f)
         shader.setFloatUniform("brightGuard", brightGuard)
         val lensEffect = RenderEffect.createRuntimeShaderEffect(shader, "content")
         if (baseBlur != null) {
@@ -1017,10 +1025,10 @@ private object GlassApi33Bridge {
             val halfH = (heightPx * 0.5f).coerceAtLeast(1f)
             val minHalf = min(halfW, halfH)
             val minDim = min(widthPx, heightPx)
-            val bevelPx = (refractionHeightPx * 0.72f).coerceIn(minDim * 0.10f, minHalf * 0.46f)
-            val extrusionPx = (bevelPx * 0.34f).coerceIn(3.5f, 14f)
-            val refStrengthPx = (refractionAmountPx * 0.56f).coerceIn(14f, 36f)
-            val aberrationPx = if (dispersion <= 0.01f) 0f else (dispersion * 5.2f).coerceIn(1.5f, 6.0f)
+            val bevelPx = (refractionHeightPx * 0.95f).coerceIn(minDim * 0.16f, minHalf * 0.62f)
+            val extrusionPx = (bevelPx * 0.40f).coerceIn(4.5f, 16f)
+            val refStrengthPx = (refractionAmountPx * 0.90f).coerceIn(26f, 48f)
+            val aberrationPx = 0f
             shader.setFloatUniform("backdropSize", bgSize.width.toFloat(), bgSize.height.toFloat())
             shader.setFloatUniform("halfSize", halfW, halfH)
             shader.setFloatUniform(
@@ -1034,8 +1042,8 @@ private object GlassApi33Bridge {
             shader.setFloatUniform("extrusion", extrusionPx)
             shader.setFloatUniform("refractionStrength", refStrengthPx)
             shader.setFloatUniform("chromaticAberration", aberrationPx)
-            shader.setFloatUniform("rimStrength", 0.62f)
-            shader.setFloatUniform("rimFloor", 0.16f)
+            shader.setFloatUniform("rimStrength", 0.70f)
+            shader.setFloatUniform("rimFloor", 0.15f)
             shader.setFloatUniform("brightGuard", brightGuard)
         }
         shader.setFloatUniform("cardOrigin", dx, dy)
@@ -1052,10 +1060,10 @@ private object GlassApi33Bridge {
                 setFloatUniform("cornerRadii", 24f, 24f, 24f, 24f)
                 setFloatUniform("bevelWidth", 18f)
                 setFloatUniform("extrusion", 6f)
-                setFloatUniform("refractionStrength", 24f)
-                setFloatUniform("chromaticAberration", 4f)
-                setFloatUniform("rimStrength", 0.62f)
-                setFloatUniform("rimFloor", 0.16f)
+                setFloatUniform("refractionStrength", 48f)
+                setFloatUniform("chromaticAberration", 0f)
+                setFloatUniform("rimStrength", 0.70f)
+                setFloatUniform("rimFloor", 0.15f)
                 setFloatUniform("brightGuard", 0.36f)
             }
             RuntimeShader(REFRACTION_DISPERSION_AGSL).apply {
@@ -1066,11 +1074,11 @@ private object GlassApi33Bridge {
                 setFloatUniform("offset", -24f, -24f)
                 setFloatUniform("cornerRadii", 40f, 40f, 40f, 40f)
                 setFloatUniform("bevelWidth", 18f)
-                setFloatUniform("extrusion", 6f)
-                setFloatUniform("refractionStrength", 24f)
-                setFloatUniform("chromaticAberration", 4f)
-                setFloatUniform("rimStrength", 0.62f)
-                setFloatUniform("rimFloor", 0.16f)
+                setFloatUniform("extrusion", 8f)
+                setFloatUniform("refractionStrength", 48f)
+                setFloatUniform("chromaticAberration", 0f)
+                setFloatUniform("rimStrength", 0.70f)
+                setFloatUniform("rimFloor", 0.15f)
                 setFloatUniform("brightGuard", 0.42f)
             }
             RuntimeShader(SPECULAR_RIM_AGSL).apply {

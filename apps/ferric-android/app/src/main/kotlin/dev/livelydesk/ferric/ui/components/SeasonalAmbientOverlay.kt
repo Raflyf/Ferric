@@ -35,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -53,6 +54,7 @@ import java.util.Calendar
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -173,6 +175,18 @@ class SeasonalLedgeRegistry(
         var yOffsetProvider: (() -> Float)? = null
         var alphaProvider: (() -> Float)? = null
         var ownerToken: Any? = null
+        var snowBinsDirty: Boolean = true
+        var snowBinsDelta: Float = 0f
+        val snowCacheBmps = arrayOfNulls<Bitmap>(2)
+        val snowCacheCanvases = arrayOfNulls<AndroidCanvas>(2)
+        var snowCacheSlot: Int = 0
+        var snowCacheW: Int = 0
+        var snowCacheH: Int = 0
+        var snowCachePadX: Int = 0
+        var snowCachePadTop: Int = 0
+        var snowCacheCornerBucket: Int = -1
+        var snowCacheLight: Boolean = false
+        var snowCacheIntensityBucket: Int = -1
         val bins = FloatArray(LEDGE_BINS) { idx ->
             val u = idx.toFloat() / (LEDGE_BINS - 1).toFloat()
             (seedFill + 0.14f * sin(u * PI.toFloat() * 3.0f + id.hashCode() * 0.7f))
@@ -264,6 +278,8 @@ class SeasonalLedgeRegistry(
                 l.bins[b] = (initialFill + 0.14f * sin(u * PI.toFloat() * 3.0f + i * 1.9f))
                     .coerceIn(0.32f, MAX_LEDGE_BIN)
             }
+            l.snowBinsDirty = true
+            l.snowBinsDelta = 0f
         }
         for (i in 0 until MAX_BURST_PARTICLES) {
             burstLife[i] = 0f
@@ -283,6 +299,7 @@ class SeasonalLedgeRegistry(
                 ledge.bins[idx] = (ledge.bins[idx] + amount * w).coerceAtMost(MAX_LEDGE_BIN)
             }
         }
+        ledge.snowBinsDelta += amount
     }
 
     internal fun spawnBurst(
@@ -320,6 +337,8 @@ class SeasonalLedgeRegistry(
                 ledge.bins[idx] = (ledge.bins[idx] * (1f - 0.56f * falloff)).coerceAtLeast(0.24f)
             }
         }
+        ledge.snowBinsDirty = true
+        ledge.snowBinsDelta = 0f
         val baseSeed = touchRootX.toInt() xor (System.nanoTime().toInt() and 0xFFFF)
         val n = count.coerceIn(3, 10)
         val effTop = ledge.effectiveTopRootPx()
@@ -365,10 +384,15 @@ class SeasonalLedgeRegistry(
                 continue
             }
             l.visAlpha = (l.visAlpha + (1f - l.visAlpha) * fadeInSpeed).coerceIn(0f, 1f)
+            var grew = false
             for (b in 0 until LEDGE_BINS) {
                 if (l.bins[b] < MAX_LEDGE_BIN) {
                     l.bins[b] = (l.bins[b] + rate).coerceAtMost(MAX_LEDGE_BIN)
+                    grew = true
                 }
+            }
+            if (grew) {
+                l.snowBinsDelta += rate
             }
         }
     }
@@ -686,7 +710,7 @@ fun SeasonalAmbientOverlay(
                     powerSaveSkip = !powerSaveSkip
                     if (powerSaveSkip) return@withFrameNanos
                 }
-                val dtNanos = (now - lastNanos).coerceIn(1_000_000L, 64_000_000L)
+                val dtNanos = (now - lastNanos).coerceIn(1_000_000L, 33_333_333L)
                 lastNanos = now
                 val dt = (dtNanos / 1_000_000_000f) * latestSpeed
                 elapsedState[0] = (elapsedState[0] + dt) % 6283.18f
@@ -714,6 +738,7 @@ fun SeasonalAmbientOverlay(
     Canvas(
         modifier = modifier
             .fillMaxSize()
+            .graphicsLayer()
             .onGloballyPositioned { coords ->
                 val p = coords.positionInRoot()
                 overlayRootPos[0] = p.x
@@ -976,93 +1001,152 @@ private fun DrawScope.drawSeasonalLedges(
         when (effect) {
             "snow" -> {
                 val widthScale = (span / (115f * density)).coerceIn(0.54f, 1.0f)
-                val unitH = (4.3f * density) * widthScale * (0.72f + 0.28f * alphaScale)
-                var minTopY = Float.POSITIVE_INFINITY
-                var maxBotY = Float.NEGATIVE_INFINITY
-                for (b in 0 until LEDGE_BINS) {
-                    val u = b.toFloat() / (LEDGE_BINS - 1).toFloat()
-                    val x = startX + u * span
-                    val baseY = ledgeSurfaceY(x, left, right, top, trueCorner)
-                    val edgeTaper = seasonalEdgeTaper(u, 1.15f)
-                    val wave = 0.78f + 0.14f * sin(u * 10.5f + lIdx * 2.1f) + 0.08f * cos(u * 21.0f - lIdx * 1.4f)
-                    val hPx = ledge.bins[b] * unitH * edgeTaper * wave
-                    val lobe = 0.5f + 0.5f * sin(u * 15.5f + lIdx * 1.7f)
-                    val drapePx = (1.1f + 1.4f * lobe) * density * widthScale * edgeTaper * min(ledge.bins[b], 1.25f)
-                    val ty = baseY - hPx
-                    val by = baseY + drapePx
-                    xsBuf[b] = x
-                    baseYsBuf[b] = baseY
-                    topYsBuf[b] = ty
-                    botYsBuf[b] = by
-                    if (ty < minTopY) minTopY = ty
-                    if (by > maxBotY) maxBotY = by
-                }
+                val unitH = (4.3f * density) * widthScale * (0.72f + 0.28f * baseAlphaScale)
+                val padX = ceil(4f * density).toInt().coerceAtLeast(4)
+                val padTop = ceil(12f * density).toInt().coerceAtLeast(8)
+                val padBot = ceil(trueCorner * 0.28f + 11f * density).toInt().coerceAtLeast(10)
+                val bmpW = ceil(w + padX * 2f).toInt().coerceIn(8, 2200)
+                val bmpH = (padTop + padBot).coerceIn(16, 280)
+                val cornerBucket = (trueCorner * 2f).roundToInt()
+                val intensityBucket = (baseAlphaScale * 20f).roundToInt()
 
-                // Pass 1: Soft contact ambient occlusion anchored strictly onto the glass top rim
-                aoPath.reset()
-                aoPath.moveTo(xsBuf[0], baseYsBuf[0])
-                for (b in 1 until LEDGE_BINS) {
-                    val mx = (xsBuf[b - 1] + xsBuf[b]) * 0.5f
-                    val my = (baseYsBuf[b - 1] + baseYsBuf[b]) * 0.5f
-                    aoPath.quadTo(xsBuf[b - 1], baseYsBuf[b - 1], mx, my)
-                }
-                aoPath.lineTo(xsBuf[LEDGE_BINS - 1], baseYsBuf[LEDGE_BINS - 1])
-                for (b in LEDGE_BINS - 1 downTo 0) {
-                    val u = b.toFloat() / (LEDGE_BINS - 1).toFloat()
-                    val aoY = botYsBuf[b] + 2.0f * density * widthScale * seasonalEdgeTaper(u, 1.15f)
-                    if (b == LEDGE_BINS - 1) {
-                        aoPath.lineTo(xsBuf[b], aoY)
+                val activeBmp = ledge.snowCacheBmps[ledge.snowCacheSlot]
+                val needsRebake = activeBmp == null ||
+                    ledge.snowCacheW != bmpW ||
+                    ledge.snowCacheH != bmpH ||
+                    ledge.snowCacheCornerBucket != cornerBucket ||
+                    ledge.snowCacheLight != isLight ||
+                    ledge.snowCacheIntensityBucket != intensityBucket ||
+                    ledge.snowBinsDirty ||
+                    ledge.snowBinsDelta >= 0.045f
+
+                if (needsRebake) {
+                    val nextSlot = (ledge.snowCacheSlot + 1) and 1
+                    val existing = ledge.snowCacheBmps[nextSlot]
+                    val targetBmp = if (existing != null && existing.width == bmpW && existing.height == bmpH) {
+                        existing.also { it.eraseColor(0) }
                     } else {
-                        val nu = (b + 1).toFloat() / (LEDGE_BINS - 1).toFloat()
-                        val prevAoY = botYsBuf[b + 1] + 2.0f * density * widthScale * seasonalEdgeTaper(nu, 1.15f)
-                        aoPath.quadTo(xsBuf[b + 1], prevAoY, (xsBuf[b + 1] + xsBuf[b]) * 0.5f, (prevAoY + aoY) * 0.5f)
+                        Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888).also {
+                            ledge.snowCacheBmps[nextSlot] = it
+                            ledge.snowCacheCanvases[nextSlot] = AndroidCanvas(it)
+                        }
                     }
-                }
-                aoPath.close()
-                snowContactAoPaint.alpha = ((if (isLight) 0.20f else 0.34f) * alphaScale * 255f).roundToInt().coerceIn(0, 255)
-                canvas.drawPath(aoPath, snowContactAoPaint)
+                    val offCanvas = ledge.snowCacheCanvases[nextSlot]
+                        ?: AndroidCanvas(targetBmp).also { ledge.snowCacheCanvases[nextSlot] = it }
+                    ledge.snowCacheSlot = nextSlot
+                    ledge.snowCacheW = bmpW
+                    ledge.snowCacheH = bmpH
+                    ledge.snowCachePadX = padX
+                    ledge.snowCachePadTop = padTop
+                    ledge.snowCacheCornerBucket = cornerBucket
+                    ledge.snowCacheLight = isLight
+                    ledge.snowCacheIntensityBucket = intensityBucket
+                    ledge.snowBinsDirty = false
+                    ledge.snowBinsDelta = 0f
 
-                // Pass 2: Volumetric 3D frost-shaded snow pillow wrapping smoothly along curved shoulders
-                path.reset()
-                path.moveTo(xsBuf[0], baseYsBuf[0])
-                for (b in 1 until LEDGE_BINS) {
-                    val mx = (xsBuf[b - 1] + xsBuf[b]) * 0.5f
-                    val my = (topYsBuf[b - 1] + topYsBuf[b]) * 0.5f
-                    path.quadTo(xsBuf[b - 1], topYsBuf[b - 1], mx, my)
-                }
-                path.lineTo(xsBuf[LEDGE_BINS - 1], baseYsBuf[LEDGE_BINS - 1])
-                for (b in LEDGE_BINS - 2 downTo 0) {
-                    val mx = (xsBuf[b + 1] + xsBuf[b]) * 0.5f
-                    val my = (botYsBuf[b + 1] + botYsBuf[b]) * 0.5f
-                    path.quadTo(xsBuf[b + 1], botYsBuf[b + 1], mx, my)
-                }
-                path.lineTo(xsBuf[0], baseYsBuf[0])
-                path.close()
-
-                snowShaderMatrix.reset()
-                snowShaderMatrix.setScale(1f, (maxBotY - minTopY).coerceAtLeast(2f))
-                snowShaderMatrix.postTranslate(0f, minTopY)
-                snowBodyShader.setLocalMatrix(snowShaderMatrix)
-                snowBodyPaint.alpha = ((alphaScale * 1.45f).coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
-                canvas.drawPath(path, snowBodyPaint)
-
-                // Pass 3: Open sunlit top crest highlight ONLY (never outlines the bottom edge)
-                crestPath.reset()
-                for (b in 2 until LEDGE_BINS - 2) {
-                    val u = b.toFloat() / (LEDGE_BINS - 1).toFloat()
-                    val insetY = 0.65f * density * seasonalEdgeTaper(u, 1.15f)
-                    val cx = xsBuf[b]
-                    val cy = topYsBuf[b] + insetY
-                    if (b == 2) {
-                        crestPath.moveTo(cx, cy)
-                    } else {
-                        val pu = (b - 1).toFloat() / (LEDGE_BINS - 1).toFloat()
-                        val py = topYsBuf[b - 1] + 0.65f * density * seasonalEdgeTaper(pu, 1.15f)
-                        crestPath.quadTo(xsBuf[b - 1], py, (xsBuf[b - 1] + cx) * 0.5f, (py + cy) * 0.5f)
+                    val localLeft = padX.toFloat()
+                    val localRight = localLeft + w
+                    val localStartX = localLeft + inset
+                    val localTop = padTop.toFloat()
+                    var minTopY = Float.POSITIVE_INFINITY
+                    var maxBotY = Float.NEGATIVE_INFINITY
+                    for (b in 0 until LEDGE_BINS) {
+                        val u = b.toFloat() / (LEDGE_BINS - 1).toFloat()
+                        val x = localStartX + u * span
+                        val baseY = ledgeSurfaceY(x, localLeft, localRight, localTop, trueCorner)
+                        val edgeTaper = seasonalEdgeTaper(u, 1.15f)
+                        val wave = 0.78f + 0.14f * sin(u * 10.5f + lIdx * 2.1f) + 0.08f * cos(u * 21.0f - lIdx * 1.4f)
+                        val hPx = ledge.bins[b] * unitH * edgeTaper * wave
+                        val lobe = 0.5f + 0.5f * sin(u * 15.5f + lIdx * 1.7f)
+                        val drapePx = (1.1f + 1.4f * lobe) * density * widthScale * edgeTaper * min(ledge.bins[b], 1.25f)
+                        val ty = baseY - hPx
+                        val by = baseY + drapePx
+                        xsBuf[b] = x
+                        baseYsBuf[b] = baseY
+                        topYsBuf[b] = ty
+                        botYsBuf[b] = by
+                        if (ty < minTopY) minTopY = ty
+                        if (by > maxBotY) maxBotY = by
                     }
+
+                    // Pass 1: Soft contact ambient occlusion anchored strictly onto the glass top rim
+                    aoPath.reset()
+                    aoPath.moveTo(xsBuf[0], baseYsBuf[0])
+                    for (b in 1 until LEDGE_BINS) {
+                        val mx = (xsBuf[b - 1] + xsBuf[b]) * 0.5f
+                        val my = (baseYsBuf[b - 1] + baseYsBuf[b]) * 0.5f
+                        aoPath.quadTo(xsBuf[b - 1], baseYsBuf[b - 1], mx, my)
+                    }
+                    aoPath.lineTo(xsBuf[LEDGE_BINS - 1], baseYsBuf[LEDGE_BINS - 1])
+                    for (b in LEDGE_BINS - 1 downTo 0) {
+                        val u = b.toFloat() / (LEDGE_BINS - 1).toFloat()
+                        val aoY = botYsBuf[b] + 2.0f * density * widthScale * seasonalEdgeTaper(u, 1.15f)
+                        if (b == LEDGE_BINS - 1) {
+                            aoPath.lineTo(xsBuf[b], aoY)
+                        } else {
+                            val nu = (b + 1).toFloat() / (LEDGE_BINS - 1).toFloat()
+                            val prevAoY = botYsBuf[b + 1] + 2.0f * density * widthScale * seasonalEdgeTaper(nu, 1.15f)
+                            aoPath.quadTo(xsBuf[b + 1], prevAoY, (xsBuf[b + 1] + xsBuf[b]) * 0.5f, (prevAoY + aoY) * 0.5f)
+                        }
+                    }
+                    aoPath.close()
+                    snowContactAoPaint.alpha = ((if (isLight) 0.20f else 0.34f) * baseAlphaScale * 255f).roundToInt().coerceIn(0, 255)
+                    offCanvas.drawPath(aoPath, snowContactAoPaint)
+
+                    // Pass 2: Volumetric 3D frost-shaded snow pillow wrapping smoothly along curved shoulders
+                    path.reset()
+                    path.moveTo(xsBuf[0], baseYsBuf[0])
+                    for (b in 1 until LEDGE_BINS) {
+                        val mx = (xsBuf[b - 1] + xsBuf[b]) * 0.5f
+                        val my = (topYsBuf[b - 1] + topYsBuf[b]) * 0.5f
+                        path.quadTo(xsBuf[b - 1], topYsBuf[b - 1], mx, my)
+                    }
+                    path.lineTo(xsBuf[LEDGE_BINS - 1], baseYsBuf[LEDGE_BINS - 1])
+                    for (b in LEDGE_BINS - 2 downTo 0) {
+                        val mx = (xsBuf[b + 1] + xsBuf[b]) * 0.5f
+                        val my = (botYsBuf[b + 1] + botYsBuf[b]) * 0.5f
+                        path.quadTo(xsBuf[b + 1], botYsBuf[b + 1], mx, my)
+                    }
+                    path.lineTo(xsBuf[0], baseYsBuf[0])
+                    path.close()
+
+                    snowShaderMatrix.reset()
+                    snowShaderMatrix.setScale(1f, (maxBotY - minTopY).coerceAtLeast(2f))
+                    snowShaderMatrix.postTranslate(0f, minTopY)
+                    snowBodyShader.setLocalMatrix(snowShaderMatrix)
+                    snowBodyPaint.alpha = ((baseAlphaScale * 1.45f).coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+                    offCanvas.drawPath(path, snowBodyPaint)
+
+                    // Pass 3: Open sunlit top crest highlight ONLY (never outlines the bottom edge)
+                    crestPath.reset()
+                    for (b in 2 until LEDGE_BINS - 2) {
+                        val u = b.toFloat() / (LEDGE_BINS - 1).toFloat()
+                        val insetY = 0.65f * density * seasonalEdgeTaper(u, 1.15f)
+                        val cx = xsBuf[b]
+                        val cy = topYsBuf[b] + insetY
+                        if (b == 2) {
+                            crestPath.moveTo(cx, cy)
+                        } else {
+                            val pu = (b - 1).toFloat() / (LEDGE_BINS - 1).toFloat()
+                            val py = topYsBuf[b - 1] + 0.65f * density * seasonalEdgeTaper(pu, 1.15f)
+                            crestPath.quadTo(xsBuf[b - 1], py, (xsBuf[b - 1] + cx) * 0.5f, (py + cy) * 0.5f)
+                        }
+                    }
+                    snowCrestPaint.alpha = (0.52f * baseAlphaScale * 255f).roundToInt().coerceIn(0, 255)
+                    offCanvas.drawPath(crestPath, snowCrestPaint)
                 }
-                snowCrestPaint.alpha = (0.52f * alphaScale * 255f).roundToInt().coerceIn(0, 255)
-                canvas.drawPath(crestPath, snowCrestPaint)
+
+                // Single GPU quad blit (0 BlurMaskFilter work per frame; moves cleanly with dragged pills!)
+                val cachedBmp = ledge.snowCacheBmps[ledge.snowCacheSlot]
+                if (cachedBmp != null) {
+                    paint.alpha = (visAlpha * 255f).roundToInt().coerceIn(0, 255)
+                    canvas.drawBitmap(
+                        cachedBmp,
+                        left - ledge.snowCachePadX.toFloat(),
+                        top - ledge.snowCachePadTop.toFloat(),
+                        paint,
+                    )
+                }
 
                 // Subtle micro frost sparkles embedded inside the snow crest
                 fillPaint.style = AndroidPaint.Style.FILL
@@ -1074,8 +1158,12 @@ private fun DrawScope.drawSeasonalLedges(
                     val tw = max(0f, sin(t * 2.2f + g * 2.3f + lIdx))
                     val spark = tw * tw * tw
                     if (spark > 0.24f && ledge.bins[bin] > 0.35f) {
-                        val sx = xsBuf[bin]
-                        val sy = topYsBuf[bin] + (baseYsBuf[bin] - topYsBuf[bin]) * 0.28f
+                        val sx = startX + u * span
+                        val baseY = ledgeSurfaceY(sx, left, right, top, trueCorner)
+                        val edgeTaper = seasonalEdgeTaper(u, 1.15f)
+                        val wave = 0.78f + 0.14f * sin(u * 10.5f + lIdx * 2.1f) + 0.08f * cos(u * 21.0f - lIdx * 1.4f)
+                        val hPx = ledge.bins[bin] * unitH * edgeTaper * wave
+                        val sy = baseY - hPx * 0.72f
                         fillPaint.alpha = (spark * alphaScale * 215f).roundToInt().coerceIn(0, 255)
                         canvas.drawCircle(sx, sy, (0.9f + spark * 0.7f) * density, fillPaint)
                     }

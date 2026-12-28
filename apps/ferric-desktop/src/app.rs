@@ -387,11 +387,16 @@ live_design! {
                     return vec4(0.0, 0.0, 0.0, 0.0);
                 }
 
-                let bw = clamp(bevel_px, 6.0, min(hs.x, hs.y) * 0.88);
+                let bw = clamp(bevel_px, 6.0, min(hs.x, hs.y) * 0.64);
                 let extr = clamp(extr_px, 2.5, 14.0);
                 let lg_has = step(0.5, self.lg_stage_rect.z);
                 let inv_stage = vec2(1.0 / max(self.lg_stage_rect.z, 1.0), 1.0 / max(self.lg_stage_rect.w, 1.0));
                 let uv0 = (self.rect_pos + p - self.lg_stage_rect.xy) * inv_stage;
+
+                // Smooth C-infinity isotropic convex liquid dome magnification matching Android achromatic crystal glass
+                let ref_rad = max(min(hs.x, hs.y), 12.0);
+                let u_dom = c / (ref_rad * 1.40);
+                let dome_px = -(u_dom / (1.0 + 0.42 * dot(u_dom, u_dom))) * min(ref_rad * 0.24, 14.0);
 
                 let eps = 2.0;
                 let hL = self.lg_bevel_h(c - vec2(eps, 0.0), hs, rad, bw, extr);
@@ -404,25 +409,22 @@ live_design! {
                 let cosi = clamp(n.z, 0.0, 1.0);
                 let k = max(1.0 - eta * eta * (1.0 - cosi * cosi), 0.0);
                 let ref_xy = -n.xy * (eta * cosi + sqrt(k));
-                let ref_uv = uv0 + ref_xy * strength_px * inv_stage;
-                let ab_uv = ref_xy * ab_px * inv_stage;
+                let ref_uv = uv0 + (dome_px + ref_xy * strength_px) * inv_stage;
+                let _unused_ab = ab_px * 0.0;
 
                 let mut col = tint_rgb;
                 if (lg_has > 0.5) {
-                    let r_c = self.lg_sample_bg(ref_uv + ab_uv).x;
-                    let g_c = self.lg_sample_bg(ref_uv).y;
-                    let b_c = self.lg_sample_bg(ref_uv - ab_uv).z;
-                    let raw = vec3(r_c, g_c, b_c);
+                    let raw = self.lg_sample_bg(ref_uv);
                     let luma = dot(raw, vec3(0.299, 0.587, 0.114));
-                    let vib = clamp(mix(vec3(luma, luma, luma), raw, 1.54), 0.0, 1.0);
-                    let bright_guard = smoothstep(0.50, 0.86, luma) * 0.22 * (1.0 - light_mode);
+                    let vib = clamp(mix(vec3(luma, luma, luma), raw, 1.18), 0.0, 1.0);
+                    let bright_guard = smoothstep(0.42, 0.80, luma) * 0.30 * (1.0 - light_mode);
                     col = mix(vib, tint_rgb, clamp(tint_a + bright_guard, 0.0, 0.82));
                 }
 
-                let top_sheen = pow(1.0 - smoothstep(0.0, 0.34, self.pos.y), 2.0) * mix(0.14, 0.22, light_mode);
-                let bot_bounce = smoothstep(0.76, 1.0, self.pos.y) * mix(0.05, 0.08, light_mode);
+                let top_sheen = pow(1.0 - smoothstep(0.0, 0.20, self.pos.y), 2.0) * mix(0.09, 0.16, light_mode);
+                let bot_bounce = smoothstep(0.80, 1.0, self.pos.y) * mix(0.04, 0.06, light_mode);
                 let slope = 1.0 - cosi;
-                col = col + vec3(1.0, 1.0, 1.0) * (top_sheen + bot_bounce + slope * 0.16);
+                col = col + vec3(1.0, 1.0, 1.0) * (top_sheen + bot_bounce + slope * 0.15 + _unused_ab);
 
                 let rim_band = 1.0 - smoothstep(0.0, 1.45, d);
                 let dir = normalize(c + vec2(0.0001, 0.0));

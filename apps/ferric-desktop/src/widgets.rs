@@ -2800,13 +2800,18 @@ live_design! {
                     return vec4(0.0, 0.0, 0.0, 0.0);
                 }
 
-                let bw = clamp(self.bevel_width, 8.0, min(hs.x, hs.y) * 0.90);
+                let bw = clamp(self.bevel_width, 8.0, min(hs.x, hs.y) * 0.66);
                 let extr = clamp(self.extrusion, 3.0, 16.0);
                 let inv_stage = vec2(1.0 / max(self.stage_size.x, 1.0), 1.0 / max(self.stage_size.y, 1.0));
                 let world_px = self.rect_pos + p;
                 let uv0 = (world_px - self.stage_pos) * inv_stage;
 
-                // Ultra-clear crystal obsidian veil (matching Android Home Pill veilScale = 0.28)
+                // Smooth C-infinity isotropic convex liquid dome magnification matching Android achromatic crystal glass
+                let ref_rad = max(min(hs.x, hs.y), 12.0);
+                let u_dom = c / (ref_rad * 1.40);
+                let dome_px = -(u_dom / (1.0 + 0.42 * dot(u_dom, u_dom))) * min(ref_rad * 0.24, 15.0);
+
+                // Ultra-clear crystal obsidian veil (matching Android Home Pill)
                 let tint_dark = clamp(vec3(0.044, 0.052, 0.076) + self.accent_col.xyz * 0.04, 0.0, 1.0);
                 let tint_light = vec3(0.96, 0.96, 0.98);
                 let tint_rgb = mix(tint_dark, tint_light, self.light_mode);
@@ -2823,30 +2828,24 @@ live_design! {
                 let cosi = clamp(n.z, 0.0, 1.0);
                 let k = max(1.0 - eta * eta * (1.0 - cosi * cosi), 0.0);
                 let ref_xy = -n.xy * (eta * cosi + sqrt(k));
-                let ref_uv = uv0 + ref_xy * self.strength * inv_stage;
-                let ab_uv = ref_xy * self.aberration * inv_stage;
+                let ref_uv = uv0 + (dome_px + ref_xy * self.strength) * inv_stage;
 
                 let mut glass_rgb = tint_rgb;
                 if (self.has_backdrop > 0.5) {
-                    let g_col = self.sample_bg(ref_uv);
-                    let mut refracted = g_col;
-                    if (abs(ref_xy.x) + abs(ref_xy.y) > 0.004) {
-                        let r_col = self.sample_bg(ref_uv + ab_uv).x;
-                        let b_col = self.sample_bg(ref_uv - ab_uv).z;
-                        refracted = vec3(r_col, g_col.y, b_col);
-                    }
-                    let vivid = self.boost_sat(refracted, 1.54);
+                    // Pure achromatic single-tap optical refraction (zero rainbow RGB split, 3x fewer taps)
+                    let refracted = self.sample_bg(ref_uv);
+                    let vivid = self.boost_sat(refracted, 1.18);
                     // Adaptive contrast cushion strictly over bright refracted areas (lime/pink/white covers)
                     // so timestamps & seekbar stay razor-sharp while dark/mid regions stay crystal-clear
                     let bg_luma = dot(vivid, vec3(0.299, 0.587, 0.114));
-                    let bright_guard = smoothstep(0.32, 0.74, bg_luma) * 0.34 * (1.0 - self.light_mode);
+                    let bright_guard = smoothstep(0.36, 0.78, bg_luma) * 0.34 * (1.0 - self.light_mode);
                     let eff_tint = clamp(self.tint_alpha + bright_guard, 0.08, 0.76);
                     glass_rgb = mix(vivid, tint_rgb, eff_tint);
                 }
 
-                // Silky continuous upper-lip liquid specular sheen + soft lower bounce
-                let top_sheen = (1.0 - smoothstep(0.0, 0.36, self.pos.y)) * (0.085 - 0.03 * self.light_mode);
-                let bot_bounce = smoothstep(0.78, 1.0, self.pos.y) * 0.032;
+                // Tight crisp upper-lip specular sheen + soft lower bounce
+                let top_sheen = (1.0 - smoothstep(0.0, 0.22, self.pos.y)) * (0.065 - 0.02 * self.light_mode);
+                let bot_bounce = smoothstep(0.80, 1.0, self.pos.y) * 0.028;
 
                 // Mirrored 45-degree physical Fresnel rim catchlight (1:1 parity with Android Home Pill)
                 let fresnel = clamp(1.0 - cosi, 0.0, 1.0);
@@ -6746,7 +6745,7 @@ impl Widget for FerricCustomBackdrop {
 
             blur_h_draw_list.begin_always(cx);
             self.draw_blur_h.draw_vars.set_texture(0, raw_tex);
-            self.draw_blur_h.tex_step = vec2(1.45 / rect.size.x as f32, 0.0);
+            self.draw_blur_h.tex_step = vec2(1.10 / rect.size.x as f32, 0.0);
             self.draw_blur_h.draw_abs(
                 cx,
                 Rect {
@@ -6759,7 +6758,7 @@ impl Widget for FerricCustomBackdrop {
 
             blur_v_draw_list.begin_always(cx);
             self.draw_blur_v.draw_vars.set_texture(0, blur_h_tex);
-            self.draw_blur_v.tex_step = vec2(0.0, 1.45 / rect.size.y as f32);
+            self.draw_blur_v.tex_step = vec2(0.0, 1.10 / rect.size.y as f32);
             self.draw_blur_v.draw_abs(
                 cx,
                 Rect {
@@ -7141,7 +7140,7 @@ impl Widget for FerricGlassStage {
         blur_h_draw_list.begin_always(cx);
         if parent_rect.size.x >= 2.0 && parent_rect.size.y >= 2.0 {
             self.draw_blur_h.draw_vars.set_texture(0, color_tex);
-            self.draw_blur_h.tex_step = vec2(1.45 / parent_rect.size.x as f32, 0.0);
+            self.draw_blur_h.tex_step = vec2(1.10 / parent_rect.size.x as f32, 0.0);
             self.draw_blur_h.draw_abs(cx, parent_rect);
         }
         blur_h_draw_list.end(cx);
@@ -7151,7 +7150,7 @@ impl Widget for FerricGlassStage {
         blur_v_draw_list.begin_always(cx);
         if parent_rect.size.x >= 2.0 && parent_rect.size.y >= 2.0 {
             self.draw_blur_v.draw_vars.set_texture(0, blur_h_tex);
-            self.draw_blur_v.tex_step = vec2(0.0, 1.45 / parent_rect.size.y as f32);
+            self.draw_blur_v.tex_step = vec2(0.0, 1.10 / parent_rect.size.y as f32);
             self.draw_blur_v.draw_abs(cx, parent_rect);
         }
         blur_v_draw_list.end(cx);

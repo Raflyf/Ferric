@@ -372,6 +372,7 @@ uniform float refractionAmount;
 uniform float depthEffect;
 uniform float chromaticAberration;
 uniform float sharpDiagonals;
+uniform float iosOptics;
 
 float radiusAt(float2 coord, float4 radii) {
     if (coord.x >= 0.0) {
@@ -458,7 +459,9 @@ half4 main(float2 coord) {
     float fullSurfaceCurve = sin(s * 1.5707963);
 
     float rimCurve = smoothCircleMap(edgeT);
-    float combinedCurve = mix(fullSurfaceCurve, rimCurve, 0.30);
+    float combinedCurve = iosOptics > 0.5
+        ? mix(fullSurfaceCurve * 0.34, pow(rimCurve, 1.32), 0.80)
+        : mix(fullSurfaceCurve, rimCurve, 0.30);
 
     // Symmetrical boundary normal with C1-continuous medial-axis vanishing (zero centerline crease).
     float gradRadius = min(radius * 1.25, minHalf);
@@ -473,10 +476,12 @@ half4 main(float2 coord) {
 
     // Inward convex barrel dome + full-surface lens bend: normalize dome amplitude against large
     // card heights so rectangular panels mirror capsule pill optics instead of folding edges inward.
-    float2 domeNorm = float2(
-        0.068 * min(halfSize.x, 420.0) / max(halfSize.x, 1.0),
-        0.24 * min(halfSize.y, 110.0) / max(halfSize.y, 1.0)
-    );
+    float2 domeNorm = iosOptics > 0.5
+        ? float2(0.042, 0.042)
+        : float2(
+            0.068 * min(halfSize.x, 420.0) / max(halfSize.x, 1.0),
+            0.24 * min(halfSize.y, 110.0) / max(halfSize.y, 1.0)
+        );
     float2 barrelPull = centeredCoord * float2(
         domeNorm.x * (0.45 + 0.55 * u),
         domeNorm.y * (0.35 + 0.65 * u)
@@ -486,19 +491,43 @@ half4 main(float2 coord) {
     float2 safeMax = min(max(bufferSize - float2(0.5), float2(1.0)), max(backdropBounds.zw, safeMin + float2(1.0)));
     float2 refractedCoord = clamp(coord + lensShift, safeMin, safeMax);
 
+    half4 resultCol;
     if (chromaticAberration <= 0.001) {
-        return content.eval(refractedCoord);
+        resultCol = content.eval(refractedCoord);
+    } else {
+        // Symmetrical prism dispersion flowing cleanly through the curved glass meniscus into corners
+        float cornerBias = 0.36 + 0.64 * clamp(abs(aspectCoord.x) * abs(aspectCoord.y) * 1.35, 0.0, 1.0);
+        float dispStrength = iosOptics > 0.5
+            ? chromaticAberration * (0.14 * fullSurfaceCurve + 0.86 * pow(rimCurve, 1.25) * (0.55 + 0.45 * cornerBias))
+            : chromaticAberration * (0.32 * fullSurfaceCurve + 0.68 * rimCurve * cornerBias);
+        float maxDisp = iosOptics > 0.5 ? 9.5 : 5.2;
+        float2 dispersedCoord = grad * min(dispStrength * (refractionAmount * 0.24 + 2.4), maxDisp);
+
+        half4 refr = content.eval(refractedCoord);
+        half4 refrRed = content.eval(clamp(refractedCoord + dispersedCoord, safeMin, safeMax));
+        half4 refrBlue = content.eval(clamp(refractedCoord - dispersedCoord, safeMin, safeMax));
+        resultCol = half4(refrRed.r, refr.g, refrBlue.b, refr.a);
     }
 
-    // Symmetrical prism dispersion flowing gently across the whole glass surface into rounded corners
-    float cornerBias = 0.36 + 0.64 * clamp(abs(aspectCoord.x) * abs(aspectCoord.y) * 1.35, 0.0, 1.0);
-    float dispStrength = chromaticAberration * (0.32 * fullSurfaceCurve + 0.68 * rimCurve * cornerBias);
-    float2 dispersedCoord = grad * min(dispStrength * (refractionAmount * 0.20 + 2.0), 5.2);
+    if (iosOptics > 0.5) {
+        // Apple iOS 26 Liquid Glass physical meniscus optics:
+        // 1. Subtle recessed dark refractive inner trough just behind the outer lip (tactile 3D thickness)
+        float trough = smoothstep(0.52, 0.82, edgeT) * (1.0 - smoothstep(0.84, 0.99, edgeT));
+        resultCol.rgb *= (1.0 - trough * 0.13);
 
-    half4 refr = content.eval(refractedCoord);
-    half4 refrRed = content.eval(clamp(refractedCoord + dispersedCoord, safeMin, safeMax));
-    half4 refrBlue = content.eval(clamp(refractedCoord - dispersedCoord, safeMin, safeMax));
-    return half4(refrRed.r, refr.g, refrBlue.b, refr.a);
+        // 2. Twin opposing Fresnel internal-reflection caustic arcs (upper-left catchlight + lower-right bounce)
+        float fresnel = pow(rimCurve, 2.15);
+        float ld = dot(grad, float2(-0.70710677, -0.70710677));
+        float topArc = pow(max(ld, 0.0), 1.35);
+        float botArc = pow(max(-ld, 0.0), 1.55);
+        float caustic = fresnel * (0.28 * topArc + 0.20 * botArc + 0.06);
+
+        // 3. Soft curved upper-lip liquid specular sheen (zero milky middle fog)
+        float topLip = exp(-pow((aspectCoord.y + 0.86) * 4.4, 2.0)) * (1.0 - 0.30 * abs(aspectCoord.x)) * 0.15;
+        resultCol.rgb = clamp(resultCol.rgb + half3(caustic + topLip), half3(0.0), half3(1.0));
+    }
+
+    return resultCol;
 }
 """
 
@@ -558,6 +587,7 @@ private class GlassCache {
     var lastLightMode: Boolean = false
     var lastDispersion: Float = -1f
     var lastSharpDiagonals: Boolean = false
+    var lastIosOptics: Boolean = false
     var lastRecordedVersion: Long = -1L
     var lastDx: Float = Float.NaN
     var lastDy: Float = Float.NaN
@@ -605,6 +635,7 @@ private object GlassApi31Bridge {
         refractionAmountPx: Float,
         dispersion: Float,
         sharpDiagonals: Boolean,
+        iosOptics: Boolean = false,
     ): androidx.compose.ui.graphics.RenderEffect {
         val satMatrix = ColorMatrix().apply {
             setSaturation(saturation.coerceIn(1.0f, 2.2f))
@@ -643,6 +674,7 @@ private object GlassApi31Bridge {
             refractionAmountPx = refractionAmountPx,
             dispersion = dispersion,
             sharpDiagonals = sharpDiagonals,
+            iosOptics = iosOptics,
         )
     }
 
@@ -688,6 +720,7 @@ private object GlassApi33Bridge {
         refractionAmountPx: Float,
         dispersion: Float,
         sharpDiagonals: Boolean,
+        iosOptics: Boolean = false,
     ): androidx.compose.ui.graphics.RenderEffect = runCatching {
         val shader = (cache.refractionShader as? RuntimeShader)
             ?: RuntimeShader(REFRACTION_DISPERSION_AGSL).also { cache.refractionShader = it }
@@ -709,8 +742,9 @@ private object GlassApi33Bridge {
         shader.setFloatUniform("refractionHeight", refractionHeightPx.coerceIn(4f, minHalf))
         shader.setFloatUniform("refractionAmount", refractionAmountPx.coerceAtLeast(0f))
         shader.setFloatUniform("depthEffect", 1.0f)
-        shader.setFloatUniform("chromaticAberration", dispersion.coerceIn(0f, 1.25f))
+        shader.setFloatUniform("chromaticAberration", dispersion.coerceIn(0f, 1.50f))
         shader.setFloatUniform("sharpDiagonals", if (sharpDiagonals) 1.0f else 0.0f)
+        shader.setFloatUniform("iosOptics", if (iosOptics) 1.0f else 0.0f)
         val lensEffect = RenderEffect.createRuntimeShaderEffect(shader, "content")
         RenderEffect.createChainEffect(lensEffect, baseBlur).asComposeRenderEffect()
     }.getOrElse {
@@ -723,6 +757,7 @@ private object GlassApi33Bridge {
         heightPx: Float,
         radiusPx: Float,
         isLight: Boolean,
+        iosOptics: Boolean = false,
     ): ShaderBrush? = runCatching {
         val shader = (cache.rimShader as? RuntimeShader)
             ?: RuntimeShader(SPECULAR_RIM_AGSL).also { cache.rimShader = it }
@@ -733,8 +768,11 @@ private object GlassApi33Bridge {
         shader.setFloatUniform("minHalf", minHalf)
         shader.setFloatUniform("cornerRadius", radiusPx.coerceAtMost(minHalf))
         shader.setFloatUniform("lightDir", -0.70710677f, -0.70710677f)
-        shader.setFloatUniform("falloff", 1.0f)
-        if (isLight) {
+        shader.setFloatUniform("falloff", if (iosOptics) 1.35f else 1.0f)
+        if (iosOptics) {
+            shader.setFloatUniform("topColor", 1.0f, 1.0f, 1.0f, 0.92f)
+            shader.setFloatUniform("bottomColor", 0.88f, 0.95f, 1.0f, 0.68f)
+        } else if (isLight) {
             shader.setFloatUniform("topColor", 1.0f, 1.0f, 1.0f, 0.90f)
             shader.setFloatUniform("bottomColor", 0.06f, 0.07f, 0.09f, 0.16f)
         } else {
@@ -758,6 +796,7 @@ private object GlassApi33Bridge {
                 setFloatUniform("depthEffect", 1f)
                 setFloatUniform("chromaticAberration", 0.85f)
                 setFloatUniform("sharpDiagonals", 0f)
+                setFloatUniform("iosOptics", 0f)
             }
             RuntimeShader(SPECULAR_RIM_AGSL).apply {
                 setFloatUniform("halfSize", 100f, 40f)
@@ -799,6 +838,7 @@ fun Modifier.ferricLiquidGlass(
     shapeOverride: RoundedCornerShape? = null,
     compensateParentTransform: Boolean = false,
     transformKey: Any? = null,
+    iosGlassOptics: Boolean = false,
 ): Modifier = composed {
     val palette = LocalFerricPalette.current
     val backdrop = LocalBackdropState.current
@@ -947,12 +987,12 @@ fun Modifier.ferricLiquidGlass(
             val brR = if (isRtl) bottomStartR else bottomEndR
             val blR = if (isRtl) bottomEndR else bottomStartR
             val radiusPx = max(max(tlR, trR), max(brR, blR))
-            val blurScale = (0.70f + opacityNorm * 0.40f).coerceIn(0.60f, 1.25f)
-            val blurPx = (blurRadius.toPx() * blurScale).coerceIn(4f, 56f)
+            val blurScale = if (iosGlassOptics) 1.0f else (0.70f + opacityNorm * 0.40f).coerceIn(0.60f, 1.25f)
+            val blurPx = (blurRadius.toPx() * blurScale).coerceIn(if (iosGlassOptics) 1.5f else 4f, 56f)
             val halfMinPx = min(w, h) * 0.5f
             val refHeightPx = refractionHeight.toPx().coerceAtMost(halfMinPx * 0.85f)
             val refAmountPx = refractionAmount.toPx().coerceAtMost(halfMinPx * 0.78f)
-            val rimStrokePx = (if (isHero) 1.05.dp else 0.85.dp).toPx()
+            val rimStrokePx = (if (iosGlassOptics) 1.45.dp else if (isHero) 1.05.dp else 0.85.dp).toPx()
             val inset = rimStrokePx * 0.5f
 
             if (cache.cachedPathSize != size ||
@@ -1006,6 +1046,7 @@ fun Modifier.ferricLiquidGlass(
                     heightPx = h,
                     radiusPx = radiusPx,
                     isLight = palette.isLight,
+                    iosOptics = iosGlassOptics,
                 )
                 cache.lastRimSize = intSize
                 cache.lastRimRadiusPx = radiusPx
@@ -1126,6 +1167,7 @@ fun Modifier.ferricLiquidGlass(
                     abs(cache.lastRefractionAmountPx - refAmountPx) > 0.25f ||
                     abs(cache.lastDispersion - chromaticDispersion) > 0.02f ||
                     cache.lastSharpDiagonals != sharpDiagonals ||
+                    cache.lastIosOptics != iosGlassOptics ||
                     cache.lastLightMode != palette.isLight
 
                 if (effectDirty) {
@@ -1146,6 +1188,7 @@ fun Modifier.ferricLiquidGlass(
                     cache.lastRefractionAmountPx = refAmountPx
                     cache.lastDispersion = chromaticDispersion
                     cache.lastSharpDiagonals = sharpDiagonals
+                    cache.lastIosOptics = iosGlassOptics
                     cache.lastLightMode = palette.isLight
                     cache.cachedEffect = GlassApi31Bridge.buildEffect(
                         cache = cache,
@@ -1168,6 +1211,7 @@ fun Modifier.ferricLiquidGlass(
                         refractionAmountPx = refAmountPx,
                         dispersion = chromaticDispersion,
                         sharpDiagonals = sharpDiagonals,
+                        iosOptics = iosGlassOptics,
                     )
                 }
 

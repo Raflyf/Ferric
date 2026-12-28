@@ -185,9 +185,13 @@ private enum class PosterToolTab(val label: String) {
 
 private enum class PosterLayoutPreset(val label: String) {
     CORNERS("Four Corners"),
-    DIAGONAL("Diagonal"),
-    SHOWCASE("Showcase"),
-    STACKED("Stacked"),
+    ORBIT("Halo Orbit"),
+    COVERFLOW("3D CoverFlow"),
+    SHOWCASE("Spotlight"),
+    DIAGONAL("Cascade"),
+    STACKED("Deck Fan"),
+    MAGAZINE("Editorial"),
+    POLAROID("Scrapbook"),
 }
 
 @Composable
@@ -212,6 +216,9 @@ fun ShareCollageEditor(
             addAll(buildInitialCollageLayout(initial, PosterLayoutPreset.CORNERS))
         }
     }
+    var activeLayoutPreset by remember(seedKey) {
+        mutableStateOf(PosterLayoutPreset.CORNERS)
+    }
     var selectedCardId by remember(seedKey) {
         mutableStateOf(cardItems.firstOrNull()?.id)
     }
@@ -219,6 +226,28 @@ fun ShareCollageEditor(
         mutableStateOf(if (cardItems.isEmpty()) PosterToolTab.SONGS else PosterToolTab.PHOTO)
     }
     var aspect by remember { mutableStateOf(ShareCardAspect.STORY_9_16) }
+
+    fun reflowCardsToPreset(
+        tracks: List<FfiTrack>,
+        preset: PosterLayoutPreset,
+        targetAspect: ShareCardAspect = aspect,
+        focusTrackId: String? = selectedCardId,
+    ) {
+        val variantMap = cardItems.associate { it.track.id to it.variant }
+        val lyricMap = cardItems.associate { it.track.id to it.lyricExcerpt }
+        val depthMap = cardItems.associate { it.track.id to it.behindSubject }
+        val rearranged = buildInitialCollageLayout(tracks, preset, targetAspect).map { item ->
+            item.copy(
+                variant = variantMap[item.track.id] ?: item.variant,
+                lyricExcerpt = lyricMap[item.track.id] ?: item.lyricExcerpt,
+                behindSubject = depthMap[item.track.id] ?: item.behindSubject,
+            )
+        }
+        cardItems.clear()
+        cardItems.addAll(rearranged)
+        selectedCardId = focusTrackId?.takeIf { id -> rearranged.any { it.id == id } }
+            ?: rearranged.lastOrNull()?.id
+    }
     var cardStyle by remember { mutableStateOf(ShareCardStyle.LIQUID_GLASS) }
     var customBgUri by remember { mutableStateOf<Uri?>(null) }
     var bgOffsetX by remember { mutableFloatStateOf(0f) }
@@ -625,7 +654,7 @@ fun ShareCollageEditor(
                                     )
                                 }
                                 .graphicsLayer {
-                                    cameraDistance = 11f * density.density
+                                    cameraDistance = (canvasWidthPx * ShareCardRenderer.SHARE_3D_CAMERA_RATIO).coerceAtLeast(16f)
                                     scaleX = currentItemState.scale
                                     scaleY = currentItemState.scale
                                     rotationZ = currentItemState.rotationDeg
@@ -753,17 +782,18 @@ fun ShareCollageEditor(
                                     )
                                     .ferricLiquidGlass(
                                         cornerRadius = cornerDp,
-                                        blurRadius = 7.dp,
-                                        refractionHeight = 14.dp,
-                                        refractionAmount = 14.dp,
-                                        chromaticDispersion = 0.78f,
-                                        saturation = 1.50f,
-                                        veilScale = 0.34f,
+                                        blurRadius = 3.dp,
+                                        refractionHeight = 28.dp,
+                                        refractionAmount = 32.dp,
+                                        chromaticDispersion = 1.28f,
+                                        saturation = 1.78f,
+                                        anchorAlphaOverride = 0.045f,
                                         alwaysGlass = true,
                                         tier = GlassTier.HERO_LENS,
                                         sharpDiagonals = false,
                                         compensateParentTransform = true,
                                         transformKey = posterTransformKey,
+                                        iosGlassOptics = true,
                                     )
                                 ShareCardStyle.FROSTED -> Modifier
                                     .fillMaxSize()
@@ -1206,33 +1236,22 @@ fun ShareCollageEditor(
                             }
 
                             PosterToolTab.CARDS -> {
-                                if (!allowUnboundedLazyColumn) {
-                                    LazyRow(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        items(PosterLayoutPreset.entries, key = { it.name }) { preset ->
-                                            PosterChip(
-                                                label = preset.label,
-                                                selected = false,
-                                                onClick = {
-                                                    val tracks = cardItems.map { it.track }
-                                                    val variantMap = cardItems.associate { it.track.id to it.variant }
-                                                    val lyricMap = cardItems.associate { it.track.id to it.lyricExcerpt }
-                                                    val depthMap = cardItems.associate { it.track.id to it.behindSubject }
-                                                    val rearranged = buildInitialCollageLayout(tracks, preset).map { item ->
-                                                        item.copy(
-                                                            variant = variantMap[item.track.id] ?: item.variant,
-                                                            lyricExcerpt = lyricMap[item.track.id] ?: item.lyricExcerpt,
-                                                            behindSubject = depthMap[item.track.id] ?: item.behindSubject,
-                                                        )
-                                                    }
-                                                    cardItems.clear()
-                                                    cardItems.addAll(rearranged)
-                                                    selectedCardId = cardItems.firstOrNull()?.id
-                                                },
-                                            )
-                                        }
+                                LazyRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    items(PosterLayoutPreset.entries, key = { it.name }) { preset ->
+                                        PosterChip(
+                                            label = preset.label,
+                                            selected = activeLayoutPreset == preset,
+                                            onClick = {
+                                                activeLayoutPreset = preset
+                                                reflowCardsToPreset(
+                                                    tracks = cardItems.map { it.track },
+                                                    preset = preset,
+                                                )
+                                            },
+                                        )
                                     }
                                 }
 
@@ -1526,7 +1545,16 @@ fun ShareCollageEditor(
                                         PosterChip(
                                             label = opt.label,
                                             selected = aspect == opt,
-                                            onClick = { aspect = opt },
+                                            onClick = {
+                                                aspect = opt
+                                                if (cardItems.isNotEmpty()) {
+                                                    reflowCardsToPreset(
+                                                        tracks = cardItems.map { it.track },
+                                                        preset = activeLayoutPreset,
+                                                        targetAspect = opt,
+                                                    )
+                                                }
+                                            },
                                             modifier = Modifier.weight(1f),
                                         )
                                     }
@@ -1685,9 +1713,11 @@ fun ShareCollageEditor(
                                         TextButton(
                                             onClick = {
                                                 val first5 = (seedTracks + catalogTracks).distinctBy { it.id }.take(5)
-                                                cardItems.clear()
-                                                cardItems.addAll(buildInitialCollageLayout(first5, PosterLayoutPreset.CORNERS))
-                                                selectedCardId = cardItems.firstOrNull()?.id
+                                                reflowCardsToPreset(
+                                                    tracks = first5,
+                                                    preset = activeLayoutPreset,
+                                                    focusTrackId = first5.firstOrNull()?.id,
+                                                )
                                             },
                                         ) {
                                             Text("First 5", color = palette.accent)
@@ -1750,24 +1780,24 @@ fun ShareCollageEditor(
                                                 )
                                                 .clickable {
                                                     if (picked) {
-                                                        cardItems.removeAll { it.track.id == song.id }
-                                                        if (selectedCardId == song.id) {
-                                                            selectedCardId = cardItems.lastOrNull()?.id
+                                                        val remaining = cardItems.filter { it.track.id != song.id }.map { it.track }
+                                                        if (remaining.isEmpty()) {
+                                                            cardItems.clear()
+                                                            selectedCardId = null
+                                                        } else {
+                                                            reflowCardsToPreset(
+                                                                tracks = remaining,
+                                                                preset = activeLayoutPreset,
+                                                                focusTrackId = if (selectedCardId == song.id) remaining.lastOrNull()?.id else selectedCardId,
+                                                            )
                                                         }
                                                     } else if (cardItems.size < 5) {
-                                                        val nextSlot = defaultSlotTransform(cardItems.size, cardItems.size + 1)
-                                                        val added = ShareCollageItem(
-                                                            id = song.id,
-                                                            track = song,
-                                                            variant = CollageCardVariant.WIDGET_PLAYER,
-                                                            offsetXNorm = nextSlot.first,
-                                                            offsetYNorm = nextSlot.second,
-                                                            scale = nextSlot.third.first,
-                                                            rotationDeg = nextSlot.third.second,
-                                                            behindSubject = true,
+                                                        val nextTracks = cardItems.map { it.track } + song
+                                                        reflowCardsToPreset(
+                                                            tracks = nextTracks,
+                                                            preset = activeLayoutPreset,
+                                                            focusTrackId = song.id,
                                                         )
-                                                        cardItems.add(added)
-                                                        selectedCardId = added.id
                                                     } else {
                                                         onMessage("Maximum 5 music cards per poster")
                                                     }
@@ -2450,64 +2480,256 @@ private fun PosterActionPill(
     }
 }
 
-private fun defaultSlotTransform(idx: Int, total: Int): Triple<Float, Float, Pair<Float, Float>> {
-    return when {
-        total <= 1 -> Triple(0f, -0.02f, 0.92f to -4f)
-        total == 2 -> if (idx == 0) {
-            Triple(-0.21f, -0.18f, 0.80f to -8f)
-        } else {
-            Triple(0.21f, 0.14f, 0.80f to 8f)
+private data class PosterCardPose(
+    val ox: Float,
+    val oy: Float,
+    val scale: Float,
+    val rotZ: Float,
+    val tiltX: Float,
+    val tiltY: Float,
+)
+
+private fun computePosterPresetPose(
+    preset: PosterLayoutPreset,
+    idx: Int,
+    total: Int,
+): PosterCardPose {
+    val n = total.coerceIn(1, 5)
+    return when (preset) {
+        PosterLayoutPreset.CORNERS -> when (n) {
+            1 -> PosterCardPose(0f, 0.01f, 0.98f, -3f, 4f, -10f)
+            2 -> if (idx == 0) {
+                PosterCardPose(-0.22f, -0.17f, 0.84f, -7f, -5f, 13f)
+            } else {
+                PosterCardPose(0.22f, 0.16f, 0.84f, 6f, 6f, -13f)
+            }
+            3 -> when (idx) {
+                0 -> PosterCardPose(-0.24f, -0.21f, 0.78f, -8f, -6f, 14f)
+                1 -> PosterCardPose(0.24f, -0.16f, 0.78f, 8f, -5f, -14f)
+                else -> PosterCardPose(0f, 0.21f, 0.82f, -2f, 8f, 0f)
+            }
+            4 -> when (idx) {
+                0 -> PosterCardPose(-0.25f, -0.23f, 0.74f, -7f, -6f, 14f)
+                1 -> PosterCardPose(0.25f, -0.23f, 0.74f, 7f, -6f, -14f)
+                2 -> PosterCardPose(-0.25f, 0.19f, 0.74f, 6f, 6f, 14f)
+                else -> PosterCardPose(0.25f, 0.19f, 0.74f, -6f, 6f, -14f)
+            }
+            else -> when (idx) {
+                0 -> PosterCardPose(-0.26f, -0.25f, 0.71f, -8f, -6f, 14f)
+                1 -> PosterCardPose(0.26f, -0.25f, 0.71f, 8f, -6f, -14f)
+                2 -> PosterCardPose(-0.26f, 0.20f, 0.71f, 6f, 6f, 14f)
+                3 -> PosterCardPose(0.26f, 0.20f, 0.71f, -6f, 6f, -14f)
+                else -> PosterCardPose(0f, -0.02f, 0.78f, 0f, 4f, 0f)
+            }
         }
-        total == 3 -> when (idx) {
-            0 -> Triple(-0.23f, -0.22f, 0.76f to -7f)
-            1 -> Triple(0.23f, -0.08f, 0.76f to 7f)
-            else -> Triple(-0.08f, 0.22f, 0.78f to -4f)
+
+        PosterLayoutPreset.ORBIT -> when (n) {
+            1 -> PosterCardPose(0f, -0.02f, 0.96f, 4f, -5f, -12f)
+            2 -> if (idx == 0) {
+                PosterCardPose(-0.25f, -0.08f, 0.80f, -9f, -4f, 18f)
+            } else {
+                PosterCardPose(0.25f, 0.08f, 0.80f, 9f, 4f, -18f)
+            }
+            else -> {
+                val angleDeg = -90.0 + (360.0 * idx / n.toDouble())
+                val rad = Math.toRadians(angleDeg)
+                val rx = if (n >= 5) 0.28f else 0.26f
+                val ry = if (n >= 5) 0.26f else 0.23f
+                val cx = (kotlin.math.cos(rad) * rx).toFloat()
+                val cy = (kotlin.math.sin(rad) * ry).toFloat() - 0.02f
+                val sc = when (n) {
+                    3 -> 0.76f
+                    4 -> 0.72f
+                    else -> 0.66f
+                }
+                val rotZ = (kotlin.math.sin(rad * 2.0) * 9.0).toFloat()
+                val tiltY = (-kotlin.math.cos(rad) * 18.0).toFloat()
+                val tiltX = (kotlin.math.sin(rad) * 10.0).toFloat()
+                PosterCardPose(cx, cy, sc, rotZ, tiltX, tiltY)
+            }
         }
-        idx == 0 -> Triple(-0.24f, -0.24f, 0.76f to -8f)
-        idx == 1 -> Triple(0.24f, -0.26f, 0.75f to 8f)
-        idx == 2 -> Triple(-0.24f, 0.16f, 0.76f to 6f)
-        idx == 3 -> Triple(0.24f, 0.14f, 0.76f to -6f)
-        else -> Triple(0f, -0.04f, 0.72f to 3f)
+
+        PosterLayoutPreset.COVERFLOW -> when (n) {
+            1 -> PosterCardPose(0f, 0f, 1.0f, 0f, 5f, 0f)
+            2 -> if (idx == 0) {
+                PosterCardPose(-0.21f, -0.02f, 0.82f, -3f, 2f, 24f)
+            } else {
+                PosterCardPose(0.21f, 0.02f, 0.82f, 3f, 2f, -24f)
+            }
+            else -> {
+                // Reorder so outer wings render beneath the forward-facing centerpiece
+                val mid = (n - 1) * 0.5f
+                val rel = idx - mid // negative = left wing, 0 = center, positive = right wing
+                val absRel = abs(rel)
+                val stepX = when (n) {
+                    3 -> 0.24f
+                    4 -> 0.18f
+                    else -> 0.155f
+                }
+                val ox = rel * stepX
+                val oy = absRel * 0.045f - 0.03f
+                val sc = (0.88f - absRel * 0.105f).coerceIn(0.62f, 0.90f)
+                val tiltY = (-rel * 16f).coerceIn(-32f, 32f)
+                val tiltX = (5f - absRel * 2.5f).coerceIn(-4f, 6f)
+                val rotZ = (rel * 3.2f).coerceIn(-8f, 8f)
+                PosterCardPose(ox, oy, sc, rotZ, tiltX, tiltY)
+            }
+        }
+
+        PosterLayoutPreset.SHOWCASE -> when (n) {
+            1 -> PosterCardPose(0f, 0f, 1.02f, 0f, 6f, -8f)
+            2 -> if (idx == 0) {
+                PosterCardPose(-0.04f, -0.15f, 0.88f, -3f, -4f, 6f)
+            } else {
+                PosterCardPose(0.15f, 0.20f, 0.74f, 7f, 7f, -15f)
+            }
+            3 -> when (idx) {
+                0 -> PosterCardPose(0f, -0.17f, 0.86f, 0f, -5f, 0f)
+                1 -> PosterCardPose(-0.23f, 0.19f, 0.70f, -9f, 7f, 15f)
+                else -> PosterCardPose(0.23f, 0.19f, 0.70f, 9f, 7f, -15f)
+            }
+            else -> {
+                if (idx == 0) {
+                    PosterCardPose(0f, -0.19f, 0.82f, 0f, -5f, 0f)
+                } else {
+                    val subCount = n - 1
+                    val subIdx = idx - 1
+                    val rel = subIdx - (subCount - 1) * 0.5f
+                    val spread = if (subCount >= 4) 0.175f else 0.21f
+                    val ox = rel * spread
+                    val oy = 0.18f + abs(rel) * 0.032f
+                    val sc = if (subCount >= 4) 0.62f else 0.66f
+                    val rotZ = rel * 6.5f
+                    val tiltY = (-rel * 11f).coerceIn(-20f, 20f)
+                    PosterCardPose(ox, oy, sc, rotZ, 7f, tiltY)
+                }
+            }
+        }
+
+        PosterLayoutPreset.DIAGONAL -> when (n) {
+            1 -> PosterCardPose(0.01f, 0f, 0.96f, -8f, 5f, 14f)
+            else -> {
+                val frac = (idx / (n - 1).toFloat()) * 2f - 1f // -1 .. +1
+                val ox = frac * (if (n >= 4) 0.25f else 0.22f)
+                val oy = frac * (if (n >= 4) 0.26f else 0.22f) - 0.02f
+                val sc = when (n) {
+                    2 -> 0.84f
+                    3 -> 0.77f
+                    4 -> 0.71f
+                    else -> 0.65f
+                }
+                val rotZ = if (idx % 2 == 0) -7.5f else 6.5f
+                val tiltY = (-frac * 16f).coerceIn(-18f, 18f)
+                val tiltX = (frac * 8f).coerceIn(-9f, 9f)
+                PosterCardPose(ox, oy, sc, rotZ, tiltX, tiltY)
+            }
+        }
+
+        PosterLayoutPreset.STACKED -> when (n) {
+            1 -> PosterCardPose(0f, 0f, 0.98f, 3f, 5f, 9f)
+            else -> {
+                val mid = (n - 1) * 0.5f
+                val rel = idx - mid
+                val norm = rel / mid.coerceAtLeast(1f)
+                val ox = norm * (if (n >= 4) 0.20f else 0.16f)
+                val oy = (norm * norm) * 0.09f - 0.04f + (idx - mid) * 0.03f
+                val sc = when (n) {
+                    2 -> 0.86f
+                    3 -> 0.80f
+                    4 -> 0.75f
+                    else -> 0.70f
+                }
+                val rotZ = norm * 16f
+                val tiltY = (-norm * 16f).coerceIn(-18f, 18f)
+                val tiltX = (4f + norm * 3f).coerceIn(-6f, 9f)
+                PosterCardPose(ox, oy, sc, rotZ, tiltX, tiltY)
+            }
+        }
+
+        PosterLayoutPreset.MAGAZINE -> when (n) {
+            1 -> PosterCardPose(-0.04f, 0.02f, 0.95f, -4f, 5f, 12f)
+            2 -> if (idx == 0) {
+                PosterCardPose(-0.15f, -0.10f, 0.90f, -4f, -3f, 10f)
+            } else {
+                PosterCardPose(0.24f, 0.19f, 0.68f, 8f, 7f, -16f)
+            }
+            3 -> when (idx) {
+                0 -> PosterCardPose(-0.16f, -0.06f, 0.88f, -3f, -2f, 10f)
+                1 -> PosterCardPose(0.25f, -0.22f, 0.64f, 7f, -6f, -16f)
+                else -> PosterCardPose(0.24f, 0.20f, 0.66f, -6f, 7f, -15f)
+            }
+            4 -> when (idx) {
+                0 -> PosterCardPose(-0.17f, -0.12f, 0.84f, -4f, -4f, 11f)
+                1 -> PosterCardPose(0.25f, -0.24f, 0.62f, 8f, -6f, -16f)
+                2 -> PosterCardPose(0.24f, 0.06f, 0.64f, -5f, 3f, -15f)
+                else -> PosterCardPose(-0.12f, 0.24f, 0.66f, 6f, 8f, 9f)
+            }
+            else -> when (idx) {
+                0 -> PosterCardPose(-0.17f, -0.14f, 0.80f, -4f, -4f, 11f)
+                1 -> PosterCardPose(0.25f, -0.25f, 0.60f, 8f, -6f, -16f)
+                2 -> PosterCardPose(0.26f, 0.01f, 0.60f, -5f, 2f, -16f)
+                3 -> PosterCardPose(0.22f, 0.24f, 0.60f, 7f, 8f, -14f)
+                else -> PosterCardPose(-0.20f, 0.21f, 0.64f, 6f, 7f, 13f)
+            }
+        }
+
+        PosterLayoutPreset.POLAROID -> when (n) {
+            1 -> PosterCardPose(0.02f, -0.01f, 0.94f, 6f, 4f, -11f)
+            2 -> if (idx == 0) {
+                PosterCardPose(-0.20f, -0.14f, 0.82f, -12f, -4f, 12f)
+            } else {
+                PosterCardPose(0.19f, 0.15f, 0.80f, 11f, 5f, -12f)
+            }
+            3 -> when (idx) {
+                0 -> PosterCardPose(-0.24f, -0.20f, 0.76f, -14f, -5f, 14f)
+                1 -> PosterCardPose(0.23f, -0.04f, 0.74f, 12f, 2f, -15f)
+                else -> PosterCardPose(-0.10f, 0.21f, 0.76f, 7f, 7f, 8f)
+            }
+            4 -> when (idx) {
+                0 -> PosterCardPose(-0.24f, -0.24f, 0.72f, -13f, -6f, 13f)
+                1 -> PosterCardPose(0.23f, -0.18f, 0.70f, 11f, -4f, -14f)
+                2 -> PosterCardPose(-0.20f, 0.16f, 0.72f, 10f, 6f, 12f)
+                else -> PosterCardPose(0.22f, 0.22f, 0.70f, -11f, 7f, -13f)
+            }
+            else -> when (idx) {
+                0 -> PosterCardPose(-0.25f, -0.25f, 0.68f, -14f, -6f, 14f)
+                1 -> PosterCardPose(0.25f, -0.22f, 0.67f, 12f, -5f, -14f)
+                2 -> PosterCardPose(-0.24f, 0.18f, 0.68f, 11f, 6f, 13f)
+                3 -> PosterCardPose(0.24f, 0.21f, 0.67f, -10f, 7f, -13f)
+                else -> PosterCardPose(0.02f, -0.02f, 0.74f, -5f, 4f, -4f)
+            }
+        }
     }
 }
 
 private fun buildInitialCollageLayout(
     tracks: List<FfiTrack>,
     preset: PosterLayoutPreset,
+    aspect: ShareCardAspect = ShareCardAspect.STORY_9_16,
 ): List<ShareCollageItem> {
     val limited = tracks.take(5)
     val n = limited.size
-    return limited.mapIndexed { idx, track ->
-        val (ox, oy, sr) = when (preset) {
-            PosterLayoutPreset.CORNERS -> defaultSlotTransform(idx, n)
-            PosterLayoutPreset.DIAGONAL -> {
-                val frac = if (n <= 1) 0f else (idx / (n - 1).toFloat()) * 2f - 1f
-                Triple(frac * 0.22f, frac * 0.24f - 0.04f, 0.76f to (if (idx % 2 == 0) -7f else 7f))
-            }
-            PosterLayoutPreset.SHOWCASE -> {
-                if (idx == 0) {
-                    Triple(0f, -0.14f, 0.88f to -2f)
-                } else {
-                    val shift = ((idx - 1) - (n - 2).coerceAtLeast(0) * 0.5f) * 0.22f
-                    Triple(shift, 0.20f, 0.68f to ((idx - 1) * 5f - 6f))
-                }
-            }
-            PosterLayoutPreset.STACKED -> {
-                val step = (idx - (n - 1) * 0.5f) * 0.06f
-                Triple(step, (idx - (n - 1) * 0.5f) * 0.11f - 0.03f, 0.80f to ((idx % 2 * 2 - 1) * 6f))
-            }
-        }
+    val yFactor = if (aspect == ShareCardAspect.SQUARE_1_1) 0.76f else 1f
+    val sFactor = if (aspect == ShareCardAspect.SQUARE_1_1) 0.90f else 1f
+    val items = limited.mapIndexed { idx, track ->
+        val pose = computePosterPresetPose(preset, idx, n)
         ShareCollageItem(
             id = track.id,
             track = track,
             variant = CollageCardVariant.WIDGET_PLAYER,
-            offsetXNorm = ox,
-            offsetYNorm = oy,
-            scale = sr.first,
-            rotationDeg = sr.second,
-            tiltXDeg = (oy * 22f).coerceIn(-8f, 8f),
-            tiltYDeg = (-ox * 38f).coerceIn(-12f, 12f),
+            offsetXNorm = pose.ox.coerceIn(-0.42f, 0.42f),
+            offsetYNorm = (pose.oy * yFactor).coerceIn(-0.42f, 0.42f),
+            scale = (pose.scale * sFactor).coerceIn(0.48f, 1.30f),
+            rotationDeg = pose.rotZ,
+            tiltXDeg = pose.tiltX,
+            tiltYDeg = pose.tiltY,
             behindSubject = true,
         )
+    }
+    // For CoverFlow, draw outer wing cards first so the center hero floats cleanly on top
+    return if (preset == PosterLayoutPreset.COVERFLOW && items.size >= 3) {
+        items.sortedByDescending { abs(it.offsetXNorm) }
+    } else {
+        items
     }
 }

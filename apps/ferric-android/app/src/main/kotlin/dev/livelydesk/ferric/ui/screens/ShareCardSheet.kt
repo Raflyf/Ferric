@@ -1067,17 +1067,18 @@ fun ShareCardSheet(
                                                 )
                                                 .ferricLiquidGlass(
                                                     cornerRadius = cardCorner,
-                                                    blurRadius = 8.dp,
-                                                    refractionHeight = 24.dp,
-                                                    refractionAmount = 22.dp,
-                                                    chromaticDispersion = 0.85f,
-                                                    saturation = 1.56f,
-                                                    veilScale = 0.28f,
+                                                    blurRadius = 3.dp,
+                                                    refractionHeight = 32.dp,
+                                                    refractionAmount = 34.dp,
+                                                    chromaticDispersion = 1.28f,
+                                                    saturation = 1.78f,
+                                                    anchorAlphaOverride = 0.045f,
                                                     alwaysGlass = true,
                                                     tier = GlassTier.HERO_LENS,
                                                     sharpDiagonals = false,
                                                     compensateParentTransform = true,
                                                     transformKey = cardTransformKey,
+                                                    iosGlassOptics = true,
                                                 )
                                             ShareCardStyle.FROSTED -> Modifier
                                                 .fillMaxSize()
@@ -1124,13 +1125,14 @@ fun ShareCardSheet(
                                         }
 
                                         val tiltMag = kotlin.math.hypot(cardTiltXDeg.toDouble(), cardTiltYDeg.toDouble()).toFloat()
+                                        val stageWidthPx = with(density) { stageW.toPx() }.coerceAtLeast(1f)
                                         Box(
                                             modifier = Modifier
                                                 .padding(top = cardTopPad, bottom = cardBottomPad)
                                                 .width(baseCardW)
                                                 .height(fixedCardH)
                                                 .graphicsLayer {
-                                                    cameraDistance = 12f * density.density
+                                                    cameraDistance = (stageWidthPx * ShareCardRenderer.SHARE_3D_CAMERA_RATIO).coerceAtLeast(16f)
                                                     scaleX = effCardScale
                                                     scaleY = effCardScale
                                                     rotationY = cardTiltYDeg

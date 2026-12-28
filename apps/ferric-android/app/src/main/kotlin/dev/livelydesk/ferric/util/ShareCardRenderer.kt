@@ -709,6 +709,8 @@ object ShareCardRenderer {
                 bgCanvas.drawColor(Color.argb(darkenAlpha, 0, 0, 0))
             }
             canvas.drawBitmap(backdropBmp, 0f, 0f, null)
+            backdropBmp.recycle()
+            backdropBmp = null
 
             val accent = coverShade.accent.toArgb()
             val cardRimCorners = ArrayList<Pair<Float, Float>>(items.size)
@@ -758,26 +760,27 @@ object ShareCardRenderer {
                     cy = centerY,
                     tiltXDeg = tiltX,
                     tiltYDeg = tiltY,
-                    cameraZ = -19f,
+                    rotationDeg = item.rotationDeg,
+                    stageWidthPx = w.toFloat(),
                 )
 
                 if (isGlassCard) {
-                    val pad = 96
+                    val pad = 120
                     val localBg = createBitmap(cw + pad * 2, ch + pad * 2, Bitmap.Config.ARGB_8888)
                     val glassBmp = try {
                         val localCanvas = Canvas(localBg)
-                        // Exact inverse of (perspectiveMatrix * T(center) * R(rot) * S(scale) * T(-baseW/2-pad, -baseH/2-pad))
-                        // so tilted/scaled glass aligns 1:1 with the real background behind it with zero double-image.
+                        // Exact inverse of (perspectiveMatrix * T(center) * S(scale) * T(-baseW/2-pad, -baseH/2-pad))
+                        // sampled from the LIVE accumulating `bitmap` so overlapping Liquid Glass cards genuinely
+                        // refract both the background photo AND earlier cards / subject beneath them!
                         val localToCanvas = Matrix().apply {
                             setTranslate(-baseW * 0.5f - pad, -baseH * 0.5f - pad)
                             postScale(item.scale.coerceAtLeast(0.25f), item.scale.coerceAtLeast(0.25f))
-                            postRotate(item.rotationDeg)
                             postTranslate(centerX, centerY)
                             postConcat(perspectiveMatrix)
                         }
                         val invMat = Matrix()
                         val shader = android.graphics.BitmapShader(
-                            backdropBmp!!,
+                            bitmap,
                             Shader.TileMode.CLAMP,
                             Shader.TileMode.CLAMP,
                         )
@@ -799,7 +802,7 @@ object ShareCardRenderer {
                             cornerRadius = corner,
                             glassTintArgb = coverShade.glassTint.toArgb(),
                             sharpDiagonals = false,
-                            blurRadius = if (isFrostedCard) 14 else 7,
+                            blurRadius = if (isFrostedCard) 14 else 3,
                             frosted = isFrostedCard,
                         )
                     } finally {
@@ -843,7 +846,6 @@ object ShareCardRenderer {
                 canvas.withSave {
                     concat(perspectiveMatrix)
                     translate(centerX, centerY)
-                    rotate(item.rotationDeg)
                     scale(item.scale, item.scale)
 
                     // Directional 3D floating ambient + contact shadows reacting to horizontal/vertical tilt
@@ -887,9 +889,8 @@ object ShareCardRenderer {
 
                 val cornerPts = floatArrayOf(baseW * 0.48f, -baseH * 0.48f)
                 val fullCornerMat = Matrix().apply {
-                    setTranslate(centerX, centerY)
-                    preRotate(item.rotationDeg)
-                    preScale(item.scale, item.scale)
+                    setScale(item.scale, item.scale)
+                    postTranslate(centerX, centerY)
                     postConcat(perspectiveMatrix)
                 }
                 fullCornerMat.mapPoints(cornerPts)
@@ -906,8 +907,6 @@ object ShareCardRenderer {
             } else {
                 items.forEach(::renderSingleCardLayer)
             }
-            backdropBmp.recycle()
-            backdropBmp = null
 
             drawPosterParticleEffects(
                 canvas = canvas,
@@ -2859,31 +2858,46 @@ object ShareCardRenderer {
         }
     }
 
+    /** Shared dimensionless camera-distance ratio so Compose preview and PNG/MP4 exports produce identical 3D perspective. */
+    internal const val SHARE_3D_CAMERA_RATIO = 0.058f
+
     internal fun build3dPerspectiveMatrix(
         cx: Float,
         cy: Float,
         tiltXDeg: Float,
         tiltYDeg: Float,
         rotationDeg: Float = 0f,
-        cameraZ: Float = -20f,
+        stageWidthPx: Float = 1080f,
     ): Matrix {
         val m = Matrix()
-        val has3d = abs(tiltXDeg) > 0.05f || abs(tiltYDeg) > 0.05f
-        if (has3d) {
-            val camera = Camera()
-            camera.save()
-            camera.setLocation(0f, 0f, cameraZ)
-            // Compose graphicsLayer rotationX>0 pitches top away; android.graphics.Camera +Y is up -> negate X
-            camera.rotateX(-tiltXDeg.coerceIn(-35f, 35f))
-            camera.rotateY(tiltYDeg.coerceIn(-40f, 40f))
-            camera.getMatrix(m)
-            camera.restore()
-            m.preTranslate(-cx, -cy)
-            m.postTranslate(cx, cy)
+        val has3d = abs(tiltXDeg) > 0.05f || abs(tiltYDeg) > 0.05f || abs(rotationDeg) > 0.05f
+        if (!has3d) return m
+        val camDist = (stageWidthPx * SHARE_3D_CAMERA_RATIO).coerceAtLeast(16f)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            // Use the exact same Android RenderNode projection engine that Compose GraphicsLayerV29 uses,
+            // guaranteeing 1:1 matching rotation signs, Euler order, and perspective foreshortening.
+            val node = android.graphics.RenderNode("ferricShare3d")
+            val dim = stageWidthPx.roundToInt().coerceAtLeast(1)
+            node.setPosition(0, 0, dim, dim)
+            node.pivotX = cx
+            node.pivotY = cy
+            node.rotationX = tiltXDeg.coerceIn(-35f, 35f)
+            node.rotationY = tiltYDeg.coerceIn(-40f, 40f)
+            node.rotationZ = rotationDeg
+            node.cameraDistance = camDist
+            node.getMatrix(m)
+            return m
         }
-        if (abs(rotationDeg) > 0.05f) {
-            m.preRotate(rotationDeg, cx, cy)
-        }
+        val camera = Camera()
+        camera.save()
+        camera.setLocation(0f, 0f, -camDist)
+        camera.rotateX(tiltXDeg.coerceIn(-35f, 35f))
+        camera.rotateY(tiltYDeg.coerceIn(-40f, 40f))
+        camera.rotateZ(-rotationDeg)
+        camera.getMatrix(m)
+        camera.restore()
+        m.preTranslate(-cx, -cy)
+        m.postTranslate(cx, cy)
         return m
     }
 
@@ -3025,7 +3039,7 @@ object ShareCardRenderer {
                         cornerRadius = corner,
                         glassTintArgb = shade.glassTint.toArgb(),
                         sharpDiagonals = sharpDiagonals,
-                        blurRadius = if (isFrosted) 14 else 6,
+                        blurRadius = if (isFrosted) 14 else 3,
                         frosted = isFrosted,
                     )
                 } finally {
@@ -3038,7 +3052,7 @@ object ShareCardRenderer {
                     cornerRadius = corner,
                     glassTintArgb = shade.glassTint.toArgb(),
                     sharpDiagonals = sharpDiagonals,
-                    blurRadius = if (isFrosted) 14 else 6,
+                    blurRadius = if (isFrosted) 14 else 3,
                     frosted = isFrosted,
                 )
             }
@@ -3069,6 +3083,63 @@ object ShareCardRenderer {
         isLiquid: Boolean,
         style: ShareCardStyle,
     ) {
+        if (isLiquid && style == ShareCardStyle.LIQUID_GLASS) {
+            // 1. Subtle recessed dark refractive trough just inside the outer glass bevel (3D thickness)
+            val innerRect = RectF(cardRect).apply { inset(3.2f, 3.2f) }
+            val innerR = (corner - 3.2f).coerceAtLeast(2f)
+            val innerGroove = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.style = Paint.Style.STROKE
+                strokeWidth = 2.6f
+                color = Color.argb(38, 6, 10, 18)
+            }
+            canvas.drawRoundRect(innerRect, innerR, innerR, innerGroove)
+
+            // 2. Crisp opposing twin-arc Apple iOS 26 specular catchlight rim (top-left bright + bottom-right caustic)
+            val outerRim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.style = Paint.Style.STROKE
+                strokeWidth = 4.2f
+                shader = LinearGradient(
+                    cardRect.left,
+                    cardRect.top,
+                    cardRect.right,
+                    cardRect.bottom,
+                    intArrayOf(
+                        Color.argb(242, 255, 255, 255),
+                        Color.argb(122, 240, 248, 255),
+                        Color.argb(34, 255, 255, 255),
+                        Color.argb(105, 218, 240, 255),
+                        Color.argb(196, 242, 248, 255),
+                    ),
+                    floatArrayOf(0f, 0.22f, 0.50f, 0.78f, 1f),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawRoundRect(cardRect, corner, corner, outerRim)
+
+            // 3. Hairline crystalline top-edge optical specular catchlight
+            val topInner = RectF(cardRect).apply { inset(1.4f, 1.4f) }
+            val topInnerR = (corner - 1.4f).coerceAtLeast(2f)
+            val topCatch = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.style = Paint.Style.STROKE
+                strokeWidth = 1.6f
+                shader = LinearGradient(
+                    cardRect.left,
+                    cardRect.top,
+                    cardRect.left,
+                    cardRect.bottom,
+                    intArrayOf(
+                        Color.argb(180, 255, 255, 255),
+                        Color.TRANSPARENT,
+                        Color.TRANSPARENT,
+                        Color.argb(95, 224, 242, 255),
+                    ),
+                    floatArrayOf(0f, 0.20f, 0.82f, 1f),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawRoundRect(topInner, topInnerR, topInnerR, topCatch)
+            return
+        }
         val cardBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.STROKE
             strokeWidth = if (isLiquid) 3.6f else 2.5f
@@ -3236,7 +3307,7 @@ object ShareCardRenderer {
         val blurredCrop = buildVibratedGaussianCrop(
             rawCrop,
             radius = blurRadius,
-            saturation = if (frosted) 1.32f else 1.56f,
+            saturation = if (frosted) 1.32f else 1.78f,
         )
         rawCrop.recycle()
 
@@ -3259,10 +3330,19 @@ object ShareCardRenderer {
         val gradR = min(r * 1.25f, minHalf)
         val gradBoxW = (halfW - gradR).coerceAtLeast(0f)
         val gradBoxH = (halfH - gradR).coerceAtLeast(0f)
-        // 1:1 optical match with Home-Pill AGSL REFRACTION_DISPERSION_AGSL (70% smooth convex dome + 30% meniscus rim)
-        val refractionHeight = min(cardW * 0.088f, minHalf * 0.62f).coerceIn(28f, 84f)
-        val refractionAmount = (if (frosted) 0.42f else 1.0f) * min(cardW * 0.075f, minHalf * 0.56f).coerceIn(24f, 68f)
-        val dispersion = if (frosted) 0.25f else 0.85f
+        // True iOS 26 Liquid Glass optical lens: crystal-clear magnified center + bold Snell meniscus
+        // refraction & chromatic dispersion ring along the outer curved bezel.
+        val refractionHeight = if (frosted) {
+            min(cardW * 0.085f, minHalf * 0.56f).coerceIn(28f, 76f)
+        } else {
+            min(cardW * 0.145f, minHalf * 0.68f).coerceIn(52f, 122f)
+        }
+        val refractionAmount = if (frosted) {
+            min(cardW * 0.032f, minHalf * 0.24f).coerceIn(12f, 30f)
+        } else {
+            min(cardW * 0.132f, minHalf * 0.58f).coerceIn(46f, 112f)
+        }
+        val dispersion = if (frosted) 0.25f else 1.28f
         val circleMaxC = 0.945f
         val circleNorm = 1f - sqrt(1f - circleMaxC * circleMaxC)
         val invHalfW = 1f / halfW
@@ -3271,8 +3351,8 @@ object ShareCardRenderer {
         val maxSrcY = (srcH - 2).coerceAtLeast(0)
         val boxRatio = if (sharpDiagonals) 0f else ((minHalf - r) / max(minHalf * 0.35f, 1f)).coerceIn(0f, 1f)
         val smoothBand = max(minHalf * 0.55f, 36f)
-        val domeScaleX = (if (frosted) 0.032f else 0.068f) * min(halfW, 420f) / halfW
-        val domeScaleY = (if (frosted) 0.11f else 0.24f) * min(halfH, 110f) / halfH
+        val domeScaleX = if (frosted) 0.028f else 0.042f
+        val domeScaleY = if (frosted) 0.028f else 0.042f
 
         fun sampleBilinear(fx: Float, fy: Float): Int {
             val sx = fx.coerceIn(0f, maxSrcX.toFloat())
@@ -3297,21 +3377,26 @@ object ShareCardRenderer {
             return (rr shl 16) or (gg shl 8) or bb
         }
 
-        val anchorA = if (frosted) 0.34f else 0.16f
-        val anchorR = (0.04f + (Color.red(glassTintArgb) / 255f) * 0.12f) * 255f
-        val anchorG = (0.06f + (Color.green(glassTintArgb) / 255f) * 0.12f) * 255f
-        val anchorB = (0.10f + (Color.blue(glassTintArgb) / 255f) * 0.12f) * 255f
-        val frostA = if (frosted) 0.14f else 0.045f
+        val anchorA = if (frosted) 0.30f else 0.045f
+        val anchorR = (0.04f + (Color.red(glassTintArgb) / 255f) * 0.14f) * 255f
+        val anchorG = (0.05f + (Color.green(glassTintArgb) / 255f) * 0.14f) * 255f
+        val anchorB = (0.08f + (Color.blue(glassTintArgb) / 255f) * 0.14f) * 255f
+        val frostA = if (frosted) 0.14f else 0.025f
 
         for (py in 0 until cardH) {
             val cy = py - halfH
             val ay = abs(cy)
             val aspectY = cy * invHalfH
             val tY = py.toFloat() / cardH.toFloat()
-            val sheenA = when {
-                tY < 0.32f -> (if (frosted) 0.12f else 0.17f) * (1f - tY / 0.32f)
-                tY > 0.76f -> (if (frosted) 0.05f else 0.07f) * ((tY - 0.76f) / 0.24f)
-                else -> 0f
+            val sheenA = if (frosted) {
+                when {
+                    tY < 0.32f -> 0.12f * (1f - tY / 0.32f)
+                    tY > 0.76f -> 0.05f * ((tY - 0.76f) / 0.24f)
+                    else -> 0f
+                }
+            } else {
+                val lipDist = (aspectY + 0.86f) * 4.4f
+                kotlin.math.exp(-(lipDist * lipDist)) * 0.16f
             }
             val rowOut = py * cardW
 
@@ -3334,7 +3419,12 @@ object ShareCardRenderer {
                 val fullSurfaceCurve = kotlin.math.sin(s * (PI.toFloat() * 0.5f))
                 val c = edgeT * circleMaxC
                 val rimCurve = (1f - sqrt(1f - c * c)) / circleNorm
-                val combinedCurve = fullSurfaceCurve * 0.70f + rimCurve * 0.30f
+                val combinedCurve = if (frosted) {
+                    fullSurfaceCurve * 0.70f + rimCurve * 0.30f
+                } else {
+                    val meniscus = rimCurve.toDouble().pow(1.32).toFloat()
+                    fullSurfaceCurve * 0.07f + meniscus * 0.80f
+                }
 
                 val gqx = ax - gradBoxW
                 val gqy = ay - gradBoxH
@@ -3404,8 +3494,12 @@ object ShareCardRenderer {
                 val refY = (py + offY) - (barrelY + gy * bend)
 
                 val cornerBias = 0.36f + 0.64f * (abs(aspectX) * abs(aspectY) * 1.35f).coerceIn(0f, 1f)
-                val dispStrength = dispersion * (0.32f * fullSurfaceCurve + 0.68f * rimCurve * cornerBias)
-                val dispMag = (dispStrength * (refractionAmount * 0.16f + 3.2f)).coerceAtMost(8.2f)
+                val dispStrength = if (frosted) {
+                    dispersion * (0.32f * fullSurfaceCurve + 0.68f * rimCurve * cornerBias)
+                } else {
+                    dispersion * (0.14f * fullSurfaceCurve + 0.86f * rimCurve.toDouble().pow(1.25).toFloat() * (0.55f + 0.45f * cornerBias))
+                }
+                val dispMag = (dispStrength * (refractionAmount * 0.18f + 3.6f)).coerceAtMost(if (frosted) 6.5f else 13.5f)
                 val chX = gx * dispMag
                 val chY = gy * dispMag
 
@@ -3425,18 +3519,32 @@ object ShareCardRenderer {
                 green = green * (1f - frostA) + 250f * frostA
                 blue = blue * (1f - frostA) + 255f * frostA
 
-                if (sheenA > 0f) {
+                if (!frosted) {
+                    // Recessed refractive dark groove just behind outer lip -> physical 3D glass thickness
+                    val t1 = ((edgeT - 0.52f) / 0.30f).coerceIn(0f, 1f)
+                    val s1 = t1 * t1 * (3f - 2f * t1)
+                    val t2 = ((edgeT - 0.84f) / 0.15f).coerceIn(0f, 1f)
+                    val s2 = t2 * t2 * (3f - 2f * t2)
+                    val troughMul = 1f - (s1 * (1f - s2) * 0.14f)
+                    red *= troughMul
+                    green *= troughMul
+                    blue *= troughMul
+
+                    // Twin opposing Fresnel internal-reflection caustic arcs (top-left + bottom-right)
+                    val fresnel = rimCurve.toDouble().pow(2.15).toFloat()
+                    val ld = -gx * 0.7071f - gy * 0.7071f
+                    val topArc = ld.coerceAtLeast(0f).toDouble().pow(1.35).toFloat()
+                    val botArc = (-ld).coerceAtLeast(0f).toDouble().pow(1.55).toFloat()
+                    val caustic = fresnel * (0.28f * topArc + 0.20f * botArc + 0.06f)
+                    val lipAdd = sheenA * (1f - 0.30f * abs(aspectX))
+                    val add = (caustic + lipAdd).coerceIn(0f, 0.45f)
+                    red += (255f - red) * add
+                    green += (255f - green) * add
+                    blue += (255f - blue) * add
+                } else if (sheenA > 0f) {
                     red += (255f - red) * sheenA
                     green += (255f - green) * sheenA
                     blue += (255f - blue) * sheenA
-                }
-
-                if (edgeT > 0.42f && !frosted) {
-                    val lightDot = (-gx * 0.7071f - gy * 0.7071f).coerceAtLeast(0f)
-                    val rimGlint = ((edgeT - 0.42f) / 0.58f) * lightDot * 0.16f
-                    red += (255f - red) * rimGlint
-                    green += (255f - green) * rimGlint
-                    blue += (255f - blue) * rimGlint
                 }
 
                 val ri = red.roundToInt().coerceIn(0, 255)
@@ -3590,7 +3698,7 @@ object ShareCardRenderer {
                 tiltXDeg = cardTiltXDeg,
                 tiltYDeg = cardTiltYDeg,
                 rotationDeg = cardRotationDeg,
-                cameraZ = -22f,
+                stageWidthPx = w.toFloat(),
             )
         } else {
             null

@@ -306,7 +306,7 @@ object ShareVideoRenderer {
                 tiltXDeg = cardTiltXDeg,
                 tiltYDeg = cardTiltYDeg,
                 rotationDeg = cardRotationDeg,
-                cameraZ = -19f,
+                stageWidthPx = w.toFloat(),
             )
         } else {
             null

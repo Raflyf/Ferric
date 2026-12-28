@@ -25,6 +25,7 @@ live_design! {
         width: Fill,
         height: Fill,
         draw_bg: {
+            texture cover_tex: texture2d
             bg_top: #07080F
             bg_bot: #1E3A8A
             pop_col: #4F46E5
@@ -37,11 +38,40 @@ live_design! {
             story_prog: 0.0
             confetti_t: 0.0
             wipe_t: 0.0
+            has_cover: 0.0
+            cover_aspect: 1.0
+            cursor_x: 0.5
+            cursor_y: 0.5
+            cursor_active: 0.0
+            hover_seg: -1.0
 
             fn h21(self, p: vec2) -> float {
                 let q = fract(p * vec2(123.34, 456.21));
                 let r = q + dot(q, q + 45.32);
                 return fract(r.x * r.y);
+            }
+
+            fn sample_cover_blur(self, uv: vec2, aspect: float) -> vec3 {
+                let mut cuv = uv;
+                if (self.cover_aspect > aspect) {
+                    let s = aspect / max(self.cover_aspect, 0.01);
+                    cuv.x = (cuv.x - 0.5) * s + 0.5;
+                } else {
+                    let s = max(self.cover_aspect, 0.01) / max(aspect, 0.01);
+                    cuv.y = (cuv.y - 0.5) * s + 0.5;
+                }
+                let o1 = 0.042;
+                let o2 = 0.088;
+                let mut acc = sample2d(self.cover_tex, clamp(cuv, vec2(0.01, 0.01), vec2(0.99, 0.99))).xyz * 0.24;
+                acc += sample2d(self.cover_tex, clamp(cuv + vec2(o1, 0.0), vec2(0.01, 0.01), vec2(0.99, 0.99))).xyz * 0.11;
+                acc += sample2d(self.cover_tex, clamp(cuv - vec2(o1, 0.0), vec2(0.01, 0.01), vec2(0.99, 0.99))).xyz * 0.11;
+                acc += sample2d(self.cover_tex, clamp(cuv + vec2(0.0, o1), vec2(0.01, 0.01), vec2(0.99, 0.99))).xyz * 0.11;
+                acc += sample2d(self.cover_tex, clamp(cuv - vec2(0.0, o1), vec2(0.01, 0.01), vec2(0.99, 0.99))).xyz * 0.11;
+                acc += sample2d(self.cover_tex, clamp(cuv + vec2(o2, o2), vec2(0.01, 0.01), vec2(0.99, 0.99))).xyz * 0.08;
+                acc += sample2d(self.cover_tex, clamp(cuv + vec2(-o2, o2), vec2(0.01, 0.01), vec2(0.99, 0.99))).xyz * 0.08;
+                acc += sample2d(self.cover_tex, clamp(cuv + vec2(o2, -o2), vec2(0.01, 0.01), vec2(0.99, 0.99))).xyz * 0.08;
+                acc += sample2d(self.cover_tex, clamp(cuv + vec2(-o2, -o2), vec2(0.01, 0.01), vec2(0.99, 0.99))).xyz * 0.08;
+                return acc;
             }
 
             fn pixel(self) -> vec4 {
@@ -50,94 +80,128 @@ live_design! {
                 let w = max(self.rect_size.x, 1.0);
                 let h = max(self.rect_size.y, 1.0);
                 let aspect = w / h;
-                let t = self.phase * 0.28;
+                let t = self.phase * 0.56;
                 let beat = clamp(self.audio_level, 0.0, 1.0);
-                let s = self.slide_id * 0.85;
-                let sdf = Sdf2d::viewport(p_px);
-                sdf.box(0.5, 0.5, w - 1.0, h - 1.0, 22.0);
+                let s = self.slide_id * 0.92;
 
-                // Two-stage smooth liquid silk domain warp (zero cheap geometric clip-art!)
+                // Two-stage expressive liquid silk domain warp (smooth flowing ribbon physics)
                 let p = (uv - 0.5) * vec2(aspect, 1.0);
+                let cur_p = (vec2(self.cursor_x, self.cursor_y) - 0.5) * vec2(aspect, 1.0);
+                let cur_d = length(p - cur_p);
+                let cur_pull = exp(-cur_d * cur_d * 4.5) * 0.11 * self.cursor_active;
+
                 let q = vec2(
-                    sin(p.y * 2.6 + t * 1.15 + s) * 0.24 + cos(p.x * 2.1 - t * 0.85) * 0.16,
-                    cos(p.x * 2.5 - t * 0.95 + s) * 0.24 + sin(p.y * 2.2 + t * 0.78) * 0.16
-                );
+                    sin(p.y * 2.5 + t * 1.10 + s) * 0.28 + cos(p.x * 2.0 - t * 0.84) * 0.18,
+                    cos(p.x * 2.4 - t * 0.92 + s) * 0.28 + sin(p.y * 2.1 + t * 0.76) * 0.18
+                ) + (p - cur_p) * cur_pull;
                 let r = vec2(
-                    sin((p.y + q.y) * 3.1 - t * 0.72) * 0.14,
-                    cos((p.x + q.x) * 2.9 + t * 0.64) * 0.14
+                    sin((p.y + q.y) * 3.2 - t * 0.80) * 0.16,
+                    cos((p.x + q.x) * 3.0 + t * 0.72) * 0.16
                 );
                 let wp = p + q + r;
 
-                // Three atmospheric velvet silk light fields
-                let c0 = vec2(0.32 * aspect + sin(t * 0.70 + s) * 0.18, -0.24 + cos(t * 0.55) * 0.14);
-                let c1 = vec2(-0.30 * aspect + cos(t * 0.62 - s) * 0.18, 0.24 + sin(t * 0.68) * 0.15);
-                let c2 = vec2(0.06 + sin(t * 0.48 + 1.4) * 0.22, 0.04 + cos(t * 0.52) * 0.18);
+                // Four atmospheric studio light ribbons (vibrant, deep, living movement)
+                let c0 = vec2(0.36 * aspect + sin(t * 0.74 + s) * 0.22, -0.22 + cos(t * 0.60) * 0.18);
+                let c1 = vec2(-0.34 * aspect + cos(t * 0.66 - s) * 0.22, 0.26 + sin(t * 0.70) * 0.18);
+                let c2 = vec2(0.08 + sin(t * 0.52 + 1.4) * 0.28, 0.02 + cos(t * 0.58) * 0.22);
 
                 let d0 = length(wp - c0);
                 let d1 = length(wp - c1);
                 let d2 = length(wp - c2);
 
-                let w0 = exp(-d0 * d0 * (2.2 - beat * 0.35));
-                let w1 = exp(-d1 * d1 * 2.4);
-                let w2 = exp(-d2 * d2 * 3.0);
+                let w0 = exp(-d0 * d0 * (1.85 - beat * 0.38));
+                let w1 = exp(-d1 * d1 * 2.05);
+                let w2 = exp(-d2 * d2 * 2.55);
 
-                // Sculpted satin caustic fold sheen
-                let fold = clamp(0.5 + 0.5 * sin(wp.x * 4.2 + wp.y * 3.1 - t * 1.35), 0.0, 1.0);
-                let f2 = fold * fold;
-                let caustic = f2 * f2 * fold * (0.10 + beat * 0.07) * smoothstep(1.25, 0.15, length(p));
+                // Sculpted anisotropic satin silk folds + dual-harmonic caustic ribbons
+                let fold_a = clamp(0.5 + 0.5 * sin(wp.x * 4.0 + wp.y * 3.0 - t * 1.45), 0.0, 1.0);
+                let fa2 = fold_a * fold_a;
+                let fold_b = clamp(0.5 + 0.5 * sin(wp.x * 2.6 - wp.y * 4.4 + t * 1.05 + s), 0.0, 1.0);
+                let fb2 = fold_b * fold_b;
+                let caustic = (fa2 * fa2 * fold_a * 0.68 + fb2 * fb2 * 0.32)
+                    * (0.20 + beat * 0.15)
+                    * smoothstep(1.45, 0.12, length(p));
 
                 let mut col = self.bg_top.xyz;
-                col += self.pop_col.xyz * (w0 * (0.44 + beat * 0.16));
-                col += self.bg_bot.xyz * (w1 * 0.40);
-                col += self.sec_col.xyz * (w2 * (0.26 + beat * 0.10));
-                col += mix(self.pop_col.xyz, self.sec_col.xyz, uv.y) * caustic;
+                col += self.pop_col.xyz * (w0 * (0.62 + beat * 0.22));
+                col += self.bg_bot.xyz * (w1 * 0.56);
+                col += self.sec_col.xyz * (w2 * (0.38 + beat * 0.14));
+                col += mix(self.pop_col.xyz, self.ink_col.xyz, uv.y * 0.6 + 0.2) * caustic;
 
-                // Gentle cinema vignette for effortless foreground typography legibility
-                let vig = clamp(1.0 - dot(p, p) * 0.36, 0.54, 1.0);
+                // Real blurred album-art atmospheric wash grounded behind the silk
+                if (self.has_cover > 0.5) {
+                    let cover_blur = self.sample_cover_blur(uv, aspect);
+                    let cover_luma = dot(cover_blur, vec3(0.299, 0.587, 0.114));
+                    let cover_sat = mix(vec3(cover_luma, cover_luma, cover_luma), cover_blur, 1.28);
+                    let cover_mask = smoothstep(1.25, 0.10, length(p - vec2(0.18 * aspect, 0.0)));
+                    col = mix(col, cover_sat * 0.62 + self.bg_top.xyz * 0.28, 0.24 * cover_mask);
+                }
+
+                // Soft cursor-tracked studio spotlight catching the silk folds
+                let spot = exp(-cur_d * cur_d * 5.2) * (0.14 + caustic * 0.35) * self.cursor_active;
+                col += mix(self.ink_col.xyz, vec3(1.0, 1.0, 1.0), 0.45) * spot;
+
+                // Chapter-transition diagonal luminous aurora veil sweep
+                if (self.wipe_t > 0.005) {
+                    let wt = clamp(self.wipe_t, 0.0, 1.0);
+                    let sweep_pos = (1.0 - wt) * 1.9 - 0.45;
+                    let diag = uv.x * 0.78 + uv.y * 0.22;
+                    let band = exp(-(diag - sweep_pos) * (diag - sweep_pos) * 26.0) * wt;
+                    col += mix(self.ink_col.xyz, vec3(1.0, 1.0, 1.0), 0.40) * (band * 0.34);
+                }
+
+                // Balanced cinema vignette preserving luminous mid-stage glow
+                let vig = clamp(1.0 - dot(p, p) * 0.28, 0.58, 1.0);
                 col *= vig;
 
                 // Fine organic film grain (eliminates 8-bit banding)
-                let grain = (self.h21(floor(p_px) + vec2(fract(self.phase * 0.07), 1.3)) - 0.5) * 0.020;
+                let grain = (self.h21(floor(p_px) + vec2(fract(self.phase * 0.09), 1.3)) - 0.5) * 0.022;
                 col = clamp(col + vec3(grain, grain, grain), 0.0, 1.0);
 
-                // Top 10-segment sleek story progress track
-                if (p_px.y >= 11.0 && p_px.y <= 14.5 && p_px.x >= 26.0 && p_px.x <= w - 26.0) {
-                    let bar_span = max(w - 52.0, 1.0);
-                    let seg_f = ((p_px.x - 26.0) / bar_span) * 10.0;
+                // Top 10-segment interactive story progress track (clickable & hover-illuminated)
+                let bar_y0 = 10.0;
+                let bar_h = 3.5;
+                if (p_px.y >= bar_y0 - 2.0 && p_px.y <= bar_y0 + bar_h + 2.0 && p_px.x >= 28.0 && p_px.x <= w - 28.0) {
+                    let bar_span = max(w - 56.0, 1.0);
+                    let seg_f = ((p_px.x - 28.0) / bar_span) * 10.0;
                     let seg_i = floor(seg_f);
                     let seg_u = fract(seg_f);
-                    if (seg_u > 0.06 && seg_u < 0.94) {
-                        let fill_u = (seg_u - 0.06) / 0.88;
+                    let is_hov = step(abs(seg_i - self.hover_seg), 0.4);
+                    let top_e = bar_y0 - is_hov * 1.0;
+                    let bot_e = bar_y0 + bar_h + is_hov * 1.0;
+                    if (p_px.y >= top_e && p_px.y <= bot_e && seg_u > 0.05 && seg_u < 0.95) {
+                        let fill_u = (seg_u - 0.05) / 0.90;
                         if (seg_i < self.slide_id - 0.1) {
-                            col = mix(col, vec3(0.97, 0.98, 0.99), 0.86);
+                            let c = mix(vec3(0.95, 0.97, 1.0), self.ink_col.xyz, is_hov * 0.6);
+                            col = mix(col, c, 0.88 + is_hov * 0.12);
                         } else if (abs(seg_i - self.slide_id) < 0.5) {
-                            let cur_fill = clamp(self.story_prog, 0.12, 1.0);
+                            let cur_fill = clamp(self.story_prog, 0.06, 1.0);
                             if (fill_u <= cur_fill) {
-                                col = mix(col, self.ink_col.xyz, 0.95);
+                                col = mix(col, self.ink_col.xyz, 0.96);
                             } else {
-                                col = mix(col, vec3(1.0, 1.0, 1.0), 0.18);
+                                col = mix(col, vec3(1.0, 1.0, 1.0), 0.22 + is_hov * 0.20);
                             }
                         } else {
-                            col = mix(col, vec3(1.0, 1.0, 1.0), 0.16);
+                            col = mix(col, vec3(1.0, 1.0, 1.0), 0.18 + is_hov * 0.34);
                         }
                     }
                 }
 
-                sdf.fill_keep(vec4(clamp(col, 0.0, 1.0), 0.99));
-                sdf.stroke(vec4(1.0, 1.0, 1.0, 0.16), 1.0);
-                return sdf.result;
+                return vec4(clamp(col, 0.0, 1.0), 1.0);
             }
         }
     }
 
     pub FerricRecapChart = {{FerricRecapChart}} {
         width: Fill,
-        height: 152,
+        height: 224,
         draw_bg: {
             mode: 0.0
             reveal: 1.0
             peak_idx: -1.0
+            hover_idx: -1.0
             light_mode: 0.0
+            phase: 0.0
             pop_col: #FBBF24
             sec_col: #818CF8
             ink_col: #F8FAFC
@@ -176,11 +240,11 @@ live_design! {
             }
 
             fn lane_color(self, idx: float) -> vec3 {
-                if (idx < 0.5) { return vec3(0.973, 0.980, 0.988); }
-                if (idx < 1.5) { return vec3(0.220, 0.741, 0.973); }
-                if (idx < 2.5) { return vec3(0.506, 0.549, 0.973); }
-                if (idx < 3.5) { return vec3(0.984, 0.443, 0.522); }
-                return vec3(0.984, 0.749, 0.141);
+                if (idx < 0.5) { return self.pop_col.xyz; }
+                if (idx < 1.5) { return self.sec_col.xyz; }
+                if (idx < 2.5) { return vec3(0.565, 0.643, 0.988); }
+                if (idx < 3.5) { return vec3(0.984, 0.525, 0.620); }
+                return vec3(0.320, 0.855, 0.680);
             }
 
             fn pixel(self) -> vec4 {
@@ -192,13 +256,15 @@ live_design! {
                 let h = max(self.rect_size.y, 1.0);
                 let rev = clamp(self.reveal, 0.02, 1.0);
                 let sdf = Sdf2d::viewport(p);
-                sdf.box(0.5, 0.5, w - 1.0, h - 1.0, 18.0);
-                sdf.fill_keep(vec4(1.0, 1.0, 1.0, 0.065));
-                sdf.stroke(vec4(1.0, 1.0, 1.0, 0.14), 0.9);
+                sdf.box(0.5, 0.5, w - 1.0, h - 1.0, 20.0);
+                let top_sheen = (1.0 - self.pos.y) * 0.045;
+                sdf.fill_keep(vec4(0.04, 0.05, 0.09, 0.42) + vec4(1.0, 1.0, 1.0, 1.0) * top_sheen);
+                let rim_a = mix(0.24, 0.09, self.pos.y);
+                sdf.stroke(vec4(1.0, 1.0, 1.0, rim_a), 1.0);
                 let mut res = sdf.result;
 
-                let pad_x = 16.0;
-                let pad_y = 14.0;
+                let pad_x = 18.0;
+                let pad_y = 18.0;
                 let iw = max(w - pad_x * 2.0, 1.0);
                 let ih = max(h - pad_y * 2.0, 1.0);
                 let lx = (p.x - pad_x) / iw;
@@ -208,42 +274,90 @@ live_design! {
                 }
 
                 if (self.mode < 1.5) {
-                    // Mode 1: 12-month sleek studio pulse bars
+                    // Mode 1: 12-Month Interactive Rounded Pill Bars with staggered entrance + hover glow
                     let idx = floor(lx * 12.0);
-                    let u = fract(lx * 12.0);
-                    if (u > 0.20 && u < 0.80) {
-                        let val = clamp(self.sample_v(idx), 0.06, 1.0) * rev;
-                        let top_y = 1.0 - val;
-                        if (ly >= top_y) {
-                            let is_peak = step(abs(idx - self.peak_idx), 0.4);
-                            let c = mix(vec3(0.85, 0.89, 0.96), self.pop_col.xyz, is_peak);
-                            let alpha = mix(0.42, 0.96, is_peak);
-                            res = vec4(mix(res.xyz, c, alpha), max(res.w, alpha));
-                        }
+                    let cell_w = iw / 12.0;
+                    let bar_x = pad_x + idx * cell_w + cell_w * 0.18;
+                    let bar_w = max(cell_w * 0.64, 6.0);
+                    let is_peak = step(abs(idx - self.peak_idx), 0.4);
+                    let is_hov = step(abs(idx - self.hover_idx), 0.4);
+                    let st_raw = clamp((rev * 1.45) - idx * 0.04, 0.0, 1.0);
+                    let st_inv = 1.0 - st_raw;
+                    let st_ease = 1.0 - st_inv * st_inv * st_inv;
+                    let val = clamp(self.sample_v(idx), 0.08, 1.0) * st_ease;
+                    let bar_h = max(val * ih, 8.0);
+                    let bar_y = pad_y + ih - bar_h;
+
+                    // Subtle baseline rule
+                    let base_line = smoothstep(1.2, 0.2, abs(p.y - (pad_y + ih)));
+                    res = vec4(mix(res.xyz, vec3(1.0, 1.0, 1.0), base_line * 0.14), max(res.w, 0.45));
+
+                    let bsdf = Sdf2d::viewport(p);
+                    bsdf.box(bar_x, bar_y, bar_w, bar_h, min(bar_w * 0.42, 7.0));
+                    let grad_t = clamp((p.y - bar_y) / max(bar_h, 1.0), 0.0, 1.0);
+                    let base_bar_c = mix(self.sec_col.xyz, vec3(0.55, 0.62, 0.80), grad_t * 0.55);
+                    let hi_bar_c = mix(vec3(1.0, 1.0, 1.0), self.pop_col.xyz, 0.65 + grad_t * 0.35);
+                    let emph = max(is_peak, is_hov);
+                    let col_b = mix(base_bar_c, hi_bar_c, emph);
+                    let alpha_b = mix(0.56, 0.98, emph);
+                    bsdf.fill(vec4(col_b, alpha_b));
+                    if (bsdf.result.w > 0.01) {
+                        res = vec4(mix(res.xyz, bsdf.result.xyz, bsdf.result.w), max(res.w, bsdf.result.w));
+                    }
+                    // Soft glow halo behind hovered or peak bar
+                    if (emph > 0.5) {
+                        let cx_b = bar_x + bar_w * 0.5;
+                        let cy_b = bar_y + bar_h * 0.35;
+                        let hd = length((p - vec2(cx_b, cy_b)) / vec2(max(bar_w, 12.0), max(bar_h * 0.6, 20.0)));
+                        let halo = exp(-hd * hd * 1.8) * (0.16 + is_hov * 0.14);
+                        res = vec4(clamp(res.xyz + self.pop_col.xyz * halo, 0.0, 1.0), max(res.w, halo));
                     }
                 } else if (self.mode < 2.5) {
-                    // Mode 2: 5-lane harmonious artist evolution bars
+                    // Mode 2: 5-Lane Rounded Studio Artist Evolution Race Bars
                     let idx = floor(ly * 5.0);
-                    let u = fract(ly * 5.0);
-                    if (u > 0.24 && u < 0.76) {
-                        let val = clamp(self.sample_v(idx), 0.05, 1.0) * rev;
-                        if (lx <= val) {
-                            let c = self.lane_color(idx);
-                            res = vec4(c, 0.92);
-                        } else {
-                            res = vec4(mix(res.xyz, vec3(1.0, 1.0, 1.0), 0.07), max(res.w, 0.22));
-                        }
+                    let lane_h = ih / 5.0;
+                    let bar_y = pad_y + idx * lane_h + lane_h * 0.22;
+                    let bar_h = max(lane_h * 0.56, 10.0);
+                    let is_hov = step(abs(idx - self.hover_idx), 0.4);
+                    let is_lead = step(idx, 0.5);
+                    let val = clamp(self.sample_v(idx), 0.06, 1.0) * rev;
+                    let bar_w = max(val * iw, 16.0);
+
+                    let tsdf = Sdf2d::viewport(p);
+                    tsdf.box(pad_x, bar_y, iw, bar_h, bar_h * 0.48);
+                    tsdf.fill(vec4(1.0, 1.0, 1.0, 0.06 + is_hov * 0.06));
+                    if (tsdf.result.w > 0.01) {
+                        res = vec4(mix(res.xyz, tsdf.result.xyz, tsdf.result.w), max(res.w, tsdf.result.w));
+                    }
+
+                    let bsdf = Sdf2d::viewport(p);
+                    bsdf.box(pad_x, bar_y, bar_w, bar_h, bar_h * 0.48);
+                    let lc = self.lane_color(idx);
+                    let gx = clamp((p.x - pad_x) / max(bar_w, 1.0), 0.0, 1.0);
+                    let bar_rgb = mix(lc * 0.72, mix(lc, vec3(1.0, 1.0, 1.0), 0.22 + is_hov * 0.18), gx);
+                    bsdf.fill_keep(vec4(bar_rgb, 0.94));
+                    if (is_lead > 0.5 || is_hov > 0.5) {
+                        bsdf.stroke(vec4(1.0, 1.0, 1.0, 0.34), 1.0);
+                    }
+                    if (bsdf.result.w > 0.01) {
+                        res = vec4(mix(res.xyz, bsdf.result.xyz, bsdf.result.w), max(res.w, bsdf.result.w));
                     }
                 } else if (self.mode < 3.5) {
-                    // Mode 3: Smooth continuous 24-Hour Polar Sound Wave Ring
+                    // Mode 3: Interactive 24-Hour Polar Sound Wave Clock (hover/click any hour!)
                     let center = vec2(w * 0.5, h * 0.5);
                     let rad_max = min(w, h) * 0.44;
-                    let inner_r = rad_max * 0.42;
+                    let inner_r = rad_max * 0.36;
+                    let mid_r = (inner_r + rad_max) * 0.5;
                     let rel = p - center;
                     let dist = length(rel);
-                    let ring_in = smoothstep(1.5, 0.4, abs(dist - inner_r));
-                    let ring_out = smoothstep(1.5, 0.4, abs(dist - rad_max));
-                    res = vec4(mix(res.xyz, vec3(1.0, 1.0, 1.0), ring_in * 0.20 + ring_out * 0.10), max(res.w, 0.24));
+
+                    let ring_in = smoothstep(1.3, 0.3, abs(dist - inner_r));
+                    let ring_mid = smoothstep(1.2, 0.3, abs(dist - mid_r));
+                    let ring_out = smoothstep(1.4, 0.3, abs(dist - rad_max));
+                    res = vec4(
+                        mix(res.xyz, vec3(1.0, 1.0, 1.0), ring_in * 0.24 + ring_mid * 0.08 + ring_out * 0.14),
+                        max(res.w, 0.42)
+                    );
 
                     let mut deg = atan(rel.y, rel.x + 0.0001) * 57.29578 + 90.0;
                     if (deg < 0.0) { deg += 360.0; }
@@ -254,32 +368,87 @@ live_design! {
                     let h1 = h1_raw - floor(h1_raw / 24.0) * 24.0;
                     let ft = fract(hf);
                     let sm = ft * ft * (3.0 - 2.0 * ft);
-                    let val = mix(self.sample_v(h0), self.sample_v(h1), sm) * rev;
-                    let wave_r = inner_r + 3.0 + (rad_max - inner_r - 5.0) * clamp(val, 0.06, 1.0);
+                    let rev_inv = 1.0 - rev;
+                    let rev_ease = 1.0 - rev_inv * rev_inv * rev_inv;
+                    let val = mix(self.sample_v(h0), self.sample_v(h1), sm) * rev_ease;
+                    let wave_r = inner_r + 4.0 + (rad_max - inner_r - 6.0) * clamp(val, 0.06, 1.0);
+
+                    // 24 radial perimeter tick marks (cardinals brighter)
+                    let tick_ang = abs(fract(hf + 0.5) - 0.5);
+                    let h_round_raw = floor(hf + 0.5);
+                    let h_round = h_round_raw - floor(h_round_raw / 24.0) * 24.0;
+                    let is_cardinal = step(abs(h_round - floor(h_round / 6.0) * 6.0), 0.1);
+                    if (dist >= rad_max - 4.0 - is_cardinal * 3.0 && dist <= rad_max + 2.0 && tick_ang < 0.055) {
+                        res = vec4(mix(res.xyz, vec3(1.0, 1.0, 1.0), 0.16 + is_cardinal * 0.34), max(res.w, 0.5));
+                    }
 
                     if (dist >= inner_r && dist <= wave_r) {
                         let fill_t = clamp((dist - inner_r) / max(wave_r - inner_r, 1.0), 0.0, 1.0);
-                        let fc = mix(self.sec_col.xyz, self.pop_col.xyz, fill_t * 0.55);
-                        res = vec4(mix(res.xyz, fc, 0.32), max(res.w, 0.45));
+                        let fc = mix(self.sec_col.xyz, self.pop_col.xyz, fill_t * 0.65);
+                        res = vec4(mix(res.xyz, fc, 0.28 + fill_t * 0.24), max(res.w, 0.56));
                     }
-                    let stroke = smoothstep(2.4, 0.6, abs(dist - wave_r));
-                    res = vec4(mix(res.xyz, self.sec_col.xyz, stroke * 0.92), max(res.w, stroke * 0.92));
+                    let stroke = smoothstep(2.6, 0.6, abs(dist - wave_r));
+                    let glow_ring = exp(-abs(dist - wave_r) * 0.22) * 0.24;
+                    res = vec4(
+                        clamp(mix(res.xyz, self.sec_col.xyz, stroke * 0.94) + self.pop_col.xyz * glow_ring, 0.0, 1.0),
+                        max(res.w, stroke * 0.94)
+                    );
 
-                    // Luminous peak hour indicator beacon
-                    let pk_ang = (self.peak_idx * 15.0 - 90.0) * 0.01745329;
-                    let pk_r = inner_r + 3.0 + (rad_max - inner_r - 5.0) * clamp(self.sample_v(self.peak_idx) * rev, 0.06, 1.0);
-                    let pk_pt = center + vec2(cos(pk_ang) * pk_r, sin(pk_ang) * pk_r);
-                    let pk_d = length(p - pk_pt);
-                    let pk_dot = smoothstep(5.0, 2.2, pk_d);
-                    let pk_halo = exp(-pk_d * pk_d * 0.025) * 0.42;
-                    res = vec4(mix(res.xyz, self.pop_col.xyz, clamp(pk_dot + pk_halo, 0.0, 1.0)), max(res.w, pk_dot));
-                } else {
-                    // Mode 4: Smooth Taste Balance Gauge (Replay vs Discovery)
-                    if (ly > 0.30 && ly < 0.70) {
-                        let split = mix(0.5, clamp(self.v0.x, 0.08, 0.92), rev);
-                        let c = mix(self.pop_col.xyz, self.sec_col.xyz, step(split, lx));
-                        res = vec4(c, 0.94);
+                    // Active pointer beacon (hovered hour if active, else breathing peak hour)
+                    let mut target_h = self.peak_idx;
+                    if (self.hover_idx >= 0.0) {
+                        target_h = self.hover_idx;
                     }
+                    let pk_ang = (target_h * 15.0 - 90.0) * 0.01745329;
+                    let pk_dir = vec2(cos(pk_ang), sin(pk_ang));
+                    let pk_r = inner_r + 4.0 + (rad_max - inner_r - 6.0) * clamp(self.sample_v(target_h) * rev_ease, 0.06, 1.0);
+                    let pk_pt = center + pk_dir * pk_r;
+
+                    // Soft radial beam along selected/peak hour
+                    let proj = dot(rel, pk_dir);
+                    if (proj >= inner_r && proj <= pk_r) {
+                        let perp = length(rel - pk_dir * proj);
+                        let beam = smoothstep(2.2, 0.4, perp) * 0.65;
+                        res = vec4(mix(res.xyz, self.pop_col.xyz, beam), max(res.w, beam));
+                    }
+                    let pulse = 1.0 + 0.16 * sin(self.phase * 4.2);
+                    let pk_d = length(p - pk_pt);
+                    let pk_dot = smoothstep(5.4 * pulse, 2.2, pk_d);
+                    let pk_core = smoothstep(2.6, 0.8, pk_d);
+                    let pk_halo = exp(-pk_d * pk_d * 0.014) * 0.52;
+                    res = vec4(
+                        clamp(mix(res.xyz, self.pop_col.xyz, clamp(pk_dot + pk_halo, 0.0, 1.0)) + vec3(1.0, 1.0, 1.0) * pk_core * 0.7, 0.0, 1.0),
+                        max(res.w, pk_dot)
+                    );
+                } else {
+                    // Mode 4: Sculpted Taste Balance Dual-Spectrum Capsule
+                    let bar_h = 26.0;
+                    let bar_y = (h - bar_h) * 0.5;
+                    let rev_inv = 1.0 - rev;
+                    let rev_ease = 1.0 - rev_inv * rev_inv * rev_inv;
+                    let split = mix(0.5, clamp(self.v0.x, 0.10, 0.90), rev_ease);
+                    let split_x = pad_x + split * iw;
+
+                    let csdf = Sdf2d::viewport(p);
+                    csdf.box(pad_x, bar_y, iw, bar_h, bar_h * 0.5);
+                    let left_c = mix(self.pop_col.xyz * 0.78, self.pop_col.xyz, clamp((p.x - pad_x) / max(split * iw, 1.0), 0.0, 1.0));
+                    let right_c = mix(self.sec_col.xyz, self.sec_col.xyz * 0.75, clamp((p.x - split_x) / max((1.0 - split) * iw, 1.0), 0.0, 1.0));
+                    let bar_c = mix(left_c, right_c, smoothstep(split_x - 2.0, split_x + 2.0, p.x));
+                    let top_gl = (1.0 - clamp((p.y - bar_y) / bar_h, 0.0, 1.0)) * 0.18;
+                    csdf.fill_keep(vec4(clamp(bar_c + vec3(top_gl, top_gl, top_gl), 0.0, 1.0), 0.94));
+                    csdf.stroke(vec4(1.0, 1.0, 1.0, 0.28), 1.0);
+                    if (csdf.result.w > 0.01) {
+                        res = vec4(mix(res.xyz, csdf.result.xyz, csdf.result.w), max(res.w, csdf.result.w));
+                    }
+
+                    // Glowing luminous seam bead
+                    let bd = length(p - vec2(split_x, h * 0.5));
+                    let bead = smoothstep(8.5, 4.5, bd);
+                    let bh = exp(-bd * bd * 0.008) * 0.42;
+                    res = vec4(
+                        clamp(mix(res.xyz, vec3(1.0, 1.0, 1.0), bead) + self.pop_col.xyz * bh, 0.0, 1.0),
+                        max(res.w, bead)
+                    );
                 }
                 return res;
             }
@@ -3442,6 +3611,17 @@ impl FerricCoverArtRef {
         }
     }
 
+    pub fn set_opacity(&self, cx: &mut Cx, opacity: f32) {
+        if let Some(mut inner) = self.borrow_mut() {
+            let clamped = opacity.clamp(0.0, 1.0);
+            if (inner.draw_bg.opacity - clamped).abs() < 0.004 {
+                return;
+            }
+            inner.draw_bg.opacity = clamped;
+            inner.draw_bg.redraw(cx);
+        }
+    }
+
     pub fn set_state(&self, cx: &mut Cx, playing: bool, level: f32, accent: Vec4, circle: bool) {
         if let Some(mut inner) = self.borrow_mut() {
             let next_play = if playing { 1.0 } else { 0.0 };
@@ -3912,6 +4092,21 @@ impl FerricSeasonalOverlayRef {
     }
 }
 
+#[derive(Clone, Debug, DefaultNone)]
+pub enum FerricRecapStageAction {
+    JumpSlide(usize),
+    AutoAdvance,
+    None,
+}
+
+#[derive(Clone, Debug, DefaultNone)]
+pub enum FerricRecapChartAction {
+    Hovered(i32),
+    Clicked(i32),
+    HoverCleared,
+    None,
+}
+
 #[derive(Live, LiveHook, LiveRegister)]
 #[repr(C)]
 pub struct DrawRecapStage {
@@ -3941,6 +4136,18 @@ pub struct DrawRecapStage {
     confetti_t: f32,
     #[live(0.0_f32)]
     wipe_t: f32,
+    #[live(0.0_f32)]
+    has_cover: f32,
+    #[live(1.0_f32)]
+    cover_aspect: f32,
+    #[live(0.5_f32)]
+    cursor_x: f32,
+    #[live(0.5_f32)]
+    cursor_y: f32,
+    #[live(0.0_f32)]
+    cursor_active: f32,
+    #[live(-1.0_f32)]
+    hover_seg: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3964,7 +4171,11 @@ pub struct FerricRecapStage {
     #[live]
     draw_bg: DrawRecapStage,
     #[rust]
+    cover_texture: Option<Texture>,
+    #[rust]
     active: bool,
+    #[rust]
+    auto_play: bool,
     #[rust]
     anim_frame: NextFrame,
     #[rust]
@@ -3985,6 +4196,12 @@ pub struct FerricRecapStage {
     target_light: f32,
     #[rust]
     target_audio: f32,
+    #[rust]
+    cursor_tx: f32,
+    #[rust]
+    cursor_ty: f32,
+    #[rust]
+    cursor_target_active: f32,
 }
 
 impl FerricRecapStage {
@@ -4138,7 +4355,8 @@ impl FerricRecapStage {
 }
 
 impl Widget for FerricRecapStage {
-    fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let uid = self.widget_uid();
         if let Some(nf) = self.anim_frame.is_event(event) {
             if !self.active {
                 self.frame_scheduled = false;
@@ -4153,14 +4371,19 @@ impl Widget for FerricRecapStage {
             };
             self.last_anim_t = nf.time;
             self.draw_bg.phase = (self.draw_bg.phase + dt) % 6283.18;
-            self.draw_bg.story_prog = (self.draw_bg.story_prog + dt * 0.12).min(1.0);
-            if self.draw_bg.confetti_t > 0.0 {
-                self.draw_bg.confetti_t = (self.draw_bg.confetti_t - dt * 0.36).max(0.0);
+            if self.auto_play {
+                self.draw_bg.story_prog += dt * 0.105;
+                if self.draw_bg.story_prog >= 1.0 {
+                    self.draw_bg.story_prog = 0.06;
+                    cx.widget_action(uid, &scope.path, FerricRecapStageAction::AutoAdvance);
+                }
+            } else {
+                self.draw_bg.story_prog = (self.draw_bg.story_prog + dt * 1.35).min(1.0);
             }
             if self.draw_bg.wipe_t > 0.0 {
-                self.draw_bg.wipe_t = (self.draw_bg.wipe_t - dt * 2.1).max(0.0);
+                self.draw_bg.wipe_t = (self.draw_bg.wipe_t - dt * 1.75).max(0.0);
             }
-            let synth_beat = (0.5 + 0.5 * (self.draw_bg.phase * 3.7).sin()).powi(2) * 0.26;
+            let synth_beat = (0.5 + 0.5 * (self.draw_bg.phase * 3.4).sin()).powi(2) * 0.30;
             let eff_audio = if self.target_audio > 0.04 {
                 self.target_audio
             } else {
@@ -4168,29 +4391,92 @@ impl Widget for FerricRecapStage {
             };
             self.draw_bg.audio_level +=
                 (eff_audio - self.draw_bg.audio_level) * (dt * 9.0).min(1.0);
-            let k = (dt * 8.5).min(1.0);
+            let k = (dt * 7.2).min(1.0);
             self.draw_bg.bg_top = Self::lerp_v4(self.draw_bg.bg_top, self.target_bg_top, k);
             self.draw_bg.bg_bot = Self::lerp_v4(self.draw_bg.bg_bot, self.target_bg_bot, k);
             self.draw_bg.pop_col = Self::lerp_v4(self.draw_bg.pop_col, self.target_pop, k);
             self.draw_bg.sec_col = Self::lerp_v4(self.draw_bg.sec_col, self.target_sec, k);
             self.draw_bg.ink_col = Self::lerp_v4(self.draw_bg.ink_col, self.target_ink, k);
             self.draw_bg.light_mode += (self.target_light - self.draw_bg.light_mode) * k;
+            let ck = (dt * 9.5).min(1.0);
+            self.draw_bg.cursor_x += (self.cursor_tx - self.draw_bg.cursor_x) * ck;
+            self.draw_bg.cursor_y += (self.cursor_ty - self.draw_bg.cursor_y) * ck;
+            self.draw_bg.cursor_active +=
+                (self.cursor_target_active - self.draw_bg.cursor_active) * ck;
             self.anim_frame = cx.new_next_frame();
             self.draw_bg.redraw(cx);
+        }
+
+        if self.active {
+            let rect = self.draw_bg.area().rect(cx);
+            if rect.size.x > 64.0 && rect.size.y > 40.0 {
+                match event {
+                    Event::MouseMove(mm) => {
+                        if rect.contains(mm.abs) {
+                            self.cursor_tx =
+                                ((mm.abs.x - rect.pos.x) / rect.size.x).clamp(0.0, 1.0) as f32;
+                            self.cursor_ty =
+                                ((mm.abs.y - rect.pos.y) / rect.size.y).clamp(0.0, 1.0) as f32;
+                            self.cursor_target_active = 1.0;
+                            let ly = mm.abs.y - rect.pos.y;
+                            let lx = mm.abs.x - rect.pos.x;
+                            if (0.0..=26.0).contains(&ly) && lx >= 28.0 && lx <= rect.size.x - 28.0
+                            {
+                                let span = (rect.size.x - 56.0).max(1.0);
+                                let seg = (((lx - 28.0) / span) * 10.0).floor().clamp(0.0, 9.0);
+                                self.draw_bg.hover_seg = seg as f32;
+                                cx.set_cursor(MouseCursor::Hand);
+                            } else {
+                                self.draw_bg.hover_seg = -1.0;
+                            }
+                        } else {
+                            self.cursor_target_active = 0.0;
+                            self.draw_bg.hover_seg = -1.0;
+                        }
+                    }
+                    Event::MouseDown(md) => {
+                        let ly = md.abs.y - rect.pos.y;
+                        let lx = md.abs.x - rect.pos.x;
+                        if rect.contains(md.abs)
+                            && (0.0..=26.0).contains(&ly)
+                            && lx >= 28.0
+                            && lx <= rect.size.x - 28.0
+                        {
+                            let span = (rect.size.x - 56.0).max(1.0);
+                            let seg =
+                                (((lx - 28.0) / span) * 10.0).floor().clamp(0.0, 9.0) as usize;
+                            cx.widget_action(
+                                uid,
+                                &scope.path,
+                                FerricRecapStageAction::JumpSlide(seg),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        if let Some(tex) = &self.cover_texture {
+            self.draw_bg.draw_vars.set_texture(0, tex);
+            self.draw_bg.has_cover = 1.0;
+        } else {
+            self.draw_bg.draw_vars.empty_texture(0);
+            self.draw_bg.has_cover = 0.0;
+        }
         let _ = self.draw_bg.draw_walk(cx, walk);
         DrawStep::done()
     }
 }
 
 impl FerricRecapStageRef {
-    pub fn set_state(&self, cx: &mut Cx, active: bool, slide: usize, trigger_confetti: bool) {
+    pub fn set_state(&self, cx: &mut Cx, active: bool, slide: usize, trigger_sweep: bool) {
         if let Some(mut inner) = self.borrow_mut() {
             let pal = FerricRecapStage::palette_for_slide(slide);
             let was_active = inner.active;
+            let slide_changed = (inner.draw_bg.slide_id - slide as f32).abs() > 0.1;
             inner.active = active;
             inner.target_bg_top = pal.bg_top;
             inner.target_bg_bot = pal.bg_bot;
@@ -4205,17 +4491,60 @@ impl FerricRecapStageRef {
                 inner.draw_bg.sec_col = pal.silk_c;
                 inner.draw_bg.ink_col = pal.pop;
                 inner.draw_bg.light_mode = inner.target_light;
+                inner.cursor_tx = 0.5;
+                inner.cursor_ty = 0.5;
+                inner.cursor_target_active = 0.0;
             }
-            if (inner.draw_bg.slide_id - slide as f32).abs() > 0.1 || !was_active {
-                inner.draw_bg.story_prog = 0.08;
+            if slide_changed || !was_active {
+                inner.draw_bg.story_prog = 0.06;
+                inner.draw_bg.wipe_t = 1.0;
+            } else if trigger_sweep {
+                inner.draw_bg.wipe_t = 0.85;
             }
             inner.draw_bg.slide_id = slide as f32;
-            let _ = trigger_confetti;
             inner.draw_bg.confetti_t = 0.0;
-            inner.draw_bg.wipe_t = 0.0;
             inner.sync_frame(cx);
             inner.draw_bg.redraw(cx);
         }
+    }
+
+    pub fn set_cover_texture(&self, cx: &mut Cx, texture: Option<Texture>, aspect: f32) {
+        if let Some(mut inner) = self.borrow_mut() {
+            let clamped = aspect.clamp(0.25, 4.0);
+            let same_tex = inner.cover_texture.as_ref().map(|t| t.texture_id())
+                == texture.as_ref().map(|t| t.texture_id());
+            if same_tex && (inner.draw_bg.cover_aspect - clamped).abs() < 0.001 {
+                return;
+            }
+            inner.cover_texture = texture;
+            inner.draw_bg.cover_aspect = clamped;
+            inner.draw_bg.has_cover = if inner.cover_texture.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+            inner.draw_bg.redraw(cx);
+        }
+    }
+
+    pub fn set_auto_play(&self, auto_play: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.auto_play = auto_play;
+        }
+    }
+
+    pub fn jump_slide(&self, actions: &Actions) -> Option<usize> {
+        match actions.find_widget_action(self.widget_uid()).cast() {
+            FerricRecapStageAction::JumpSlide(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn auto_advanced(&self, actions: &Actions) -> bool {
+        matches!(
+            actions.find_widget_action(self.widget_uid()).cast(),
+            FerricRecapStageAction::AutoAdvance
+        )
     }
 
     pub fn set_audio_level(&self, level: f32) {
@@ -4240,8 +4569,12 @@ pub struct DrawRecapChart {
     reveal: f32,
     #[live(-1.0_f32)]
     peak_idx: f32,
+    #[live(-1.0_f32)]
+    hover_idx: f32,
     #[live(0.0_f32)]
     light_mode: f32,
+    #[live(0.0_f32)]
+    phase: f32,
     #[live]
     pop_col: Vec4,
     #[live]
@@ -4275,29 +4608,110 @@ pub struct FerricRecapChart {
     animating: bool,
     #[rust]
     last_t: f64,
+    #[rust]
+    last_hover_idx: i32,
+}
+
+impl FerricRecapChart {
+    fn hit_index(&self, rect: Rect, abs: DVec2) -> i32 {
+        if rect.size.x < 40.0 || rect.size.y < 40.0 || self.draw_bg.mode < 0.5 {
+            return -1;
+        }
+        let pad_x = 18.0;
+        let pad_y = 18.0;
+        let iw = (rect.size.x - pad_x * 2.0).max(1.0);
+        let ih = (rect.size.y - pad_y * 2.0).max(1.0);
+        let lx = (abs.x - rect.pos.x - pad_x) / iw;
+        let ly = (abs.y - rect.pos.y - pad_y) / ih;
+        if !(0.0..=1.0).contains(&lx) || !(0.0..=1.0).contains(&ly) {
+            return -1;
+        }
+        if self.draw_bg.mode < 1.5 {
+            (lx * 12.0).floor().clamp(0.0, 11.0) as i32
+        } else if self.draw_bg.mode < 2.5 {
+            (ly * 5.0).floor().clamp(0.0, 4.0) as i32
+        } else if self.draw_bg.mode < 3.5 {
+            let cx = rect.pos.x + rect.size.x * 0.5;
+            let cy = rect.pos.y + rect.size.y * 0.5;
+            let dx = abs.x - cx;
+            let dy = abs.y - cy;
+            let mut deg = dy.atan2(dx).to_degrees() + 90.0;
+            if deg < 0.0 {
+                deg += 360.0;
+            }
+            ((deg / 15.0).round() as i32).rem_euclid(24)
+        } else {
+            -1
+        }
+    }
 }
 
 impl Widget for FerricRecapChart {
-    fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let uid = self.widget_uid();
         if let Some(nf) = self.anim_frame.is_event(event) {
-            if !self.animating {
-                return;
-            }
             let dt = if self.last_t > 0.0 {
                 (nf.time - self.last_t).clamp(0.001, 0.05) as f32
             } else {
                 0.016
             };
             self.last_t = nf.time;
-            self.draw_bg.reveal = (self.draw_bg.reveal + dt * 2.1).min(1.0);
-            if self.draw_bg.reveal >= 0.999 {
-                self.draw_bg.reveal = 1.0;
-                self.animating = false;
-                self.anim_frame = NextFrame::default();
-            } else {
+            self.draw_bg.phase = (self.draw_bg.phase + dt) % 6283.18;
+            if self.animating {
+                self.draw_bg.reveal = (self.draw_bg.reveal + dt * 1.65).min(1.0);
+                if self.draw_bg.reveal >= 0.999 {
+                    self.draw_bg.reveal = 1.0;
+                    self.animating = false;
+                }
+            }
+            let keep_breathing = self.draw_bg.mode > 2.5 && self.draw_bg.mode < 3.5;
+            if self.animating || keep_breathing {
                 self.anim_frame = cx.new_next_frame();
+            } else {
+                self.anim_frame = NextFrame::default();
             }
             self.draw_bg.redraw(cx);
+        }
+
+        if self.draw_bg.mode < 0.5 {
+            return;
+        }
+        let rect = self.draw_bg.area().rect(cx);
+        match event.hits(cx, self.draw_bg.area()) {
+            Hit::FingerHoverIn(fh) | Hit::FingerHoverOver(fh) => {
+                let idx = self.hit_index(rect, fh.abs);
+                if idx >= 0 {
+                    cx.set_cursor(MouseCursor::Hand);
+                }
+                if idx != self.last_hover_idx {
+                    self.last_hover_idx = idx;
+                    self.draw_bg.hover_idx = idx as f32;
+                    self.draw_bg.redraw(cx);
+                    if idx >= 0 {
+                        cx.widget_action(uid, &scope.path, FerricRecapChartAction::Hovered(idx));
+                    } else {
+                        cx.widget_action(uid, &scope.path, FerricRecapChartAction::HoverCleared);
+                    }
+                }
+            }
+            Hit::FingerHoverOut(_) => {
+                if self.last_hover_idx >= 0 {
+                    self.last_hover_idx = -1;
+                    self.draw_bg.hover_idx = -1.0;
+                    self.draw_bg.redraw(cx);
+                    cx.widget_action(uid, &scope.path, FerricRecapChartAction::HoverCleared);
+                }
+            }
+            Hit::FingerUp(fe) if fe.is_over => {
+                let idx = self.hit_index(rect, fe.abs);
+                if idx >= 0 {
+                    self.last_hover_idx = idx;
+                    self.draw_bg.hover_idx = idx as f32;
+                    self.draw_bg.redraw(cx);
+                    cx.widget_action(uid, &scope.path, FerricRecapChartAction::Clicked(idx));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4321,8 +4735,13 @@ impl FerricRecapChartRef {
         animate: bool,
     ) {
         if let Some(mut inner) = self.borrow_mut() {
+            let mode_changed = (inner.draw_bg.mode - f32::from(mode)).abs() > 0.1;
             inner.draw_bg.mode = f32::from(mode);
             inner.draw_bg.peak_idx = peak_idx as f32;
+            if mode_changed || animate {
+                inner.last_hover_idx = -1;
+                inner.draw_bg.hover_idx = -1.0;
+            }
             inner.draw_bg.light_mode = if pal.is_light { 1.0 } else { 0.0 };
             inner.draw_bg.pop_col = pal.pop;
             inner.draw_bg.sec_col = pal.sec;
@@ -4334,9 +4753,13 @@ impl FerricRecapChartRef {
             inner.draw_bg.v4 = vec4(values[16], values[17], values[18], values[19]);
             inner.draw_bg.v5 = vec4(values[20], values[21], values[22], values[23]);
             if mode > 0 && animate {
-                inner.draw_bg.reveal = 0.06;
+                inner.draw_bg.reveal = 0.04;
                 inner.animating = true;
                 inner.last_t = 0.0;
+                inner.anim_frame = cx.new_next_frame();
+            } else if mode == 3 {
+                inner.draw_bg.reveal = 1.0;
+                inner.animating = false;
                 inner.anim_frame = cx.new_next_frame();
             } else {
                 inner.draw_bg.reveal = 1.0;
@@ -4345,6 +4768,27 @@ impl FerricRecapChartRef {
             }
             inner.draw_bg.redraw(cx);
         }
+    }
+
+    pub fn hovered(&self, actions: &Actions) -> Option<i32> {
+        match actions.find_widget_action(self.widget_uid()).cast() {
+            FerricRecapChartAction::Hovered(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    pub fn clicked_idx(&self, actions: &Actions) -> Option<i32> {
+        match actions.find_widget_action(self.widget_uid()).cast() {
+            FerricRecapChartAction::Clicked(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    pub fn hover_cleared(&self, actions: &Actions) -> bool {
+        matches!(
+            actions.find_widget_action(self.widget_uid()).cast(),
+            FerricRecapChartAction::HoverCleared
+        )
     }
 }
 

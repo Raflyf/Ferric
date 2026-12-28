@@ -1161,7 +1161,7 @@ private fun OvertureMinutesSlide(
                     "%.1f days of music across %,d plays and %d active days.",
                     days,
                     recap.totalPlays.toLong(),
-                    recap.activeDays,
+                    recap.activeDays.toInt(),
                 ),
                 fontFamily = bodyFont,
                 fontSize = 15.sp,

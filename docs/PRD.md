@@ -81,3 +81,18 @@ Mode: `WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `secure_delete = ON`, 
 | `offline_downloads` | Inventaris trek yang diunduh untuk putar luring Android (`local_path`, `size_bytes`, `codec`, `quality`) |
 | `play_history` | Log riwayat pemutaran terverifikasi ambang dengar untuk *Recently Played* dan statistik |
 | `recent_track_meta` | Metadata ringan trek daring yang diputar agar *Recents* tetap lengkap tanpa mengotori tabel `tracks` |
+
+---
+
+## 6. Rencana Ke Depan (Roadmap)
+
+### Dukungan iOS (Ditunda / Deferred)
+- **Status:** Ditunda sampai tersedia perangkat uji fisik iPhone (atau kontributor/tester iOS) dan lingkungan macOS/Xcode untuk validasi audio, performa Metal/Liquid Glass, dan alur login `WKWebView`.
+- **Target Distribusi:** Rilis `.ipa` *unsigned* melalui **GitHub Releases / website resmi** untuk sideload (AltStore, SideStore, Sideloadly, atau sertifikat developer berbayar) — **bukan** App Store.
+- **Kesiapan Teknis Saat Ini:**
+  - Core Rust (`ferric-core`, `ferric-audio`, `ferric-providers`, `ferric-sync`, `ferric-controller`) sudah lintas platform (`rusqlite` bundled, `rustls`/`ring`, `cpal` CoreAudio untuk non-Android, dual-stack IPv6).
+  - `crates/ferric-mobile-ffi` sudah berbasis UniFFI 0.33 dengan kode Android terisolasi di belakang `#[cfg(target_os = "android")]`.
+- **Langkah Persiapan Saat Siap Dimulai:**
+  1. Tambahkan `staticlib` di `crates/ferric-mobile-ffi/Cargo.toml` + script generate binding Swift dan workflow `ci-ios.yml` (`macos-latest`, `cargo check --target aarch64-apple-ios`).
+  2. Tambahkan cabang `#[cfg(target_os = "ios")]` fail-closed di `crates/ferric-core/src/secrets.rs` (adapter Keychain).
+  3. Bangun layer UI `apps/ferric-ios/` (SwiftUI/UIKit) beserta adapter `AVAudioSession`, `MPNowPlayingInfoCenter`, `WKWebView`, `Bonjour`, dan `AVPlayer`/export MP4.

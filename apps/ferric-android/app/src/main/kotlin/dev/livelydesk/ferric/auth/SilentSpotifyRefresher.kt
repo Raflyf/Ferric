@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class SilentSpotifyRefresher(
     private val appContext: Context,
-    private val onRefreshed: (accessToken: String, cookie: String) -> Unit,
+    private val onRefreshed: (accessToken: String, cookie: String, expiresAtMs: Long) -> Unit,
     private val onFailed: () -> Unit,
     private val fallbackSpDcProvider: () -> String? = { null },
 ) {
@@ -175,6 +175,7 @@ class SilentSpotifyRefresher(
                                     return@evaluateJavascript
                                 }
                                 val token = LoginHostAllowlist.parseAccessTokenFromJson(raw)
+                                val expiryMs = LoginHostAllowlist.parseAccessTokenExpiryMsFromJson(raw)
                                 if (token != null && finished.compareAndSet(false, true)) {
                                     val latestCookie = runCatching { cm.getCookie(LoginHostAllowlist.SPOTIFY_ORIGIN) }
                                         .getOrNull()
@@ -184,7 +185,7 @@ class SilentSpotifyRefresher(
                                     resetBackoff()
                                     teardownFn()
                                     if (gen == sessionGen.get() && !latestSpDc.isNullOrEmpty()) {
-                                        onRefreshed(token, "sp_dc=$latestSpDc")
+                                        onRefreshed(token, "sp_dc=$latestSpDc", expiryMs)
                                     } else if (gen == sessionGen.get()) {
                                         onFailed()
                                     }

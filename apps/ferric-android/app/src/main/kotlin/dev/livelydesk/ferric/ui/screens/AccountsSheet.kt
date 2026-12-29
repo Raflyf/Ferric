@@ -162,7 +162,7 @@ fun AccountsSheet(
                             shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = palette.accent,
-                                contentColor = if (palette.isLight) Color.White else Color.Black,
+                                contentColor = palette.onAccent,
                             ),
                             modifier = Modifier.weight(1f),
                         ) {
@@ -238,7 +238,7 @@ private fun AccountCard(
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = palette.accent,
-                            contentColor = if (palette.isLight) Color.White else Color.Black,
+                            contentColor = palette.onAccent,
                         ),
                         modifier = Modifier.weight(1f),
                     ) { Text("Sign In") }

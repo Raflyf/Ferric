@@ -183,6 +183,7 @@ fun FullPlayerScreen(
     onPrev: () -> Unit,
     onSeek: (Long) -> Unit,
     onSetVolume: (String, Float) -> Unit,
+    onPreviewVolume: (String, Float) -> Unit = onSetVolume,
     onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
     onToggleLike: (String) -> Unit,
@@ -228,8 +229,14 @@ fun FullPlayerScreen(
     var draggingVol by remember { mutableStateOf(false) }
     var draftVol by remember(activeTargetId) { mutableFloatStateOf(remoteVol.coerceIn(0f, 1f)) }
     var lastVolPushUptimeMs by remember { mutableLongStateOf(0L) }
+    var lastVolCommitUptimeMs by remember { mutableLongStateOf(0L) }
     LaunchedEffect(remoteVol, draggingVol) {
-        if (!draggingVol) draftVol = remoteVol.coerceIn(0f, 1f)
+        if (draggingVol) return@LaunchedEffect
+        val rem = 1_200L - (SystemClock.uptimeMillis() - lastVolCommitUptimeMs)
+        if (rem > 0L) kotlinx.coroutines.delay(rem)
+        if (!draggingVol) {
+            draftVol = remoteVol.coerceIn(0f, 1f)
+        }
     }
 
     LaunchedEffect(showLyrics, mediaMode, track?.id) {
@@ -255,12 +262,25 @@ fun FullPlayerScreen(
             )
         }
     }
-    val onCanvasPrimary = if ((palette.isLight && showLyrics) || (isStandardLayout && palette.isLight)) {
+    val darkPlayerCanvas = !((palette.isLight && showLyrics) || (isStandardLayout && palette.isLight))
+    val onCanvasPrimary = if (!darkPlayerCanvas) {
         palette.textPrimary
     } else {
         Color.White
     }
     val onCanvasSecondary = onCanvasPrimary.copy(alpha = 0.70f)
+    val playerPillPalette = remember(palette, darkPlayerCanvas) {
+        if (darkPlayerCanvas && palette.isLight) {
+            palette.copy(
+                isLight = false,
+                surface = Color(0xFF1A1E2A),
+                elevated = Color(0xFF232838),
+                border = Color.White.copy(alpha = 0.22f),
+            )
+        } else {
+            palette
+        }
+    }
     val artCorner = palette.cornerRadiusDp
 
     val captureOverlayBackdrop = palette.isLiquidGlass && overlayBackdrop != null && (hasExternalOverlay || showSleepSheet)
@@ -332,7 +352,29 @@ fun FullPlayerScreen(
                                     }
                                     .build()
                             }
-                            Box(modifier = Modifier.fillMaxSize()) {
+                            val fullBleedMask = remember {
+                                Brush.verticalGradient(
+                                    0.00f to Color.Black,
+                                    0.46f to Color.Black,
+                                    0.57f to Color.Black.copy(alpha = 0.88f),
+                                    0.68f to Color.Black.copy(alpha = 0.62f),
+                                    0.78f to Color.Black.copy(alpha = 0.32f),
+                                    0.87f to Color.Black.copy(alpha = 0.11f),
+                                    0.94f to Color.Black.copy(alpha = 0.02f),
+                                    1.00f to Color.Transparent,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            0.0f to deepTone,
+                                            0.62f to deepTone,
+                                            1.0f to Color.Black,
+                                        ),
+                                    ),
+                            ) {
                                 AsyncImage(
                                     model = backdropReq,
                                     contentDescription = null,
@@ -348,11 +390,22 @@ fun FullPlayerScreen(
                                                     Modifier.fillMaxSize()
                                                 }
                                             } else {
-                                                // Full-bleed edge-to-edge cover art melting seamlessly down the canvas
+                                                // True seamless Full-Bleed: tall edge-to-edge cover art with
+                                                // offscreen DstIn cubic alpha feather reaching 0% BEFORE the bottom edge.
                                                 Modifier
                                                     .fillMaxWidth()
-                                                    .fillMaxHeight(0.66f)
+                                                    .fillMaxHeight(0.78f)
                                                     .align(Alignment.TopCenter)
+                                                    .graphicsLayer {
+                                                        compositingStrategy = CompositingStrategy.Offscreen
+                                                    }
+                                                    .drawWithContent {
+                                                        drawContent()
+                                                        drawRect(
+                                                            brush = fullBleedMask,
+                                                            blendMode = BlendMode.DstIn,
+                                                        )
+                                                    }
                                             },
                                         ),
                                 )
@@ -360,14 +413,25 @@ fun FullPlayerScreen(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .background(
-                                            Brush.verticalGradient(
-                                                0.0f to Color.Black.copy(alpha = if (isLiquidBackdropLayout) 0.38f else 0.28f),
-                                                0.22f to Color.Transparent,
-                                                0.46f to deepTone.copy(alpha = if (isLiquidBackdropLayout) 0.50f else 0.24f),
-                                                0.60f to deepTone.copy(alpha = 0.90f),
-                                                0.72f to deepTone,
-                                                1.0f to Color.Black.copy(alpha = 0.94f),
-                                            ),
+                                            if (isLiquidBackdropLayout) {
+                                                Brush.verticalGradient(
+                                                    0.0f to Color.Black.copy(alpha = 0.38f),
+                                                    0.22f to Color.Transparent,
+                                                    0.46f to deepTone.copy(alpha = 0.50f),
+                                                    0.60f to deepTone.copy(alpha = 0.90f),
+                                                    0.72f to deepTone,
+                                                    1.0f to Color.Black.copy(alpha = 0.94f),
+                                                )
+                                            } else {
+                                                Brush.verticalGradient(
+                                                    0.00f to Color.Black.copy(alpha = 0.30f),
+                                                    0.18f to Color.Transparent,
+                                                    0.50f to Color.Transparent,
+                                                    0.68f to deepTone.copy(alpha = 0.32f),
+                                                    0.84f to Color.Black.copy(alpha = 0.62f),
+                                                    1.00f to Color.Black.copy(alpha = 0.88f),
+                                                )
+                                            },
                                         ),
                                 )
                             }
@@ -395,6 +459,7 @@ fun FullPlayerScreen(
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 // Top Bar: Collapse + Centered Floating Glass "Audio | Video" Pill + Theme Studio
+                CompositionLocalProvider(LocalFerricPalette provides playerPillPalette) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -502,6 +567,7 @@ fun FullPlayerScreen(
                             modifier = Modifier.size(20.dp),
                         )
                     }
+                }
                 }
 
                 // Middle Stage: Cardless Full-Bleed space, Frameless cover, Video, or Synced Lyrics (swipe down collapses)
@@ -649,7 +715,7 @@ fun FullPlayerScreen(
                         Box(
                             modifier = Modifier
                                 .ferricGlassSurface(
-                                    palette = palette,
+                                    palette = playerPillPalette,
                                     cornerRadius = 999.dp,
                                     accentGlow = if (abs(speed - 1.0f) > 0.02f) palette.accent else Color.Unspecified,
                                     fallbackColor = Color.White.copy(alpha = if (abs(speed - 1.0f) > 0.02f) 0.24f else 0.12f),
@@ -676,7 +742,7 @@ fun FullPlayerScreen(
                                     modifier = Modifier
                                         .size(40.dp)
                                         .ferricGlassSurface(
-                                            palette = palette,
+                                            palette = playerPillPalette,
                                             cornerRadius = 999.dp,
                                             accentGlow = if (isDownloaded) palette.accent else Color.Unspecified,
                                             fallbackColor = Color.White.copy(alpha = 0.12f),
@@ -722,7 +788,7 @@ fun FullPlayerScreen(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .ferricGlassSurface(
-                                        palette = palette,
+                                        palette = playerPillPalette,
                                         cornerRadius = 999.dp,
                                         accentGlow = if (track.liked) palette.accent else Color.Unspecified,
                                         fallbackColor = Color.White.copy(alpha = 0.12f),
@@ -856,13 +922,14 @@ fun FullPlayerScreen(
                                     draggingVol = true
                                     draftVol = next
                                     val nowUp = SystemClock.uptimeMillis()
-                                    if (nowUp - lastVolPushUptimeMs >= 85L) {
+                                    if (nowUp - lastVolPushUptimeMs >= 20L) {
                                         lastVolPushUptimeMs = nowUp
-                                        onSetVolume(activeTargetId, next)
+                                        onPreviewVolume(activeTargetId, next)
                                     }
                                 },
                                 onValueChangeFinished = {
                                     draggingVol = false
+                                    lastVolCommitUptimeMs = SystemClock.uptimeMillis()
                                     onSetVolume(activeTargetId, draftVol)
                                 },
                                 modifier = Modifier.weight(1f),
@@ -880,7 +947,7 @@ fun FullPlayerScreen(
                             Box(
                                 modifier = Modifier
                                     .ferricGlassSurface(
-                                        palette = palette,
+                                        palette = playerPillPalette,
                                         cornerRadius = 999.dp,
                                         accentGlow = if (hasConnectHighlight) palette.accent else Color.Unspecified,
                                         fallbackColor = if (hasConnectHighlight) {

@@ -182,6 +182,13 @@ impl Pass {
         let cxpass = &mut cx.passes[self.pass_id()];
         cxpass.color_textures.truncate(0);
     }
+
+    pub fn detach_and_clear_color_textures(&self, cx: &mut Cx) {
+        let cxpass = &mut cx.passes[self.pass_id()];
+        cxpass.color_textures.truncate(0);
+        cxpass.parent = CxPassParent::None;
+        cxpass.paint_dirty = false;
+    }
     
     pub fn add_color_texture(&self, cx: &mut Cx, texture: &Texture, clear_color: PassClearColor) {
         let cxpass = &mut cx.passes[self.pass_id()];

@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import dev.livelydesk.ferric.BuildConfig
 import dev.livelydesk.ferric.core.PlaybackUiState
 import dev.livelydesk.ferric.ui.theme.GlassTier
+import dev.livelydesk.ferric.ui.components.InteractiveStreakPill
 import dev.livelydesk.ferric.ui.components.ambientEffectLabel
 import dev.livelydesk.ferric.ui.components.effectiveAmbientEffect
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
@@ -126,23 +127,13 @@ fun YouScreen(
                     color = palette.textPrimary,
                 )
                 val st = state.listeningStats
-                if (st != null && st.totalPlays > 0uL) {
-                    Box(
-                        modifier = Modifier
-                            .ferricGlassSurface(
-                                palette = palette,
-                                cornerRadius = 999.dp,
-                                fallbackColor = cardBg,
-                            )
-                            .clickable(onClick = onOpenStats)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        Text(
-                            text = "${st.currentStreakDays}d streak · ${st.totalPlays} plays",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.textPrimary,
-                        )
-                    }
+                if (st != null && (st.totalPlays > 0uL || st.currentStreakDays > 0u)) {
+                    InteractiveStreakPill(
+                        streakDays = st.currentStreakDays.toInt(),
+                        suffix = "d",
+                        extraLabel = "${st.totalPlays} plays",
+                        onClick = onOpenStats,
+                    )
                 }
             }
         }
@@ -234,7 +225,13 @@ fun YouScreen(
                         connectedPeers.isNotEmpty() -> "${connectedPeers.size} LIVE"
                         else -> null
                     },
-                    badgeColor = if (!state.connectState.enabled) palette.textSecondary else Color(0xFF22C55E),
+                    badgeColor = if (!state.connectState.enabled) {
+                        palette.textSecondary
+                    } else if (palette.isLight) {
+                        Color(0xFF0E7A38)
+                    } else {
+                        Color(0xFF22C55E)
+                    },
                     onClick = onOpenConnect,
                 )
                 HorizontalDivider(color = dividerColor, modifier = Modifier.padding(horizontal = 16.dp))
@@ -346,7 +343,7 @@ private fun HubActionRow(
     title: String,
     subtitle: String,
     badgeText: String? = null,
-    badgeColor: Color = Color(0xFF22C55E),
+    badgeColor: Color = if (LocalFerricPalette.current.isLight) Color(0xFF0E7A38) else Color(0xFF22C55E),
     showChevron: Boolean = true,
     onClick: () -> Unit,
 ) {

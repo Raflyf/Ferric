@@ -234,7 +234,7 @@ jobs:
         run: |
           set -euo pipefail
           export CARGO_HOME="${{ github.workspace }}/.cargo-ci-tmp"
-          export CARGO_ENCODED_RUSTFLAGS=$'-C\x1flink-arg=-Wl,-z,max-page-size=16384\x1f--remap-path-prefix='"${{ github.workspace }}"$'=.\x1f--remap-path-prefix='"${CARGO_HOME}"$'=cargo-home'
+          export CARGO_ENCODED_RUSTFLAGS=$'-C\x1flink-arg=-Wl,-z,max-page-size=16384\x1f-C\x1flink-arg=-Wl,--icf=safe\x1f--remap-path-prefix='"${{ github.workspace }}"$'=.\x1f--remap-path-prefix='"${CARGO_HOME}"$'=cargo-home'
           mkdir -p apps/ferric-android/app/src/main/jniLibs "${CARGO_HOME}"
           cp -r "${HOME}/.cargo/." "${CARGO_HOME}/" 2>/dev/null || true
           cargo ndk \

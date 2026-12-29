@@ -131,23 +131,31 @@ pub fn derive_acrylic_tint_from_accent(accent_rgb: [f32; 3], is_light: bool) -> 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
+    #[serde(default = "default_legacy_theme_name")]
     pub name: String,
+    #[serde(default = "default_legacy_canvas_hex")]
     pub canvas_hex: String,
+    #[serde(default = "default_legacy_surface_hex")]
     pub surface_hex: String,
+    #[serde(default = "default_legacy_border_hex")]
     pub border_hex: String,
     pub text_primary_hex: String,
     pub text_secondary_hex: String,
     pub accent_hex: String,
+    #[serde(default = "default_legacy_background_mode")]
     pub background_mode: BackgroundMode,
+    #[serde(default = "default_legacy_corner_radius")]
     pub corner_radius_px: f32,
     pub track_row_height_px: f32,
+    #[serde(default = "default_legacy_panel_opacity")]
     pub panel_opacity: f32,
     pub adaptive_album_art: bool,
     pub zero_gpu_minimize_saver: bool,
     pub sync_theme_to_android: bool,
     #[serde(default = "default_ui_zoom")]
     pub ui_zoom: f32,
-    /// Native Windows 11 DWM Acrylic window transparency (OFF by default for pure AMOLED Black).
+    /// Native Windows 11 DWM Acrylic / Liquid Glass window transparency.
+    #[serde(default)]
     pub acrylic_enabled: bool,
     /// Native Acrylic window opacity (`0.18 ..= 0.94`).
     #[serde(default = "default_acrylic_opacity")]
@@ -198,8 +206,43 @@ pub struct ThemeConfig {
 }
 
 impl Default for ThemeConfig {
-    /// Pure AMOLED Black canvas (#000000) with crisp obsidian surfaces and Ferric Burnt Orange accent.
+    /// Liquid Glass canvas with adaptive optical translucency as the default first-run theme.
     fn default() -> Self {
+        Self::liquid_glass()
+    }
+}
+
+fn default_legacy_theme_name() -> String {
+    "AMOLED Black".to_string()
+}
+
+fn default_legacy_canvas_hex() -> String {
+    "#000000".to_string()
+}
+
+fn default_legacy_surface_hex() -> String {
+    "#09090D".to_string()
+}
+
+fn default_legacy_border_hex() -> String {
+    "#1C1D25".to_string()
+}
+
+fn default_legacy_panel_opacity() -> f32 {
+    1.0
+}
+
+fn default_legacy_background_mode() -> BackgroundMode {
+    BackgroundMode::AmoledSolid
+}
+
+fn default_legacy_corner_radius() -> f32 {
+    8.0
+}
+
+impl ThemeConfig {
+    /// Pure AMOLED Black canvas (#000000) with crisp obsidian surfaces and Ferric Burnt Orange accent.
+    pub fn pure_amoled() -> Self {
         Self {
             name: "AMOLED Black".to_string(),
             canvas_hex: "#000000".to_string(),
@@ -234,12 +277,6 @@ impl Default for ThemeConfig {
             custom_bg_offset_y: 0.0,
         }
     }
-}
-
-impl ThemeConfig {
-    pub fn pure_amoled() -> Self {
-        Self::default()
-    }
 
     pub fn native_acrylic() -> Self {
         Self {
@@ -252,11 +289,11 @@ impl ThemeConfig {
             panel_opacity: 0.72,
             acrylic_enabled: true,
             acrylic_opacity: 0.72,
-            ..Self::default()
+            ..Self::pure_amoled()
         }
     }
 
-    /// Android Liquid Glass preset mapped onto `BackgroundMode::NativeAcrylic` for Desktop v0.1.2 JSON compatibility.
+    /// Liquid Glass preset mapped onto `BackgroundMode::NativeAcrylic` for cross-platform compatibility.
     pub fn liquid_glass() -> Self {
         Self {
             name: "Liquid Glass".to_string(),
@@ -277,7 +314,7 @@ impl ThemeConfig {
             surface_hex: "#14151C".to_string(),
             border_hex: "#232530".to_string(),
             background_mode: BackgroundMode::ObsidianSolid,
-            ..Self::default()
+            ..Self::pure_amoled()
         }
     }
 
@@ -294,7 +331,7 @@ impl ThemeConfig {
             background_mode: BackgroundMode::WarmCream,
             adaptive_album_art: false,
             adaptive_acrylic_tint: false,
-            ..Self::default()
+            ..Self::pure_amoled()
         }
     }
 
@@ -406,6 +443,42 @@ impl ThemeConfig {
         } else {
             default_ambient_speed()
         };
+        out.custom_bg_image_path = out
+            .custom_bg_image_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| {
+                !p.is_empty()
+                    && !p.starts_with("\\\\")
+                    && !p.starts_with("//")
+                    && !p.chars().any(|c| c.is_control())
+            })
+            .map(ToOwned::to_owned);
+        out.custom_bg_dim = if out.custom_bg_dim.is_finite() {
+            out.custom_bg_dim.clamp(0.0, 0.85)
+        } else {
+            default_custom_bg_dim()
+        };
+        out.custom_bg_blur = if out.custom_bg_blur.is_finite() {
+            out.custom_bg_blur.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        out.custom_bg_scale = if out.custom_bg_scale.is_finite() {
+            out.custom_bg_scale.clamp(0.5, 3.0)
+        } else {
+            default_custom_bg_scale()
+        };
+        out.custom_bg_offset_x = if out.custom_bg_offset_x.is_finite() {
+            out.custom_bg_offset_x.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        out.custom_bg_offset_y = if out.custom_bg_offset_y.is_finite() {
+            out.custom_bg_offset_y.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
         out
     }
 
@@ -426,7 +499,10 @@ impl ThemeConfig {
     }
 
     pub fn export_to_file(&self, path: &Path) -> CoreResult<()> {
-        let json = serde_json::to_string_pretty(&self.sanitized())?;
+        // Portable theme files must never leak machine-local backdrop paths / OS usernames.
+        let mut portable = self.sanitized();
+        portable.custom_bg_image_path = None;
+        let json = serde_json::to_string_pretty(&portable)?;
         let tmp = path.with_extension("ferric-theme.tmp");
         std::fs::write(&tmp, &json)?;
         if std::fs::rename(&tmp, path).is_err() {
@@ -455,7 +531,10 @@ impl ThemeConfig {
             ))
         })?;
         let parsed: Self = serde_json::from_str(&raw)?;
-        Ok(parsed.sanitized())
+        // Never adopt untrusted local/UNC filesystem paths from imported `.ferric-theme.json`.
+        let mut clean = parsed.sanitized();
+        clean.custom_bg_image_path = None;
+        Ok(clean)
     }
 }
 
@@ -702,11 +781,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_amoled_theme_passes_wcag_aa_and_aaa() {
-        let theme = ThemeConfig::default();
-        assert!(!theme.acrylic_enabled);
-        assert!(theme.text_contrast_ratio() > 17.0);
-        assert!(theme.accent_contrast_ratio() > 5.0);
+    fn default_liquid_glass_and_amoled_themes_pass_wcag_aa_and_aaa() {
+        let default_theme = ThemeConfig::default();
+        assert_eq!(default_theme.name, "Liquid Glass");
+        assert!(default_theme.acrylic_enabled);
+        assert_eq!(default_theme.background_mode, BackgroundMode::NativeAcrylic);
+        assert!(default_theme.text_contrast_ratio() > 16.0);
+        assert!(default_theme.accent_contrast_ratio() > 5.0);
+
+        let amoled = ThemeConfig::pure_amoled();
+        assert!(!amoled.acrylic_enabled);
+        assert!(amoled.text_contrast_ratio() > 17.0);
+        assert!(amoled.accent_contrast_ratio() > 5.0);
     }
 
     #[test]
@@ -782,10 +868,14 @@ mod tests {
 
     #[test]
     fn adaptive_acrylic_tint_preserves_wcag_contrast_and_serde_default() {
-        // Legacy theme JSON lacking `adaptive_acrylic_tint` must deserialize cleanly with default true.
+        // Legacy theme JSON lacking `adaptive_acrylic_tint` must deserialize cleanly with default true,
+        // and partial legacy JSONs omitting `name`/`background_mode` must stay AMOLED Black (not Liquid Glass).
         let legacy: ThemeConfig =
             serde_json::from_str(r#"{"acrylic_enabled":true}"#).expect("legacy theme json");
         assert!(legacy.adaptive_acrylic_tint);
+        assert_eq!(legacy.name, "AMOLED Black");
+        assert_eq!(legacy.background_mode, BackgroundMode::AmoledSolid);
+        assert_eq!(legacy.canvas_hex, "#000000");
 
         for accent in [
             [0.95, 0.42, 0.18], // Vivid orange
@@ -873,5 +963,50 @@ mod tests {
         assert_eq!(cfg.resolved_ambient_effect(4), "off");
         cfg.ambient_effect = "fireflies".to_string();
         assert_eq!(cfg.resolved_ambient_effect(1), "fireflies");
+    }
+
+    #[test]
+    fn custom_bg_sanitization_and_portable_theme_strip_paths() {
+        let malicious = ThemeConfig {
+            custom_bg_image_path: Some(r"\\attacker.tld\share\leak.png".to_string()),
+            custom_bg_dim: f32::NAN,
+            custom_bg_blur: 9.0,
+            custom_bg_scale: -5.0,
+            custom_bg_offset_x: f32::INFINITY,
+            custom_bg_offset_y: -9.0,
+            ..ThemeConfig::default()
+        };
+        let sanitized = malicious.sanitized();
+        assert!(sanitized.custom_bg_image_path.is_none());
+        assert!((sanitized.custom_bg_dim - default_custom_bg_dim()).abs() < 1e-4);
+        assert!((sanitized.custom_bg_blur - 1.0).abs() < 1e-4);
+        assert!((sanitized.custom_bg_scale - 0.5).abs() < 1e-4);
+        assert!((sanitized.custom_bg_offset_x - 0.0).abs() < 1e-4);
+        assert!((sanitized.custom_bg_offset_y + 1.0).abs() < 1e-4);
+
+        let local_theme = ThemeConfig {
+            custom_bg_image_path: Some(
+                r"C:\Users\Alice\AppData\Local\Ferric\custom_backdrop.png".to_string(),
+            ),
+            ..ThemeConfig::default()
+        };
+        let tmp_path = std::env::temp_dir().join(format!(
+            "ferric_theme_portable_test_{}.ferric-theme.json",
+            std::process::id()
+        ));
+        local_theme.export_to_file(&tmp_path).expect("export theme");
+        let raw = std::fs::read_to_string(&tmp_path).expect("read exported theme");
+        assert!(!raw.contains("Alice"));
+        assert!(!raw.contains("custom_backdrop.png"));
+
+        // Inject a path into the JSON and ensure import strips it completely.
+        let injected = raw.replace(
+            "\"custom_bg_image_path\": null",
+            "\"custom_bg_image_path\": \"C:\\\\Windows\\\\win.ini\"",
+        );
+        std::fs::write(&tmp_path, injected).expect("write injected theme");
+        let imported = ThemeConfig::import_from_file(&tmp_path).expect("import theme");
+        assert!(imported.custom_bg_image_path.is_none());
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

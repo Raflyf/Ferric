@@ -47,7 +47,7 @@ use ferric_core::recap::{AnnualRecap, current_local_month, current_local_year};
 use ferric_core::secrets::csprng_hex;
 use ferric_core::theme::{
     AdaptivePalette, ThemeConfig, ambient_effect_label, derive_acrylic_tint_from_accent,
-    hex_to_rgba_f32, parse_hex_rgb, resolve_seasonal_ambient,
+    ensure_min_contrast_rgb, hex_to_rgba_f32, parse_hex_rgb, resolve_seasonal_ambient,
 };
 use ferric_providers::autoeq::search_autoeq_profiles;
 use ferric_providers::local_scanner::scan_local_folder;
@@ -60,12 +60,12 @@ use ferric_providers::public_sync::{
     parse_youtube_target,
 };
 use ferric_providers::spotify_web::{
-    SpotifyHomeCardKind, add_tracks_to_spotify_playlist, create_spotify_playlist,
-    fetch_spotify_album_by_id, fetch_spotify_artist_top_tracks, fetch_spotify_playlist_by_id,
-    fetch_spotify_quick_picks, fetch_spotify_radio_for_track, fetch_spotify_recommended_stations,
-    fetch_spotify_rich_home, remove_tracks_from_spotify_playlist, rename_spotify_playlist,
-    replace_spotify_playlist_tracks, search_spotify_track_uri, set_spotify_track_liked,
-    unfollow_spotify_playlist,
+    SpotifyHomeCardKind, add_tracks_to_spotify_playlist, clean_spotify_track_uri,
+    create_spotify_playlist, deduplicate_spotify_playlist_tracks, fetch_spotify_album_by_id,
+    fetch_spotify_artist_top_tracks, fetch_spotify_playlist_by_id, fetch_spotify_quick_picks,
+    fetch_spotify_radio_for_track, fetch_spotify_recommended_stations, fetch_spotify_rich_home,
+    remove_tracks_from_spotify_playlist, rename_spotify_playlist, search_spotify_track_uri,
+    set_spotify_track_liked, unfollow_spotify_playlist,
 };
 use ferric_providers::subsonic::{
     SubsonicCredentials, download_and_cache_subsonic_stream, sync_subsonic_catalog,
@@ -78,11 +78,11 @@ use ferric_providers::ytmusic::{
     MusicLocale, RecommendedStation, VideoStreamOption, YtmCardKind, YtmHomeShelf,
     YtmHomeTasteProfile, YtmRichHome, YtmRichSearch, YtmSession, YtmShelfCard,
     add_videos_to_ytm_playlist, build_algorithmic_recommended_stations_rotated,
-    create_ytm_playlist, delete_ytm_playlist, detect_track_locale,
+    create_ytm_playlist, deduplicate_ytm_playlist_videos, delete_ytm_playlist, detect_track_locale,
     expand_recommended_station_tracks, fetch_account_library, fetch_browse_detail,
     fetch_home_continuation, fetch_radio_up_next_for_track, fetch_rich_home, fetch_rich_search,
-    is_unplayable_stream_error, normalize_ytm_thumbnail_url, remove_video_from_ytm_playlist,
-    rename_ytm_playlist, resolve_alternate_video_id_for_track,
+    is_unplayable_stream_error, is_valid_video_id, normalize_ytm_thumbnail_url,
+    remove_video_from_ytm_playlist, rename_ytm_playlist, resolve_alternate_video_id_for_track,
     resolve_and_cache_audio_stream_with_quality, resolve_best_video_id_for_track_with_duration,
     resolve_music_video_streams, set_ytm_track_liked,
 };
@@ -92,7 +92,7 @@ use ferric_sync::{
     hex_encode, slice_queue_window_around,
 };
 use makepad_widgets::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -1277,7 +1277,7 @@ live_design! {
                         mix(dark_act, mix(vec3(0.95, 0.97, 1.0), self.accent_col.xyz, 0.40), self.light_mode),
                         self.active
                     );
-                    let ta = mix(mix(0.28 + 0.12 * self.hover, 0.42 + 0.10 * self.hover, self.light_mode), mix(0.44 + 0.08 * self.hover, 0.46, self.light_mode), self.active);
+                    let ta = mix(mix(0.16 + 0.12 * self.hover, 0.36 + 0.10 * self.hover, self.light_mode), mix(0.36 + 0.08 * self.hover, 0.44, self.light_mode), self.active);
                     let glass = self.ferric_lg_refract(
                         rad, 12.0, 5.2, 28.0, 4.5,
                         tint, ta, self.hover * 0.8 + self.active * 0.6,
@@ -1598,7 +1598,7 @@ live_design! {
                     );
                     let glass = self.ferric_lg_refract(
                         rad, 11.0, 5.0, 26.0, 4.4,
-                        tint, mix(0.24 + 0.14 * self.hover, 0.42 + 0.10 * self.hover, self.light_mode) + 0.12 * self.active,
+                        tint, mix(0.13 + 0.14 * self.hover, 0.36 + 0.10 * self.hover, self.light_mode) + 0.10 * self.active,
                         self.hover * 0.85 + self.active * 0.6,
                         vec3(1.0, 1.0, 1.0), 0.0, self.light_mode
                     );
@@ -1751,7 +1751,7 @@ live_design! {
                     mix(lg_idle, lg_act, self.active),
                     is_lg
                 );
-                let sheen = smoothstep(0.55, 0.0, self.pos.y) * self.hover * 0.055 * (1.0 - self.light_mode);
+                let sheen = (1.0 - smoothstep(0.0, 0.55, self.pos.y)) * self.hover * 0.055 * (1.0 - self.light_mode);
                 let lifted = vec4(clamp(col.xyz + vec3(sheen), 0.0, 1.0), col.w);
                 let pressed = mix(lifted, vec4(ink, 0.16), self.down * 0.22);
                 sdf.fill_keep(pressed);
@@ -2736,55 +2736,11 @@ live_design! {
                             width: Fill,
                             height: 36,
                             padding: { left: 8, right: 6 }
-                            flow: Right,
-                            align: { y: 0.5 }
-                            spacing: 4,
+                            flow: Overlay,
                             draw_bg: { base_col: #09090D }
 
-                            top_left_grp = <View> {
-                                width: Fit,
-                                height: Fill,
-                                flow: Right,
-                                align: { y: 0.5 }
-                                spacing: 3,
-
-                                <View> { width: 2, height: 1 }
-                                brand_icon = <Image> {
-                                    width: 17,
-                                    height: 17,
-                                    fit: Smallest
-                                }
-                                brand_title_lbl = <Label> {
-                                    margin: { left: 3, right: 6 }
-                                    padding: 0,
-                                    draw_text: { color: #EEF0F8, text_style: <THEME_FONT_BOLD> { font_size: 9.8 } }
-                                    text: "Ferric"
-                                }
-                                div_top_l = <SolidView> { width: 1, height: 13, margin: { left: 1, right: 4 }, draw_bg: { color: #242634 } }
-                                toggle_left_btn = <FerricIconBtn> {
-                                    width: 26, height: 26,
-                                    draw_bg: { active: 1.0 }
-                                    draw_icon: {
-                                        svg_path: "M3 5H21V19H3V5ZM5 7V17H9V7H5ZM11 7V17H19V7H11Z"
-                                        color: #F4F4F7
-                                    }
-                                }
-                                nav_back_btn = <FerricIconBtn> {
-                                    width: 26, height: 26,
-                                    draw_icon: { svg_path: "M15.41 7.41L14 6L8 12L14 18L15.41 16.59L10.83 12L15.41 7.41Z" }
-                                }
-                                nav_fwd_btn = <FerricIconBtn> {
-                                    width: 26, height: 26,
-                                    draw_icon: { svg_path: "M8.59 16.59L10 18L16 12L10 6L8.59 7.41L13.17 12L8.59 16.59Z" }
-                                }
-                                refresh_btn = <FerricIconBtn> {
-                                    width: 26, height: 26,
-                                    draw_icon: { svg_path: "M17.65 6.35C16.2 4.9 14.21 4 12 4C7.58 4 4.01 7.58 4.01 12C4.01 16.42 7.58 20 12 20C15.73 20 18.84 17.45 19.73 14H17.65C16.83 16.33 14.61 18 12 18C8.69 18 6 15.31 6 12C6 8.69 8.69 6 12 6C13.66 6 15.14 6.69 16.22 7.78L13 11H20V4L17.65 6.35Z" }
-                                }
-                            }
-
-                            // Center drag area + Spotify-style Home pill + Search bar + Recents pill
-                            <View> {
+                            // Layer 1: True window-centered Home pill + Search bar + Recents pill
+                            top_center_wrap = <View> {
                                 width: Fill,
                                 height: Fill,
                                 align: { x: 0.5, y: 0.5 }
@@ -3020,58 +2976,129 @@ live_design! {
                                 }
                             }
 
-                            top_right_grp = <View> {
-                                width: Fit,
+                            // Layer 2: Left brand & navigation controls pinned flush-left
+                            <View> {
+                                width: Fill,
                                 height: Fill,
-                                flow: Right,
-                                align: { y: 0.5 }
-                                spacing: 3,
+                                align: { x: 0.0, y: 0.5 }
+                                top_left_grp = <View> {
+                                    width: Fit,
+                                    height: Fill,
+                                    flow: Right,
+                                    align: { y: 0.5 }
+                                    spacing: 3,
 
-                                update_badge_btn = <FerricPrimaryBtn> {
-                                    visible: false,
-                                    height: 22,
-                                    padding: { left: 8, right: 8 }
-                                    text: "Update"
-                                    draw_text: { text_style: { font_size: 8.2 } }
-                                }
-                                top_account_btn = <FerricBtn> {
-                                    height: 24,
-                                    padding: { left: 8, right: 9 }
-                                    text: "Sign in"
-                                    draw_icon: {
-                                        svg_path: "M12 12C14.21 12 16 10.21 16 8C16 5.79 14.21 4 12 4C9.79 4 8 5.79 8 8C8 10.21 9.79 12 12 12ZM12 14C9.33 14 4 15.34 4 18V20H20V18C20 15.34 14.67 14 12 14Z"
-                                        color: #E86A2C
+                                    <View> { width: 2, height: 1 }
+                                    brand_icon = <Image> {
+                                        width: 17,
+                                        height: 17,
+                                        fit: Smallest
                                     }
-                                    draw_text: { text_style: { font_size: 8.4 } }
-                                }
-                                recap_nav_btn = <FerricBtn> {
-                                    height: 24,
-                                    padding: { left: 8, right: 8 }
-                                    text: "Recap"
-                                    draw_text: { text_style: { font_size: 8.2 } }
-                                }
-                                social_nav_btn = <FerricBtn> {
-                                    height: 24,
-                                    padding: { left: 8, right: 8 }
-                                    text: "Social"
-                                    draw_text: { text_style: { font_size: 8.2 } }
-                                }
-                                top_settings_btn = <FerricIconBtn> {
-                                    width: 26, height: 26,
-                                    draw_icon: { svg_path: "M19.14 12.94C19.18 12.64 19.2 12.33 19.2 12C19.2 11.68 19.18 11.36 19.13 11.06L21.16 9.48C21.34 9.34 21.39 9.07 21.28 8.87L19.36 5.55C19.24 5.33 18.99 5.26 18.77 5.33L16.38 6.29C15.88 5.91 15.35 5.59 14.76 5.35L14.4 2.81C14.36 2.57 14.16 2.4 13.92 2.4H10.08C9.84 2.4 9.65 2.57 9.61 2.81L9.25 5.35C8.66 5.59 8.12 5.92 7.63 6.29L5.24 5.33C5.02 5.25 4.77 5.33 4.65 5.55L2.74 8.87C2.62 9.08 2.66 9.34 2.86 9.48L4.89 11.06C4.84 11.36 4.8 11.69 4.8 12C4.8 12.31 4.82 12.64 4.87 12.94L2.84 14.52C2.66 14.66 2.61 14.93 2.72 15.13L4.64 18.45C4.76 18.67 5.01 18.74 5.23 18.67L7.62 17.71C8.12 18.09 8.65 18.41 9.24 18.65L9.6 21.19C9.65 21.43 9.84 21.6 10.08 21.6H13.92C14.16 21.6 14.36 21.43 14.39 21.19L14.75 18.65C15.34 18.41 15.88 18.09 16.37 17.71L18.76 18.67C18.98 18.75 19.23 18.67 19.35 18.45L21.27 15.13C21.39 14.91 21.34 14.66 21.15 14.52L19.14 12.94ZM12 15.6C10.02 15.6 8.4 13.98 8.4 12C8.4 10.02 10.02 8.4 12 8.4C13.98 8.4 15.6 10.02 15.6 12C15.6 13.98 13.98 15.6 12 15.6Z" }
-                                }
-                                toggle_right_btn = <FerricIconBtn> {
-                                    width: 26, height: 26,
-                                    draw_bg: { active: 1.0 }
-                                    draw_icon: {
-                                        svg_path: "M3 5H21V19H3V5ZM5 7V17H13V7H5ZM15 7V17H19V7H15Z"
-                                        color: #F4F4F7
+                                    brand_title_lbl = <Label> {
+                                        margin: { left: 3, right: 6 }
+                                        padding: 0,
+                                        draw_text: { color: #EEF0F8, text_style: <THEME_FONT_BOLD> { font_size: 9.8 } }
+                                        text: "Ferric"
+                                    }
+                                    div_top_l = <SolidView> { width: 1, height: 13, margin: { left: 1, right: 4 }, draw_bg: { color: #242634 } }
+                                    toggle_left_btn = <FerricIconBtn> {
+                                        width: 26, height: 26,
+                                        draw_bg: { active: 1.0 }
+                                        draw_icon: {
+                                            svg_path: "M3 5H21V19H3V5ZM5 7V17H9V7H5ZM11 7V17H19V7H11Z"
+                                            color: #F4F4F7
+                                        }
+                                    }
+                                    nav_back_btn = <FerricIconBtn> {
+                                        width: 26, height: 26,
+                                        draw_icon: { svg_path: "M15.41 7.41L14 6L8 12L14 18L15.41 16.59L10.83 12L15.41 7.41Z" }
+                                    }
+                                    nav_fwd_btn = <FerricIconBtn> {
+                                        width: 26, height: 26,
+                                        draw_icon: { svg_path: "M8.59 16.59L10 18L16 12L10 6L8.59 7.41L13.17 12L8.59 16.59Z" }
+                                    }
+                                    refresh_btn = <FerricIconBtn> {
+                                        width: 26, height: 26,
+                                        draw_icon: { svg_path: "M17.65 6.35C16.2 4.9 14.21 4 12 4C7.58 4 4.01 7.58 4.01 12C4.01 16.42 7.58 20 12 20C15.73 20 18.84 17.45 19.73 14H17.65C16.83 16.33 14.61 18 12 18C8.69 18 6 15.31 6 12C6 8.69 8.69 6 12 6C13.66 6 15.14 6.69 16.22 7.78L13 11H20V4L17.65 6.35Z" }
                                     }
                                 }
-                                div_top_r = <SolidView> { width: 1, height: 14, margin: { left: 3, right: 3 }, draw_bg: { color: #242634 } }
-                                win_min_btn = <FerricWinBtn> { width: 30, height: 24, draw_bg: { kind: 0.0 } }
-                                win_max_btn = <FerricWinBtn> { width: 30, height: 24, draw_bg: { kind: 1.0 } }
-                                win_close_btn = <FerricWinBtn> { width: 32, height: 24, draw_bg: { kind: 2.0 } }
+                            }
+
+                            // Layer 3: Right account, streak, social & window controls pinned flush-right
+                            <View> {
+                                width: Fill,
+                                height: Fill,
+                                align: { x: 1.0, y: 0.5 }
+                                top_right_grp = <View> {
+                                    width: Fit,
+                                    height: Fill,
+                                    flow: Right,
+                                    align: { y: 0.5 }
+                                    spacing: 3,
+
+                                    update_badge_btn = <FerricPrimaryBtn> {
+                                        visible: false,
+                                        height: 22,
+                                        padding: { left: 8, right: 8 }
+                                        text: "Update"
+                                        draw_text: { text_style: { font_size: 8.2 } }
+                                    }
+                                    top_account_btn = <FerricBtn> {
+                                        height: 24,
+                                        padding: { left: 8, right: 9 }
+                                        text: "Sign in"
+                                        draw_icon: {
+                                            svg_path: "M12 12C14.21 12 16 10.21 16 8C16 5.79 14.21 4 12 4C9.79 4 8 5.79 8 8C8 10.21 9.79 12 12 12ZM12 14C9.33 14 4 15.34 4 18V20H20V18C20 15.34 14.67 14 12 14Z"
+                                            color: #E86A2C
+                                        }
+                                        draw_text: { text_style: { font_size: 8.4 } }
+                                    }
+                                    top_streak_wrap = <View> {
+                                        width: Fit,
+                                        height: 24,
+                                        flow: Right,
+                                        align: { y: 0.5 }
+                                        spacing: 1,
+                                        top_streak_flame = <FerricStreakFlame> {
+                                            width: 24,
+                                            height: 24,
+                                        }
+                                        top_streak_btn = <FerricBtn> {
+                                            height: 24,
+                                            padding: { left: 7, right: 8 }
+                                            text: "0d"
+                                            draw_text: { text_style: { font_size: 8.2 } }
+                                        }
+                                    }
+                                    recap_nav_btn = <FerricBtn> {
+                                        height: 24,
+                                        padding: { left: 8, right: 8 }
+                                        text: "Recap"
+                                        draw_text: { text_style: { font_size: 8.2 } }
+                                    }
+                                    social_nav_btn = <FerricBtn> {
+                                        height: 24,
+                                        padding: { left: 8, right: 8 }
+                                        text: "Social"
+                                        draw_text: { text_style: { font_size: 8.2 } }
+                                    }
+                                    top_settings_btn = <FerricIconBtn> {
+                                        width: 26, height: 26,
+                                        draw_icon: { svg_path: "M19.14 12.94C19.18 12.64 19.2 12.33 19.2 12C19.2 11.68 19.18 11.36 19.13 11.06L21.16 9.48C21.34 9.34 21.39 9.07 21.28 8.87L19.36 5.55C19.24 5.33 18.99 5.26 18.77 5.33L16.38 6.29C15.88 5.91 15.35 5.59 14.76 5.35L14.4 2.81C14.36 2.57 14.16 2.4 13.92 2.4H10.08C9.84 2.4 9.65 2.57 9.61 2.81L9.25 5.35C8.66 5.59 8.12 5.92 7.63 6.29L5.24 5.33C5.02 5.25 4.77 5.33 4.65 5.55L2.74 8.87C2.62 9.08 2.66 9.34 2.86 9.48L4.89 11.06C4.84 11.36 4.8 11.69 4.8 12C4.8 12.31 4.82 12.64 4.87 12.94L2.84 14.52C2.66 14.66 2.61 14.93 2.72 15.13L4.64 18.45C4.76 18.67 5.01 18.74 5.23 18.67L7.62 17.71C8.12 18.09 8.65 18.41 9.24 18.65L9.6 21.19C9.65 21.43 9.84 21.6 10.08 21.6H13.92C14.16 21.6 14.36 21.43 14.39 21.19L14.75 18.65C15.34 18.41 15.88 18.09 16.37 17.71L18.76 18.67C18.98 18.75 19.23 18.67 19.35 18.45L21.27 15.13C21.39 14.91 21.34 14.66 21.15 14.52L19.14 12.94ZM12 15.6C10.02 15.6 8.4 13.98 8.4 12C8.4 10.02 10.02 8.4 12 8.4C13.98 8.4 15.6 10.02 15.6 12C15.6 13.98 13.98 15.6 12 15.6Z" }
+                                    }
+                                    toggle_right_btn = <FerricIconBtn> {
+                                        width: 26, height: 26,
+                                        draw_bg: { active: 1.0 }
+                                        draw_icon: {
+                                            svg_path: "M3 5H21V19H3V5ZM5 7V17H13V7H5ZM15 7V17H19V7H15Z"
+                                            color: #F4F4F7
+                                        }
+                                    }
+                                    div_top_r = <SolidView> { width: 1, height: 14, margin: { left: 3, right: 3 }, draw_bg: { color: #242634 } }
+                                    win_min_btn = <FerricWinBtn> { width: 30, height: 24, draw_bg: { kind: 0.0 } }
+                                    win_max_btn = <FerricWinBtn> { width: 30, height: 24, draw_bg: { kind: 1.0 } }
+                                    win_close_btn = <FerricWinBtn> { width: 32, height: 24, draw_bg: { kind: 2.0 } }
+                                }
                             }
                         }
 
@@ -5651,9 +5678,6 @@ live_design! {
                         }
                     }
 
-                    // NON-INTERACTIVE GPU SEASONAL AMBIENT PARTICLES (0% GPU when Off/Minimized)
-                    seasonal_overlay = <FerricSeasonalOverlay> {}
-
                     // OVERLAY 1B: YEAR IN SOUND V4 (FULL-BLEED CINEMA EDITORIAL MAGAZINE)
                     recap_modal = <View> {
                         visible: false,
@@ -6492,29 +6516,43 @@ live_design! {
                                     social_spotify_lookup_btn = <FerricBtn> { height: 32, padding: { left: 12, right: 12 }, text: "Search Spotify" }
                                 }
                                 <View> {
-                                    width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 6,
-                                    social_my_friends_btn = <FerricChipBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Friends" }
-                                    social_my_followers_btn = <FerricChipBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Followers" }
-                                    social_my_following_btn = <FerricChipBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Following" }
-                                    social_my_sp_followers_btn = <FerricChipBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Spotify Followers" }
-                                    social_my_sp_following_btn = <FerricChipBtn> { height: 26, padding: { left: 10, right: 10 }, text: "Spotify Following" }
+                                    width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 5,
+                                    social_my_friends_btn = <FerricChipBtn> { height: 26, padding: { left: 9, right: 9 }, text: "Friends" }
+                                    social_my_followers_btn = <FerricChipBtn> { height: 26, padding: { left: 9, right: 9 }, text: "Followers" }
+                                    social_my_following_btn = <FerricChipBtn> { height: 26, padding: { left: 9, right: 9 }, text: "Following" }
+                                    social_my_sp_followers_btn = <FerricChipBtn> { height: 26, padding: { left: 9, right: 9 }, text: "SP Followers" }
+                                    social_my_sp_following_btn = <FerricChipBtn> { height: 26, padding: { left: 9, right: 9 }, text: "SP Following" }
                                 }
 
                                 <View> {
                                     width: Fill, height: Fill, flow: Right, spacing: 12,
 
                                     social_pane_disc_list = <SocialPane> {
-                                        width: 356, height: Fill, flow: Down, spacing: 6,
-                                        social_results_hdr_lbl = <Label> { draw_text: { color: #9A9CA8, text_style: <THEME_FONT_BOLD> { font_size: 8.4 } }, text: "PEOPLE ON FERRIC" }
+                                        width: 372, height: Fill, flow: Down, spacing: 6,
+                                        <View> {
+                                            width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 6,
+                                            social_results_hdr_lbl = <Label> { width: Fill, draw_text: { color: #9A9CA8, text_style: <THEME_FONT_BOLD> { font_size: 8.4 } }, text: "PEOPLE ON FERRIC" }
+                                            social_disc_sort_btn = <FerricChipBtn> { height: 22, padding: { left: 8, right: 8 }, text: "Sort: Live", draw_text: { text_style: { font_size: 7.5 } } }
+                                        }
+                                        social_disc_filter_row = <View> {
+                                            width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 4,
+                                            social_flt_all = <FerricChipBtn> { height: 21, padding: { left: 6, right: 6 }, text: "All", draw_text: { text_style: { font_size: 7.2 } } }
+                                            social_flt_online = <FerricChipBtn> { height: 21, padding: { left: 6, right: 6 }, text: "Online", draw_text: { text_style: { font_size: 7.2 } } }
+                                            social_flt_listening = <FerricChipBtn> { height: 21, padding: { left: 6, right: 6 }, text: "Listening", draw_text: { text_style: { font_size: 7.2 } } }
+                                            social_flt_offline = <FerricChipBtn> { height: 21, padding: { left: 6, right: 6 }, text: "Offline", draw_text: { text_style: { font_size: 7.2 } } }
+                                            social_flt_spotify = <FerricChipBtn> { height: 21, padding: { left: 6, right: 6 }, text: "Spotify", draw_text: { text_style: { font_size: 7.2 } } }
+                                            social_flt_ytm = <FerricChipBtn> { height: 21, padding: { left: 6, right: 6 }, text: "YTM", draw_text: { text_style: { font_size: 7.2 } } }
+                                            social_flt_guest = <FerricChipBtn> { height: 21, padding: { left: 6, right: 6 }, text: "Guest", draw_text: { text_style: { font_size: 7.2 } } }
+                                        }
                                         <View> {
                                             width: Fill, height: Fill, flow: Down, spacing: 5,
                                             scroll_bars: <ScrollBars> { show_scroll_y: true, show_scroll_x: false }
-                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_0 = <SocialRowBtn> { visible: false, width: Fill, height: 42, text: "" } social_res_act_0 = <FerricBtn> { visible: false, width: 66, height: 42, text: "" } social_res_rm_0 = <FerricBtn> { visible: false, width: 32, height: 42, text: "x" } }
-                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_1 = <SocialRowBtn> { visible: false, width: Fill, height: 42, text: "" } social_res_act_1 = <FerricBtn> { visible: false, width: 66, height: 42, text: "" } social_res_rm_1 = <FerricBtn> { visible: false, width: 32, height: 42, text: "x" } }
-                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_2 = <SocialRowBtn> { visible: false, width: Fill, height: 42, text: "" } social_res_act_2 = <FerricBtn> { visible: false, width: 66, height: 42, text: "" } social_res_rm_2 = <FerricBtn> { visible: false, width: 32, height: 42, text: "x" } }
-                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_3 = <SocialRowBtn> { visible: false, width: Fill, height: 42, text: "" } social_res_act_3 = <FerricBtn> { visible: false, width: 66, height: 42, text: "" } social_res_rm_3 = <FerricBtn> { visible: false, width: 32, height: 42, text: "x" } }
-                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_4 = <SocialRowBtn> { visible: false, width: Fill, height: 42, text: "" } social_res_act_4 = <FerricBtn> { visible: false, width: 66, height: 42, text: "" } social_res_rm_4 = <FerricBtn> { visible: false, width: 32, height: 42, text: "x" } }
-                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_5 = <SocialRowBtn> { visible: false, width: Fill, height: 42, text: "" } social_res_act_5 = <FerricBtn> { visible: false, width: 66, height: 42, text: "" } social_res_rm_5 = <FerricBtn> { visible: false, width: 32, height: 42, text: "x" } }
+                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_0 = <SocialRowBtn> { visible: false, width: Fill, height: 52, text: "" } social_res_act_0 = <FerricBtn> { visible: false, width: 66, height: 52, text: "" } social_res_rm_0 = <FerricBtn> { visible: false, width: 32, height: 52, text: "x" } }
+                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_1 = <SocialRowBtn> { visible: false, width: Fill, height: 52, text: "" } social_res_act_1 = <FerricBtn> { visible: false, width: 66, height: 52, text: "" } social_res_rm_1 = <FerricBtn> { visible: false, width: 32, height: 52, text: "x" } }
+                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_2 = <SocialRowBtn> { visible: false, width: Fill, height: 52, text: "" } social_res_act_2 = <FerricBtn> { visible: false, width: 66, height: 52, text: "" } social_res_rm_2 = <FerricBtn> { visible: false, width: 32, height: 52, text: "x" } }
+                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_3 = <SocialRowBtn> { visible: false, width: Fill, height: 52, text: "" } social_res_act_3 = <FerricBtn> { visible: false, width: 66, height: 52, text: "" } social_res_rm_3 = <FerricBtn> { visible: false, width: 32, height: 52, text: "x" } }
+                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_4 = <SocialRowBtn> { visible: false, width: Fill, height: 52, text: "" } social_res_act_4 = <FerricBtn> { visible: false, width: 66, height: 52, text: "" } social_res_rm_4 = <FerricBtn> { visible: false, width: 32, height: 52, text: "x" } }
+                                            <View> { width: Fill, height: Fit, flow: Right, spacing: 4, social_res_5 = <SocialRowBtn> { visible: false, width: Fill, height: 52, text: "" } social_res_act_5 = <FerricBtn> { visible: false, width: 66, height: 52, text: "" } social_res_rm_5 = <FerricBtn> { visible: false, width: 32, height: 52, text: "x" } }
                                         }
                                         <View> {
                                             width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 6,
@@ -6676,6 +6714,12 @@ live_design! {
                                     }
                                     social_edit_handle_input = <FerricInput> { width: Fill, height: 32, empty_text: "Handle (3-24 chars: a-z, 0-9, _)" }
                                     social_edit_name_input = <FerricInput> { width: Fill, height: 32, empty_text: "Display name" }
+                                    social_sync_name_row = <View> {
+                                        visible: false,
+                                        width: Fill, height: Fit, flow: Right, spacing: 6,
+                                        social_sync_sp_name_btn = <FerricBtn> { visible: false, width: Fill, height: 28, text: "Sync from Spotify" }
+                                        social_sync_ytm_name_btn = <FerricBtn> { visible: false, width: Fill, height: 28, text: "Sync from YTM" }
+                                    }
                                     social_edit_bio_input = <FerricInput> { width: Fill, height: 32, empty_text: "Short bio (music taste, favorite genre...)" }
                                     social_edit_spotify_input = <FerricInput> { width: Fill, height: 32, empty_text: "Linked Spotify User ID (optional)" }
                                     <View> {
@@ -6777,99 +6821,6 @@ live_design! {
                                 cmdk_copy_pl_btn = <FerricBtn> { height: 26, text: "Copy Playlist Link" }
                                 cmdk_save_q_btn = <FerricBtn> { height: 26, text: "Save Queue" }
                                 cmdk_about_btn = <FerricBtn> { height: 26, text: "About & Updates" }
-                            }
-                        }
-                        }
-                    }
-
-                    // ================================================================
-                    // OVERLAY 3: FLOATING TOAST NOTIFICATION PILL
-                    // ================================================================
-                    toast_wrap = <View> {
-                        visible: false,
-                        width: Fill,
-                        height: Fill,
-                        padding: { right: 18, bottom: 92 }
-                        align: { x: 1.0, y: 1.0 }
-                        toast_pill_glass = <FerricGlassPanel> {
-                            width: Fit,
-                            height: Fit,
-                            draw_glass: {
-                                radius: 18.0,
-                                bevel_width: 18.0,
-                                extrusion: 5.4,
-                                strength: 30.0,
-                                aberration: 5.0,
-                                is_pill: 1.0,
-                            }
-                            toast_pill = <View> {
-                            width: Fit,
-                            height: Fit,
-                            padding: { left: 22, right: 15, top: 6.5, bottom: 6.5 }
-                            show_bg: true,
-                            draw_bg: {
-                                uniform acrylic_on: 0.0
-                                uniform acrylic_opacity: 0.72
-                                uniform acrylic_tint: #141210
-                                uniform surface_col: #0F1016
-                                uniform border_col: #252734
-                                uniform accent_col: #E86A2C
-                                uniform light_mode: 0.0
-                                fn pixel(self) -> vec4 {
-                                    let p = self.pos * self.rect_size;
-                                    let w = max(self.rect_size.x - 1.0, 1.0);
-                                    let h = max(self.rect_size.y - 1.0, 1.0);
-                                    let sdf = Sdf2d::viewport(p);
-                                    // Makepad Sdf2d::box uses 2.0 * r as corner radius; 0.245 * min(w, h) gives exact smooth semicircle ends.
-                                    let rad = min(w, h) * 0.245;
-                                    sdf.box(0.5, 0.5, w, h, rad);
-                                    let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
-                                    if (self.acrylic_on > 0.5) {
-                                        // Theme-harmonized frosted Acrylic pill: follows active accent + Acrylic tint
-                                        // with zero cold-blue cast and balanced translucency so text stays crisp.
-                                        let a = clamp(0.76 + self.acrylic_opacity * 0.10 + 0.08 * self.light_mode, 0.76, 0.92);
-                                        let dark_glass = clamp(
-                                            self.acrylic_tint.xyz * 0.78
-                                                + self.accent_col.xyz * 0.13
-                                                + vec3(0.036, 0.036, 0.036),
-                                            0.0,
-                                            1.0
-                                        );
-                                        let light_glass = clamp(
-                                            vec3(0.955, 0.942, 0.916) * 0.94 + self.accent_col.xyz * 0.06,
-                                            0.0,
-                                            1.0
-                                        );
-                                        let base_glass = mix(dark_glass, light_glass, self.light_mode);
-                                        let top_sheen = (1.0 - smoothstep(0.0, 0.45, self.pos.y)) * (0.055 - 0.025 * self.light_mode);
-                                        let glass = clamp(base_glass + vec3(top_sheen), 0.0, 1.0);
-                                        sdf.fill_keep(vec4(glass, a));
-                                        let rim = mix(vec4(ink, 0.20 + 0.08 * self.light_mode), vec4(self.accent_col.xyz, 0.58), 0.34);
-                                        sdf.stroke(rim, 1.0);
-                                    } else {
-                                        let dark_solid = clamp(
-                                            self.surface_col.xyz * 1.08 + self.accent_col.xyz * 0.06 + vec3(0.015),
-                                            0.0,
-                                            1.0
-                                        );
-                                        let solid_fill = vec4(mix(dark_solid, self.surface_col.xyz, self.light_mode), 0.96);
-                                        sdf.fill_keep(solid_fill);
-                                        sdf.stroke(mix(self.border_col, vec4(self.accent_col.xyz, 0.52), 0.34), 1.0);
-                                    }
-                                    let mut res = sdf.result;
-                                    // Crisp glowing accent status dot inside left capsule cap
-                                    let dsdf = Sdf2d::viewport(p);
-                                    dsdf.circle(12.0, self.rect_size.y * 0.5, 2.8);
-                                    dsdf.fill(vec4(self.accent_col.xyz, 0.96));
-                                    if (dsdf.result.w > 0.01) {
-                                        res = vec4(mix(res.xyz, dsdf.result.xyz, dsdf.result.w), max(res.w, dsdf.result.w));
-                                    }
-                                    return res;
-                                }
-                            }
-                            toast_lbl = <Label> {
-                                draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 8.6 } }
-                                text: ""
                             }
                         }
                         }
@@ -7066,6 +7017,189 @@ live_design! {
                         }
                         }
                     }
+
+                    // ================================================================
+                    // OVERLAY 7: STREAK FLAME CELEBRATION & TIER SHOWCASE (TikTok Motion)
+                    // ================================================================
+                    streak_modal = <View> {
+                        visible: false,
+                        width: Fill,
+                        height: Fill,
+                        align: { x: 0.5, y: 0.48 }
+                        show_bg: true,
+                        draw_bg: { color: #000000B8 }
+
+                        streak_modal_glass = <FerricGlassPanel> {
+                            width: Fit,
+                            height: Fit,
+                            draw_glass: {
+                                radius: 24.0,
+                                bevel_width: 28.0,
+                                extrusion: 8.4,
+                                strength: 38.0,
+                                aberration: 4.0,
+                                is_pill: 0.0,
+                            }
+                            card_streak_modal = <FerricCard> {
+                                width: 468,
+                                padding: 20,
+                                flow: Down,
+                                align: { x: 0.5 }
+                                spacing: 10,
+
+                                <View> {
+                                    width: Fill, height: Fit, flow: Right, align: { y: 0.5 }, spacing: 8,
+                                    streak_kicker_lbl = <Label> {
+                                        width: Fill,
+                                        draw_text: { color: #FB923C, text_style: <THEME_FONT_BOLD> { font_size: 8.6 } }
+                                        text: "LISTENING STREAK"
+                                    }
+                                    streak_close_x_btn = <FerricBtn> { height: 24, text: "Esc" }
+                                }
+
+                                streak_hero_flame = <FerricStreakFlame> {
+                                    width: 184,
+                                    height: 184,
+                                }
+
+                                streak_tier_lbl = <Label> {
+                                    width: Fit,
+                                    draw_text: { color: #FB923C, text_style: <THEME_FONT_BOLD> { font_size: 9.6 } }
+                                    text: "EMBER SPARK · TIER 1"
+                                }
+
+                                streak_big_num_lbl = <Label> {
+                                    width: Fit,
+                                    draw_text: { color: #F4F4F7, text_style: <THEME_FONT_BOLD> { font_size: 26.0 } }
+                                    text: "0 DAYS"
+                                }
+
+                                streak_sub_lbl = <Label> {
+                                    width: Fill,
+                                    align: { x: 0.5 }
+                                    draw_text: { color: #9A9CA8, text_style: <THEME_FONT_REGULAR> { font_size: 8.4 } }
+                                    text: "Counts daily music plays (30s+) · Synced with Cloud"
+                                }
+
+                                streak_div_1 = <FerricDividerH> {}
+
+                                streak_preview_lbl = <Label> {
+                                    width: Fill,
+                                    align: { x: 0.5 }
+                                    draw_text: { color: #9A9CA8, text_style: <THEME_FONT_BOLD> { font_size: 7.8 } }
+                                    text: "MILESTONE FLAMES · EARN CONSECUTIVE DAYS TO REVEAL"
+                                }
+
+                                <View> {
+                                    width: Fill, height: Fit, flow: Right, align: { x: 0.5, y: 0.5 }, spacing: 5,
+                                    streak_tier_1_btn = <FerricChipBtn> { width: Fill, height: 28, padding: { left: 4, right: 4 }, draw_text: { text_style: { font_size: 7.8 } }, text: "1d" }
+                                    streak_tier_10_btn = <FerricChipBtn> { width: Fill, height: 28, padding: { left: 4, right: 4 }, draw_text: { text_style: { font_size: 7.8 } }, text: "10d" }
+                                    streak_tier_50_btn = <FerricChipBtn> { width: Fill, height: 28, padding: { left: 4, right: 4 }, draw_text: { text_style: { font_size: 7.8 } }, text: "50d" }
+                                    streak_tier_100_btn = <FerricChipBtn> { width: Fill, height: 28, padding: { left: 4, right: 4 }, draw_text: { text_style: { font_size: 7.8 } }, text: "100d" }
+                                    streak_tier_500_btn = <FerricChipBtn> { width: Fill, height: 28, padding: { left: 4, right: 4 }, draw_text: { text_style: { font_size: 7.8 } }, text: "500d" }
+                                    streak_tier_1000_btn = <FerricChipBtn> { width: Fill, height: 28, padding: { left: 4, right: 4 }, draw_text: { text_style: { font_size: 7.8 } }, text: "1000d" }
+                                }
+
+                                <View> {
+                                    width: Fill, height: Fit, flow: Right, spacing: 8, margin: { top: 4 }
+                                    streak_sync_btn = <FerricBtn> { width: Fill, height: 32, text: "Sync Cloud" }
+                                    streak_continue_btn = <FerricPrimaryBtn> { width: Fill, height: 32, text: "Keep Vibing" }
+                                }
+                            }
+                        }
+                    }
+
+                    // ================================================================
+                    // TOPMOST FLOATING TOAST NOTIFICATION PILL (ALWAYS ABOVE ALL MODALS)
+                    // ================================================================
+                    toast_wrap = <View> {
+                        visible: false,
+                        width: Fill,
+                        height: Fill,
+                        padding: { right: 18, bottom: 92 }
+                        align: { x: 1.0, y: 1.0 }
+                        toast_pill_glass = <FerricGlassPanel> {
+                            width: Fit,
+                            height: Fit,
+                            draw_glass: {
+                                radius: 18.0,
+                                bevel_width: 18.0,
+                                extrusion: 5.4,
+                                strength: 30.0,
+                                aberration: 5.0,
+                                is_pill: 1.0,
+                            }
+                            toast_pill = <View> {
+                            width: Fit,
+                            height: Fit,
+                            padding: { left: 22, right: 15, top: 6.5, bottom: 6.5 }
+                            show_bg: true,
+                            draw_bg: {
+                                uniform acrylic_on: 0.0
+                                uniform acrylic_opacity: 0.72
+                                uniform acrylic_tint: #141210
+                                uniform surface_col: #0F1016
+                                uniform border_col: #252734
+                                uniform accent_col: #E86A2C
+                                uniform light_mode: 0.0
+                                fn pixel(self) -> vec4 {
+                                    let p = self.pos * self.rect_size;
+                                    let w = max(self.rect_size.x - 1.0, 1.0);
+                                    let h = max(self.rect_size.y - 1.0, 1.0);
+                                    let sdf = Sdf2d::viewport(p);
+                                    let rad = min(w, h) * 0.245;
+                                    sdf.box(0.5, 0.5, w, h, rad);
+                                    let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
+                                    if (self.acrylic_on > 0.5) {
+                                        let a = clamp(0.76 + self.acrylic_opacity * 0.10 + 0.08 * self.light_mode, 0.76, 0.92);
+                                        let dark_glass = clamp(
+                                            self.acrylic_tint.xyz * 0.78
+                                                + self.accent_col.xyz * 0.13
+                                                + vec3(0.036, 0.036, 0.036),
+                                            0.0,
+                                            1.0
+                                        );
+                                        let light_glass = clamp(
+                                            vec3(0.955, 0.942, 0.916) * 0.94 + self.accent_col.xyz * 0.06,
+                                            0.0,
+                                            1.0
+                                        );
+                                        let base_glass = mix(dark_glass, light_glass, self.light_mode);
+                                        let top_sheen = (1.0 - smoothstep(0.0, 0.45, self.pos.y)) * (0.055 - 0.025 * self.light_mode);
+                                        let glass = clamp(base_glass + vec3(top_sheen), 0.0, 1.0);
+                                        sdf.fill_keep(vec4(glass, a));
+                                        let rim = mix(vec4(ink, 0.20 + 0.08 * self.light_mode), vec4(self.accent_col.xyz, 0.58), 0.34);
+                                        sdf.stroke(rim, 1.0);
+                                    } else {
+                                        let dark_solid = clamp(
+                                            self.surface_col.xyz * 1.08 + self.accent_col.xyz * 0.06 + vec3(0.015),
+                                            0.0,
+                                            1.0
+                                        );
+                                        let solid_fill = vec4(mix(dark_solid, self.surface_col.xyz, self.light_mode), 0.96);
+                                        sdf.fill_keep(solid_fill);
+                                        sdf.stroke(mix(self.border_col, vec4(self.accent_col.xyz, 0.52), 0.34), 1.0);
+                                    }
+                                    let mut res = sdf.result;
+                                    let dsdf = Sdf2d::viewport(p);
+                                    dsdf.circle(12.0, self.rect_size.y * 0.5, 2.8);
+                                    dsdf.fill(vec4(self.accent_col.xyz, 0.96));
+                                    if (dsdf.result.w > 0.01) {
+                                        res = vec4(mix(res.xyz, dsdf.result.xyz, dsdf.result.w), max(res.w, dsdf.result.w));
+                                    }
+                                    return res;
+                                }
+                            }
+                            toast_lbl = <Label> {
+                                draw_text: { color: #F4F4F7, text_style: <THEME_FONT_MEDIUM> { font_size: 8.6 } }
+                                text: ""
+                            }
+                        }
+                        }
+                    }
+
+                    // NON-INTERACTIVE GPU SEASONAL AMBIENT PARTICLES (top layer over shell + modals; 0% GPU when Off/Minimized)
+                    seasonal_overlay = <FerricSeasonalOverlay> {}
                 }
             }
         }
@@ -7237,6 +7371,10 @@ pub struct App {
     #[rust]
     last_spotify_silent_refresh_at: Option<Instant>,
     #[rust]
+    spotify_silent_refresh_failures: u8,
+    #[rust]
+    last_top_bar_center_pad: Cell<(f64, f64, f64)>,
+    #[rust]
     ytm_auth_gen: u64,
     #[rust]
     spotify_auth_gen: u64,
@@ -7381,6 +7519,24 @@ pub struct App {
     #[rust]
     quality_menu_open: bool,
     #[rust]
+    streak_modal_open: bool,
+    #[rust]
+    streak_days: u32,
+    #[rust]
+    streak_longest_days: u32,
+    #[rust]
+    streak_modal_days: u32,
+    #[rust]
+    streak_modal_prev_days: u32,
+    #[rust]
+    streak_modal_is_preview: bool,
+    #[rust]
+    streak_roll_t: f32,
+    #[rust]
+    streak_reveal_t: f32,
+    #[rust]
+    streak_reveal_target: f32,
+    #[rust]
     modal_dismissed_swallow_up: bool,
     #[rust]
     track_menu_target: Option<Track>,
@@ -7388,6 +7544,8 @@ pub struct App {
     songs_filter_query: String,
     #[rust]
     window_hidden_or_minimized: bool,
+    #[rust]
+    shutdown_flushed: bool,
     #[rust]
     app_unfocused: bool,
     #[rust]
@@ -7422,6 +7580,12 @@ pub struct App {
     motion_last_t: f64,
     #[rust]
     page_reveal_t: f32,
+    #[rust]
+    social_tab_reveal_t: f32,
+    #[rust]
+    social_tab_anim_for: usize,
+    #[rust]
+    social_tab_dir: f32,
     #[rust]
     fs_reveal_t: f32,
     #[rust]
@@ -7580,6 +7744,10 @@ pub struct App {
     social_add_grp_pool_page: usize,
     #[rust]
     social_discover_relation_kind: String,
+    #[rust]
+    social_discover_filter: usize,
+    #[rust]
+    social_discover_sort: usize,
     #[rust]
     social_search_results: Vec<ferric_providers::social::SocialProfileSummary>,
     #[rust]
@@ -7756,6 +7924,32 @@ impl App {
         }
     }
 
+    fn active_social_panel_id(&self) -> &'static [LiveId] {
+        match self.social_tab.min(4) {
+            0 => id!(social_panel_feed),
+            1 => id!(social_panel_chat),
+            2 => id!(social_panel_discover),
+            3 => id!(social_panel_jam),
+            _ => id!(social_panel_profile),
+        }
+    }
+
+    fn trigger_social_tab_transition_if_changed(&mut self, cx: &mut Cx) {
+        let cur = self.social_tab.min(4);
+        if cur != self.social_tab_anim_for {
+            self.social_tab_dir = if cur >= self.social_tab_anim_for {
+                1.0
+            } else {
+                -1.0
+            };
+            self.social_tab_anim_for = cur;
+            self.social_tab_reveal_t = 0.0;
+            self.sync_seasonal_ledges(cx);
+            self.ledge_sync_frame = cx.new_next_frame();
+            self.start_motion(cx);
+        }
+    }
+
     fn step_motion(&mut self, cx: &mut Cx, time: f64) {
         let dt = if self.motion_last_t > 0.0 {
             (time - self.motion_last_t).clamp(0.004, 0.045)
@@ -7767,11 +7961,13 @@ impl App {
         let mut active = false;
 
         if self.page_reveal_t < 0.999 {
-            self.page_reveal_t = (self.page_reveal_t + (dt as f32) / 0.36_f32).min(1.0);
+            self.page_reveal_t = (self.page_reveal_t + (dt as f32) / 0.42_f32).min(1.0);
             if self.page_reveal_t < 0.999 {
                 active = true;
             }
-            let ease = 1.0 - (1.0 - f64::from(self.page_reveal_t)).powi(3);
+            let t = f64::from(self.page_reveal_t);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            let ease = 0.55 * smooth + 0.45 * (1.0 - (1.0 - t).powi(3));
             let (base_top, base_bottom) = match self.active_page {
                 MainPage::Home => (12.0, 26.0),
                 MainPage::Albums | MainPage::Artists | MainPage::Playlists | MainPage::Settings => {
@@ -7779,10 +7975,36 @@ impl App {
                 }
                 _ => (14.0, 12.0),
             };
-            let top_pad = base_top + 14.0 * (1.0 - ease);
+            let top_pad = base_top + 16.0 * (1.0 - ease);
             self.ui.view(self.active_page_view_id()).apply_over(
                 cx,
                 live! { padding: { left: 18.0, right: 18.0, top: (top_pad), bottom: (base_bottom) } },
+            );
+        }
+
+        if self.social_tab_reveal_t < 0.999 {
+            self.social_tab_reveal_t = (self.social_tab_reveal_t + (dt as f32) / 0.34_f32).min(1.0);
+            if self.social_tab_reveal_t < 0.999 {
+                active = true;
+            }
+            let t = f64::from(self.social_tab_reveal_t);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            let ease = 0.55 * smooth + 0.45 * (1.0 - (1.0 - t).powi(3));
+            let rem = 1.0 - ease;
+            let top_pad = 12.0 * rem;
+            let left_pad = if self.social_tab_dir >= 0.0 {
+                22.0 * rem
+            } else {
+                0.0
+            };
+            let right_pad = if self.social_tab_dir < 0.0 {
+                22.0 * rem
+            } else {
+                0.0
+            };
+            self.ui.view(self.active_social_panel_id()).apply_over(
+                cx,
+                live! { padding: { left: (left_pad), right: (right_pad), top: (top_pad), bottom: 0.0 } },
             );
         }
 
@@ -7853,8 +8075,10 @@ impl App {
                     self.ui.view(id!(cmdk_modal)).set_visible(cx, false);
                     self.sync_video_bounds(cx);
                 }
+                self.sync_seasonal_ledges_only(cx);
             } else {
                 self.apply_modal_reveal(cx, id!(cmdk_modal), 0.20, self.cmdk_reveal_t);
+                self.sync_seasonal_ledges_only(cx);
                 active = true;
             }
         }
@@ -7874,8 +8098,10 @@ impl App {
                     self.ui.view(id!(track_menu_modal)).set_visible(cx, false);
                     self.sync_video_bounds(cx);
                 }
+                self.sync_seasonal_ledges_only(cx);
             } else {
                 self.apply_modal_reveal(cx, id!(track_menu_modal), 0.45, self.track_menu_reveal_t);
+                self.sync_seasonal_ledges_only(cx);
                 active = true;
             }
         }
@@ -7895,8 +8121,10 @@ impl App {
                     self.ui.view(id!(update_popup)).set_visible(cx, false);
                     self.sync_video_bounds(cx);
                 }
+                self.sync_seasonal_ledges_only(cx);
             } else {
                 self.apply_modal_reveal(cx, id!(update_popup), 0.30, self.update_popup_reveal_t);
+                self.sync_seasonal_ledges_only(cx);
                 active = true;
             }
         }
@@ -7932,6 +8160,7 @@ impl App {
                     draw_bg: { color: (scrim) }
                 },
             );
+            self.sync_seasonal_ledges(cx);
             if (self.social_reveal_target - self.social_reveal_t).abs() <= 0.006 {
                 self.social_reveal_t = self.social_reveal_target;
                 if self.social_reveal_target <= 0.001 {
@@ -7940,6 +8169,7 @@ impl App {
                         self.ui.view(id!(shell_col)).set_visible(cx, true);
                     }
                     self.sync_video_bounds(cx);
+                    self.sync_seasonal_ledges(cx);
                 }
             } else {
                 active = true;
@@ -7962,8 +8192,57 @@ impl App {
                         self.ui.view(id!(shell_col)).set_visible(cx, true);
                     }
                     self.sync_video_bounds(cx);
+                    self.sync_seasonal_overlay(cx);
+                    self.sync_seasonal_ledges(cx);
                 }
             } else {
+                active = true;
+            }
+        }
+
+        if (self.streak_reveal_target - self.streak_reveal_t).abs() > 0.004 {
+            let rate = if self.streak_reveal_target > self.streak_reveal_t {
+                1.0 / 0.38_f32
+            } else {
+                -1.0 / 0.22_f32
+            };
+            self.streak_reveal_t = (self.streak_reveal_t + (dt as f32) * rate).clamp(0.0, 1.0);
+            if (self.streak_reveal_target - self.streak_reveal_t).abs() <= 0.006 {
+                self.streak_reveal_t = self.streak_reveal_target;
+                self.apply_modal_reveal(cx, id!(streak_modal), 0.48, self.streak_reveal_t);
+                if self.streak_reveal_target <= 0.001 {
+                    self.ui.view(id!(streak_modal)).set_visible(cx, false);
+                    self.ui
+                        .ferric_streak_flame(id!(streak_hero_flame))
+                        .set_state(cx, Self::desktop_streak_tier_info(self.streak_days).0, true);
+                    self.sync_video_bounds(cx);
+                }
+                self.sync_seasonal_ledges_only(cx);
+            } else {
+                self.apply_modal_reveal(cx, id!(streak_modal), 0.48, self.streak_reveal_t);
+                self.sync_seasonal_ledges_only(cx);
+                active = true;
+            }
+        }
+
+        if self.streak_modal_open && self.streak_roll_t < 0.999 {
+            self.streak_roll_t = (self.streak_roll_t + (dt as f32) / 0.65_f32).min(1.0);
+            let ease = 1.0 - (1.0 - self.streak_roll_t).powi(3);
+            let from = self.streak_modal_prev_days as f32;
+            let to = self.streak_modal_days as f32;
+            let cur = (from + (to - from) * ease).round().max(0.0) as u32;
+            let shown = if self.streak_roll_t >= 0.999 {
+                self.streak_modal_days
+            } else {
+                cur
+            };
+            let label = if shown == 1 {
+                "1 DAY".to_string()
+            } else {
+                format!("{shown} DAYS")
+            };
+            self.ui.label(id!(streak_big_num_lbl)).set_text(cx, &label);
+            if self.streak_roll_t < 0.999 {
                 active = true;
             }
         }
@@ -8286,6 +8565,7 @@ impl App {
             id!(update_popup_glass),
             id!(track_menu_glass),
             id!(quality_menu_glass),
+            id!(streak_modal_glass),
         ] {
             self.ui.ferric_glass_panel(modal_glass_id).set_glass_style(
                 cx,
@@ -8308,6 +8588,7 @@ impl App {
             id!(card_update_popup),
             id!(card_track_menu),
             id!(card_quality_menu),
+            id!(card_streak_modal),
         ] {
             self.ui
                 .view(modal_card_id)
@@ -8315,7 +8596,85 @@ impl App {
         }
     }
 
+    fn read_bounded_local_image(
+        path: &std::path::Path,
+        require_in_app_data: bool,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("\\\\")
+            || trimmed.starts_with("//")
+            || trimmed.chars().any(|c| c.is_control())
+        {
+            return Err("Unsupported or network image path".to_string());
+        }
+        let target_path = if require_in_app_data {
+            let canon_data = std::fs::canonicalize(app_data_dir())
+                .map_err(|e| format!("Data directory unavailable: {e}"))?;
+            let canon_file =
+                std::fs::canonicalize(path).map_err(|e| format!("Image unavailable: {e}"))?;
+            if !canon_file.starts_with(&canon_data) {
+                return Err("Backdrop path outside app data directory".to_string());
+            }
+            canon_file
+        } else {
+            path.to_path_buf()
+        };
+        let meta =
+            std::fs::metadata(&target_path).map_err(|e| format!("Could not read photo: {e}"))?;
+        if !meta.is_file() {
+            return Err("Selected path is not a regular file".to_string());
+        }
+        if meta.len() > max_bytes {
+            return Err(format!(
+                "Image exceeds {} MiB limit",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        let file =
+            std::fs::File::open(&target_path).map_err(|e| format!("Could not open photo: {e}"))?;
+        let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+        file.take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Could not read photo: {e}"))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(format!(
+                "Image exceeds {} MiB limit",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn perform_graceful_shutdown(&mut self, cx: &mut Cx) {
+        if self.shutdown_flushed {
+            return;
+        }
+        self.shutdown_flushed = true;
+        self.flush_session_state_now();
+        self.send_social_offline_on_quit();
+        if let Some(engine) = self.connect_engine.take() {
+            engine.shutdown();
+        }
+        self.close_native_video_stage(cx);
+    }
+
+    fn is_imported_playlist(&self, playlist_id: &str) -> bool {
+        if let Some(pl) = self.playlists.iter().find(|p| p.id == playlist_id) {
+            return pl.description.starts_with("Imported ");
+        }
+        self.db
+            .as_ref()
+            .and_then(|db| db.list_playlists().ok())
+            .and_then(|pls| pls.into_iter().find(|p| p.id == playlist_id))
+            .is_some_and(|p| p.description.starts_with("Imported "))
+    }
+
     fn sync_custom_bg_texture(&mut self, cx: &mut Cx) {
+        const MAX_CUSTOM_BG_BYTES: u64 = 24 * 1024 * 1024;
         let wanted = self
             .theme
             .custom_bg_image_path
@@ -8326,7 +8685,12 @@ impl App {
         if wanted != self.custom_bg_loaded_path {
             self.custom_bg_loaded_path = wanted.clone();
             self.custom_bg_tex = wanted.and_then(|path_str| {
-                let bytes = std::fs::read(&path_str).ok()?;
+                let bytes = Self::read_bounded_local_image(
+                    std::path::Path::new(&path_str),
+                    true,
+                    MAX_CUSTOM_BG_BYTES,
+                )
+                .ok()?;
                 let (buf, aspect) = decode_custom_backdrop_image(&bytes, 1920)?;
                 let tex = buf.into_new_texture(cx);
                 tex.set_release_cpu_after_upload(cx, true);
@@ -8507,6 +8871,7 @@ impl App {
             id!(bar_video_btn),
             id!(bar_lyrics_btn),
             id!(bar_queue_btn),
+            id!(bar_connect_btn),
             id!(bar_fullscreen_btn),
         ] {
             self.ui.button(b_id).apply_over(
@@ -8942,6 +9307,8 @@ impl App {
             || self.track_menu_open
             || self.track_menu_reveal_t > 0.01
             || self.quality_menu_open
+            || self.streak_modal_open
+            || self.streak_reveal_t > 0.01
             || self.update_popup_visible
             || self.update_popup_reveal_t > 0.01
             || win32_is_window_hidden_or_minimized()
@@ -9198,6 +9565,9 @@ impl App {
         self.right_sidebar_open = true;
         self.right_lyrics_tab = false;
         self.page_reveal_t = 1.0;
+        self.social_tab_reveal_t = 1.0;
+        self.social_tab_anim_for = 0;
+        self.social_tab_dir = 1.0;
         self.fs_reveal_t = 0.0;
         self.fs_reveal_target = 0.0;
         self.fs_video_morph_t = 0.0;
@@ -9506,6 +9876,7 @@ impl App {
         }
         self.spawn_cloud_history_sync(false, false);
         self.refresh_storage_stats(cx);
+        self.refresh_desktop_streak(cx, false);
         if startup_page_override().is_none() && self.update_settings.auto_check_on_startup {
             self.spawn_update_check(cx, false);
         }
@@ -10003,6 +10374,8 @@ impl App {
         self.apply_modal_reveal(cx, id!(cmdk_modal), 0.20, 0.0);
         self.ui.widget(id!(cmdk_input)).set_key_focus(cx);
         self.sync_video_bounds(cx);
+        self.sync_seasonal_ledges(cx);
+        self.ledge_sync_frame = cx.new_next_frame();
         self.start_motion(cx);
         self.ui.redraw(cx);
     }
@@ -10018,6 +10391,7 @@ impl App {
             self.start_motion(cx);
         }
         self.sync_video_bounds(cx);
+        self.sync_seasonal_ledges(cx);
         self.ui.redraw(cx);
     }
 
@@ -10052,6 +10426,14 @@ impl App {
             if !self.fullscreen_open && !self.social_open {
                 self.ui.view(id!(shell_col)).set_visible(cx, true);
             }
+        }
+        if !self.streak_modal_open && self.streak_reveal_t > 0.0 {
+            self.streak_reveal_t = 0.0;
+            self.streak_reveal_target = 0.0;
+            self.ui.view(id!(streak_modal)).set_visible(cx, false);
+            self.ui
+                .ferric_streak_flame(id!(streak_hero_flame))
+                .set_state(cx, Self::desktop_streak_tier_info(self.streak_days).0, true);
         }
     }
 
@@ -10088,6 +10470,7 @@ impl App {
             id!(update_popup),
             id!(track_menu_modal),
             id!(quality_menu_modal),
+            id!(streak_modal),
         ] {
             self.ui
                 .view(backdrop_id)
@@ -10134,6 +10517,7 @@ impl App {
             (id!(card_update_popup), 1.0_f32),
             (id!(card_track_menu), 1.0_f32),
             (id!(card_quality_menu), 1.0_f32),
+            (id!(card_streak_modal), 1.0_f32),
         ] {
             self.ui.view(modal_card_id).apply_over(
                 cx,
@@ -10213,6 +10597,8 @@ impl App {
             id!(cmdk_about_btn),
             id!(tm_close_btn),
             id!(qm_close_btn),
+            id!(streak_close_x_btn),
+            id!(streak_sync_btn),
             id!(tm_play_next_btn),
             id!(tm_add_queue_btn),
             id!(tm_radio_btn),
@@ -10324,6 +10710,8 @@ impl App {
             id!(social_stat_friends_btn),
             id!(social_stat_followers_btn),
             id!(social_stat_following_btn),
+            id!(social_sync_sp_name_btn),
+            id!(social_sync_ytm_name_btn),
             id!(social_tog_public_btn),
             id!(social_tog_activity_btn),
             id!(social_tog_private_btn),
@@ -10385,6 +10773,12 @@ impl App {
             id!(qm_norm_btn),
             id!(qm_high_btn),
             id!(qm_best_btn),
+            id!(streak_tier_1_btn),
+            id!(streak_tier_10_btn),
+            id!(streak_tier_50_btn),
+            id!(streak_tier_100_btn),
+            id!(streak_tier_500_btn),
+            id!(streak_tier_1000_btn),
             id!(social_tab_feed),
             id!(social_tab_chat),
             id!(social_tab_discover),
@@ -10406,6 +10800,14 @@ impl App {
             id!(social_my_following_btn),
             id!(social_my_sp_followers_btn),
             id!(social_my_sp_following_btn),
+            id!(social_disc_sort_btn),
+            id!(social_flt_all),
+            id!(social_flt_online),
+            id!(social_flt_listening),
+            id!(social_flt_offline),
+            id!(social_flt_spotify),
+            id!(social_flt_ytm),
+            id!(social_flt_guest),
         ] {
             self.ui.button(chip_id).apply_over(
                 cx,
@@ -10435,6 +10837,7 @@ impl App {
             id!(social_prof_name_lbl),
             id!(social_jam_title_lbl),
             id!(social_pub_sel_lbl),
+            id!(streak_big_num_lbl),
         ] {
             self.ui
                 .label(lid)
@@ -10455,6 +10858,8 @@ impl App {
             id!(social_jam_now_lbl),
             id!(social_jam_queue_lbl),
             id!(social_my_published_lbl),
+            id!(streak_sub_lbl),
+            id!(streak_preview_lbl),
         ] {
             self.ui
                 .label(lid)
@@ -10527,9 +10932,11 @@ impl App {
                 },
             );
         }
-        self.ui
-            .view(id!(qm_div_1))
-            .apply_over(cx, live! { draw_bg: { color: (modal_border) } });
+        for div_id in [id!(qm_div_1), id!(streak_div_1)] {
+            self.ui
+                .view(div_id)
+                .apply_over(cx, live! { draw_bg: { color: (modal_border) } });
+        }
         let prim_fg = if pal.is_light {
             vec4(1.0, 1.0, 1.0, 1.0)
         } else {
@@ -10582,9 +10989,9 @@ impl App {
         let is_lg = self.is_liquid_glass_theme();
         let inp_bg = if is_lg {
             if pal.is_light {
-                vec4(1.0, 1.0, 1.0, 0.56)
+                vec4(1.0, 1.0, 1.0, 0.44)
             } else {
-                vec4(0.048, 0.060, 0.088, 0.56)
+                vec4(0.055, 0.068, 0.098, 0.26)
             }
         } else if self.theme.acrylic_enabled {
             if pal.is_light {
@@ -10604,9 +11011,9 @@ impl App {
         };
         let inp_hov = if is_lg {
             if pal.is_light {
-                vec4(1.0, 1.0, 1.0, 0.68)
+                vec4(1.0, 1.0, 1.0, 0.56)
             } else {
-                vec4(0.068, 0.082, 0.118, 0.66)
+                vec4(0.075, 0.092, 0.132, 0.36)
             }
         } else if self.theme.acrylic_enabled {
             if pal.is_light {
@@ -10626,9 +11033,9 @@ impl App {
         };
         let inp_foc = if is_lg {
             if pal.is_light {
-                vec4(1.0, 1.0, 1.0, 0.76)
+                vec4(1.0, 1.0, 1.0, 0.68)
             } else {
-                vec4(0.078, 0.094, 0.135, 0.74)
+                vec4(0.090, 0.108, 0.155, 0.44)
             }
         } else if self.theme.acrylic_enabled {
             if pal.is_light {
@@ -13599,7 +14006,11 @@ impl App {
                 .apply_over(cx, live! { draw_text: { color: (text_primary) } });
             now_v.label(id!(sub)).set_text(cx, "Pick any song");
             now_v.label(id!(dur)).set_text(cx, "");
+            let accent = rgba_to_vec4(pal.accent);
             now_v.ferric_cover_art(id!(art)).set_texture(cx, None, 1.0);
+            now_v
+                .ferric_cover_art(id!(art))
+                .set_state(cx, false, 0.3, accent, false);
         }
 
         // Up next (10 rows)
@@ -14148,6 +14559,11 @@ impl App {
             .set_text(cx, if is_pinned { "Pinned" } else { "Pin" });
         let is_saved_pl = self.detail_state.kind == YtmCardKind::Playlist
             && self.playlists.iter().any(|p| p.id == self.detail_state.id);
+        let existing_saved_match = if is_saved_pl || self.detail_state.loading {
+            None
+        } else {
+            self.find_saved_playlist_for_detail()
+        };
         let has_tracks = !self.detail_state.tracks.is_empty();
         let has_share_url = self.detail_share_link().is_some();
         let can_push_cloud = is_saved_pl
@@ -14158,6 +14574,14 @@ impl App {
         self.ui
             .button(id!(detail_save_pl_btn))
             .set_visible(cx, !is_saved_pl && !self.detail_state.loading && has_tracks);
+        self.ui.button(id!(detail_save_pl_btn)).set_text(
+            cx,
+            if existing_saved_match.is_some() {
+                "Saved · Open"
+            } else {
+                "+ Save Playlist"
+            },
+        );
         self.ui
             .button(id!(detail_copy_link_btn))
             .set_visible(cx, has_share_url);
@@ -14222,9 +14646,40 @@ impl App {
         );
     }
 
+    fn find_saved_playlist_for_detail(&self) -> Option<Playlist> {
+        let title = self.detail_state.title.trim();
+        let name = if title.is_empty() {
+            "Saved Station"
+        } else {
+            title
+        };
+        if let Some(pid) = self.detail_state.id.strip_prefix("sp:playlist:") {
+            let canonical = format!("spotify:playlist:{pid}");
+            if let Some(pl) = self.playlists.iter().find(|p| p.id == canonical) {
+                return Some(pl.clone());
+            }
+        }
+        if let Some(db) = &self.db
+            && let Ok(Some(pl)) = db.find_matching_saved_playlist(name, &self.detail_state.tracks)
+        {
+            return Some(pl);
+        }
+        None
+    }
+
     fn save_detail_as_playlist(&mut self, cx: &mut Cx) {
         if self.detail_state.tracks.is_empty() {
             self.show_toast(cx, "No tracks ready to save yet");
+            return;
+        }
+        if let Some(existing) = self.find_saved_playlist_for_detail() {
+            if let Some(group) = self.resolve_sidebar_collection(&existing.id) {
+                self.open_local_detail(cx, group);
+            }
+            self.show_toast(
+                cx,
+                &format!("Already saved in Playlists — opened '{}'", existing.name),
+            );
             return;
         }
         let title = self.detail_state.title.trim();
@@ -15170,7 +15625,7 @@ impl App {
             .set_config(
                 cx,
                 SeasonalOverlayParams {
-                    active: fx != "off",
+                    active: fx != "off" && !self.recap_open,
                     paused: self.app_unfocused || !visible,
                     effect_key: fx,
                     intensity: self.theme.ambient_intensity,
@@ -15180,17 +15635,89 @@ impl App {
                 },
             );
         self.sync_seasonal_ledges(cx);
+        let flame_paused = self.app_unfocused || !visible;
+        set_cover_art_anim_paused(flame_paused);
+        let top_tier = Self::desktop_streak_tier_info(self.streak_days).0;
+        self.ui
+            .ferric_streak_flame(id!(top_streak_flame))
+            .set_state(cx, top_tier, flame_paused);
+        if self.streak_modal_open {
+            let hero_tier = Self::desktop_streak_tier_info(self.streak_modal_days).0;
+            self.ui
+                .ferric_streak_flame(id!(streak_hero_flame))
+                .set_state(cx, hero_tier, flame_paused);
+        }
+    }
+
+    fn sync_top_bar_centering(&self, cx: &mut Cx, override_win_w: Option<f64>) {
+        let bar_r = self.ui.view(id!(top_bar)).area().rect(cx);
+        let left_r = self.ui.view(id!(top_left_grp)).area().rect(cx);
+        let right_r = self.ui.view(id!(top_right_grp)).area().rect(cx);
+        let center_r = self.ui.view(id!(top_center_grp)).area().rect(cx);
+        let search_r = self.ui.view(id!(top_search_box)).area().rect(cx);
+        let bar_w = override_win_w
+            .filter(|w| *w >= 120.0)
+            .unwrap_or(bar_r.size.x);
+        if bar_w < 120.0 || left_r.size.x < 10.0 || right_r.size.x < 10.0 {
+            return;
+        }
+        // Account for top_bar horizontal padding (left ~10, right 8..12) so symmetric bounds are exact.
+        let inner_w = (bar_w - 22.0).max(120.0);
+        let left_w = left_r.size.x;
+        let right_w = right_r.size.x;
+        let chrome_w = if center_r.size.x > search_r.size.x && search_r.size.x > 40.0 {
+            center_r.size.x - search_r.size.x
+        } else {
+            72.0
+        };
+        let bar_mid = inner_w * 0.5;
+        let half_avail_sym = (bar_mid - left_w - 8.0).min(bar_mid - right_w - 8.0);
+        let max_total_search = (inner_w - left_w - right_w - 16.0 - chrome_w).clamp(96.0, 318.0);
+        // Shrink search pill smoothly (318 -> 180) inside symmetric 50% span, and further down to
+        // 96px on narrow/zoomed windows so top_center_grp never collides with left/right chrome.
+        let desired_search_w = (2.0 * half_avail_sym - chrome_w)
+            .clamp(180.0_f64.min(max_total_search), max_total_search)
+            .round();
+        let half_c = (desired_search_w + chrome_w) * 0.5;
+        let min_mid = left_w + 8.0 + half_c;
+        let max_mid = inner_w - right_w - 8.0 - half_c;
+        let target_mid = if min_mid <= max_mid {
+            bar_mid.clamp(min_mid, max_mid)
+        } else {
+            0.5 * (left_w + inner_w - right_w)
+        };
+        let delta = target_mid - bar_mid;
+        let (pad_l, pad_r) = if delta >= 0.0 {
+            ((2.0 * delta).round(), 0.0)
+        } else {
+            (0.0, (-2.0 * delta).round())
+        };
+        let prev = self.last_top_bar_center_pad.get();
+        if (prev.0 - pad_l).abs() > 0.5
+            || (prev.1 - pad_r).abs() > 0.5
+            || (prev.2 - desired_search_w).abs() > 0.5
+        {
+            self.last_top_bar_center_pad
+                .set((pad_l, pad_r, desired_search_w));
+            self.ui
+                .view(id!(top_search_box))
+                .apply_over(cx, live! { width: (desired_search_w) });
+            self.ui
+                .view(id!(top_center_wrap))
+                .apply_over(cx, live! { padding: { left: (pad_l), right: (pad_r) } });
+        }
     }
 
     fn sync_seasonal_ledges(&self, cx: &mut Cx) {
+        self.sync_top_bar_centering(cx, None);
+        self.sync_seasonal_ledges_only(cx);
+    }
+
+    fn sync_seasonal_ledges_only(&self, cx: &mut Cx) {
         let ov_ref = self.ui.ferric_seasonal_overlay(id!(seasonal_overlay));
         let ov = ov_ref.overlay_rect(cx);
         let zero = vec4(0.0, 0.0, 0.0, 0.0);
-        if self.social_open
-            || self.recap_open
-            || self.social_reveal_t > 0.01
-            || self.recap_reveal_t > 0.01
-        {
+        if self.recap_open || self.recap_reveal_t > 0.01 {
             ov_ref.set_ledges(cx, [zero, zero, zero, zero]);
             return;
         }
@@ -15211,25 +15738,65 @@ impl App {
                 zero
             }
         };
-        if self.fullscreen_open {
-            if self.video_open {
-                let vid = self.ui.view(id!(video_stage_frame)).area().rect(cx);
-                ov_ref.set_ledges(cx, [rect_to_ledge(vid, 16.0), zero, zero, zero]);
-            } else {
-                let art = self.ui.ferric_cover_art(id!(fs_art)).area().rect(cx);
-                ov_ref.set_ledges(cx, [rect_to_ledge(art, 22.0), zero, zero, zero]);
-            }
-            return;
-        }
         let bar_corner = if self.is_liquid_glass_theme() {
             28.0_f32
         } else {
             6.0_f32
         };
+        if self.social_open || self.social_reveal_t > 0.01 {
+            let l0 = rect_to_ledge(self.ui.view(id!(card_social_modal)).area().rect(cx), 22.0);
+            let (pane_a, pane_b) = match self.social_tab.min(4) {
+                0 => (id!(social_pane_feed_main), id!(social_pane_feed_side)),
+                1 => (id!(social_pane_chat_list), id!(social_pane_chat_stage)),
+                2 => (id!(social_pane_disc_list), id!(social_pane_disc_detail)),
+                3 => (id!(social_pane_jam_bar), id!(social_pane_jam_body)),
+                _ => (id!(social_pane_prof_edit), id!(social_pane_prof_pub)),
+            };
+            let pane_corner = if self.is_liquid_glass_theme() {
+                18.0_f32
+            } else {
+                20.0_f32
+            };
+            let l1 = rect_to_ledge(self.ui.view(pane_a).area().rect(cx), pane_corner);
+            let l2 = rect_to_ledge(self.ui.view(pane_b).area().rect(cx), pane_corner);
+            if l0 != zero || l1 != zero || l2 != zero {
+                ov_ref.set_ledges(cx, [l0, l1, l2, zero]);
+            } else {
+                ov_ref.set_ledges(cx, [zero, zero, zero, zero]);
+            }
+            return;
+        }
+        if self.fullscreen_open {
+            if self.video_open {
+                let vid = self.ui.view(id!(video_stage_frame)).area().rect(cx);
+                ov_ref.set_ledges(cx, [rect_to_ledge(vid, 32.0), zero, zero, zero]);
+            } else {
+                let art = self.ui.ferric_cover_art(id!(fs_art)).area().rect(cx);
+                ov_ref.set_ledges(cx, [rect_to_ledge(art, 28.0), zero, zero, zero]);
+            }
+            return;
+        }
         let l0 = rect_to_ledge(self.ui.view(id!(bottom_bar)).area().rect(cx), bar_corner);
         let l1 = rect_to_ledge(self.ui.view(id!(top_search_box)).area().rect(cx), 10.0);
         let l2 = rect_to_ledge(self.ui.view(id!(left_sidebar)).area().rect(cx), 8.0);
-        let l3 = if self.right_sidebar_open {
+        // Keep shell snow/petal piles intact behind centered popups AND let seasonal drifts settle
+        // along the open popup card's top rim as well.
+        let popup_card_ledge = if self.streak_modal_open {
+            rect_to_ledge(self.ui.view(id!(card_streak_modal)).area().rect(cx), 22.0)
+        } else if self.quality_menu_open {
+            rect_to_ledge(self.ui.view(id!(card_quality_menu)).area().rect(cx), 18.0)
+        } else if self.track_menu_open {
+            rect_to_ledge(self.ui.view(id!(card_track_menu)).area().rect(cx), 18.0)
+        } else if self.update_popup_visible {
+            rect_to_ledge(self.ui.view(id!(card_update_popup)).area().rect(cx), 18.0)
+        } else if self.cmdk_open {
+            rect_to_ledge(self.ui.view(id!(card_cmdk)).area().rect(cx), 18.0)
+        } else {
+            zero
+        };
+        let l3 = if popup_card_ledge != zero {
+            popup_card_ledge
+        } else if self.right_sidebar_open {
             rect_to_ledge(self.ui.view(id!(right_sidebar)).area().rect(cx), 8.0)
         } else {
             zero
@@ -15842,6 +16409,7 @@ impl App {
         self.apply_modal_reveal(cx, id!(recap_modal), 0.50, 0.0);
         self.start_motion(cx);
         self.sync_video_bounds(cx);
+        self.sync_seasonal_overlay(cx);
         self.render_recap_slide(cx);
     }
 
@@ -15859,6 +16427,10 @@ impl App {
         self.ui
             .ferric_recap_stage(id!(recap_stage))
             .set_state(cx, false, self.recap_slide, false);
+        let accent = self.current_accent();
+        self.ui
+            .ferric_cover_art(id!(recap_hero_art))
+            .set_state(cx, false, 0.3, accent, false);
         if self.recap_reveal_t <= 0.01 || self.is_window_hidden_now() {
             self.recap_reveal_t = 0.0;
             self.ui.view(id!(recap_modal)).set_visible(cx, false);
@@ -15866,10 +16438,107 @@ impl App {
                 self.ui.view(id!(shell_col)).set_visible(cx, true);
             }
             self.sync_video_bounds(cx);
+            self.sync_seasonal_overlay(cx);
             self.sync_seasonal_ledges(cx);
         } else {
             self.start_motion(cx);
         }
+    }
+
+    fn social_profile_provider_key(
+        p: &ferric_providers::social::SocialProfileSummary,
+    ) -> &'static str {
+        match p.auth_provider.as_str() {
+            "spotify" => "spotify",
+            "ytm" => "ytm",
+            "guest" => "guest",
+            _ => {
+                if p.spotify_user_id.as_deref().is_some_and(|s| !s.is_empty()) {
+                    "spotify"
+                } else {
+                    "guest"
+                }
+            }
+        }
+    }
+
+    fn filtered_sorted_social_discover(
+        &self,
+    ) -> Vec<ferric_providers::social::SocialProfileSummary> {
+        let mut items: Vec<ferric_providers::social::SocialProfileSummary> = self
+            .social_search_results
+            .iter()
+            .filter(|p| match self.social_discover_filter {
+                1 => p.is_online,
+                2 => {
+                    p.is_online
+                        && p.now_playing_active
+                        && p.now_playing_title
+                            .as_deref()
+                            .is_some_and(|t| !t.trim().is_empty())
+                }
+                3 => !p.is_online,
+                4 => Self::social_profile_provider_key(p) == "spotify",
+                5 => Self::social_profile_provider_key(p) == "ytm",
+                6 => Self::social_profile_provider_key(p) == "guest",
+                _ => true,
+            })
+            .cloned()
+            .collect();
+
+        let platform_rank = |p: &ferric_providers::social::SocialProfileSummary| -> u8 {
+            match Self::social_profile_provider_key(p) {
+                "spotify" => 0,
+                "ytm" => 1,
+                _ => 2,
+            }
+        };
+        let name_key = |p: &ferric_providers::social::SocialProfileSummary| -> String {
+            let d = p.display_name.trim();
+            if d.is_empty() {
+                p.handle.to_ascii_lowercase()
+            } else {
+                d.to_ascii_lowercase()
+            }
+        };
+
+        match self.social_discover_sort % 6 {
+            1 => items.sort_by(|a, b| {
+                a.is_online
+                    .cmp(&b.is_online)
+                    .then_with(|| name_key(a).cmp(&name_key(b)))
+            }),
+            2 => items.sort_by(|a, b| {
+                platform_rank(a)
+                    .cmp(&platform_rank(b))
+                    .then_with(|| b.is_online.cmp(&a.is_online))
+                    .then_with(|| name_key(a).cmp(&name_key(b)))
+            }),
+            3 => items.sort_by(|a, b| {
+                b.followers_count
+                    .cmp(&a.followers_count)
+                    .then_with(|| b.is_online.cmp(&a.is_online))
+                    .then_with(|| name_key(a).cmp(&name_key(b)))
+            }),
+            4 => items.sort_by_key(name_key),
+            5 => items.sort_by(|a, b| {
+                b.is_friend
+                    .cmp(&a.is_friend)
+                    .then_with(|| b.follows_you.cmp(&a.follows_you))
+                    .then_with(|| b.is_following.cmp(&a.is_following))
+                    .then_with(|| b.is_online.cmp(&a.is_online))
+                    .then_with(|| name_key(a).cmp(&name_key(b)))
+            }),
+            _ => items.sort_by(|a, b| {
+                let a_np = a.is_online && a.now_playing_active;
+                let b_np = b.is_online && b.now_playing_active;
+                b_np.cmp(&a_np)
+                    .then_with(|| b.is_online.cmp(&a.is_online))
+                    .then_with(|| b.presence_updated_at.cmp(&a.presence_updated_at))
+                    .then_with(|| name_key(a).cmp(&name_key(b)))
+            }),
+        }
+        items
     }
 
     fn social_auth_pair(
@@ -15878,17 +16547,24 @@ impl App {
         ferric_providers::cloud_sync::CloudAuthProof,
         Option<ferric_providers::cloud_sync::CloudSyncSession>,
     )> {
-        let proof = ferric_providers::cloud_sync::extract_cloud_auth_proof(&self.accounts, None)
-            .or_else(|| {
-                let guest_secret = self
-                    .db
-                    .as_ref()
-                    .and_then(|db| db.get_or_create_guest_sync_secret().ok());
-                ferric_providers::cloud_sync::extract_cloud_auth_proof(
-                    &self.accounts,
-                    guest_secret.as_deref(),
-                )
-            })?;
+        let existing_guest = self
+            .db
+            .as_ref()
+            .and_then(|db| db.get_existing_guest_sync_secret().ok().flatten());
+        let proof = ferric_providers::cloud_sync::extract_cloud_auth_proof(
+            &self.accounts,
+            existing_guest.as_deref(),
+        )
+        .or_else(|| {
+            let guest_secret = self
+                .db
+                .as_ref()
+                .and_then(|db| db.get_or_create_guest_sync_secret().ok());
+            ferric_providers::cloud_sync::extract_cloud_auth_proof(
+                &self.accounts,
+                guest_secret.as_deref(),
+            )
+        })?;
         let expected_prefix = proof.owner_prefix();
         let cached = self
             .cloud_sync_session
@@ -15973,6 +16649,8 @@ impl App {
         self.start_motion(cx);
         self.sync_video_bounds(cx);
         self.render_social_modal(cx);
+        self.sync_seasonal_ledges(cx);
+        self.ledge_sync_frame = cx.new_next_frame();
         self.refresh_social_profile_artwork(cx);
         self.spawn_social_refresh_all();
     }
@@ -16818,12 +17496,32 @@ impl App {
         let Some(tx) = self.bg_tx.clone() else {
             return;
         };
+        let social_auth = self.social_auth_pair();
         let _ = thread::Builder::new()
             .name("ferric-sp-user".to_string())
             .spawn(move || {
                 let res =
                     ferric_providers::spotify_web::fetch_spotify_user_profile(&tok, &raw_input)
-                        .map(Box::new)
+                        .map(|mut prof| {
+                            if !prof.user_id.trim().is_empty()
+                                && let Some((proof, cached)) = social_auth
+                                && let Ok((_, matched)) =
+                                    ferric_providers::social::social_match_spotify_users(
+                                        &proof,
+                                        cached,
+                                        std::slice::from_ref(&prof.user_id),
+                                    )
+                                && let Some(fp) = matched.into_iter().find(|p| {
+                                    p.spotify_user_id
+                                        .as_deref()
+                                        .is_some_and(|id| id.eq_ignore_ascii_case(&prof.user_id))
+                                })
+                            {
+                                prof.matched_ferric_handle = Some(fp.handle);
+                                prof.matched_ferric_display_name = Some(fp.display_name);
+                            }
+                            Box::new(prof)
+                        })
                         .map_err(|e| Self::format_spotify_web_err(&e));
                 let _ = tx.send(BgMessage::SpotifyProfileLoaded(res));
                 SignalToUI::set_ui_signal();
@@ -17058,21 +17756,64 @@ impl App {
             });
     }
 
+    fn reset_social_session_state(&mut self) {
+        self.cloud_sync_session = None;
+        self.social_me = None;
+        self.social_feed.clear();
+        self.social_inbox = None;
+        self.social_thread = None;
+        self.social_active_peer = None;
+        self.social_active_group_id = None;
+        self.social_auth_error = None;
+        self.social_auth_error_at = None;
+        self.last_social_presence_key.clear();
+        self.last_social_presence_at = None;
+    }
+
+    fn send_social_offline_on_quit(&mut self) {
+        if self.cloud_sync_session.is_none() || self.last_social_presence_at.is_none() {
+            return;
+        }
+        let Some((proof, cached)) = self.social_auth_pair() else {
+            return;
+        };
+        let explicit_pause = self.last_social_presence_key.starts_with("play|");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let _ = thread::Builder::new()
+            .name("ferric-social-bye".to_string())
+            .spawn(move || {
+                let _ = ferric_providers::social::social_update_idle_presence_ex(
+                    &proof,
+                    cached,
+                    false,
+                    explicit_pause,
+                );
+                let _ = done_tx.send(());
+            });
+        let _ = done_rx.recv_timeout(Duration::from_millis(650));
+    }
+
     fn maybe_send_social_presence(
         &mut self,
         cur_track: Option<&Track>,
         is_playing: bool,
         position_ms: u64,
     ) {
-        let Some(track) = cur_track else {
-            return;
+        let key = match cur_track {
+            Some(t) if is_playing => format!("play|{}", t.id),
+            Some(t) => format!("pause|{}", t.id),
+            None => "idle".to_string(),
         };
-        let key = format!("{}|{}", track.id, is_playing);
+        let was_playing = self.last_social_presence_key.starts_with("play|");
         let changed = self.last_social_presence_key != key;
-        let cooled = self
+        let heartbeat_secs = if is_playing { 35 } else { 60 };
+        let heartbeat_due = self
             .last_social_presence_at
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
-        if !changed || (!cooled && self.last_social_presence_key.starts_with(&track.id)) {
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(heartbeat_secs));
+        let min_cooldown = self
+            .last_social_presence_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+        if !heartbeat_due && (!changed || !min_cooldown) {
             return;
         }
         if self
@@ -17087,25 +17828,63 @@ impl App {
         };
         self.last_social_presence_key = key;
         self.last_social_presence_at = Some(Instant::now());
-        let tid = track.id.clone();
-        let title = track.title.clone();
-        let artist = track.artist.clone();
-        let album = track.album.clone();
-        let thumb = track.thumbnail_url.clone();
+        let track_payload = cur_track.map(|t| {
+            (
+                t.id.clone(),
+                t.title.clone(),
+                t.artist.clone(),
+                t.album.clone(),
+                t.thumbnail_url.clone(),
+            )
+        });
+        // Only treat as explicit pause when THIS desktop instance transitioned play -> pause/idle;
+        // opening Desktop while idle/paused must never overwrite another device's live "Listening to".
+        let explicit_pause = was_playing && !is_playing;
         let _ = thread::Builder::new()
             .name("ferric-social-pres".to_string())
             .spawn(move || {
-                if let Ok(sess) = ferric_providers::social::social_update_presence(
-                    &proof,
-                    cached,
-                    &tid,
-                    &title,
-                    &artist,
-                    &album,
-                    thumb.as_deref(),
-                    is_playing,
-                    position_ms,
-                ) {
+                let res = if is_playing {
+                    if let Some((tid, title, artist, album, thumb)) = track_payload {
+                        ferric_providers::social::social_update_presence(
+                            &proof,
+                            cached,
+                            &tid,
+                            &title,
+                            &artist,
+                            &album,
+                            thumb.as_deref(),
+                            true,
+                            position_ms,
+                        )
+                    } else {
+                        ferric_providers::social::social_update_idle_presence_ex(
+                            &proof, cached, true, false,
+                        )
+                    }
+                } else if explicit_pause {
+                    if let Some((tid, title, artist, album, thumb)) = track_payload {
+                        ferric_providers::social::social_update_presence(
+                            &proof,
+                            cached,
+                            &tid,
+                            &title,
+                            &artist,
+                            &album,
+                            thumb.as_deref(),
+                            false,
+                            position_ms,
+                        )
+                    } else {
+                        ferric_providers::social::social_update_idle_presence_ex(
+                            &proof, cached, true, true,
+                        )
+                    }
+                } else {
+                    ferric_providers::social::social_update_idle_presence_ex(
+                        &proof, cached, true, false,
+                    )
+                };
+                if let Ok(sess) = res {
                     let _ = tx.send(BgMessage::SocialPresenceUpdated(sess));
                     SignalToUI::set_ui_signal();
                 }
@@ -17777,6 +18556,53 @@ impl App {
             .set_text(cx, if is_editing { "Save" } else { "Send" });
 
         // Tab 2: Friends, Discover + Profile Inspector + Blend
+        let discover_items = if self.social_spotify_follows_mode {
+            Vec::new()
+        } else {
+            self.filtered_sorted_social_discover()
+        };
+        let sort_label = match self.social_discover_sort % 6 {
+            1 => "Sort: Offline",
+            2 => "Sort: Platform",
+            3 => "Sort: Followers",
+            4 => "Sort: A-Z",
+            5 => "Sort: Friends",
+            _ => "Sort: Live",
+        };
+        self.ui
+            .button(id!(social_disc_sort_btn))
+            .set_visible(cx, !self.social_spotify_follows_mode);
+        self.ui
+            .button(id!(social_disc_sort_btn))
+            .set_text(cx, sort_label);
+        self.style_chip_btn(
+            cx,
+            id!(social_disc_sort_btn),
+            !self.social_discover_sort.is_multiple_of(6),
+        );
+        self.ui
+            .view(id!(social_disc_filter_row))
+            .set_visible(cx, !self.social_spotify_follows_mode);
+        for (idx, fid) in [
+            id!(social_flt_all),
+            id!(social_flt_online),
+            id!(social_flt_listening),
+            id!(social_flt_offline),
+            id!(social_flt_spotify),
+            id!(social_flt_ytm),
+            id!(social_flt_guest),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.style_chip_btn(cx, fid, self.social_discover_filter == idx);
+        }
+
+        let base_hdr = if self.social_search_label.is_empty() {
+            "PEOPLE ON FERRIC"
+        } else {
+            self.social_search_label.as_str()
+        };
         let results_hdr = if self.social_spotify_follows_mode
             && self.social_spotify_follows.is_empty()
             && let Some(note) = &self.social_spotify_follows_note
@@ -17790,10 +18616,14 @@ impl App {
                 },
                 clip_text(note, 72)
             )
-        } else if self.social_search_label.is_empty() {
-            "PEOPLE ON FERRIC".to_string()
+        } else if !self.social_spotify_follows_mode && self.social_discover_filter != 0 {
+            format!(
+                "{base_hdr} ({}/{})",
+                discover_items.len(),
+                self.social_search_results.len()
+            )
         } else {
-            self.social_search_label.clone()
+            base_hdr.to_string()
         };
         self.ui
             .label(id!(social_results_hdr_lbl))
@@ -17801,7 +18631,7 @@ impl App {
         let list_len = if self.social_spotify_follows_mode {
             self.social_spotify_follows.len()
         } else {
-            self.social_search_results.len()
+            discover_items.len()
         };
         let res_pages = list_len.max(1).div_ceil(6);
         let res_page = self.social_search_page.min(res_pages - 1);
@@ -17904,9 +18734,13 @@ impl App {
         } else {
             let show_rm_flw = disc_kind == "followers";
             for (i, (btn_id, act_id, rm_id)) in res_ids.into_iter().enumerate() {
-                if let Some(p) = self.social_search_results.get(res_page * 6 + i) {
+                if let Some(p) = discover_items.get(res_page * 6 + i) {
                     self.ui.button(btn_id).set_visible(cx, true);
-                    let live = if p.now_playing_active { " · LIVE" } else { "" };
+                    let prov = match Self::social_profile_provider_key(p) {
+                        "spotify" => " [Spotify]",
+                        "ytm" => " [YTM]",
+                        _ => " [Guest]",
+                    };
                     let rel = if p.is_friend {
                         " [Friend]"
                     } else if p.follows_you && !p.is_following {
@@ -17914,11 +18748,37 @@ impl App {
                     } else {
                         ""
                     };
+                    let status_line = if p.is_online {
+                        if p.now_playing_active
+                            && let Some(title) = p
+                                .now_playing_title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            let artist = p.now_playing_artist.as_deref().unwrap_or("").trim();
+                            if artist.is_empty() {
+                                format!("Online · Listening to {}", clip_text(title, 34))
+                            } else {
+                                format!(
+                                    "Online · Listening to {} — {}",
+                                    clip_text(title, 24),
+                                    clip_text(artist, 18)
+                                )
+                            }
+                        } else {
+                            "Online · Not listening to anything".to_string()
+                        }
+                    } else {
+                        "Offline".to_string()
+                    };
                     self.ui.button(btn_id).set_text(
                         cx,
                         &format!(
-                            "{} (@{}){} · {} flw{}",
-                            p.display_name, p.handle, rel, p.followers_count, live
+                            "{} (@{}){prov}{rel} · {} flw\n{status_line}",
+                            clip_text(&p.display_name, 18),
+                            clip_text(&p.handle, 14),
+                            p.followers_count
                         ),
                     );
                     if p.is_self {
@@ -17971,10 +18831,18 @@ impl App {
             } else {
                 "Spotify Profile · "
             };
+            let ferric_note = if is_self_sp {
+                String::new()
+            } else if let Some(fh) = sp.matched_ferric_handle.as_deref() {
+                format!("\nOn Ferric as @{fh} — click Chat on Ferric to message")
+            } else {
+                "\nNot on Ferric yet — Spotify DMs are app-only; send a Ferric invite to chat"
+                    .to_string()
+            };
             self.ui.label(id!(social_prof_meta_lbl)).set_text(
                 cx,
                 &format!(
-                    "{meta_prefix}{} followers · {} public playlists",
+                    "{meta_prefix}{} followers · {} public playlists{ferric_note}",
                     sp.followers_count,
                     sp.playlists.len()
                 ),
@@ -17993,12 +18861,26 @@ impl App {
                     "Follow on Spotify"
                 },
             );
+            let has_ferric_match = !is_self_sp && sp.matched_ferric_handle.is_some();
             self.ui
                 .button(id!(social_prof_blend_btn))
-                .set_visible(cx, false);
+                .set_visible(cx, has_ferric_match);
+            if has_ferric_match {
+                self.ui
+                    .button(id!(social_prof_blend_btn))
+                    .set_text(cx, "Ferric Profile");
+            }
             self.ui
                 .button(id!(social_prof_drop_btn))
-                .set_visible(cx, false);
+                .set_visible(cx, !is_self_sp);
+            self.ui.button(id!(social_prof_drop_btn)).set_text(
+                cx,
+                if has_ferric_match {
+                    "Chat on Ferric"
+                } else {
+                    "Invite to Ferric"
+                },
+            );
             self.ui
                 .button(id!(social_prof_invite_jam_btn))
                 .set_visible(cx, false);
@@ -18068,8 +18950,21 @@ impl App {
             self.ui
                 .label(id!(social_prof_name_lbl))
                 .set_text(cx, &format!("{} (@{}){badge}", p.display_name, p.handle));
+            let prov = match p.auth_provider.as_str() {
+                "spotify" => " · Spotify",
+                "ytm" => " · YouTube Music",
+                "guest" => " · Guest",
+                _ => {
+                    if p.spotify_user_id.as_deref().is_some_and(|s| !s.is_empty()) {
+                        " · Spotify"
+                    } else {
+                        ""
+                    }
+                }
+            };
+            let online_lbl = if p.is_online { "Online" } else { "Offline" };
             let mut meta = format!(
-                "{} followers · {} following",
+                "{online_lbl}{prov} · {} followers · {} following",
                 p.followers_count, p.following_count
             );
             if !p.bio.is_empty() {
@@ -18080,12 +18975,24 @@ impl App {
                 meta.push_str("\nTop Artists: ");
                 meta.push_str(&det.top_artists.join(", "));
             }
-            if let Some(np) = &p.now_playing_title {
-                let art = p.now_playing_artist.as_deref().unwrap_or("");
-                meta.push_str("\nListening: ");
-                meta.push_str(np);
-                meta.push_str(" — ");
-                meta.push_str(art);
+            if p.is_online {
+                if p.now_playing_active
+                    && let Some(np) = p
+                        .now_playing_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    let art = p.now_playing_artist.as_deref().unwrap_or("").trim();
+                    meta.push_str("\nListening to ");
+                    meta.push_str(np);
+                    if !art.is_empty() {
+                        meta.push_str(" — ");
+                        meta.push_str(art);
+                    }
+                } else {
+                    meta.push_str("\nNot listening to anything");
+                }
             }
             self.ui.label(id!(social_prof_meta_lbl)).set_text(cx, &meta);
             self.ui.view(id!(social_prof_rel_row)).set_visible(cx, true);
@@ -18106,14 +19013,20 @@ impl App {
                 .button(id!(social_prof_blend_btn))
                 .set_visible(cx, !p.is_self);
             self.ui
+                .button(id!(social_prof_blend_btn))
+                .set_text(cx, "Blend");
+            self.ui
                 .button(id!(social_prof_drop_btn))
                 .set_visible(cx, !p.is_self);
+            self.ui
+                .button(id!(social_prof_drop_btn))
+                .set_text(cx, "Message");
             self.ui
                 .button(id!(social_prof_invite_jam_btn))
                 .set_visible(cx, !p.is_self && self.social_jam.is_some());
             self.ui
                 .button(id!(social_prof_play_np_btn))
-                .set_visible(cx, p.now_playing_track_id.is_some());
+                .set_visible(cx, p.now_playing_active && p.now_playing_track_id.is_some());
             self.ui
                 .view(id!(social_prof_pl_hdr_wrap))
                 .set_visible(cx, !det.published_playlists.is_empty());
@@ -18340,6 +19253,30 @@ impl App {
                 "Share Activity: OFF"
             },
         );
+        let sp_sync_name = self.accounts.spotify_web_user_name.trim();
+        let ytm_sync_name = self.accounts.youtube_channel_name.trim();
+        let has_sp_sync = self.accounts.spotify_web_connected && !sp_sync_name.is_empty();
+        let has_ytm_sync = self.accounts.youtube_connected && !ytm_sync_name.is_empty();
+        self.ui
+            .view(id!(social_sync_name_row))
+            .set_visible(cx, has_sp_sync || has_ytm_sync);
+        self.ui
+            .button(id!(social_sync_sp_name_btn))
+            .set_visible(cx, has_sp_sync);
+        if has_sp_sync {
+            self.ui.button(id!(social_sync_sp_name_btn)).set_text(
+                cx,
+                &format!("Sync Spotify ({})", clip_text(sp_sync_name, 16)),
+            );
+        }
+        self.ui
+            .button(id!(social_sync_ytm_name_btn))
+            .set_visible(cx, has_ytm_sync);
+        if has_ytm_sync {
+            self.ui
+                .button(id!(social_sync_ytm_name_btn))
+                .set_text(cx, &format!("Sync YTM ({})", clip_text(ytm_sync_name, 16)));
+        }
         self.ui.button(id!(social_tog_private_btn)).set_text(
             cx,
             if self.social_edit_private {
@@ -20300,6 +21237,7 @@ impl App {
             id!(update_now_btn),
             id!(tm_play_btn),
             id!(tm_new_pl_btn),
+            id!(streak_continue_btn),
         ] {
             self.ui.button(pbtn_id).apply_over(
                 cx,
@@ -20313,6 +21251,7 @@ impl App {
 
         for btn_id in [
             id!(top_account_btn),
+            id!(top_streak_btn),
             id!(recap_nav_btn),
             id!(social_nav_btn),
             id!(sidebar_create_pl_btn),
@@ -20502,7 +21441,14 @@ impl App {
             self.ui.button(nid).apply_over(
                 cx,
                 live! {
-                    draw_bg: { active: (if active { 1.0 } else { 0.0 }), acrylic_on: (acr), light_mode: (lm) }
+                    draw_bg: {
+                        active: (if active { 1.0 } else { 0.0 }),
+                        acrylic_on: (acr),
+                        surface_col: (btn_col),
+                        border_col: (card_border),
+                        tint_col: (acrylic_tint),
+                        light_mode: (lm)
+                    }
                     draw_text: { active: (if active { 1.0 } else { 0.0 }), light_mode: (lm), color: (text_secondary) }
                 },
             );
@@ -20669,6 +21615,7 @@ impl App {
             id!(bar_video_btn),
             id!(bar_lyrics_btn),
             id!(bar_queue_btn),
+            id!(bar_connect_btn),
             id!(bar_fullscreen_btn),
         ] {
             self.ui.button(icon_btn_id).apply_over(
@@ -21054,7 +22001,8 @@ impl App {
             },
         );
 
-        // Fullscreen overlay chips keep acrylic_on sync without light_mode inversion (dark aurora stage)
+        // Fullscreen overlay chips & transport buttons always sit over the dark aurora stage
+        // so they sync acrylic_on without light_mode inversion even in Warm Cream Light theme.
         for fs_chip_id in [
             id!(fs_mode_art_btn),
             id!(fs_mode_video_btn),
@@ -21071,6 +22019,55 @@ impl App {
                     draw_text: { color: #C8CAD6, light_mode: 0.0 }
                 },
             );
+        }
+        let fs_dark_surface = vec4(0.094, 0.102, 0.141, 1.0);
+        let fs_dark_border = vec4(1.0, 1.0, 1.0, 0.165);
+        let fs_icon_idle = vec4(1.0, 1.0, 1.0, 0.72);
+        let fs_white = vec4(1.0, 1.0, 1.0, 1.0);
+        let fs_text_primary = vec4(0.957, 0.957, 0.969, 1.0);
+        self.ui.button(id!(fs_radio_btn)).apply_over(
+            cx,
+            live! {
+                draw_bg: {
+                    acrylic_on: (acr),
+                    accent_col: (accent),
+                    surface_col: (fs_dark_surface),
+                    border_col: (fs_dark_border),
+                    tint_col: (acrylic_tint),
+                    light_mode: 0.0
+                }
+                draw_text: { color: (fs_text_primary), color_hover: (fs_white), color_focus: (fs_white), color_down: (fs_white) }
+            },
+        );
+        for fs_icon_id in [
+            id!(fs_like_btn),
+            id!(fs_shuffle_btn),
+            id!(fs_prev_btn),
+            id!(fs_next_btn),
+        ] {
+            self.ui.button(fs_icon_id).apply_over(
+                cx,
+                live! {
+                    draw_bg: { acrylic_on: (acr), light_mode: 0.0 }
+                    draw_icon: { color: (fs_icon_idle), color_hover: (fs_white), color_focus: (fs_white), color_down: (accent) }
+                },
+            );
+        }
+        if self.streak_days > 0 {
+            let tier_col = self.desktop_streak_tier_vec4(self.streak_days);
+            self.ui.button(id!(top_streak_btn)).apply_over(
+                cx,
+                live! { draw_text: { color: (tier_col), color_hover: (tier_col) } },
+            );
+        }
+        if self.streak_modal_open {
+            let modal_col = self.desktop_streak_tier_vec4(self.streak_modal_days);
+            self.ui
+                .label(id!(streak_kicker_lbl))
+                .apply_over(cx, live! { draw_text: { color: (modal_col) } });
+            self.ui
+                .label(id!(streak_tier_lbl))
+                .apply_over(cx, live! { draw_text: { color: (modal_col) } });
         }
 
         self.apply_adaptive_accent_live(cx);
@@ -21642,6 +22639,8 @@ impl App {
         self.ui.view(id!(track_menu_modal)).set_visible(cx, true);
         self.apply_modal_reveal(cx, id!(track_menu_modal), 0.45, 0.0);
         self.sync_video_bounds(cx);
+        self.sync_seasonal_ledges(cx);
+        self.ledge_sync_frame = cx.new_next_frame();
         self.start_motion(cx);
         self.ui.redraw(cx);
     }
@@ -21658,6 +22657,7 @@ impl App {
             self.start_motion(cx);
         }
         self.sync_video_bounds(cx);
+        self.sync_seasonal_ledges(cx);
         self.ui.redraw(cx);
     }
 
@@ -21686,6 +22686,8 @@ impl App {
         self.quality_menu_open = true;
         self.ui.view(id!(quality_menu_modal)).set_visible(cx, true);
         self.sync_video_bounds(cx);
+        self.sync_seasonal_ledges(cx);
+        self.ledge_sync_frame = cx.new_next_frame();
         self.ui.redraw(cx);
     }
 
@@ -21693,7 +22695,309 @@ impl App {
         self.quality_menu_open = false;
         self.ui.view(id!(quality_menu_modal)).set_visible(cx, false);
         self.sync_video_bounds(cx);
+        self.sync_seasonal_ledges(cx);
         self.ui.redraw(cx);
+    }
+
+    fn desktop_streak_tier_info(
+        days: u32,
+    ) -> (
+        f32,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<(u32, &'static str)>,
+    ) {
+        if days >= 1000 {
+            (
+                6.0,
+                "ETERNAL PRISM · TIER 6",
+                "Legendary 1,000+ Day Cosmic Flame",
+                "#FFD84D",
+                None,
+            )
+        } else if days >= 500 {
+            (
+                5.0,
+                "AURORA SOVEREIGN · TIER 5",
+                "500+ Day Emerald Aurora Flame",
+                "#34D399",
+                Some((1000, "Eternal Prism")),
+            )
+        } else if days >= 100 {
+            (
+                4.0,
+                "AMETHYST NOVA · TIER 4",
+                "100+ Day Ultraviolet Starfire",
+                "#C084FC",
+                Some((500, "Aurora Sovereign")),
+            )
+        } else if days >= 50 {
+            (
+                3.0,
+                "COBALT PLASMA · TIER 3",
+                "50+ Day Electric Blue Plasma",
+                "#38BDF8",
+                Some((100, "Amethyst Nova")),
+            )
+        } else if days >= 10 {
+            (
+                2.0,
+                "SOLAR BLAZE · TIER 2",
+                "10+ Day Golden Solar Flare",
+                "#FBBF24",
+                Some((50, "Cobalt Plasma")),
+            )
+        } else if days >= 1 {
+            (
+                1.0,
+                "EMBER SPARK · TIER 1",
+                "Active Daily Listening Flame",
+                "#FB923C",
+                Some((10, "Solar Blaze")),
+            )
+        } else {
+            (
+                0.0,
+                "UNLIT EMBER",
+                "Play any song for 30s+ to ignite Day 1",
+                "#9A9CA8",
+                Some((1, "Ember Spark")),
+            )
+        }
+    }
+
+    fn desktop_streak_tier_vec4(&self, days: u32) -> Vec4 {
+        let (_, _, _, hex_col, _) = Self::desktop_streak_tier_info(days);
+        let pal = self.adaptive_palette();
+        if !pal.is_light {
+            return rgba_vec4(hex_col);
+        }
+        let raw_rgb = parse_hex_rgb(hex_col).unwrap_or((232, 106, 44));
+        let bg_rgb = parse_hex_rgb(&self.theme.surface_hex).unwrap_or((234, 227, 212));
+        let safe = ensure_min_contrast_rgb(raw_rgb, bg_rgb, (22, 24, 34), 4.6);
+        vec4(
+            f32::from(safe.0) / 255.0,
+            f32::from(safe.1) / 255.0,
+            f32::from(safe.2) / 255.0,
+            1.0,
+        )
+    }
+
+    fn render_streak_modal_content(&mut self, cx: &mut Cx, trigger_fx: bool) {
+        let days = self.streak_modal_days;
+        let max_earned = self.streak_days.max(self.streak_longest_days);
+        let (tier_f, badge, tagline, _, _) = Self::desktop_streak_tier_info(days);
+        let (_, _, _, _, next_target) = Self::desktop_streak_tier_info(self.streak_days);
+        let tier_col = self.desktop_streak_tier_vec4(days);
+        let is_milestone = matches!(days, 1 | 10 | 50 | 100 | 500 | 1000);
+        let kicker = if self.streak_modal_is_preview {
+            "UNLOCKED MILESTONE FLAME"
+        } else if is_milestone && self.streak_modal_prev_days < days {
+            "NEW STREAK MILESTONE UNLOCKED!"
+        } else if self.streak_modal_prev_days < days {
+            "STREAK EXTENDED!"
+        } else {
+            "LISTENING STREAK"
+        };
+        self.ui.label(id!(streak_kicker_lbl)).set_text(cx, kicker);
+        self.ui
+            .label(id!(streak_kicker_lbl))
+            .apply_over(cx, live! { draw_text: { color: (tier_col) } });
+        self.ui.label(id!(streak_tier_lbl)).set_text(cx, badge);
+        self.ui
+            .label(id!(streak_tier_lbl))
+            .apply_over(cx, live! { draw_text: { color: (tier_col) } });
+        let sub = if let Some((next_d, _)) = next_target {
+            let rem = next_d.saturating_sub(self.streak_days).max(1);
+            let next_tier_num = match next_d {
+                1 => 1,
+                10 => 2,
+                50 => 3,
+                100 => 4,
+                500 => 5,
+                _ => 6,
+            };
+            format!(
+                "{tagline}\nBest: {}d · {}d left to reveal Tier {next_tier_num} Mystery Flame ({next_d}d) · Synced with Cloud",
+                self.streak_longest_days, rem
+            )
+        } else {
+            format!(
+                "{tagline}\nBest: {}d · Peak Flame Mastered · Synced with Phone & Cloud",
+                self.streak_longest_days
+            )
+        };
+        self.ui.label(id!(streak_sub_lbl)).set_text(cx, &sub);
+        let active_chip = if days >= 1000 {
+            1000
+        } else if days >= 500 {
+            500
+        } else if days >= 100 {
+            100
+        } else if days >= 50 {
+            50
+        } else if days >= 10 {
+            10
+        } else if days >= 1 {
+            1
+        } else {
+            0
+        };
+        for (btn, threshold) in [
+            (id!(streak_tier_1_btn), 1u32),
+            (id!(streak_tier_10_btn), 10u32),
+            (id!(streak_tier_50_btn), 50u32),
+            (id!(streak_tier_100_btn), 100u32),
+            (id!(streak_tier_500_btn), 500u32),
+            (id!(streak_tier_1000_btn), 1000u32),
+        ] {
+            let unlocked = max_earned >= threshold;
+            let txt = if unlocked {
+                format!("{threshold}d ✓")
+            } else {
+                format!("{threshold}d · ?")
+            };
+            self.ui.button(btn).set_text(cx, &txt);
+            self.style_chip_btn(cx, btn, unlocked && active_chip == threshold);
+        }
+        let flame_paused = self.app_unfocused || self.window_hidden_or_minimized;
+        let hero = self.ui.ferric_streak_flame(id!(streak_hero_flame));
+        if trigger_fx && !flame_paused {
+            hero.trigger_celebration(cx, tier_f);
+        } else {
+            hero.set_state(cx, tier_f, flame_paused);
+        }
+    }
+
+    fn open_streak_modal(
+        &mut self,
+        cx: &mut Cx,
+        prev_days: u32,
+        target_days: u32,
+        is_preview: bool,
+    ) {
+        let already_open = self.streak_modal_open && self.streak_reveal_t >= 0.85;
+        self.streak_modal_open = true;
+        self.streak_modal_prev_days = prev_days;
+        self.streak_modal_days = target_days;
+        self.streak_modal_is_preview = is_preview;
+        self.streak_roll_t = 0.0;
+        let init_lbl = if prev_days == 1 {
+            "1 DAY".to_string()
+        } else {
+            format!("{prev_days} DAYS")
+        };
+        self.ui
+            .label(id!(streak_big_num_lbl))
+            .set_text(cx, &init_lbl);
+        if !already_open {
+            self.apply_modal_theme_live(cx);
+            self.streak_reveal_t = 0.0;
+            self.streak_reveal_target = 1.0;
+            self.ui.view(id!(streak_modal)).set_visible(cx, true);
+            self.apply_modal_reveal(cx, id!(streak_modal), 0.48, 0.0);
+        }
+        self.render_streak_modal_content(cx, true);
+        self.sync_video_bounds(cx);
+        self.sync_seasonal_ledges(cx);
+        self.ledge_sync_frame = cx.new_next_frame();
+        self.start_motion(cx);
+        self.ui.redraw(cx);
+    }
+
+    fn close_streak_modal(&mut self, cx: &mut Cx) {
+        self.streak_modal_open = false;
+        self.streak_reveal_target = 0.0;
+        if self.streak_reveal_t <= 0.01 || self.is_window_hidden_now() {
+            self.streak_reveal_t = 0.0;
+            self.ui.view(id!(streak_modal)).set_visible(cx, false);
+            self.ui
+                .ferric_streak_flame(id!(streak_hero_flame))
+                .set_state(cx, Self::desktop_streak_tier_info(self.streak_days).0, true);
+        } else {
+            self.start_motion(cx);
+        }
+        self.sync_video_bounds(cx);
+        self.sync_seasonal_ledges(cx);
+        self.ui.redraw(cx);
+    }
+
+    fn refresh_desktop_streak(&mut self, cx: &mut Cx, allow_celebration: bool) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let tz = local_tz_offset_secs();
+        let (cur_days, longest_days, celebrated) = match &self.db {
+            Some(db) => match db.get_listening_stats(now_unix, tz) {
+                Ok(stats) => (
+                    stats.current_streak_days,
+                    stats.longest_streak_days,
+                    db.load_streak_celebrated_days(),
+                ),
+                Err(_) => return,
+            },
+            None => return,
+        };
+        self.streak_days = cur_days;
+        self.streak_longest_days = longest_days;
+        let (tier_f, _, _, _, _) = Self::desktop_streak_tier_info(cur_days);
+        let visible = !self.window_hidden_or_minimized && !win32_is_window_hidden_or_minimized();
+        self.ui
+            .ferric_streak_flame(id!(top_streak_flame))
+            .set_state(cx, tier_f, self.app_unfocused || !visible);
+        let pill_txt = format!("{cur_days}d");
+        let tier_col = if cur_days > 0 {
+            self.desktop_streak_tier_vec4(cur_days)
+        } else {
+            rgba_to_vec4(self.adaptive_palette().text_primary)
+        };
+        self.ui.button(id!(top_streak_btn)).set_text(cx, &pill_txt);
+        self.ui.button(id!(top_streak_btn)).apply_over(
+            cx,
+            live! { draw_text: { color: (tier_col), color_hover: (tier_col) } },
+        );
+        if cur_days == 0 {
+            if celebrated != 0
+                && let Some(db) = &self.db
+            {
+                let _ = db.save_streak_celebrated_days(0);
+            }
+            return;
+        }
+        let mut celebrated = celebrated;
+        // If user broke a higher streak and restarted, reset `celebrated` (to 0 on live Day 1
+        // so the Day 1 milestone celebrates cleanly, or to `cur_days` otherwise).
+        if cur_days < celebrated {
+            celebrated = if allow_celebration && cur_days == 1 {
+                0
+            } else {
+                cur_days
+            };
+            if let Some(db) = &self.db {
+                let _ = db.save_streak_celebrated_days(celebrated);
+            }
+        }
+        let is_milestone = matches!(cur_days, 1 | 10 | 50 | 100 | 500 | 1000);
+        if allow_celebration && is_milestone && cur_days > celebrated && visible {
+            if let Some(db) = &self.db {
+                let _ = db.save_streak_celebrated_days(cur_days);
+            }
+            self.ui
+                .ferric_streak_flame(id!(top_streak_flame))
+                .trigger_burst(cx);
+            self.open_streak_modal(cx, celebrated, cur_days, false);
+        } else if (cur_days > celebrated && !is_milestone)
+            || (celebrated == 0 && !allow_celebration)
+        {
+            if let Some(db) = &self.db {
+                let _ = db.save_streak_celebrated_days(cur_days);
+            }
+        } else if self.streak_modal_open && !self.streak_modal_is_preview {
+            self.streak_modal_days = cur_days;
+            self.render_streak_modal_content(cx, false);
+        }
     }
 
     fn apply_audio_quality(&mut self, cx: &mut Cx, aq: AudioQuality) {
@@ -21999,9 +23303,9 @@ impl App {
         self.session_save_dirty_at = Some(Instant::now() + Duration::from_millis(400));
     }
 
-    fn flush_desktop_play_tracker(&mut self, clear_tracker: bool) {
+    fn flush_desktop_play_tracker(&mut self, clear_tracker: bool) -> bool {
         let Some(mut tracker) = self.play_tracker.take() else {
-            return;
+            return false;
         };
         let dur = if tracker.duration_ms > 0 {
             tracker.duration_ms
@@ -22009,6 +23313,7 @@ impl App {
             tracker.track.duration_ms
         };
         let mut sync_cloud = false;
+        let mut logged_new = false;
         if !tracker.logged && qualifies_as_play(tracker.content_listened_ms, dur) {
             tracker.logged = true;
             let credited = tracker.wall_listened_ms.max(1_000);
@@ -22031,7 +23336,8 @@ impl App {
                     )
                     .ok()
                     .flatten();
-                sync_cloud = tracker.db_row_id.is_some();
+                logged_new = tracker.db_row_id.is_some();
+                sync_cloud = logged_new;
             }
         } else if tracker.logged
             && let (Some(row_id), Some(db)) = (tracker.db_row_id, &self.db)
@@ -22045,11 +23351,15 @@ impl App {
         if sync_cloud {
             self.spawn_cloud_history_sync(false, false);
         }
+        logged_new
     }
 
-    fn tick_desktop_play_tracker(&mut self, snap: &ferric_audio::engine::TelemetrySnapshot) {
+    fn tick_desktop_play_tracker(
+        &mut self,
+        snap: &ferric_audio::engine::TelemetrySnapshot,
+    ) -> bool {
         let Some(mut tracker) = self.play_tracker.take() else {
-            return;
+            return false;
         };
         let now = Instant::now();
         if snap.duration_ms > 0 && tracker.duration_ms == 0 {
@@ -22104,12 +23414,13 @@ impl App {
             if just_logged {
                 self.spawn_cloud_history_sync(false, false);
             }
-            return;
+            return just_logged;
         } else {
             tracker.last_tick_at = None;
             tracker.last_pos_ms = Some(snap.position_ms);
         }
         self.play_tracker = Some(tracker);
+        false
     }
 
     fn flush_session_state_now(&mut self) {
@@ -22231,29 +23542,55 @@ impl App {
                 let Some(token) = self.active_spotify_write_token() else {
                     return;
                 };
+                let ytm_fallback = {
+                    let s = self.current_ytm_session();
+                    s.is_signed_in().then_some(s)
+                };
                 thread::spawn(move || {
                     let mut uris = Vec::with_capacity(tracks.len());
                     let mut skipped = 0usize;
                     let mut search_lookups = 0usize;
+                    let mut hit_rate_limit = false;
                     for t in &tracks {
-                        if let Some(sid) = t
-                            .spotify_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                        if let Some(sid) = t.spotify_id.as_deref().and_then(clean_spotify_track_uri)
                         {
-                            uris.push(sid.to_string());
-                        } else if search_lookups < 25 {
+                            uris.push(sid);
+                        } else if !hit_rate_limit && search_lookups < 25 {
                             search_lookups += 1;
                             match search_spotify_track_uri(&token, &t.title, &t.artist) {
                                 Ok(Some(found)) => uris.push(found),
+                                Err(
+                                    ferric_providers::spotify_web::SpotifyWebSyncError::FallbackToRest(
+                                        ref e,
+                                    ),
+                                ) if e.contains("429") =>
+                                {
+                                    hit_rate_limit = true;
+                                    skipped += 1;
+                                }
                                 _ => skipped += 1,
                             }
                         } else {
                             skipped += 1;
                         }
                     }
-                    match create_spotify_playlist(&token, &name, &description, &uris) {
+                    let sp_result = if hit_rate_limit && uris.len() < tracks.len() {
+                        Err(
+                            ferric_providers::spotify_web::SpotifyWebSyncError::FallbackToRest(
+                                "Spotify track lookup temporarily rate-limited (HTTP 429)"
+                                    .to_string(),
+                            ),
+                        )
+                    } else if !tracks.is_empty() && uris.is_empty() {
+                        Err(
+                            ferric_providers::spotify_web::SpotifyWebSyncError::FallbackToRest(
+                                "no matching Spotify tracks found".to_string(),
+                            ),
+                        )
+                    } else {
+                        create_spotify_playlist(&token, &name, &description, &uris)
+                    };
+                    match sp_result {
                         Ok(remote_id) => {
                             let _ = tx.send(BgMessage::CloudPlaylistCreated {
                                 local_id,
@@ -22273,10 +23610,77 @@ impl App {
                         Err(
                             ferric_providers::spotify_web::SpotifyWebSyncError::FallbackToRest(err),
                         ) => {
-                            let _ = tx.send(BgMessage::CloudPlaylistMutationNotice(format!(
-                                "Saved locally (Spotify sync failed: {})",
-                                clip_text(&err, 60)
-                            )));
+                            if let Some(ytm_session) = ytm_fallback {
+                                let mut vids = Vec::with_capacity(tracks.len());
+                                let mut yt_skipped = 0usize;
+                                let mut yt_lookups = 0usize;
+                                for t in &tracks {
+                                    if let Some(vid) = t
+                                        .youtube_video_id
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| is_valid_video_id(s))
+                                    {
+                                        vids.push(vid.to_string());
+                                    } else if yt_lookups < 25 {
+                                        yt_lookups += 1;
+                                        let q = format!("{} {}", t.artist, t.title);
+                                        if let Ok(found) = ferric_providers::ytmusic::search_music(
+                                            &ytm_session,
+                                            &q,
+                                            3,
+                                        ) && let Some(vid) = found
+                                            .first()
+                                            .and_then(|x| x.youtube_video_id.as_deref())
+                                            .map(str::trim)
+                                            .filter(|s| is_valid_video_id(s))
+                                        {
+                                            vids.push(vid.to_string());
+                                        } else {
+                                            yt_skipped += 1;
+                                        }
+                                    } else {
+                                        yt_skipped += 1;
+                                    }
+                                }
+                                if (tracks.is_empty() || !vids.is_empty())
+                                    && let Ok(remote_id) = create_ytm_playlist(
+                                        &ytm_session,
+                                        &name,
+                                        &description,
+                                        &vids,
+                                    )
+                                {
+                                    let _ = tx.send(BgMessage::CloudPlaylistCreated {
+                                        local_id,
+                                        remote_id,
+                                        source: TrackSource::YouTubeMusic,
+                                        provider_label: "YouTube Music",
+                                        name,
+                                        pushed_tracks: vids.len(),
+                                        skipped_tracks: yt_skipped,
+                                    });
+                                    return;
+                                }
+                            }
+                            let notice = if err.contains("429") {
+                                if let Some(rem) =
+                                    ferric_providers::spotify_web::spotify_rest_429_remaining_secs()
+                                {
+                                    format!(
+                                        "Saved locally — Spotify rate-limited, retry cloud sync in ~{rem}s"
+                                    )
+                                } else {
+                                    "Saved locally — Spotify rate-limited, retry cloud sync shortly"
+                                        .to_string()
+                                }
+                            } else {
+                                format!(
+                                    "Saved locally (Spotify sync skipped: {})",
+                                    clip_text(&err, 64)
+                                )
+                            };
+                            let _ = tx.send(BgMessage::CloudPlaylistMutationNotice(notice));
                         }
                     }
                 });
@@ -22295,7 +23699,7 @@ impl App {
                             .youtube_video_id
                             .as_deref()
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| is_valid_video_id(s))
                         {
                             vids.push(vid.to_string());
                         } else if lookups < 25 {
@@ -22303,16 +23707,25 @@ impl App {
                             let q = format!("{} {}", t.artist, t.title);
                             if let Ok(found) =
                                 ferric_providers::ytmusic::search_music(&session, &q, 3)
-                                && let Some(vid) =
-                                    found.first().and_then(|x| x.youtube_video_id.clone())
+                                && let Some(vid) = found
+                                    .first()
+                                    .and_then(|x| x.youtube_video_id.as_deref())
+                                    .map(str::trim)
+                                    .filter(|s| is_valid_video_id(s))
                             {
-                                vids.push(vid);
+                                vids.push(vid.to_string());
                             } else {
                                 skipped += 1;
                             }
                         } else {
                             skipped += 1;
                         }
+                    }
+                    if !tracks.is_empty() && vids.is_empty() {
+                        let _ = tx.send(BgMessage::CloudPlaylistMutationNotice(
+                            "Saved locally (no matching YouTube Music tracks found)".to_string(),
+                        ));
+                        return;
                     }
                     match create_ytm_playlist(&session, &name, &description, &vids) {
                         Ok(remote_id) => {
@@ -22340,6 +23753,9 @@ impl App {
     }
 
     fn spawn_cloud_add_track(&self, playlist_id: String, track: Track) {
+        if self.is_imported_playlist(&playlist_id) {
+            return;
+        }
         let Some(tx) = self.bg_tx.clone() else {
             return;
         };
@@ -22415,6 +23831,9 @@ impl App {
     }
 
     fn spawn_cloud_remove_track(&self, playlist_id: String, track: Track) {
+        if self.is_imported_playlist(&playlist_id) {
+            return;
+        }
         let Some(tx) = self.bg_tx.clone() else {
             return;
         };
@@ -22450,6 +23869,9 @@ impl App {
     }
 
     fn spawn_cloud_rename_playlist(&self, playlist_id: String, new_name: String) {
+        if self.is_imported_playlist(&playlist_id) {
+            return;
+        }
         let Some(tx) = self.bg_tx.clone() else {
             return;
         };
@@ -22479,6 +23901,9 @@ impl App {
     }
 
     fn spawn_cloud_delete_playlist(&self, playlist_id: String) {
+        if self.is_imported_playlist(&playlist_id) {
+            return;
+        }
         if playlist_id.starts_with("spotify:playlist:")
             || playlist_id.starts_with("spotify:premium:playlist:")
         {
@@ -23301,7 +24726,9 @@ impl App {
     }
 
     fn update_now_playing_metadata(&mut self, cx: &mut Cx, track: &Track) {
-        self.flush_desktop_play_tracker(true);
+        if self.flush_desktop_play_tracker(true) {
+            self.refresh_desktop_streak(cx, true);
+        }
         self.persist_track_to_library(track);
         self.session_state
             .record_play_with_artist(&track.id, &track.artist, track.duration_ms);
@@ -24379,9 +25806,14 @@ impl App {
         if !self.accounts.spotify_web_connected || sp_dc.is_empty() {
             return false;
         }
+        let cooldown_secs = match self.spotify_silent_refresh_failures {
+            0 => 90,
+            1 => 300,
+            _ => 900,
+        };
         if self
             .last_spotify_silent_refresh_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(90))
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(cooldown_secs))
         {
             return false;
         }
@@ -25880,13 +27312,16 @@ impl App {
                         ferric_sync::MAX_HISTORY_SYNC_BATCH as u32,
                     );
                 }
-                if merged > 0 && self.recap_open {
-                    let tz = local_tz_offset_secs();
-                    self.recap_cache = self
-                        .db
-                        .as_ref()
-                        .and_then(|db| db.get_annual_recap(self.recap_year, now_unix, tz).ok());
-                    self.render_recap_slide(cx);
+                if merged > 0 {
+                    self.refresh_desktop_streak(cx, true);
+                    if self.recap_open {
+                        let tz = local_tz_offset_secs();
+                        self.recap_cache = self
+                            .db
+                            .as_ref()
+                            .and_then(|db| db.get_annual_recap(self.recap_year, now_unix, tz).ok());
+                        self.render_recap_slide(cx);
+                    }
                 }
             }
             ConnectEvent::Toast(msg) => {
@@ -26171,6 +27606,8 @@ impl App {
             .button(id!(update_now_btn))
             .set_text(cx, "Download & Install");
         self.sync_video_bounds(cx);
+        self.sync_seasonal_ledges(cx);
+        self.ledge_sync_frame = cx.new_next_frame();
         self.start_motion(cx);
         self.ui.redraw(cx);
     }
@@ -26190,6 +27627,8 @@ impl App {
             self.start_motion(cx);
         }
         self.sync_video_bounds(cx);
+        self.sync_seasonal_ledges(cx);
+        self.ledge_sync_frame = cx.new_next_frame();
         self.ui.redraw(cx);
     }
 
@@ -26532,11 +27971,7 @@ impl App {
                     }
                 }
                 TrayEvent::QuitApp => {
-                    self.flush_session_state_now();
-                    if let Some(engine) = self.connect_engine.take() {
-                        engine.shutdown();
-                    }
-                    self.close_native_video_stage(cx);
+                    self.perform_graceful_shutdown(cx);
                     win32_force_quit();
                     cx.quit();
                     return;
@@ -27259,6 +28694,7 @@ impl App {
                         self.ytm_auth_gen = self.ytm_auth_gen.wrapping_add(1);
                         ferric_providers::ytmusic::reset_visionos_auth_flag();
                         self.ytm_signed_out_recently = false;
+                        self.reset_social_session_state();
                         self.accounts.youtube_connected = true;
                         self.accounts.youtube_cookie = cookie;
                         self.accounts.youtube_sapisid = sapisid;
@@ -27468,12 +28904,22 @@ impl App {
                     if !self.accounts.spotify_web_connected {
                         continue;
                     }
-                    match ferric_providers::spotify_web::parse_web_token_json(&token_json) {
-                        Ok(token) => {
+                    match ferric_providers::spotify_web::parse_web_token_with_expiry(&token_json) {
+                        Ok((token, exp_ms)) => {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
                             self.spotify_auth_gen = self.spotify_auth_gen.wrapping_add(1);
                             self.accounts.spotify_web_cookie = sp_dc;
                             self.accounts.spotify_web_access_token = token;
+                            self.accounts.spotify_web_expires_at_ms = if exp_ms > now_ms {
+                                exp_ms
+                            } else {
+                                now_ms + 55 * 60 * 1000
+                            };
                             self.accounts.spotify_web_connected = true;
+                            self.spotify_silent_refresh_failures = 0;
                             if let Some(db) = &self.db {
                                 let _ = db.save_accounts(&self.accounts);
                             }
@@ -27504,18 +28950,31 @@ impl App {
                     eprintln!("[ferric-spotify] silent refresh failed: {err}");
                     self.spotify_silent_refresh_in_flight = false;
                     self.spotify_silent_refresh_retry_sync = false;
+                    self.spotify_silent_refresh_failures =
+                        self.spotify_silent_refresh_failures.saturating_add(1);
                     self.ui.label(id!(spotify_web_status_lbl)).set_text(
                         cx,
                         "Spotify session expired. Click 'Sign in via Web' to reconnect.",
                     );
                 }
                 BgMessage::SpotifyWebLoginResult { sp_dc, token_json } => {
-                    match ferric_providers::spotify_web::parse_web_token_json(&token_json) {
-                        Ok(token) => {
+                    match ferric_providers::spotify_web::parse_web_token_with_expiry(&token_json) {
+                        Ok((token, exp_ms)) => {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
                             self.spotify_auth_gen = self.spotify_auth_gen.wrapping_add(1);
                             self.spotify_sync_in_flight = false;
+                            self.spotify_silent_refresh_failures = 0;
+                            self.reset_social_session_state();
                             self.accounts.spotify_web_cookie = sp_dc;
                             self.accounts.spotify_web_access_token = token;
+                            self.accounts.spotify_web_expires_at_ms = if exp_ms > now_ms {
+                                exp_ms
+                            } else {
+                                now_ms + 55 * 60 * 1000
+                            };
                             self.accounts.spotify_web_connected = true;
                             if let Some(db) = &self.db {
                                 let _ = db.save_accounts(&self.accounts);
@@ -27643,31 +29102,39 @@ impl App {
                     pushed_tracks,
                     skipped_tracks,
                 } => {
-                    if let Some(db) = &mut self.db {
-                        let _ = db.migrate_playlist_id(&local_id, &remote_id, source);
-                        self.playlists = db.list_playlists().unwrap_or_default();
-                    } else if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == local_id) {
-                        pl.id = remote_id.clone();
-                        pl.source = source;
-                    }
-                    let mut pin_updated = false;
-                    for pid in &mut self.session_state.pinned_ids {
-                        if *pid == local_id {
-                            *pid = remote_id.clone();
-                            pin_updated = true;
+                    // Only migrate the local playlist ID to the cloud ID when 100% of tracks matched;
+                    // otherwise keep the full local playlist intact so future account syncs cannot
+                    // delete unmatched/local-only tracks.
+                    if skipped_tracks == 0 {
+                        if let Some(db) = &mut self.db {
+                            let _ = db.migrate_playlist_id(&local_id, &remote_id, source);
+                            self.playlists = db.list_playlists().unwrap_or_default();
+                        } else if let Some(pl) =
+                            self.playlists.iter_mut().find(|p| p.id == local_id)
+                        {
+                            pl.id = remote_id.clone();
+                            pl.source = source;
                         }
-                    }
-                    if pin_updated {
-                        self.mark_session_dirty();
-                    }
-                    if self.detail_state.id == local_id {
-                        self.detail_state.id = remote_id.clone();
-                        self.detail_state.share_url =
-                            collection_share_url(&remote_id, YtmCardKind::Playlist).map(|(_, u)| u);
-                        if let Some(hist) = &mut self.nav_history {
-                            hist.update_current_detail(&self.detail_state);
+                        let mut pin_updated = false;
+                        for pid in &mut self.session_state.pinned_ids {
+                            if *pid == local_id {
+                                *pid = remote_id.clone();
+                                pin_updated = true;
+                            }
                         }
-                        self.refresh_detail_hero(cx);
+                        if pin_updated {
+                            self.mark_session_dirty();
+                        }
+                        if self.detail_state.id == local_id {
+                            self.detail_state.id = remote_id.clone();
+                            self.detail_state.share_url =
+                                collection_share_url(&remote_id, YtmCardKind::Playlist)
+                                    .map(|(_, u)| u);
+                            if let Some(hist) = &mut self.nav_history {
+                                hist.update_current_detail(&self.detail_state);
+                            }
+                            self.refresh_detail_hero(cx);
+                        }
                     }
                     if !window_hidden {
                         self.refresh_playlists_grid(cx);
@@ -27687,10 +29154,10 @@ impl App {
                             )
                         } else {
                             format!(
-                                "Synced '{}' to {} ({} synced, {} local-only)",
-                                clip_text(&name, 20),
-                                provider_label,
+                                "Exported {} songs of '{}' to {} ({} local-only; full local copy kept)",
                                 pushed_tracks,
+                                clip_text(&name, 18),
+                                provider_label,
                                 skipped_tracks
                             )
                         };
@@ -27721,6 +29188,7 @@ impl App {
                                 });
                                 self.render_recap_slide(cx);
                             }
+                            self.refresh_desktop_streak(cx, outcome.pulled > 0);
                             if manual && !window_hidden {
                                 self.show_toast(
                                     cx,
@@ -28700,11 +30168,7 @@ impl App {
                             let updates_dir = app_data_dir().join("updates");
                             match launch_verified_installer(&path, &updates_dir, &sha256) {
                                 Ok(()) => {
-                                    self.flush_session_state_now();
-                                    if let Some(engine) = self.connect_engine.take() {
-                                        engine.shutdown();
-                                    }
-                                    self.close_native_video_stage(cx);
+                                    self.perform_graceful_shutdown(cx);
                                     win32_force_quit();
                                     cx.quit();
                                 }
@@ -28907,7 +30371,9 @@ impl App {
             audio.poll_device_recovery();
         }
         if let Some(snap) = self.audio.as_ref().map(AudioEngine::telemetry) {
-            self.tick_desktop_play_tracker(&snap);
+            if self.tick_desktop_play_tracker(&snap) {
+                self.refresh_desktop_streak(cx, true);
+            }
             if snap.load_ok_seq != self.last_load_ok_seq {
                 self.last_load_ok_seq = snap.load_ok_seq;
                 if self.awaiting_local_load {
@@ -28951,7 +30417,9 @@ impl App {
             }
             if snap.track_finished_seq != self.last_finished_seq {
                 self.last_finished_seq = snap.track_finished_seq;
-                self.flush_desktop_play_tracker(true);
+                if self.flush_desktop_play_tracker(true) {
+                    self.refresh_desktop_streak(cx, true);
+                }
                 if self.awaiting_local_load || self.pending_stream_track_id.is_some() {
                     // Ignore stale EOF from prior track while a new track is loading/buffering.
                 } else if matches!(self.sleep_timer, SleepTimerMode::EndOfTrack) {
@@ -29115,10 +30583,27 @@ impl App {
                 }
             }
 
-            if let Some(cur) = self.queue.current().cloned() {
-                self.maybe_send_social_presence(Some(&cur), snap.is_playing, snap.position_ms);
-            }
+            let cur_track = self.queue.current().cloned();
+            self.maybe_send_social_presence(cur_track.as_ref(), snap.is_playing, snap.position_ms);
             self.maybe_poll_social_live();
+            if self.social_open {
+                self.trigger_social_tab_transition_if_changed(cx);
+            }
+            if self.accounts.spotify_web_connected
+                && !self.accounts.spotify_web_cookie.trim().is_empty()
+                && !self.spotify_silent_refresh_in_flight
+                && self.spotify_silent_refresh_failures < 3
+                && self.accounts.spotify_web_expires_at_ms > 0
+            {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                // Proactively refresh 6 minutes before the 1-hour Spotify token expires.
+                if now_ms > 0 && now_ms + 6 * 60 * 1000 >= self.accounts.spotify_web_expires_at_ms {
+                    let _ = self.start_spotify_silent_refresh(cx, false);
+                }
+            }
 
             let want_spectrum = !window_hidden && snap.is_playing;
             if self.last_spectrum_enabled != Some(want_spectrum) {
@@ -29267,19 +30752,18 @@ impl App {
                             }
                         },
                     );
-                } else if self.tick_counter.is_multiple_of(5) {
-                    // Calm ~2 Hz musical equalizer bar pulse strictly on visible cover slots
-                    // to avoid triggering high-rate full-window D3D11 repaints while reading/browsing.
-                    let raw_avg = (norm(0) + norm(1) + norm(2)) / 3.0;
-                    let q_avg = (raw_avg * 10.0).round() / 10.0;
+                } else if self.tick_counter.is_multiple_of(2) {
+                    // Feed smooth audio energy into visible playing cover art slots; FerricCoverArt
+                    // animates its 3-bar equalizer wave smoothly at VSync between telemetry ticks.
+                    let raw_avg = ((norm(0) + norm(1) + norm(2)) / 3.0).clamp(0.15, 1.0);
                     self.ui
                         .ferric_cover_art(id!(np_art))
-                        .set_state(cx, true, q_avg, accent, false);
+                        .set_state(cx, true, raw_avg, accent, false);
                     if self.right_sidebar_open && !self.right_lyrics_tab {
                         self.ui
                             .view(id!(q_now_row))
                             .ferric_cover_art(id!(art))
-                            .set_state(cx, true, q_avg, accent, false);
+                            .set_state(cx, true, raw_avg, accent, false);
                     }
                 }
             } else if self.last_fs_viz_playing != Some(false) {
@@ -29324,11 +30808,7 @@ impl App {
             if self.dsp.close_to_tray {
                 win32_close_active_window();
             } else {
-                self.flush_session_state_now();
-                if let Some(engine) = self.connect_engine.take() {
-                    engine.shutdown();
-                }
-                self.close_native_video_stage(cx);
+                self.perform_graceful_shutdown(cx);
                 win32_force_quit();
                 cx.quit();
             }
@@ -29394,6 +30874,50 @@ impl App {
             self.navigate_to(cx, MainPage::Settings, true);
             self.switch_settings_tab(cx, SettingsTab::Accounts);
         }
+        if self.ui.button(id!(top_streak_btn)).clicked(actions) {
+            self.ui
+                .ferric_streak_flame(id!(top_streak_flame))
+                .trigger_burst(cx);
+            self.refresh_desktop_streak(cx, false);
+            self.open_streak_modal(
+                cx,
+                self.streak_days.saturating_sub(1),
+                self.streak_days,
+                false,
+            );
+        }
+        if self.ui.button(id!(streak_close_x_btn)).clicked(actions)
+            || self.ui.button(id!(streak_continue_btn)).clicked(actions)
+        {
+            self.close_streak_modal(cx);
+        }
+        if self.ui.button(id!(streak_sync_btn)).clicked(actions) {
+            self.spawn_cloud_history_sync(true, false);
+            self.show_toast(cx, "Syncing streak & play history with Cloud...");
+        }
+        let max_earned_streak = self.streak_days.max(self.streak_longest_days);
+        for (btn_id, days_milestone) in [
+            (id!(streak_tier_1_btn), 1u32),
+            (id!(streak_tier_10_btn), 10u32),
+            (id!(streak_tier_50_btn), 50u32),
+            (id!(streak_tier_100_btn), 100u32),
+            (id!(streak_tier_500_btn), 500u32),
+            (id!(streak_tier_1000_btn), 1000u32),
+        ] {
+            if self.ui.button(btn_id).clicked(actions) {
+                if max_earned_streak >= days_milestone {
+                    let prev = days_milestone.saturating_sub(1);
+                    self.open_streak_modal(cx, prev, days_milestone, true);
+                } else {
+                    self.show_toast(
+                        cx,
+                        &format!(
+                            "Locked · Listen for {days_milestone} consecutive days to reveal this mystery flame!"
+                        ),
+                    );
+                }
+            }
+        }
         if self.ui.button(id!(recap_nav_btn)).clicked(actions) {
             self.open_recap_modal(cx);
         }
@@ -29437,6 +30961,7 @@ impl App {
                     self.spawn_social_jam_state(jam.room_code.clone());
                 }
                 self.render_social_modal(cx);
+                self.trigger_social_tab_transition_if_changed(cx);
             }
         }
         if self
@@ -30329,15 +31854,43 @@ impl App {
             self.social_discover_relation_kind = "sp_following".to_string();
             self.spawn_spotify_follows(cx, false, None);
         }
+        if self.ui.button(id!(social_disc_sort_btn)).clicked(actions) {
+            self.social_discover_sort = (self.social_discover_sort + 1) % 6;
+            self.social_search_page = 0;
+            self.render_social_modal(cx);
+        }
+        for (flt_idx, fid) in [
+            id!(social_flt_all),
+            id!(social_flt_online),
+            id!(social_flt_listening),
+            id!(social_flt_offline),
+            id!(social_flt_spotify),
+            id!(social_flt_ytm),
+            id!(social_flt_guest),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if self.ui.button(fid).clicked(actions) {
+                self.social_discover_filter = flt_idx;
+                self.social_search_page = 0;
+                self.render_social_modal(cx);
+            }
+        }
         if self.ui.button(id!(social_res_prev_btn)).clicked(actions) {
             self.social_search_page = self.social_search_page.saturating_sub(1);
             self.render_social_modal(cx);
         }
+        let visible_discover = if self.social_spotify_follows_mode {
+            Vec::new()
+        } else {
+            self.filtered_sorted_social_discover()
+        };
         if self.ui.button(id!(social_res_next_btn)).clicked(actions) {
             let list_len = if self.social_spotify_follows_mode {
                 self.social_spotify_follows.len()
             } else {
-                self.social_search_results.len()
+                visible_discover.len()
             };
             let pages = list_len.max(1).div_ceil(6);
             if self.social_search_page + 1 < pages {
@@ -30380,7 +31933,14 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let idx = self.social_search_page * 6 + i;
+            let res_total = if self.social_spotify_follows_mode {
+                self.social_spotify_follows.len()
+            } else {
+                visible_discover.len()
+            };
+            let res_pages = res_total.max(1).div_ceil(6);
+            let clamped_page = self.social_search_page.min(res_pages - 1);
+            let idx = clamped_page * 6 + i;
             if self.social_spotify_follows_mode {
                 if self.ui.button(btn_id).clicked(actions)
                     && let Some(u) = self.social_spotify_follows.get(idx).cloned()
@@ -30402,19 +31962,19 @@ impl App {
                 }
             } else {
                 if self.ui.button(btn_id).clicked(actions)
-                    && let Some(p) = self.social_search_results.get(idx).cloned()
+                    && let Some(p) = visible_discover.get(idx).cloned()
                 {
                     self.spawn_social_get_profile(p.handle);
                 }
                 if self.ui.button(act_id).clicked(actions)
-                    && let Some(p) = self.social_search_results.get(idx).cloned()
+                    && let Some(p) = visible_discover.get(idx).cloned()
                     && !p.is_self
                 {
                     self.spawn_social_follow(p.handle, !p.is_following);
                 }
                 if self.ui.button(rm_id).clicked(actions)
                     && self.social_discover_relation_kind == "followers"
-                    && let Some(p) = self.social_search_results.get(idx).cloned()
+                    && let Some(p) = visible_discover.get(idx).cloned()
                     && !p.is_self
                 {
                     self.spawn_social_remove_follower(p.handle);
@@ -30498,15 +32058,40 @@ impl App {
                 self.spawn_social_follow(det.profile.handle, !det.profile.is_following);
             }
         }
-        if self.ui.button(id!(social_prof_blend_btn)).clicked(actions)
-            && let Some(det) = self.social_selected_profile.clone()
-        {
-            self.spawn_social_blend(det.profile.handle);
+        if self.ui.button(id!(social_prof_blend_btn)).clicked(actions) {
+            if let Some(sp) = self.social_spotify_profile.clone()
+                && let Some(fh) = sp.matched_ferric_handle
+            {
+                self.social_spotify_profile = None;
+                self.spawn_social_get_profile(fh);
+            } else if let Some(det) = self.social_selected_profile.clone() {
+                self.spawn_social_blend(det.profile.handle);
+            }
         }
-        if self.ui.button(id!(social_prof_drop_btn)).clicked(actions)
-            && let Some(det) = self.social_selected_profile.clone()
-        {
-            self.open_dm_thread_with(cx, &det.profile.handle);
+        if self.ui.button(id!(social_prof_drop_btn)).clicked(actions) {
+            if let Some(sp) = self.social_spotify_profile.clone() {
+                if let Some(fh) = sp.matched_ferric_handle {
+                    self.open_dm_thread_with(cx, &fh);
+                } else {
+                    let my_handle = self
+                        .social_me
+                        .as_ref()
+                        .map(|m| m.profile.handle.as_str())
+                        .filter(|h| !h.is_empty())
+                        .unwrap_or("ferric");
+                    let invite = format!(
+                        "Hey {}! Join me on Ferric so we can chat, share playlists, and listen together — find me at @{my_handle}: https://github.com/Raflyf/Ferric/releases/latest",
+                        sp.display_name
+                    );
+                    let _ = copy_text_to_clipboard(&invite);
+                    self.show_toast(
+                        cx,
+                        "Copied Ferric invite link to clipboard (send it via WhatsApp/DM)",
+                    );
+                }
+            } else if let Some(det) = self.social_selected_profile.clone() {
+                self.open_dm_thread_with(cx, &det.profile.handle);
+            }
         }
         if self
             .ui
@@ -30946,6 +32531,93 @@ impl App {
         if self.ui.button(id!(social_tog_private_btn)).clicked(actions) {
             self.social_edit_private = !self.social_edit_private;
             self.render_social_modal(cx);
+        }
+        if self
+            .ui
+            .button(id!(social_sync_sp_name_btn))
+            .clicked(actions)
+        {
+            let sp_name = if !self.accounts.spotify_web_user_name.trim().is_empty() {
+                self.accounts.spotify_web_user_name.trim().to_string()
+            } else {
+                self.accounts.spotify_user_name.trim().to_string()
+            };
+            let sp_uid = self.accounts.spotify_user_id.trim().to_string();
+            if !sp_name.is_empty()
+                && let (Some(tx), Some((proof, cached))) =
+                    (self.bg_tx.clone(), self.social_auth_pair())
+            {
+                self.ui
+                    .text_input(id!(social_edit_name_input))
+                    .set_text(cx, &sp_name);
+                if !sp_uid.is_empty()
+                    && self
+                        .ui
+                        .text_input(id!(social_edit_spotify_input))
+                        .text()
+                        .trim()
+                        .is_empty()
+                {
+                    self.ui
+                        .text_input(id!(social_edit_spotify_input))
+                        .set_text(cx, &sp_uid);
+                }
+                let req = ferric_providers::social::SocialUpdateProfileRequest {
+                    handle: None,
+                    display_name: Some(sp_name),
+                    bio: None,
+                    avatar_url: None,
+                    spotify_user_id: (!sp_uid.is_empty()).then_some(sp_uid),
+                    is_public: None,
+                    share_activity: None,
+                    private_session: None,
+                };
+                let _ = thread::Builder::new()
+                    .name("ferric-social-syncsp".to_string())
+                    .spawn(move || {
+                        let res =
+                            ferric_providers::social::social_update_profile(&proof, cached, &req)
+                                .map(Box::new)
+                                .map_err(|e| e.to_string());
+                        let _ = tx.send(BgMessage::SocialProfileUpdated(res));
+                        SignalToUI::set_ui_signal();
+                    });
+            }
+        }
+        if self
+            .ui
+            .button(id!(social_sync_ytm_name_btn))
+            .clicked(actions)
+        {
+            let ytm_name = self.accounts.youtube_channel_name.trim().to_string();
+            if !ytm_name.is_empty()
+                && let (Some(tx), Some((proof, cached))) =
+                    (self.bg_tx.clone(), self.social_auth_pair())
+            {
+                self.ui
+                    .text_input(id!(social_edit_name_input))
+                    .set_text(cx, &ytm_name);
+                let req = ferric_providers::social::SocialUpdateProfileRequest {
+                    handle: None,
+                    display_name: Some(ytm_name),
+                    bio: None,
+                    avatar_url: None,
+                    spotify_user_id: None,
+                    is_public: None,
+                    share_activity: None,
+                    private_session: None,
+                };
+                let _ = thread::Builder::new()
+                    .name("ferric-social-syncytm".to_string())
+                    .spawn(move || {
+                        let res =
+                            ferric_providers::social::social_update_profile(&proof, cached, &req)
+                                .map(Box::new)
+                                .map_err(|e| e.to_string());
+                        let _ = tx.send(BgMessage::SocialProfileUpdated(res));
+                        SignalToUI::set_ui_signal();
+                    });
+            }
         }
         if self
             .ui
@@ -31558,11 +33230,13 @@ impl App {
                         .unwrap_or(0);
                     let tz = local_tz_offset_secs();
                     let owner_key = self.desktop_owner_account_key();
+                    let mut restored_entries = 0usize;
                     if let Some(db) = &mut self.db {
                         match db
                             .import_play_history_backup_json_for_owner(&owner_key, &json, now_unix)
                         {
                             Ok(n) => {
+                                restored_entries = n;
                                 self.recap_cache =
                                     db.get_annual_recap(self.recap_year, now_unix, tz).ok();
                                 self.render_recap_slide(cx);
@@ -31573,6 +33247,9 @@ impl App {
                             }
                             Err(e) => self.show_toast(cx, &format!("Backup import failed: {e}")),
                         }
+                    }
+                    if restored_entries > 0 {
+                        self.refresh_desktop_streak(cx, false);
                     }
                 }
                 Err(e) => self.show_toast(cx, &format!("Could not read backup: {e}")),
@@ -31633,7 +33310,8 @@ impl App {
                 .add_filter("Images", &["png", "jpg", "jpeg"])
                 .pick_file()
         {
-            match std::fs::read(&file) {
+            const MAX_CUSTOM_BG_BYTES: u64 = 24 * 1024 * 1024;
+            match Self::read_bounded_local_image(&file, false, MAX_CUSTOM_BG_BYTES) {
                 Ok(bytes) if decode_custom_backdrop_image(&bytes, 1920).is_some() => {
                     let ext = file
                         .extension()
@@ -32642,11 +34320,13 @@ impl App {
             && self.detail_state.kind == YtmCardKind::Playlist
             && !self.detail_state.id.is_empty()
         {
-            let (deduped, removed) = deduplicate_tracks_in_order(&self.detail_state.tracks);
+            let orig_tracks = self.detail_state.tracks.clone();
+            let (deduped, removed) = deduplicate_tracks_in_order(&orig_tracks);
             if removed == 0 {
                 self.show_toast(cx, "No duplicate songs found in this playlist");
             } else {
                 let pl_id = self.detail_state.id.clone();
+                let is_imported = self.is_imported_playlist(&pl_id);
                 let ids: Vec<String> = deduped.iter().map(|t| t.id.clone()).collect();
                 if let Some(db) = &mut self.db {
                     let _ = db.replace_playlist_tracks(&pl_id, &ids);
@@ -32657,28 +34337,87 @@ impl App {
                 self.refresh_detail_hero(cx);
                 self.refresh_playlists_grid(cx);
                 self.rebuild_library_views(cx);
-                if (pl_id.starts_with("spotify:playlist:")
-                    || pl_id.starts_with("spotify:premium:playlist:"))
+                if !is_imported
+                    && (pl_id.starts_with("spotify:playlist:")
+                        || pl_id.starts_with("spotify:premium:playlist:"))
                     && let Some(token) = self.active_spotify_write_token()
                     && let Some(tx) = self.bg_tx.clone()
                 {
-                    let uris: Vec<String> = deduped
+                    let orig_uris: Vec<String> = orig_tracks
                         .iter()
-                        .filter_map(|t| t.spotify_id.clone())
-                        .filter(|s| !s.trim().is_empty())
+                        .filter_map(|t| t.spotify_id.as_deref().and_then(clean_spotify_track_uri))
                         .collect();
-                    if !uris.is_empty() {
+                    let kept_uris: Vec<String> = deduped
+                        .iter()
+                        .filter_map(|t| t.spotify_id.as_deref().and_then(clean_spotify_track_uri))
+                        .collect();
+                    if !kept_uris.is_empty() && kept_uris.len() == deduped.len() {
                         thread::spawn(move || {
-                            if let Err(
-                                ferric_providers::spotify_web::SpotifyWebSyncError::AuthExpired,
-                            ) = replace_spotify_playlist_tracks(&token, &pl_id, &uris)
-                            {
-                                let _ = tx.send(BgMessage::CloudPlaylistMutationNotice(
-                                    "Deduplicated locally (Spotify session expired; sign in again)"
-                                        .to_string(),
-                                ));
+                            match deduplicate_spotify_playlist_tracks(
+                                &token, &pl_id, &orig_uris, &kept_uris,
+                            ) {
+                                Ok(()) => {}
+                                Err(
+                                    ferric_providers::spotify_web::SpotifyWebSyncError::AuthExpired,
+                                ) => {
+                                    let _ = tx.send(BgMessage::CloudPlaylistMutationNotice(
+                                        "Deduplicated locally (Spotify session expired; sign in again)"
+                                            .to_string(),
+                                    ));
+                                }
+                                Err(
+                                    ferric_providers::spotify_web::SpotifyWebSyncError::FallbackToRest(
+                                        err,
+                                    ),
+                                ) => {
+                                    let _ = tx.send(BgMessage::CloudPlaylistMutationNotice(
+                                        format!(
+                                            "Deduplicated locally (Spotify sync failed: {})",
+                                            clip_text(&err, 54)
+                                        ),
+                                    ));
+                                }
                             }
                         });
+                    }
+                } else if !is_imported && pl_id.starts_with("ytm:pl:") {
+                    let session = self.current_ytm_session();
+                    if session.is_signed_in()
+                        && let Some(tx) = self.bg_tx.clone()
+                    {
+                        let orig_vids: Vec<String> = orig_tracks
+                            .iter()
+                            .filter_map(|t| {
+                                t.youtube_video_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|v| is_valid_video_id(v))
+                                    .map(ToOwned::to_owned)
+                            })
+                            .collect();
+                        let kept_vids: Vec<String> = deduped
+                            .iter()
+                            .filter_map(|t| {
+                                t.youtube_video_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|v| is_valid_video_id(v))
+                                    .map(ToOwned::to_owned)
+                            })
+                            .collect();
+                        if !orig_vids.is_empty() {
+                            thread::spawn(move || {
+                                if let Err(err) = deduplicate_ytm_playlist_videos(
+                                    &session, &pl_id, &orig_vids, &kept_vids,
+                                ) {
+                                    let _ =
+                                        tx.send(BgMessage::CloudPlaylistMutationNotice(format!(
+                                            "Deduplicated locally (YouTube sync failed: {})",
+                                            clip_text(&err.to_string(), 54)
+                                        )));
+                                }
+                            });
+                        }
                     }
                 }
                 self.show_toast(cx, &format!("Removed {removed} duplicate song(s)"));
@@ -32782,6 +34521,8 @@ impl App {
         {
             let pl_id = self.detail_state.id.clone();
             let pl_title = self.detail_state.title.clone();
+            // Capture imported-playlist status BEFORE deleting from DB and `self.playlists`.
+            let is_imported = self.is_imported_playlist(&pl_id);
             if let Some(db) = &mut self.db {
                 let _ = db.delete_playlist(&pl_id);
                 self.playlists = db.list_playlists().unwrap_or_default();
@@ -32791,7 +34532,9 @@ impl App {
             if let Some(hist) = &mut self.nav_history {
                 hist.prune_detail_id(&pl_id);
             }
-            self.spawn_cloud_delete_playlist(pl_id);
+            if !is_imported {
+                self.spawn_cloud_delete_playlist(pl_id);
+            }
             self.refresh_playlists_grid(cx);
             self.rebuild_library_views(cx);
             self.navigate_to(cx, MainPage::Playlists, false);
@@ -33832,7 +35575,7 @@ impl App {
             self.accounts.youtube_account_id.clear();
             self.accounts.youtube_visitor_data.clear();
             self.accounts.youtube_playlist_count = 0;
-            self.cloud_sync_session = None;
+            self.reset_social_session_state();
             self.sync_connect_accounts();
             // Rename profile dir synchronously before background removal so immediate re-login never races.
             Self::remove_profile_dir_race_free(app_data_dir().join("webview2_profile"));
@@ -33877,6 +35620,7 @@ impl App {
                 self.spotify_sync_in_flight = false;
                 self.spotify_silent_refresh_in_flight = false;
                 self.spotify_silent_refresh_retry_sync = false;
+                self.spotify_silent_refresh_failures = 0;
                 self.last_spotify_silent_refresh_at = None;
                 self.accounts.zeroize_spotify_web_secrets();
                 self.accounts.zeroize_spotify_direct_secrets();
@@ -33887,7 +35631,7 @@ impl App {
                 self.accounts.spotify_user_id.clear();
                 self.accounts.spotify_playlist_count = 0;
                 self.accounts.spotify_liked_count = 0;
-                self.cloud_sync_session = None;
+                self.reset_social_session_state();
                 self.sync_connect_accounts();
                 // Rename profile dirs synchronously before background removal so immediate re-login never races.
                 Self::remove_profile_dir_race_free(app_data_dir().join("spotify_web_profile"));
@@ -35251,7 +36995,14 @@ impl AppMain for App {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
         self.ensure_initialized(cx);
 
-        if matches!(event, Event::WindowGeomChange(_)) {
+        if matches!(
+            event,
+            Event::WindowCloseRequested(_) | Event::WindowClosed(_) | Event::Shutdown
+        ) {
+            self.perform_graceful_shutdown(cx);
+        }
+
+        if let Event::WindowGeomChange(ev) = event {
             win32_install_window_hooks();
             self.hide_native_makepad_caption(cx);
             let is_max = win32_is_active_window_maximized();
@@ -35259,12 +37010,13 @@ impl AppMain for App {
                 .ferric_win_btn(id!(win_max_btn))
                 .set_maximized(cx, is_max);
             self.sync_maximized_chrome_padding(cx, is_max);
+            self.sync_top_bar_centering(cx, Some(ev.new_geom.inner_size.x));
             if self.window_hidden_or_minimized && !win32_is_window_hidden_or_minimized() {
                 self.window_hidden_or_minimized = false;
                 self.sync_seasonal_overlay(cx);
             }
             self.sync_video_bounds(cx);
-            self.sync_seasonal_ledges(cx);
+            self.sync_seasonal_ledges_only(cx);
             self.ledge_sync_frame = cx.new_next_frame();
         }
 
@@ -35291,12 +37043,15 @@ impl AppMain for App {
                 self.render_recap_slide(cx);
             }
             self.sync_video_bounds(cx);
+            self.ui.redraw(cx);
         }
 
         // Modal Backdrop Isolation:
-        // Strict reverse XML paint order: quality_menu > track_menu > update_popup > cmdk > social > recap.
-        let active_modal: Option<(&'static [LiveId], &'static [LiveId])> = if self.quality_menu_open
+        // Strict reverse XML paint order: streak > quality_menu > track_menu > update_popup > cmdk > social > recap.
+        let active_modal: Option<(&'static [LiveId], &'static [LiveId])> = if self.streak_modal_open
         {
+            Some((id!(streak_modal), id!(card_streak_modal)))
+        } else if self.quality_menu_open {
             Some((id!(quality_menu_modal), id!(card_quality_menu)))
         } else if self.track_menu_open {
             Some((id!(track_menu_modal), id!(card_track_menu)))
@@ -35326,7 +37081,9 @@ impl AppMain for App {
                 Event::MouseDown(md) => {
                     let card_r = self.ui.view(card_id).area().rect(cx);
                     if card_r.size.x > 0.0 && !card_r.contains(md.abs) {
-                        if self.quality_menu_open {
+                        if self.streak_modal_open {
+                            self.close_streak_modal(cx);
+                        } else if self.quality_menu_open {
                             self.close_quality_menu(cx);
                         } else if self.track_menu_open {
                             self.close_track_menu(cx);
@@ -35342,8 +37099,16 @@ impl AppMain for App {
                         self.modal_dismissed_swallow_up = true;
                         return;
                     }
-                    // Click is inside the modal card: route strictly to the modal overlay so
-                    // background tracks/buttons underneath can never be clicked through.
+                    // Click is inside the modal card: allow tapping hero streak flame to replay burst,
+                    // then route strictly to the modal overlay so background tracks cannot click through.
+                    if self.streak_modal_open {
+                        let hero = self.ui.ferric_streak_flame(id!(streak_hero_flame));
+                        let hero_r = hero.area().rect(cx);
+                        if hero_r.size.x > 0.0 && hero_r.contains(md.abs) {
+                            let tier_f = Self::desktop_streak_tier_info(self.streak_modal_days).0;
+                            hero.trigger_celebration(cx, tier_f);
+                        }
+                    }
                     let mut scope = Scope::empty();
                     self.ui.view(modal_id).handle_event(cx, event, &mut scope);
                     return;
@@ -35361,36 +37126,57 @@ impl AppMain for App {
             }
         }
 
-        // Native Windows 11 Frameless Drag & Aero Snap on empty regions of top_bar
-        // (never hijack clicks over Fullscreen Lyrics' Close (Esc) button!)
-        let top_bar_h = 36.0 * self.theme.ui_zoom.clamp(0.65, 1.40) as f64;
-        if let Event::WindowDragQuery(dq) = event
-            && dq.abs.y >= 0.0
-            && dq.abs.y <= top_bar_h
+        if let Event::MouseDown(md) = event
+            && !self.fullscreen_open
+            && !self.social_open
+            && !self.recap_open
         {
-            if self.fullscreen_open {
-                let close_r = self.ui.button(id!(fs_close_btn)).area().rect(cx);
-                let near_close = close_r.size.x > 0.0
-                    && dq.abs.x >= close_r.pos.x - 20.0
-                    && dq.abs.x <= close_r.pos.x + close_r.size.x + 20.0;
-                if !near_close {
-                    dq.response.set(WindowDragQueryResponse::Caption);
-                    return;
-                }
-            } else {
-                let left_r = self.ui.view(id!(top_left_grp)).area().rect(cx);
-                let pill_r = self.ui.view(id!(top_center_grp)).area().rect(cx);
-                let right_r = self.ui.view(id!(top_right_grp)).area().rect(cx);
-                let in_left = left_r.size.x > 0.0 && dq.abs.x <= left_r.pos.x + left_r.size.x + 6.0;
-                let in_pill = pill_r.size.x > 0.0
-                    && dq.abs.x >= pill_r.pos.x - 4.0
-                    && dq.abs.x <= pill_r.pos.x + pill_r.size.x + 4.0;
-                let in_right = right_r.size.x > 0.0 && dq.abs.x >= right_r.pos.x - 6.0;
-                if !in_left && !in_pill && !in_right {
-                    dq.response.set(WindowDragQueryResponse::Caption);
-                    return;
+            let flame = self.ui.ferric_streak_flame(id!(top_streak_flame));
+            let fr = flame.area().rect(cx);
+            if fr.size.x > 0.0 && fr.contains(md.abs) {
+                flame.trigger_burst(cx);
+                self.refresh_desktop_streak(cx, false);
+                self.open_streak_modal(
+                    cx,
+                    self.streak_days.saturating_sub(1),
+                    self.streak_days,
+                    false,
+                );
+                return;
+            }
+        }
+
+        // Native Windows 11 Frameless Drag & Aero Snap on empty regions of top_bar
+        // (never hijack clicks over Fullscreen Lyrics' Close (Esc) button!).
+        // Always return immediately on WindowDragQuery so WM_NCHITTEST on every mouse move
+        // never walks the full UI widget tree below the 36px titlebar.
+        let top_bar_h = (36.0 * self.theme.ui_zoom.clamp(0.65, 1.40) as f64).max(30.0);
+        if let Event::WindowDragQuery(dq) = event {
+            if dq.abs.y >= 0.0 && dq.abs.y <= top_bar_h {
+                if self.fullscreen_open {
+                    let close_r = self.ui.button(id!(fs_close_btn)).area().rect(cx);
+                    let near_close = close_r.size.x > 0.0
+                        && dq.abs.x >= close_r.pos.x - 20.0
+                        && dq.abs.x <= close_r.pos.x + close_r.size.x + 20.0;
+                    if !near_close {
+                        dq.response.set(WindowDragQueryResponse::Caption);
+                    }
+                } else {
+                    let left_r = self.ui.view(id!(top_left_grp)).area().rect(cx);
+                    let pill_r = self.ui.view(id!(top_center_grp)).area().rect(cx);
+                    let right_r = self.ui.view(id!(top_right_grp)).area().rect(cx);
+                    let in_left =
+                        left_r.size.x > 0.0 && dq.abs.x <= left_r.pos.x + left_r.size.x + 6.0;
+                    let in_pill = pill_r.size.x > 0.0
+                        && dq.abs.x >= pill_r.pos.x - 4.0
+                        && dq.abs.x <= pill_r.pos.x + pill_r.size.x + 4.0;
+                    let in_right = right_r.size.x > 0.0 && dq.abs.x >= right_r.pos.x - 6.0;
+                    if !in_left && !in_pill && !in_right {
+                        dq.response.set(WindowDragQueryResponse::Caption);
+                    }
                 }
             }
+            return;
         }
 
         // Scroll wheel over speaker mute icon also adjusts volume smoothly (+/- 5%)
@@ -35458,6 +37244,7 @@ impl AppMain for App {
             let modal_open = self.cmdk_open
                 || self.track_menu_open
                 || self.quality_menu_open
+                || self.streak_modal_open
                 || self.update_popup_visible
                 || self.recap_open
                 || self.social_open;
@@ -35869,7 +37656,10 @@ impl AppMain for App {
                 }
             }
             if ke.key_code == KeyCode::Escape {
-                if self.quality_menu_open {
+                if self.streak_modal_open {
+                    self.close_streak_modal(cx);
+                    return;
+                } else if self.quality_menu_open {
                     self.close_quality_menu(cx);
                     return;
                 } else if self.track_menu_open {
@@ -35897,6 +37687,7 @@ impl AppMain for App {
             }
             let recap_shortcuts_allowed = self.recap_open
                 && !typing
+                && !self.streak_modal_open
                 && !self.quality_menu_open
                 && !self.track_menu_open
                 && !self.update_popup_visible

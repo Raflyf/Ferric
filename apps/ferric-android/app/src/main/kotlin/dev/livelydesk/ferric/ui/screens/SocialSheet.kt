@@ -80,10 +80,13 @@ import androidx.compose.material.icons.rounded.PersonSearch
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -135,6 +138,7 @@ import dev.livelydesk.ferric.core.SocialUiState
 import dev.livelydesk.ferric.ui.components.FerricCustomPhotoBackdrop
 import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
+import dev.livelydesk.ferric.ui.theme.FerricPageEasing
 import dev.livelydesk.ferric.ui.theme.GlassTier
 import dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect
 import dev.livelydesk.ferric.ui.theme.StaticLiquidGlassShaderEffect
@@ -194,7 +198,8 @@ private fun adaptSocialSemanticColor(color: Color, isLight: Boolean): Color {
         PRIVATE_VIOLET -> Color(0xFF5B3CC4)
         BLEND_NEON_B -> Color(0xFF4F38C7)
         BLEND_NEON_A -> Color(0xFFB81B54)
-        DANGER_RED -> Color(0xFFB91C1C)
+        DANGER_RED, Color(0xFFFF4D4F) -> Color(0xFFB91C1C)
+        Color(0xFF94A3B8) -> Color(0xFF475569)
         else -> color
     }
 }
@@ -265,6 +270,8 @@ fun SocialSheet(
     customBgOffsetX: Float = 0.0f,
     customBgOffsetY: Float = 0.0f,
     mySpotifyUserId: String = "",
+    mySpotifyUserName: String = "",
+    myYtmUserName: String = "",
     activeTabIdx: Int = 0,
     onSelectTab: (Int) -> Unit = {},
     onRefreshAll: () -> Unit,
@@ -687,21 +694,21 @@ fun SocialSheet(
                 transitionSpec = {
                     val dir = if (targetState.ordinal >= initialState.ordinal) 1 else -1
                     val enter = slideInHorizontally(
-                        animationSpec = tween(durationMillis = 360, easing = FerricEaseOut),
+                        animationSpec = tween(durationMillis = 400, easing = FerricPageEasing),
                     ) { dir * it / 5 } +
                         scaleIn(
-                            initialScale = 0.965f,
-                            animationSpec = tween(durationMillis = 360, easing = FerricEaseOut),
+                            initialScale = 0.97f,
+                            animationSpec = tween(durationMillis = 400, easing = FerricPageEasing),
                         ) +
-                        fadeIn(tween(durationMillis = 320, easing = FerricEaseOut))
+                        fadeIn(tween(durationMillis = 340, easing = FerricPageEasing))
                     val exit = slideOutHorizontally(
-                        animationSpec = tween(durationMillis = 240, easing = FerricEaseOut),
-                    ) { -dir * it / 7 } +
+                        animationSpec = tween(durationMillis = 300, easing = FerricPageEasing),
+                    ) { -dir * it / 6 } +
                         scaleOut(
                             targetScale = 0.975f,
-                            animationSpec = tween(durationMillis = 240, easing = FerricEaseOut),
+                            animationSpec = tween(durationMillis = 300, easing = FerricPageEasing),
                         ) +
-                        fadeOut(tween(durationMillis = 200, easing = FerricEaseOut))
+                        fadeOut(tween(durationMillis = 240, easing = FerricPageEasing))
                     enter togetherWith exit
                 },
                 modifier = Modifier.weight(1f),
@@ -896,6 +903,9 @@ fun SocialSheet(
                     SocialTab.PROFILE -> MyProfileAndPrivacyTab(
                         social = social,
                         myPlaylists = myPlaylists,
+                        mySpotifyUserId = mySpotifyUserId,
+                        mySpotifyUserName = mySpotifyUserName,
+                        myYtmUserName = myYtmUserName,
                         cardBg = cardBg,
                         cardBorder = cardBorder,
                         onUpdateProfile = onUpdateProfile,
@@ -1275,17 +1285,17 @@ private fun MessagesV2Tab(
         targetState = inThread,
         transitionSpec = {
             if (targetState) {
-                (slideInHorizontally(tween(360, easing = FerricEaseOut)) { it / 4 } +
-                    scaleIn(initialScale = 0.97f, animationSpec = tween(360, easing = FerricEaseOut)) +
-                    fadeIn(tween(300, easing = FerricEaseOut))) togetherWith
-                    (slideOutHorizontally(tween(260, easing = FerricEaseOut)) { -it / 6 } +
-                        fadeOut(tween(220, easing = FerricEaseOut)))
+                (slideInHorizontally(tween(400, easing = FerricPageEasing)) { it / 4 } +
+                    scaleIn(initialScale = 0.97f, animationSpec = tween(400, easing = FerricPageEasing)) +
+                    fadeIn(tween(340, easing = FerricPageEasing))) togetherWith
+                    (slideOutHorizontally(tween(300, easing = FerricPageEasing)) { -it / 6 } +
+                        fadeOut(tween(250, easing = FerricPageEasing)))
             } else {
-                (slideInHorizontally(tween(340, easing = FerricEaseOut)) { -it / 4 } +
-                    scaleIn(initialScale = 0.97f, animationSpec = tween(340, easing = FerricEaseOut)) +
-                    fadeIn(tween(280, easing = FerricEaseOut))) togetherWith
-                    (slideOutHorizontally(tween(260, easing = FerricEaseOut)) { it / 4 } +
-                        fadeOut(tween(220, easing = FerricEaseOut)))
+                (slideInHorizontally(tween(380, easing = FerricPageEasing)) { -it / 4 } +
+                    scaleIn(initialScale = 0.97f, animationSpec = tween(380, easing = FerricPageEasing)) +
+                    fadeIn(tween(320, easing = FerricPageEasing))) togetherWith
+                    (slideOutHorizontally(tween(300, easing = FerricPageEasing)) { it / 4 } +
+                        fadeOut(tween(250, easing = FerricPageEasing)))
             }
         },
         modifier = Modifier.fillMaxSize(),
@@ -2955,7 +2965,19 @@ private fun FriendActionRowCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            ProfileAvatarCircle(prof.displayName, prof.avatarUrl, 44.dp)
+            Box(modifier = Modifier.size(44.dp)) {
+                ProfileAvatarCircle(prof.displayName, prof.avatarUrl, 44.dp)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .size(13.dp)
+                        .clip(CircleShape)
+                        .background(if (palette.isLight) Color.White else Color(0xFF0E1119))
+                        .padding(2.dp)
+                        .clip(CircleShape)
+                        .background(if (prof.isOnline) Color(0xFF22C55E) else Color(0xFF71717A)),
+                )
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
@@ -2965,30 +2987,56 @@ private fun FriendActionRowCard(
                         color = palette.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    val providerTag = when (prof.authProvider.lowercase()) {
+                        "spotify" -> "Spotify" to SPOTIFY_GREEN
+                        "ytm" -> "YTM" to Color(0xFFFF4D4F)
+                        "guest" -> "Guest" to Color(0xFF94A3B8)
+                        else -> if (!prof.spotifyUserId.isNullOrBlank()) "Spotify" to SPOTIFY_GREEN else null
+                    }
+                    if (providerTag != null) {
+                        StatusBadge(providerTag.first, providerTag.second)
+                    }
                     if (prof.isFriend) {
                         StatusBadge("FRIEND", BLEND_NEON_C)
                     } else if (prof.followsYou && !prof.isFollowing) {
                         StatusBadge("Follows you", palette.accent)
                     }
-                    if (prof.nowPlayingActive) {
-                        StatusBadge("LIVE", Color(0xFF22C55E))
-                    }
+                    StatusBadge(
+                        text = if (prof.isOnline) "ONLINE" else "OFFLINE",
+                        color = if (prof.isOnline) Color(0xFF22C55E) else if (palette.isLight) Color(0xFF475569) else Color(0xFFD4D4D8),
+                    )
                 }
                 Text(
                     text = "@${prof.handle} · ${prof.followersCount} followers",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.textSecondary,
                 )
-                if (!prof.nowPlayingTitle.isNullOrBlank()) {
-                    Text(
-                        text = "Listening: ${prof.nowPlayingTitle}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.accent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                val statusText = when {
+                    prof.isOnline && prof.nowPlayingActive && !prof.nowPlayingTitle.isNullOrBlank() -> {
+                        val artistPart = prof.nowPlayingArtist?.trim().orEmpty()
+                        if (artistPart.isNotEmpty()) {
+                            "Listening to ${prof.nowPlayingTitle} — $artistPart"
+                        } else {
+                            "Listening to ${prof.nowPlayingTitle}"
+                        }
+                    }
+                    prof.isOnline -> "Not listening to anything"
+                    else -> "Offline"
                 }
+                val statusColor = when {
+                    prof.isOnline && prof.nowPlayingActive && !prof.nowPlayingTitle.isNullOrBlank() -> palette.accent
+                    prof.isOnline -> socialMint(palette.isLight)
+                    else -> palette.textSecondary.copy(alpha = 0.78f)
+                }
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = statusColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
         if (!prof.isSelf) {
@@ -3080,6 +3128,67 @@ private fun DiscoverAndProfilesTab(
 ) {
     val palette = LocalFerricPalette.current
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    var discoverFilter by rememberSaveable { mutableStateOf("all") }
+    var discoverSort by rememberSaveable { mutableStateOf("live") }
+    var showSortMenu by remember { mutableStateOf(false) }
+
+    fun resolvedProvider(p: FfiSocialProfileSummary): String = when (p.authProvider.lowercase()) {
+        "spotify" -> "spotify"
+        "ytm" -> "ytm"
+        "guest" -> "guest"
+        else -> if (!p.spotifyUserId.isNullOrBlank()) "spotify" else "guest"
+    }
+
+    val filteredDiscover = remember(social.searchResults, discoverFilter, discoverSort) {
+        val base = social.searchResults.filter { p ->
+            when (discoverFilter) {
+                "online" -> p.isOnline
+                "listening" -> p.isOnline && p.nowPlayingActive && !p.nowPlayingTitle.isNullOrBlank()
+                "offline" -> !p.isOnline
+                "spotify" -> resolvedProvider(p) == "spotify"
+                "ytm" -> resolvedProvider(p) == "ytm"
+                "guest" -> resolvedProvider(p) == "guest"
+                else -> true
+            }
+        }
+        val platformOrder: (FfiSocialProfileSummary) -> Int = { p ->
+            when (resolvedProvider(p)) {
+                "spotify" -> 0
+                "ytm" -> 1
+                else -> 2
+            }
+        }
+        val nameKey: (FfiSocialProfileSummary) -> String = { p ->
+            p.displayName.ifBlank { p.handle }.lowercase()
+        }
+        when (discoverSort) {
+            "offline" -> base.sortedWith(compareBy<FfiSocialProfileSummary> { it.isOnline }.thenBy(nameKey))
+            "platform" -> base.sortedWith(
+                compareBy<FfiSocialProfileSummary>(platformOrder)
+                    .thenByDescending { it.isOnline }
+                    .thenBy(nameKey),
+            )
+            "followers" -> base.sortedWith(
+                compareByDescending<FfiSocialProfileSummary> { it.followersCount }
+                    .thenByDescending { it.isOnline }
+                    .thenBy(nameKey),
+            )
+            "name" -> base.sortedBy(nameKey)
+            "friends" -> base.sortedWith(
+                compareByDescending<FfiSocialProfileSummary> { it.isFriend }
+                    .thenByDescending { it.followsYou }
+                    .thenByDescending { it.isFollowing }
+                    .thenByDescending { it.isOnline }
+                    .thenBy(nameKey),
+            )
+            else -> base.sortedWith(
+                compareByDescending<FfiSocialProfileSummary> { it.isOnline && it.nowPlayingActive }
+                    .thenByDescending { it.isOnline }
+                    .thenByDescending { it.presenceUpdatedAt }
+                    .thenBy(nameKey),
+            )
+        }
+    }
 
     val isSpotifyList = social.followListKind == "sp_followers" || social.followListKind == "sp_following"
     val discoverStage = when {
@@ -3094,11 +3203,11 @@ private fun DiscoverAndProfilesTab(
         transitionSpec = {
             val forward = targetState >= initialState
             val dir = if (forward) 1 else -1
-            (slideInHorizontally(tween(360, easing = FerricEaseOut)) { dir * it / 4 } +
-                scaleIn(initialScale = 0.97f, animationSpec = tween(360, easing = FerricEaseOut)) +
-                fadeIn(tween(300, easing = FerricEaseOut))) togetherWith
-                (slideOutHorizontally(tween(260, easing = FerricEaseOut)) { -dir * it / 6 } +
-                    fadeOut(tween(220, easing = FerricEaseOut)))
+            (slideInHorizontally(tween(400, easing = FerricPageEasing)) { dir * it / 4 } +
+                scaleIn(initialScale = 0.97f, animationSpec = tween(400, easing = FerricPageEasing)) +
+                fadeIn(tween(340, easing = FerricPageEasing))) togetherWith
+                (slideOutHorizontally(tween(300, easing = FerricPageEasing)) { -dir * it / 6 } +
+                    fadeOut(tween(250, easing = FerricPageEasing)))
         },
         modifier = Modifier.fillMaxSize(),
         label = "social_discover_stage",
@@ -3111,10 +3220,16 @@ private fun DiscoverAndProfilesTab(
                 SpotifyProfileDetailView(
                     profile = spProf,
                     isSelfAccount = isSelfSp,
+                    myFerricHandle = social.myProfile?.profile?.handle.orEmpty(),
                     cardBg = cardBg,
                     cardBorder = cardBorder,
                     onBack = onClearSelectedProfile,
                     onToggleFollow = { onToggleSpotifyFollow(spProf.userId, !spProf.isFollowing) },
+                    onChatFerric = onMessageHandle,
+                    onOpenFerricProfile = { fh ->
+                        onClearSelectedProfile()
+                        onOpenProfile(fh)
+                    },
                     onPreviewPlaylist = onPreviewSpotifyPlaylist,
                     onSavePlaylist = onFollowAndImportSpotifyPlaylist,
                 )
@@ -3232,21 +3347,128 @@ private fun DiscoverAndProfilesTab(
                     }
 
                     item(key = "discover_lbl") {
+                        val sortChipLabel = when (discoverSort) {
+                            "offline" -> "Sort: Offline"
+                            "platform" -> "Sort: Platform"
+                            "followers" -> "Sort: Followers"
+                            "name" -> "Sort: A-Z"
+                            "friends" -> "Sort: Friends"
+                            else -> "Sort: Live"
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
+                            val hdrSuffix = if (!social.spotifySearchActive && discoverFilter != "all") {
+                                " · ${filteredDiscover.size}/${social.searchResults.size}"
+                            } else {
+                                ""
+                            }
                             Text(
-                                text = social.searchLabel.uppercase(),
+                                text = "${social.searchLabel.uppercase()}$hdrSuffix",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = palette.textSecondary,
                                 letterSpacing = 0.7.sp,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
                             if (social.spotifySearchActive) {
                                 StatusBadge("Back to Ferric", palette.accent) {
+                                    searchQuery = ""
                                     onSearchProfiles("")
+                                }
+                            } else {
+                                Box {
+                                    StatusBadge("$sortChipLabel ▾", palette.accent) {
+                                        showSortMenu = true
+                                    }
+                                    DropdownMenu(
+                                        expanded = showSortMenu,
+                                        onDismissRequest = { showSortMenu = false },
+                                        containerColor = palette.surface,
+                                    ) {
+                                        listOf(
+                                            "live" to "Online & Live",
+                                            "offline" to "Offline First",
+                                            "platform" to "Platform (Spotify · YTM · Guest)",
+                                            "followers" to "Most Followers",
+                                            "name" to "Name A–Z",
+                                            "friends" to "Friends First",
+                                        ).forEach { (key, label) ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = if (discoverSort == key) "✓ $label" else label,
+                                                        fontWeight = if (discoverSort == key) FontWeight.Bold else FontWeight.Normal,
+                                                        color = if (discoverSort == key) palette.accent else palette.textPrimary,
+                                                    )
+                                                },
+                                                onClick = {
+                                                    discoverSort = key
+                                                    showSortMenu = false
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!social.spotifySearchActive && social.searchResults.isNotEmpty()) {
+                        item(key = "discover_filters") {
+                            val allCnt = social.searchResults.size
+                            val onlineCnt = social.searchResults.count { it.isOnline }
+                            val listenCnt = social.searchResults.count { it.isOnline && it.nowPlayingActive && !it.nowPlayingTitle.isNullOrBlank() }
+                            val offlineCnt = social.searchResults.count { !it.isOnline }
+                            val spCnt = social.searchResults.count { resolvedProvider(it) == "spotify" }
+                            val ytmCnt = social.searchResults.count { resolvedProvider(it) == "ytm" }
+                            val guestCnt = social.searchResults.count { resolvedProvider(it) == "guest" }
+                            val filterSpecs = listOf(
+                                Triple("all", "All ($allCnt)", palette.accent),
+                                Triple("online", "Online ($onlineCnt)", Color(0xFF22C55E)),
+                                Triple("listening", "Listening ($listenCnt)", BLEND_NEON_C),
+                                Triple("offline", "Offline ($offlineCnt)", if (palette.isLight) Color(0xFF475569) else Color(0xFFD4D4D8)),
+                                Triple("spotify", "Spotify ($spCnt)", SPOTIFY_GREEN),
+                                Triple("ytm", "YTM ($ytmCnt)", Color(0xFFFF4D4F)),
+                                Triple("guest", "Guest ($guestCnt)", Color(0xFF94A3B8)),
+                            )
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                items(filterSpecs, key = { it.first }) { (key, label, tint) ->
+                                    val selected = discoverFilter == key
+                                    val safeTint = adaptSocialSemanticColor(tint, palette.isLight)
+                                    Box(
+                                        modifier = Modifier
+                                            .ferricPressableScale(0.95f)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (selected) {
+                                                    safeTint.copy(alpha = if (palette.isLight) 0.20f else 0.26f)
+                                                } else if (palette.isLight) {
+                                                    Color(0xCCF4F6FA)
+                                                } else {
+                                                    Color(0x990E111A)
+                                                },
+                                            )
+                                            .border(
+                                                width = if (selected) 1.2.dp else 0.9.dp,
+                                                color = if (selected) safeTint.copy(alpha = 0.78f) else cardBorder,
+                                                shape = CircleShape,
+                                            )
+                                            .clickable { discoverFilter = key }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) safeTint else palette.textSecondary,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -3296,8 +3518,25 @@ private fun DiscoverAndProfilesTab(
                                 color = palette.textSecondary,
                             )
                         }
+                    } else if (filteredDiscover.isEmpty()) {
+                        item(key = "discover_filter_empty") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "No users match this filter.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textSecondary,
+                                )
+                                StatusBadge("Show All", palette.accent) {
+                                    discoverFilter = "all"
+                                }
+                            }
+                        }
                     } else {
-                        itemsIndexed(social.searchResults, key = { idx, prof -> "${idx}_${prof.ownerAccount}" }) { _, prof ->
+                        itemsIndexed(filteredDiscover, key = { idx, prof -> "${idx}_${prof.ownerAccount}" }) { _, prof ->
                             FriendActionRowCard(
                                 prof = prof,
                                 hasActiveJam = social.activeJam != null,
@@ -3365,7 +3604,19 @@ private fun FerricProfileDetailView(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    ProfileAvatarCircle(p.displayName, p.avatarUrl, 60.dp)
+                    Box(modifier = Modifier.size(60.dp)) {
+                        ProfileAvatarCircle(p.displayName, p.avatarUrl, 60.dp)
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .size(16.dp)
+                                .clip(CircleShape)
+                                .background(if (palette.isLight) Color.White else Color(0xFF0E1119))
+                                .padding(2.5.dp)
+                                .clip(CircleShape)
+                                .background(if (p.isOnline) Color(0xFF22C55E) else Color(0xFF71717A)),
+                        )
+                    }
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
@@ -3373,16 +3624,46 @@ private fun FerricProfileDetailView(
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold,
                                 color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
+                            val providerTag = when (p.authProvider.lowercase()) {
+                                "spotify" -> "Spotify" to SPOTIFY_GREEN
+                                "ytm" -> "YTM" to Color(0xFFFF4D4F)
+                                "guest" -> "Guest" to Color(0xFF94A3B8)
+                                else -> if (!p.spotifyUserId.isNullOrBlank()) "Spotify" to SPOTIFY_GREEN else null
+                            }
+                            if (providerTag != null) {
+                                StatusBadge(providerTag.first, providerTag.second)
+                            }
                             if (p.isFriend) {
                                 StatusBadge("FRIEND", BLEND_NEON_C)
                             }
                         }
                         Text(
-                            text = "@${p.handle}",
+                            text = "@${p.handle} · ${if (p.isOnline) "Online" else "Offline"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.textSecondary,
                         )
+                        val detailListening = when {
+                            p.isOnline && p.nowPlayingActive && !p.nowPlayingTitle.isNullOrBlank() -> {
+                                val art = p.nowPlayingArtist?.trim().orEmpty()
+                                if (art.isNotEmpty()) "Listening to ${p.nowPlayingTitle} — $art" else "Listening to ${p.nowPlayingTitle}"
+                            }
+                            p.isOnline -> "Not listening to anything"
+                            else -> null
+                        }
+                        if (detailListening != null) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = detailListening,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (p.nowPlayingActive) palette.accent else socialMint(palette.isLight),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
@@ -3763,14 +4044,19 @@ private fun BlendStoryCard(
 private fun SpotifyProfileDetailView(
     profile: FfiSpotifyPublicProfile,
     isSelfAccount: Boolean,
+    myFerricHandle: String,
     cardBg: Color,
     cardBorder: Color,
     onBack: () -> Unit,
     onToggleFollow: () -> Unit,
+    onChatFerric: (String) -> Unit,
+    onOpenFerricProfile: (String) -> Unit,
     onPreviewPlaylist: (String) -> Unit,
     onSavePlaylist: (String) -> Unit,
 ) {
     val palette = LocalFerricPalette.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val matchedHandle = profile.matchedFerricHandle?.takeIf { it.isNotBlank() }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -3794,10 +4080,18 @@ private fun SpotifyProfileDetailView(
                 ) {
                     ProfileAvatarCircle(profile.displayName, profile.avatarUrl, 62.dp)
                     Column(modifier = Modifier.weight(1f)) {
-                        StatusBadge(
-                            if (isSelfAccount) "YOUR SPOTIFY ACCOUNT" else "SPOTIFY PROFILE",
-                            SPOTIFY_GREEN,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            StatusBadge(
+                                if (isSelfAccount) "YOUR SPOTIFY ACCOUNT" else "SPOTIFY PROFILE",
+                                SPOTIFY_GREEN,
+                            )
+                            if (!isSelfAccount && matchedHandle != null) {
+                                StatusBadge("ON FERRIC", palette.accent)
+                            }
+                        }
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = profile.displayName,
@@ -3810,6 +4104,17 @@ private fun SpotifyProfileDetailView(
                             style = MaterialTheme.typography.bodySmall,
                             color = palette.textSecondary,
                         )
+                        if (!isSelfAccount) {
+                            Text(
+                                text = if (matchedHandle != null) {
+                                    "Matched on Ferric as @$matchedHandle"
+                                } else {
+                                    "Not on Ferric yet · Spotify DMs only work in Spotify app"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (matchedHandle != null) palette.accent else palette.textSecondary,
+                            )
+                        }
                     }
                 }
                 if (!isSelfAccount) {
@@ -3826,6 +4131,54 @@ private fun SpotifyProfileDetailView(
                             text = if (profile.isFollowing) "Following on Spotify" else "Follow on Spotify",
                             fontWeight = FontWeight.Bold,
                         )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (matchedHandle != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = { onChatFerric(matchedHandle) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.accent,
+                                    contentColor = palette.onAccent,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Chat on Ferric", fontWeight = FontWeight.SemiBold)
+                            }
+                            OutlinedButton(
+                                onClick = { onOpenFerricProfile(matchedHandle) },
+                                border = BorderStroke(1.dp, cardBorder),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Ferric Profile", color = palette.textPrimary)
+                            }
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                val handleNote = if (myFerricHandle.isNotBlank()) " — find me at @$myFerricHandle" else ""
+                                val shareText = "Hey ${profile.displayName}! Join me on Ferric so we can chat, share playlists, and listen together$handleNote: https://github.com/Raflyf/Ferric/releases/latest"
+                                val sendIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(android.content.Intent.EXTRA_TEXT, shareText)
+                                }
+                                runCatching {
+                                    (context.applicationContext as? dev.livelydesk.ferric.FerricApp)?.suppressNextResumeSplash()
+                                    context.startActivity(android.content.Intent.createChooser(sendIntent, "Invite ${profile.displayName} to Ferric"))
+                                }
+                            },
+                            border = BorderStroke(1.dp, cardBorder),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = null, tint = palette.textPrimary, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Invite to Ferric to Chat", color = palette.textPrimary)
+                        }
                     }
                 }
             }
@@ -4319,6 +4672,9 @@ private fun JamRoomTab(
 private fun MyProfileAndPrivacyTab(
     social: SocialUiState,
     myPlaylists: List<FfiPlaylist>,
+    mySpotifyUserId: String = "",
+    mySpotifyUserName: String = "",
+    myYtmUserName: String = "",
     cardBg: Color,
     cardBorder: Color,
     onUpdateProfile: (FfiSocialUpdateProfileRequest) -> Unit,
@@ -4429,6 +4785,93 @@ private fun MyProfileAndPrivacyTab(
                     modifier = Modifier.fillMaxWidth(),
                     colors = socialFieldColors(palette.textPrimary, palette.textSecondary, palette.accent, cardBorder),
                 )
+                val cleanSpName = mySpotifyUserName.trim()
+                val cleanYtmName = myYtmUserName.trim()
+                val canSaveSync = handle.trim().length >= 3
+                val isSpotifyPrimary = social.myProfile?.profile?.authProvider == "spotify"
+                if (cleanSpName.isNotEmpty() || cleanYtmName.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (cleanSpName.isNotEmpty()) {
+                            OutlinedButton(
+                                enabled = canSaveSync,
+                                onClick = {
+                                    displayName = cleanSpName
+                                    val resolvedSpUid = if (isSpotifyPrimary) {
+                                        if (spotifyUserId.isBlank() && mySpotifyUserId.isNotBlank()) {
+                                            spotifyUserId = mySpotifyUserId
+                                        }
+                                        spotifyUserId.trim().ifBlank { mySpotifyUserId.trim() }
+                                    } else {
+                                        spotifyUserId.trim()
+                                    }
+                                    onUpdateProfile(
+                                        FfiSocialUpdateProfileRequest(
+                                            handle = handle.trim(),
+                                            displayName = cleanSpName,
+                                            bio = bio.trim(),
+                                            avatarUrl = null,
+                                            spotifyUserId = resolvedSpUid,
+                                            isPublic = isPublic,
+                                            shareActivity = shareActivity,
+                                            privateSession = privateSession,
+                                        ),
+                                    )
+                                },
+                                border = BorderStroke(1.dp, socialGreen(palette.isLight).copy(alpha = 0.65f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Rounded.Sync, contentDescription = null, tint = socialGreen(palette.isLight), modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = "Sync Spotify",
+                                    color = socialGreen(palette.isLight),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (cleanYtmName.isNotEmpty()) {
+                            val ytmSyncTint = adaptSocialSemanticColor(Color(0xFFFF4D4F), palette.isLight)
+                            OutlinedButton(
+                                enabled = canSaveSync,
+                                onClick = {
+                                    displayName = cleanYtmName
+                                    onUpdateProfile(
+                                        FfiSocialUpdateProfileRequest(
+                                            handle = handle.trim(),
+                                            displayName = cleanYtmName,
+                                            bio = bio.trim(),
+                                            avatarUrl = null,
+                                            spotifyUserId = spotifyUserId.trim(),
+                                            isPublic = isPublic,
+                                            shareActivity = shareActivity,
+                                            privateSession = privateSession,
+                                        ),
+                                    )
+                                },
+                                border = BorderStroke(1.dp, ytmSyncTint.copy(alpha = 0.65f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Rounded.Sync, contentDescription = null, tint = ytmSyncTint, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = "Sync YTM",
+                                    color = ytmSyncTint,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = bio,
@@ -4756,15 +5199,17 @@ private fun ProfileAvatarCircle(
 private fun StatusBadge(text: String, color: Color, onClick: (() -> Unit)? = null) {
     val palette = LocalFerricPalette.current
     val safeColor = adaptSocialSemanticColor(color, palette.isLight)
+    val badgeBg = if (palette.isLight) {
+        Color(0xD9F4F6FA)
+    } else {
+        Color(0xA60E111A)
+    }
     val mod = if (onClick != null) Modifier.ferricPressableScale(0.94f).clickable(onClick = onClick) else Modifier
     Box(
-        modifier = mod.ferricGlassSurface(
-            palette = palette,
-            cornerRadius = 999.dp,
-            tier = GlassTier.FROSTED_PANEL,
-            accentGlow = safeColor,
-            fallbackColor = safeColor.copy(alpha = 0.16f),
-        ),
+        modifier = mod
+            .clip(CircleShape)
+            .background(badgeBg)
+            .border(1.dp, safeColor.copy(alpha = if (palette.isLight) 0.55f else 0.62f), CircleShape),
     ) {
         Text(
             text = text,

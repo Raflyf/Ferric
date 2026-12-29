@@ -381,6 +381,8 @@ pub struct AccountSettings {
     #[serde(default)]
     pub spotify_web_cookie: String,
     #[serde(default)]
+    pub spotify_web_expires_at_ms: i64,
+    #[serde(default)]
     pub youtube_client_id: String,
     #[serde(default)]
     pub youtube_client_secret: String,
@@ -436,6 +438,7 @@ impl std::fmt::Debug for AccountSettings {
                 &redact(&self.spotify_web_access_token),
             )
             .field("spotify_web_cookie", &redact(&self.spotify_web_cookie))
+            .field("spotify_web_expires_at_ms", &self.spotify_web_expires_at_ms)
             .field("youtube_client_id", &self.youtube_client_id)
             .field(
                 "youtube_client_secret",
@@ -480,6 +483,7 @@ impl Default for AccountSettings {
             spotify_web_user_name: String::new(),
             spotify_web_access_token: String::new(),
             spotify_web_cookie: String::new(),
+            spotify_web_expires_at_ms: 0,
             youtube_client_id: String::new(),
             youtube_client_secret: String::new(),
             youtube_connected: false,
@@ -509,6 +513,7 @@ impl AccountSettings {
     pub fn zeroize_spotify_web_secrets(&mut self) {
         crate::secrets::zeroize_string(&mut self.spotify_web_access_token);
         crate::secrets::zeroize_string(&mut self.spotify_web_cookie);
+        self.spotify_web_expires_at_ms = 0;
     }
 
     pub fn zeroize_youtube_secrets(&mut self) {

@@ -24,6 +24,7 @@ pub(crate) fn account_status_from_settings(a: &AccountSettings) -> AccountStatus
         spotify_user_id: a.spotify_user_id.clone(),
         spotify_playlist_count: a.spotify_playlist_count,
         spotify_liked_count: a.spotify_liked_count,
+        spotify_web_expires_at_ms: a.spotify_web_expires_at_ms,
         youtube_connected: a.youtube_connected,
         youtube_channel_name: a.youtube_channel_name.clone(),
         youtube_account_id: a.youtube_account_id.clone(),
@@ -63,6 +64,31 @@ impl FerricController {
         account_status_from_settings(&st.accounts)
     }
 
+    /// Recover the persisted encrypted Spotify `sp_dc` cookie from SQLite/Keystore for silent
+    /// WebView session refresh (e.g. after app restarts or OS WebView cookie eviction).
+    #[must_use]
+    pub fn get_spotify_web_cookie_for_refresh(&self) -> Option<String> {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let raw = st.accounts.spotify_web_cookie.trim();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(raw.to_string())
+        }
+    }
+
+    /// Record the Spotify Web Player access token expiration timestamp (Unix epoch milliseconds).
+    pub fn set_spotify_web_expiry_ms(&self, expires_at_ms: i64) -> ControllerResult<()> {
+        let status = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.accounts.spotify_web_expires_at_ms = expires_at_ms.max(0);
+            st.db.save_accounts(&st.accounts)?;
+            account_status_from_settings(&st.accounts)
+        };
+        self.sink.on_accounts_changed(status);
+        Ok(())
+    }
+
     /// Persist a Spotify Web Player session (from isolated WebView sign-in or silent refresh)
     /// and optionally trigger an immediate catalog sync.
     pub fn set_spotify_session(
@@ -79,11 +105,16 @@ impl FerricController {
                 "Spotify access token cannot be empty".to_string(),
             ));
         }
+        let default_expiry_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64 + 55 * 60 * 1000)
+            .unwrap_or(0);
         let status = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.spotify_auth_gen = st.spotify_auth_gen.wrapping_add(1);
             st.accounts.spotify_web_connected = true;
             st.accounts.spotify_web_access_token = clean_token;
+            st.accounts.spotify_web_expires_at_ms = default_expiry_ms;
             st.cloud_sync_session = None;
             if !cookie.trim().is_empty() {
                 st.accounts.spotify_web_cookie = cookie.trim().to_string();

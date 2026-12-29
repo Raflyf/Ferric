@@ -97,16 +97,17 @@ internal fun computePostMountHoldDelayMs(
  */
 @Composable
 fun FerricLaunchSplash(
+    quickResume: Boolean = false,
     onReadyToMountContent: () -> Unit = {},
     onFinished: () -> Unit,
 ) {
     val latestOnReadyToMount by rememberUpdatedState(onReadyToMountContent)
     val latestOnFinished by rememberUpdatedState(onFinished)
 
-    val enterScale = remember { Animatable(0.76f) }
+    val enterScale = remember { Animatable(if (quickResume) 0.84f else 0.76f) }
     val enterAlpha = remember { Animatable(0f) }
-    val iconRotation = remember { Animatable(-18f) }
-    val iconOffsetY = remember { Animatable(1f) }
+    val iconRotation = remember { Animatable(if (quickResume) -14f else -18f) }
+    val iconOffsetY = remember { Animatable(if (quickResume) 0.75f else 1f) }
     val reelSpin = remember { Animatable(0f) }
     val wordReveal = remember { Animatable(0f) }
     val taglineAlpha = remember { Animatable(0f) }
@@ -149,73 +150,88 @@ fun FerricLaunchSplash(
         )
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(quickResume) {
+        val enterScaleMs = if (quickResume) 480 else LaunchSplashTimings.ENTER_SCALE_MS
+        val enterAlphaMs = if (quickResume) 340 else LaunchSplashTimings.ENTER_ALPHA_MS
+        val iconRotMs = if (quickResume) 560 else LaunchSplashTimings.ICON_ROTATION_MS
+        val iconOffMs = if (quickResume) 440 else LaunchSplashTimings.ICON_OFFSET_MS
+        val reelDeg = if (quickResume) 300f else LaunchSplashTimings.REEL_SPIN_DEGREES
+        val reelMs = if (quickResume) 880 else LaunchSplashTimings.REEL_SPIN_MS
+        val wordDelayMs = if (quickResume) 150L else LaunchSplashTimings.WORD_REVEAL_DELAY_MS
+        val wordMs = if (quickResume) 440 else LaunchSplashTimings.WORD_REVEAL_MS
+        val tagDelayMs = if (quickResume) 440L else LaunchSplashTimings.TAGLINE_DELAY_MS
+        val tagMs = if (quickResume) 280 else LaunchSplashTimings.TAGLINE_MS
+        val mountAtMs = if (quickResume) 720L else LaunchSplashTimings.MOUNT_CONTENT_AT_MS
+        val holdTargetMs = if (quickResume) 260L else LaunchSplashTimings.SHOWCASE_HOLD_MIN_MS
+        val postMountIdleMs = if (quickResume) 180L else LaunchSplashTimings.POST_MOUNT_IDLE_MIN_MS
+        val exitMs = if (quickResume) 360 else LaunchSplashTimings.EXIT_DISSOLVE_MS
+
         repeat(LaunchSplashTimings.SETTLE_FRAMES) { withFrameNanos {} }
 
         launch {
             enterScale.animateTo(
                 1f,
-                tween(durationMillis = LaunchSplashTimings.ENTER_SCALE_MS, easing = FerricEaseOut),
+                tween(durationMillis = enterScaleMs, easing = FerricEaseOut),
             )
         }
         launch {
             enterAlpha.animateTo(
                 1f,
-                tween(durationMillis = LaunchSplashTimings.ENTER_ALPHA_MS, easing = FerricEaseOut),
+                tween(durationMillis = enterAlphaMs, easing = FerricEaseOut),
             )
         }
         launch {
             iconRotation.animateTo(
                 -6f,
-                tween(durationMillis = LaunchSplashTimings.ICON_ROTATION_MS, easing = FerricEaseOut),
+                tween(durationMillis = iconRotMs, easing = FerricEaseOut),
             )
         }
         launch {
             iconOffsetY.animateTo(
                 0f,
-                tween(durationMillis = LaunchSplashTimings.ICON_OFFSET_MS, easing = FerricEaseOut),
+                tween(durationMillis = iconOffMs, easing = FerricEaseOut),
             )
         }
         launch {
             reelSpin.animateTo(
-                LaunchSplashTimings.REEL_SPIN_DEGREES,
-                tween(durationMillis = LaunchSplashTimings.REEL_SPIN_MS, easing = reelEasing),
+                reelDeg,
+                tween(durationMillis = reelMs, easing = reelEasing),
             )
         }
         launch {
-            delay(LaunchSplashTimings.WORD_REVEAL_DELAY_MS)
+            delay(wordDelayMs)
             wordReveal.animateTo(
                 1f,
-                tween(durationMillis = LaunchSplashTimings.WORD_REVEAL_MS, easing = LinearEasing),
+                tween(durationMillis = wordMs, easing = LinearEasing),
             )
         }
         launch {
-            delay(LaunchSplashTimings.TAGLINE_DELAY_MS)
+            delay(tagDelayMs)
             taglineAlpha.animateTo(
                 1f,
-                tween(durationMillis = LaunchSplashTimings.TAGLINE_MS, easing = FerricEaseOut),
+                tween(durationMillis = tagMs, easing = FerricEaseOut),
             )
         }
 
-        delay(LaunchSplashTimings.MOUNT_CONTENT_AT_MS)
+        delay(mountAtMs)
 
         val mountStartNanos = withFrameNanos { it }
         latestOnReadyToMount()
         repeat(3) { withFrameNanos {} }
         val mountEndNanos = withFrameNanos { it }
         val mountElapsedMs = ((mountEndNanos - mountStartNanos) / 1_000_000L).coerceAtLeast(0L)
-        delay(computePostMountHoldDelayMs(mountElapsedMs))
+        delay(computePostMountHoldDelayMs(mountElapsedMs, targetHoldMs = holdTargetMs, minIdleAfterMountMs = postMountIdleMs))
 
         isExiting = true
         launch {
             exitScale.animateTo(
                 1.05f,
-                tween(durationMillis = LaunchSplashTimings.EXIT_DISSOLVE_MS, easing = FerricEaseOut),
+                tween(durationMillis = exitMs, easing = FerricEaseOut),
             )
         }
         exitAlpha.animateTo(
             0f,
-            tween(durationMillis = LaunchSplashTimings.EXIT_DISSOLVE_MS, easing = FerricEaseOut),
+            tween(durationMillis = exitMs, easing = FerricEaseOut),
         )
         latestOnFinished()
     }

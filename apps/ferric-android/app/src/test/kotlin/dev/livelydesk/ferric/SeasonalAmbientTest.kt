@@ -193,4 +193,29 @@ class SeasonalAmbientTest {
         assertEquals(hash, computeSocialPublishedPlaylistId("spotify:rafly123", "sp:pl:abc", "Renamed"))
         assertNull(computeSocialPublishedPlaylistId("", "sp:pl:abc", "Night Drive"))
     }
+
+    @Test
+    fun parseSpotifyTokenExpiryExtractsTimestampSafely() {
+        val raw = """"{\"accessToken\":\"abc12345678901234567890\",\"accessTokenExpirationTimestampMs\":1798529999000,\"isAnonymous\":false}""""
+        assertEquals(
+            1798529999000L,
+            dev.livelydesk.ferric.auth.LoginHostAllowlist.parseAccessTokenExpiryMsFromJson(raw),
+        )
+        assertEquals(
+            0L,
+            dev.livelydesk.ferric.auth.LoginHostAllowlist.parseAccessTokenExpiryMsFromJson("null"),
+        )
+    }
+
+    @Test
+    fun backgroundLedgeStaysActiveAlongsideOpenSheet() {
+        val reg = SeasonalLedgeRegistry()
+        reg.updateBounds("home_recent_pill", 40f, 220f, 760f, 120f, 60f, true, ownerToken = Any())
+        reg.updateBounds("sheet_card", 20f, 620f, 1060f, 1400f, 84f, true, ownerToken = Any())
+        reg.stepAmbientBuildup(dt = 0.3f, allowedLedgeIds = setOf("home_recent_pill", "mini_player", "nav_pill", "sheet_card"))
+        val home = reg.ledges.first { it.id == "home_recent_pill" }
+        val sheet = reg.ledges.first { it.id == "sheet_card" }
+        assertTrue("background pill must retain snowdrift when sheet opens", home.visAlpha > 0.5f)
+        assertTrue("open sheet must also accumulate snowdrift", sheet.visAlpha > 0.5f)
+    }
 }

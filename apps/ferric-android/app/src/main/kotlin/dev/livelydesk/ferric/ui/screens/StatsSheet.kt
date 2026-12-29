@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
+import dev.livelydesk.ferric.ui.components.StreakFlameShowcaseCard
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
@@ -55,6 +56,8 @@ fun StatsSheet(
     onSyncHistory: () -> Unit = {},
     onExportHistoryBackup: () -> Unit = {},
     onImportHistoryBackup: () -> Unit = {},
+    onCelebrateUnlockedStreak: (Int) -> Unit = {},
+    onLockedStreakMilestone: (Int) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val palette = LocalFerricPalette.current
@@ -131,6 +134,18 @@ fun StatsSheet(
             val listenedMs = stats?.totalListenedMs?.toLong() ?: 0L
             val curStreak = stats?.currentStreakDays?.toInt() ?: 0
             val bestStreak = stats?.longestStreakDays?.toInt() ?: 0
+
+            StreakFlameShowcaseCard(
+                currentStreak = curStreak,
+                longestStreak = bestStreak,
+                onCelebrateUnlocked = { days ->
+                    onDismiss()
+                    onCelebrateUnlockedStreak(days)
+                },
+                onLockedMilestoneTap = { days ->
+                    onLockedStreakMilestone(days)
+                },
+            )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

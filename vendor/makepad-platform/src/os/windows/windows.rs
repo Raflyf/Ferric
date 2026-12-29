@@ -300,7 +300,9 @@ impl Cx {
                 if any_window_rendering_active(d3d11_windows)
                     && (self.any_passes_dirty() || self.need_redrawing() || !self.new_next_frames.is_empty())
                 {
-                    self.win32_event_callback(Win32Event::Paint, d3d11_cx, d3d11_windows);
+                    let flow = self.win32_event_callback(Win32Event::Paint, d3d11_cx, d3d11_windows);
+                    with_win32_app(|app| app.last_paint_time = app.time_now());
+                    return flow;
                 }
                 return EventFlow::Wait;
             }

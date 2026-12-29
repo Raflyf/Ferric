@@ -391,6 +391,7 @@ class WebLoginActivity : ComponentActivity() {
                 val spDc = LoginHostAllowlist.extractSpDc(cookie) ?: return
                 wv.evaluateJavascript(LoginHostAllowlist.SPOTIFY_TOKEN_READ_JS) { raw ->
                     val token = LoginHostAllowlist.parseAccessTokenFromJson(raw)
+                    val expiryMs = LoginHostAllowlist.parseAccessTokenExpiryMsFromJson(raw)
                     if (token != null && completed.compareAndSet(false, true)) {
                         cm.flush()
                         statusHint = "Connected! Syncing Spotify..."
@@ -398,6 +399,7 @@ class WebLoginActivity : ComponentActivity() {
                             accessToken = token,
                             cookie = "sp_dc=$spDc",
                             triggerSync = true,
+                            expiresAtMs = expiryMs,
                         )
                         finish()
                     }

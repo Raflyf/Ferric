@@ -10,6 +10,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,13 +39,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,9 +54,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -74,14 +75,22 @@ import coil3.toBitmap
 import dev.livelydesk.ferric.FerricApp
 import dev.livelydesk.ferric.core.PlaybackProgress
 import dev.livelydesk.ferric.formatDurationMs
-import dev.livelydesk.ferric.ui.theme.FerricOrange
+import dev.livelydesk.ferric.ui.components.AuroraBackdrop
+import dev.livelydesk.ferric.ui.components.FerricCustomPhotoBackdrop
 import dev.livelydesk.ferric.ui.theme.FerricSlimSlider
 import dev.livelydesk.ferric.ui.theme.FerricTheme
-import dev.livelydesk.ferric.ui.theme.FerricVisualPalette
+import dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
+import dev.livelydesk.ferric.ui.theme.ferricBackdropSource
+import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
+import dev.livelydesk.ferric.ui.theme.rememberFerricBackdropState
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 private enum class WidgetVariant { LIQUID_GLASS, COMPACT_STRIP, SQUARE_COVER }
@@ -167,30 +176,79 @@ class FerricWidgetConfigActivity : ComponentActivity() {
 
         val app = application as FerricApp
         val store = app.store
+        store.bootstrapLibrary()
 
         setContent {
             val state by store.uiState.collectAsStateWithLifecycle()
+            val backdropState = rememberFerricBackdropState()
             FerricTheme(
                 themeConfig = state.themeConfig,
                 coverShade = state.coverShade,
+                backdropState = backdropState,
             ) {
+                val palette = LocalFerricPalette.current
+                LaunchedEffect(palette.isLight) {
+                    enableEdgeToEdge(
+                        statusBarStyle = if (palette.isLight) {
+                            SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                        } else {
+                            SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                        },
+                        navigationBarStyle = if (palette.isLight) {
+                            SystemBarStyle.light(
+                                AndroidColor.TRANSPARENT,
+                                AndroidColor.argb(0x80, 0x1B, 0x1B, 0x1B),
+                            )
+                        } else {
+                            SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                        },
+                    )
+                }
+
                 var config by rememberSaveable(appWidgetId, stateSaver = FerricWidgetConfigSaver) {
                     mutableStateOf(FerricWidgetPrefs.load(this, appWidgetId))
                 }
-                val darkConfigPalette = remember {
-                    FerricVisualPalette(
-                        canvas = Color(0xFF0B0C10),
-                        surface = Color(0xFF14161D),
-                        elevated = Color(0xFF1E212B),
-                        border = Color.White.copy(alpha = 0.24f),
-                        textPrimary = Color.White,
-                        textSecondary = Color(0xFF9EA2AF),
-                        accent = FerricOrange,
-                        isLight = false,
-                        isLiquidGlass = true,
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(palette.canvas),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .ferricBackdropSource(
+                                backdrop = backdropState,
+                                enabled = palette.isLiquidGlass,
+                            ),
+                    ) {
+                        val customBgPath = state.customBgImagePath
+                        if (!customBgPath.isNullOrBlank()) {
+                            FerricCustomPhotoBackdrop(
+                                imagePath = customBgPath,
+                                dim = state.customBgDim,
+                                blur = state.customBgBlur,
+                                scale = state.customBgScale,
+                                offsetX = state.customBgOffsetX,
+                                offsetY = state.customBgOffsetY,
+                                isLight = palette.isLight,
+                                onLoaded = { backdropState.requestRefresh() },
+                            )
+                        } else if (palette.isLiquidGlass) {
+                            AuroraBackdrop(
+                                colors = state.coverShade,
+                                baseCanvas = palette.canvas,
+                                isPlaying = false,
+                                intensity = 0.86f,
+                            )
+                        }
+                    }
+
+                    LegacyStaticBackdropBlurEffect(
+                        backdrop = backdropState,
+                        enabled = palette.isLiquidGlass,
                     )
-                }
-                CompositionLocalProvider(LocalFerricPalette provides darkConfigPalette) {
+
                     WidgetSettingsScreen(
                         config = config,
                         variant = widgetVariant,
@@ -199,7 +257,7 @@ class FerricWidgetConfigActivity : ComponentActivity() {
                         onReset = { config = FerricWidgetConfig() },
                         onCancel = { finish() },
                         onDone = {
-                            FerricWidgetPrefs.save(this, appWidgetId, config)
+                            FerricWidgetPrefs.save(this@FerricWidgetConfigActivity, appWidgetId, config)
                             FerricWidgetUpdater.updateAll(applicationContext, state)
                             if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
                                 setResult(
@@ -230,6 +288,7 @@ private fun WidgetSettingsScreen(
     onDone: () -> Unit,
 ) {
     val context = LocalContext.current
+    val palette = LocalFerricPalette.current
     var coverBmp by remember { mutableStateOf<Bitmap?>(null) }
     val snap = remember(state) {
         val progress = (context.applicationContext as? dev.livelydesk.ferric.FerricApp)
@@ -272,13 +331,18 @@ private fun WidgetSettingsScreen(
         }
     }
 
+    val doneInk = if (palette.accent.luminance() > 0.55f) Color(0xFF101116) else Color.White
     Scaffold(
-        containerColor = Color(0xFF0B0C10),
+        containerColor = Color.Transparent,
         bottomBar = {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xF00B0C10))
+                    .ferricGlassSurface(
+                        palette = palette,
+                        cornerRadius = 0.dp,
+                        fallbackColor = palette.canvas.copy(alpha = 0.94f),
+                    )
                     .navigationBarsPadding()
                     .padding(horizontal = 18.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -287,8 +351,8 @@ private fun WidgetSettingsScreen(
                 OutlinedButton(
                     onClick = onCancel,
                     shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(1.dp, Color(0xFF323642)),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFD0D4DE)),
+                    border = BorderStroke(1.dp, palette.border),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.textPrimary),
                     modifier = Modifier
                         .weight(1f)
                         .height(50.dp),
@@ -302,8 +366,8 @@ private fun WidgetSettingsScreen(
                     onClick = onDone,
                     shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White,
-                        contentColor = Color(0xFF101116),
+                        containerColor = palette.accent,
+                        contentColor = doneInk,
                     ),
                     modifier = Modifier
                         .weight(1.4f)
@@ -336,13 +400,13 @@ private fun WidgetSettingsScreen(
                     text = "Widget settings",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Medium,
-                    color = Color.White,
+                    color = palette.textPrimary,
                 )
                 TextButton(onClick = onReset) {
                     Text(
                         text = "Reset",
                         style = MaterialTheme.typography.labelLarge,
-                        color = Color(0xFF9EA2AF),
+                        color = palette.textSecondary,
                     )
                 }
             }
@@ -368,10 +432,10 @@ private fun WidgetSettingsScreen(
             Text(
                 text = "The size comes from the widget you picked in the widget list (4x2, 4x1, or 2x2). Long-press the widget on your home screen anytime to resize or reopen Widget settings.",
                 style = MaterialTheme.typography.bodySmall,
-                color = Color(0xFF9EA2AF),
+                color = palette.textSecondary,
             )
 
-            Text("Style", style = MaterialTheme.typography.labelLarge, color = Color.White)
+            Text("Style", style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -385,7 +449,7 @@ private fun WidgetSettingsScreen(
                 }
             }
 
-            Text("Accent colour", style = MaterialTheme.typography.labelLarge, color = Color.White)
+            Text("Accent colour", style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -405,7 +469,7 @@ private fun WidgetSettingsScreen(
                             .background(Color(argb))
                             .then(
                                 if (selected) {
-                                    Modifier.border(2.5.dp, Color.White, CircleShape)
+                                    Modifier.border(2.5.dp, palette.textPrimary, CircleShape)
                                 } else {
                                     Modifier
                                 },
@@ -436,7 +500,7 @@ private fun WidgetSettingsScreen(
                 onValueChange = { onConfigChange(config.copy(frost = it)) },
             )
 
-            Text("Cover shape", style = MaterialTheme.typography.labelLarge, color = Color.White)
+            Text("Cover shape", style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 WidgetCoverShape.entries.forEach { shape ->
                     ConfigPill(
@@ -447,7 +511,7 @@ private fun WidgetSettingsScreen(
                 }
             }
 
-            Text("Size (text & controls)", style = MaterialTheme.typography.labelLarge, color = Color.White)
+            Text("Size (text & controls)", style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 WidgetTextSize.entries.forEach { sz ->
                     ConfigPill(
@@ -458,7 +522,7 @@ private fun WidgetSettingsScreen(
                 }
             }
 
-            Text("Play button", style = MaterialTheme.typography.labelLarge, color = Color.White)
+            Text("Play button", style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 WidgetPlayButtonStyle.entries.forEach { pb ->
                     ConfigPill(
@@ -515,6 +579,7 @@ private fun LiveWidgetPreviewBox(
 ) {
     val context = LocalContext.current
     val wpTint = remember { FerricWidgetRenderer.sampleWallpaperTint(context) }
+    val renderMutex = remember { Mutex() }
     var bgBitmap by remember { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(
         config.style,
@@ -527,17 +592,24 @@ private fun LiveWidgetPreviewBox(
         coverShade,
         wpTint,
     ) {
-        delay(16L)
-        bgBitmap = withContext(Dispatchers.Default) {
-            FerricWidgetRenderer.renderGlassBackgroundBitmap(
-                widthPx = 528,
-                heightPx = 256,
-                config = config,
-                artBitmap = artBitmap,
-                coverShade = coverShade,
-                pxPerDp = 1.6f,
-                wallpaperTintArgb = wpTint,
-            )
+        delay(42L)
+        val effectCtx = currentCoroutineContext()
+        val rendered = renderMutex.withLock {
+            withContext(Dispatchers.Default) {
+                FerricWidgetRenderer.renderGlassBackgroundBitmap(
+                    widthPx = 528,
+                    heightPx = 256,
+                    config = config,
+                    artBitmap = artBitmap,
+                    coverShade = coverShade,
+                    pxPerDp = 1.6f,
+                    wallpaperTintArgb = wpTint,
+                    isCancelled = { !effectCtx.isActive },
+                )
+            }
+        }
+        if (effectCtx.isActive) {
+            bgBitmap = rendered
         }
     }
     val isLight = config.style == FerricWidgetStyle.LIGHT
@@ -582,25 +654,59 @@ private fun LiveWidgetPreviewBox(
         FerricWidgetRenderer.renderTransportIcon(playKind, fg, fill)
     }
 
-    // Simulated rich wallpaper behind the preview card so Clear glass transparency is immediately visible
+    val palette = LocalFerricPalette.current
+    // Simulated rich wallpaper with luminous orbs & architectural lines so Liquid Glass refraction
+    // and Clear glass translucency stay unmistakably visible during live slider tuning
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(22.dp))
+            .border(1.dp, palette.border.copy(alpha = 0.55f), RoundedCornerShape(22.dp))
             .background(
                 Brush.linearGradient(
                     listOf(
-                        Color(0xFFB39B62),
-                        Color(0xFF8C734B),
-                        Color(0xFF3E5A68),
+                        Color(0xFF1A2838),
+                        Color(0xFF3E4E5E),
+                        Color(0xFF8C7046),
                     ),
                 ),
-            )
-            .padding(14.dp),
+            ),
     ) {
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val w = size.width
+            val h = size.height
+            drawCircle(
+                brush = Brush.radialGradient(
+                    listOf(Color(0x99F5C26B), Color.Transparent),
+                    center = Offset(w * 0.18f, h * 0.22f),
+                    radius = w * 0.42f,
+                ),
+                radius = w * 0.42f,
+                center = Offset(w * 0.18f, h * 0.22f),
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    listOf(Color(0x8838BDF8), Color.Transparent),
+                    center = Offset(w * 0.84f, h * 0.78f),
+                    radius = w * 0.44f,
+                ),
+                radius = w * 0.44f,
+                center = Offset(w * 0.84f, h * 0.78f),
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    listOf(Color(0x66EC4899), Color.Transparent),
+                    center = Offset(w * 0.55f, h * 0.15f),
+                    radius = w * 0.30f,
+                ),
+                radius = w * 0.30f,
+                center = Offset(w * 0.55f, h * 0.15f),
+            )
+        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(14.dp)
                 .height(198.dp),
         ) {
             bgBitmap?.let { bmp ->
@@ -796,22 +902,28 @@ private fun ConfigPill(
     selected: Boolean,
     onClick: () -> Unit,
 ) {
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = if (selected) Color(0xFF2B2E36) else Color.Transparent,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (selected) Color.White.copy(alpha = 0.24f) else Color(0xFF2B2E36),
-        ),
+    val palette = LocalFerricPalette.current
+    Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick),
+            .ferricGlassSurface(
+                palette = palette,
+                cornerRadius = 12.dp,
+                accentGlow = if (selected) palette.accent else Color.Unspecified,
+                fallbackColor = if (selected) palette.accent.copy(alpha = 0.22f) else palette.elevated,
+            )
+            .border(
+                width = if (selected) 1.25.dp else 1.dp,
+                color = if (selected) palette.accent.copy(alpha = 0.82f) else palette.border.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(12.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge,
-            color = if (selected) Color.White else Color(0xFFD0D4DE),
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (selected) palette.textPrimary else palette.textSecondary,
         )
     }
 }
@@ -822,11 +934,12 @@ private fun SliderSettingRow(
     value: Float,
     onValueChange: (Float) -> Unit,
 ) {
+    val palette = LocalFerricPalette.current
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = label,
             style = MaterialTheme.typography.bodyMedium,
-            color = Color.White,
+            color = palette.textPrimary,
         )
         Spacer(Modifier.height(4.dp))
         FerricSlimSlider(
@@ -843,6 +956,8 @@ private fun ToggleRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
+    val palette = LocalFerricPalette.current
+    val thumbInk = if (palette.accent.luminance() > 0.55f) Color(0xFF101116) else Color.White
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -854,17 +969,17 @@ private fun ToggleRow(
         Text(
             text = label,
             style = MaterialTheme.typography.bodyLarge,
-            color = Color.White,
+            color = palette.textPrimary,
         )
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color(0xFF101116),
-                checkedTrackColor = Color.White,
-                uncheckedThumbColor = Color(0xFF7B808C),
-                uncheckedTrackColor = Color(0xFF20222A),
-                uncheckedBorderColor = Color(0xFF424552),
+                checkedThumbColor = thumbInk,
+                checkedTrackColor = palette.accent,
+                uncheckedThumbColor = palette.textSecondary,
+                uncheckedTrackColor = palette.elevated,
+                uncheckedBorderColor = palette.border,
             ),
         )
     }

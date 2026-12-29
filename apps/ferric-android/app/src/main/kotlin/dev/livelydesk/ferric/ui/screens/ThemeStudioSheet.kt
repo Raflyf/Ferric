@@ -48,6 +48,7 @@ import dev.livelydesk.ferric.BuildConfig
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -138,6 +139,7 @@ fun ThemeStudioSheet(
     onExportThemeJson: () -> Unit,
 ) {
     val palette = LocalFerricPalette.current
+    val context = androidx.compose.ui.platform.LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val bgPhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -175,6 +177,22 @@ fun ThemeStudioSheet(
     var draggingRadius by remember { mutableStateOf(false) }
     var draggingAmbInt by remember { mutableStateOf(false) }
     var draggingAmbSpd by remember { mutableStateOf(false) }
+    var lastBgPreviewMs by remember { mutableLongStateOf(0L) }
+    var lastThemePreviewMs by remember { mutableLongStateOf(0L) }
+    fun dispatchLiveBgPreview(dim: Float, blur: Float, scale: Float, ox: Float, oy: Float) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastBgPreviewMs >= 16L) {
+            lastBgPreviewMs = now
+            onPreviewCustomBgStyle(dim, blur, scale, ox, oy)
+        }
+    }
+    fun dispatchLiveThemePreview(nextTheme: FfiThemeConfig) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastThemePreviewMs >= 16L) {
+            lastThemePreviewMs = now
+            onPreviewTheme(nextTheme)
+        }
+    }
     LaunchedEffect(themeConfig?.acrylicOpacity) {
         if (themeConfig != null && !draggingOpacity) {
             draftOpacity = themeConfig.acrylicOpacity.coerceIn(0.15f, 0.95f)
@@ -349,6 +367,7 @@ fun ThemeStudioSheet(
                         ) {
                             OutlinedButton(
                                 onClick = {
+                                    (context.applicationContext as? dev.livelydesk.ferric.FerricApp)?.suppressNextResumeSplash()
                                     bgPhotoPicker.launch(
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                                     )
@@ -402,6 +421,7 @@ fun ThemeStudioSheet(
                 } else {
                     OutlinedButton(
                         onClick = {
+                            (context.applicationContext as? dev.livelydesk.ferric.FerricApp)?.suppressNextResumeSplash()
                             bgPhotoPicker.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                             )
@@ -424,6 +444,7 @@ fun ThemeStudioSheet(
                         onValueChange = { next ->
                             draggingBgStyle = true
                             draftBgScale = next
+                            dispatchLiveBgPreview(draftBgDim, draftBgBlur, next, draftBgOffsetX, draftBgOffsetY)
                         },
                         onValueChangeFinished = {
                             draggingBgStyle = false
@@ -440,6 +461,7 @@ fun ThemeStudioSheet(
                         onValueChange = { next ->
                             draggingBgStyle = true
                             draftBgOffsetX = next
+                            dispatchLiveBgPreview(draftBgDim, draftBgBlur, draftBgScale, next, draftBgOffsetY)
                         },
                         onValueChangeFinished = {
                             draggingBgStyle = false
@@ -456,6 +478,7 @@ fun ThemeStudioSheet(
                         onValueChange = { next ->
                             draggingBgStyle = true
                             draftBgOffsetY = next
+                            dispatchLiveBgPreview(draftBgDim, draftBgBlur, draftBgScale, draftBgOffsetX, next)
                         },
                         onValueChangeFinished = {
                             draggingBgStyle = false
@@ -472,6 +495,7 @@ fun ThemeStudioSheet(
                         onValueChange = { next ->
                             draggingBgStyle = true
                             draftBgDim = next
+                            dispatchLiveBgPreview(next, draftBgBlur, draftBgScale, draftBgOffsetX, draftBgOffsetY)
                         },
                         onValueChangeFinished = {
                             draggingBgStyle = false
@@ -488,6 +512,7 @@ fun ThemeStudioSheet(
                         onValueChange = { next ->
                             draggingBgStyle = true
                             draftBgBlur = next
+                            dispatchLiveBgPreview(draftBgDim, next, draftBgScale, draftBgOffsetX, draftBgOffsetY)
                         },
                         onValueChangeFinished = {
                             draggingBgStyle = false
@@ -595,6 +620,7 @@ fun ThemeStudioSheet(
                     onValueChange = { next ->
                         draggingAmbInt = true
                         draftAmbIntensity = next
+                        dispatchLiveThemePreview(themeConfig.copy(ambientIntensity = next))
                     },
                     onValueChangeFinished = {
                         draggingAmbInt = false
@@ -614,6 +640,7 @@ fun ThemeStudioSheet(
                     onValueChange = { next ->
                         draggingAmbSpd = true
                         draftAmbSpeed = next
+                        dispatchLiveThemePreview(themeConfig.copy(ambientSpeed = next))
                     },
                     onValueChangeFinished = {
                         draggingAmbSpd = false
@@ -669,6 +696,7 @@ fun ThemeStudioSheet(
                     onValueChange = { next ->
                         draggingOpacity = true
                         draftOpacity = next
+                        dispatchLiveThemePreview(themeConfig.copy(acrylicOpacity = next))
                     },
                     onValueChangeFinished = {
                         draggingOpacity = false
@@ -689,6 +717,7 @@ fun ThemeStudioSheet(
                     onValueChange = { next ->
                         draggingRadius = true
                         draftRadius = next
+                        dispatchLiveThemePreview(themeConfig.copy(cornerRadiusPx = next))
                     },
                     onValueChangeFinished = {
                         draggingRadius = false

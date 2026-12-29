@@ -2324,6 +2324,7 @@ fun FerricUpdateDialogOverlay(
 
 @androidx.annotation.RequiresApi(Build.VERSION_CODES.S)
 private object NavMagnifierApi31Bridge {
+    @androidx.annotation.DoNotInline
     fun createBlurEffect(blurPx: Float): androidx.compose.ui.graphics.RenderEffect =
         RenderEffect.createBlurEffect(
             blurPx,
@@ -2334,8 +2335,10 @@ private object NavMagnifierApi31Bridge {
 
 @androidx.annotation.RequiresApi(Build.VERSION_CODES.TIRAMISU)
 private object NavMagnifierApi33Bridge {
+    @androidx.annotation.DoNotInline
     fun createShader(): Any? = runCatching { RuntimeShader(NAV_MAGNIFIER_AGSL) }.getOrNull()
 
+    @androidx.annotation.DoNotInline
     fun createBlurEffect(blurPx: Float): androidx.compose.ui.graphics.RenderEffect =
         RenderEffect.createBlurEffect(
             blurPx,
@@ -2343,6 +2346,7 @@ private object NavMagnifierApi33Bridge {
             Shader.TileMode.CLAMP,
         ).asComposeRenderEffect()
 
+    @androidx.annotation.DoNotInline
     fun createLensEffect(
         shaderObj: Any?,
         bufW: Float,

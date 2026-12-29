@@ -30,6 +30,10 @@
     public static int w(...);
 }
 
+# Strip Kotlin Intrinsics parameter-name debug strings safely in release builds while
+# preserving fail-fast null checks at platform/JNI boundaries under R8 Full Mode.
+-processkotlinnullchecks remove_message
+
 # ML Kit Subject/Selfie Segmentation: keep SDK internals and registrars intact so component
 # discovery and segmenter factories are never inlined, renamed, or stripped by R8.
 -keep class com.google.mlkit.** { *; }

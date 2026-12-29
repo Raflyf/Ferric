@@ -198,6 +198,18 @@ class LifecycleAndWidgetPolicyTest {
         )
         assertTrue(wHigh * hHigh * 4 <= 720_000)
         assertEquals(560, wHigh.coerceAtMost(560))
+
+        // Narrow 1-column / short widget must never inflate pxPerDp past bevel/corner upper bounds.
+        val (wNarrow, hNarrow, pxPerDpNarrow) = computeSafeWidgetBgDimensions(
+            wDp = 48,
+            hDp = 50,
+            density = 3.0f,
+            displayWidthPx = 1080,
+            displayHeightPx = 2400,
+        )
+        val usableMinNarrow = (minOf(wNarrow, hNarrow) - 3f).coerceAtLeast(8f)
+        assertTrue(10f * pxPerDpNarrow <= usableMinNarrow * 0.46f)
+        assertTrue(4f * pxPerDpNarrow <= usableMinNarrow * 0.5f)
     }
 
     @Test

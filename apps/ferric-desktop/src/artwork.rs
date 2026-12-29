@@ -17,10 +17,10 @@ const MAX_FAILED_ENTRIES: usize = 256;
 /// Decode pool (3 threads) keeps parallel HTTP/disk cover decodes responsive across grids and heroes
 /// without starving audio threads or exploding decoded memory.
 const WORKER_THREADS: usize = 3;
-/// Hard LRU cap for 256x256 grid/sidebar/queue thumbnails (~42 MB peak GPU/RAM, 3+ full screens).
+/// Hard LRU cap for 256x256 grid/sidebar/queue thumbnails (~29 MB peak GPU/RAM, 3+ full screens).
 /// Hero 512x512 artwork lives in its own dedicated single slot (`hero_entry`).
-const MAX_CACHED_TEXTURES: usize = 160;
-const BACKGROUND_TRIM_TEXTURES: usize = 48;
+const MAX_CACHED_TEXTURES: usize = 112;
+const BACKGROUND_TRIM_TEXTURES: usize = 32;
 /// Crisp card thumbnail size (area-box downscaled + hardware D3D11 linear filtering: sharp on
 /// Grid/Shelf/Station cards without stair-stepping or memory bloat).
 const THUMB_MAX_DIM: usize = 256;

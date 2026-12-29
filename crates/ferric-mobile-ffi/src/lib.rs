@@ -1448,6 +1448,20 @@ impl FerricMobileCore {
             .into())
     }
 
+    pub fn save_tracks_as_playlist(
+        &self,
+        name: String,
+        description: String,
+        thumbnail_url: Option<String>,
+        tracks: Vec<FfiTrack>,
+    ) -> Result<FfiPlaylist, FfiError> {
+        let converted: Vec<Track> = tracks.into_iter().map(Into::into).collect();
+        Ok(self
+            .controller
+            .save_tracks_as_playlist(name, description, thumbnail_url, converted)?
+            .into())
+    }
+
     pub fn rename_playlist(&self, playlist_id: String, new_name: String) -> Result<(), FfiError> {
         self.controller.rename_playlist(playlist_id, new_name)?;
         Ok(())
@@ -1565,6 +1579,15 @@ impl FerricMobileCore {
 
     pub fn get_account_status(&self) -> FfiAccountStatus {
         self.controller.get_account_status().into()
+    }
+
+    pub fn get_spotify_web_cookie_for_refresh(&self) -> Option<String> {
+        self.controller.get_spotify_web_cookie_for_refresh()
+    }
+
+    pub fn set_spotify_web_expiry_ms(&self, expires_at_ms: i64) -> Result<(), FfiError> {
+        self.controller.set_spotify_web_expiry_ms(expires_at_ms)?;
+        Ok(())
     }
 
     pub fn set_spotify_session(
@@ -2045,6 +2068,15 @@ impl FerricMobileCore {
     pub fn social_update_presence(&self, track: FfiTrack, is_playing: bool, position_ms: u64) {
         self.controller
             .social_update_presence_async(track.into(), is_playing, position_ms);
+    }
+
+    pub fn social_update_idle_presence(&self, online: bool) {
+        self.controller.social_update_idle_presence_async(online);
+    }
+
+    pub fn social_update_idle_presence_ex(&self, online: bool, explicit_pause: bool) {
+        self.controller
+            .social_update_idle_presence_ex_async(online, explicit_pause);
     }
 
     pub fn social_publish_playlist(

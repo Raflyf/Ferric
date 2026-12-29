@@ -17,6 +17,7 @@ live_design! {
     pub DrawLyricsText = {{DrawLyricsText}} {}
     pub DrawAmbientStage = {{DrawAmbientStage}} {}
     pub DrawSeasonalOverlay = {{DrawSeasonalOverlay}} {}
+    pub DrawStreakFlame = {{DrawStreakFlame}} {}
     pub DrawRecapStage = {{DrawRecapStage}} {}
     pub DrawRecapChart = {{DrawRecapChart}} {}
     pub DrawColorPicker = {{DrawColorPicker}} {}
@@ -793,7 +794,7 @@ live_design! {
                 }
                 let halo = exp(-(r * r) / max(rad * rad * 0.34, 0.00001)) * 0.28;
                 if (detail < 0.5) {
-                    let puff = smoothstep(rad, rad * 0.08, r) * 0.72 + halo * 0.45;
+                    let puff = (1.0 - smoothstep(rad * 0.08, rad, r)) * 0.72 + halo * 0.45;
                     return vec2(clamp(puff, 0.0, 1.0), puff * 0.45);
                 }
                 // 6-fold polar sector folding (portable HLSL/GLSL without mod())
@@ -817,26 +818,26 @@ live_design! {
                     let b3_s = vec2(rad * 0.85, 0.0);
                     let d_b3 = self.seg_dist(q, b3_s, b3_s + vec2(0.5, 0.8660254) * (rad * 0.11));
                     let d_hex = self.seg_dist(q, vec2(rad * 0.22, 0.0), vec2(rad * 0.1650, rad * 0.0953));
-                    let m_arm = smoothstep(arm_w, arm_w * 0.20, d_arm);
-                    let m_br = smoothstep(sub_w, sub_w * 0.20, min(min(d_b1, d_b2), min(d_b3, d_hex)));
-                    let m_hub = smoothstep(rad * 0.13, rad * 0.04, r);
+                    let m_arm = 1.0 - smoothstep(arm_w * 0.20, arm_w, d_arm);
+                    let m_br = 1.0 - smoothstep(sub_w * 0.20, sub_w, min(min(d_b1, d_b2), min(d_b3, d_hex)));
+                    let m_hub = 1.0 - smoothstep(rad * 0.04, rad * 0.13, r);
                     crystal = clamp(max(max(m_arm, m_br * 0.94), m_hub), 0.0, 1.0);
                     core_bright = clamp(max(m_arm * 0.95, m_hub), 0.0, 1.0);
                 } else if (kind < 0.72) {
                     // Type B: Faceted Hexagonal Stellar Plate (ice prism core + diamond spearhead rays)
                     let hex_r = q.x * 0.8660254 + q.y * 0.5;
                     let plate_r = rad * 0.32;
-                    let plate_fill = smoothstep(plate_r, plate_r * 0.72, hex_r) * 0.52;
-                    let plate_rim = smoothstep(rad * 0.055, rad * 0.015, abs(hex_r - plate_r));
+                    let plate_fill = (1.0 - smoothstep(plate_r * 0.72, plate_r, hex_r)) * 0.52;
+                    let plate_rim = 1.0 - smoothstep(rad * 0.015, rad * 0.055, abs(hex_r - plate_r));
                     let d_arm = self.seg_dist(q, vec2(plate_r * 0.7, 0.0), vec2(rad * 0.96, 0.0));
-                    let m_arm = smoothstep(rad * 0.060, rad * 0.016, d_arm);
+                    let m_arm = 1.0 - smoothstep(rad * 0.016, rad * 0.060, d_arm);
                     // Diamond crystal spearhead along outer ray
                     let sp_x = abs(q.x - rad * 0.72) / max(rad * 0.24, 0.0001);
                     let sp_y = q.y / max(rad * 0.13, 0.0001);
-                    let spear = smoothstep(1.0, 0.45, sp_x + sp_y);
+                    let spear = 1.0 - smoothstep(0.45, 1.0, sp_x + sp_y);
                     let b1_s = vec2(rad * 0.48, 0.0);
                     let d_b1 = self.seg_dist(q, b1_s, b1_s + vec2(0.5, 0.8660254) * (rad * 0.18));
-                    let m_b1 = smoothstep(rad * 0.044, rad * 0.014, d_b1);
+                    let m_b1 = 1.0 - smoothstep(rad * 0.014, rad * 0.044, d_b1);
                     crystal = clamp(max(max(plate_fill, plate_rim), max(max(m_arm, spear * 0.92), m_b1 * 0.88)), 0.0, 1.0);
                     core_bright = clamp(max(plate_rim, max(m_arm, spear)), 0.0, 1.0);
                 } else {
@@ -846,9 +847,9 @@ live_design! {
                     let b1_s = vec2(rad * 0.54, 0.0);
                     let d_b1 = self.seg_dist(q, b1_s, b1_s + vec2(0.5, 0.8660254) * (rad * 0.24));
                     let d_inner = self.seg_dist(q, vec2(rad * 0.30, 0.0), vec2(rad * 0.21, rad * 0.121));
-                    let m_arm = smoothstep(arm_w, arm_w * 0.18, d_arm);
-                    let m_br = smoothstep(rad * 0.046, rad * 0.014, min(d_b1, d_inner));
-                    let m_core = smoothstep(rad * 0.15, rad * 0.03, r);
+                    let m_arm = 1.0 - smoothstep(arm_w * 0.18, arm_w, d_arm);
+                    let m_br = 1.0 - smoothstep(rad * 0.014, rad * 0.046, min(d_b1, d_inner));
+                    let m_core = 1.0 - smoothstep(rad * 0.03, rad * 0.15, r);
                     crystal = clamp(max(max(m_arm, m_br * 0.92), m_core), 0.0, 1.0);
                     core_bright = clamp(max(m_arm, m_core), 0.0, 1.0);
                 }
@@ -934,17 +935,18 @@ live_design! {
                     }
                     let theta = atan(qp.y, qp.x + 0.00001);
                     let lobe_c = max(0.0001, 0.5 + 0.5 * cos(5.0 * (theta + 1.5708)));
-                    let crown = 1.0 + 0.16 * smoothstep(0.0, -sz * 0.55, qp.y);
+                    let crown = 1.0 + 0.16 * (1.0 - smoothstep(-sz * 0.55, 0.0, qp.y));
                     let lobes = (0.44 + 0.56 * pow(lobe_c, 0.95)) * crown;
                     let serrate = 1.0 + 0.08 * sin(25.0 * theta);
-                    let leaf_mask = smoothstep(sz * lobes * serrate, sz * lobes * serrate * 0.66, r) * smoothstep(sz * 0.54, sz * 0.16, qp.y);
+                    let leaf_mask = (1.0 - smoothstep(sz * lobes * serrate * 0.66, sz * lobes * serrate, r))
+                        * (1.0 - smoothstep(sz * 0.16, sz * 0.54, qp.y));
                     let stem_d = self.seg_dist(qp, vec2(0.0, sz * 0.22), vec2(sz * 0.13, sz * 0.80));
-                    let stem_mask = smoothstep(sz * 0.044, sz * 0.014, stem_d);
+                    let stem_mask = 1.0 - smoothstep(sz * 0.014, sz * 0.044, stem_d);
                     // 5-ray botanical leaf venation highlight/crease
                     let v0 = self.seg_dist(qp, vec2(0.0, sz * 0.22), vec2(0.0, -sz * 0.74));
                     let v1 = self.seg_dist(qp, vec2(0.0, sz * 0.20), vec2(sz * 0.66, -sz * 0.12));
                     let v2 = self.seg_dist(qp, vec2(0.0, sz * 0.20), vec2(-sz * 0.66, -sz * 0.12));
-                    let vein = smoothstep(sz * 0.036, sz * 0.008, min(v0, min(v1, v2))) * leaf_mask;
+                    let vein = (1.0 - smoothstep(sz * 0.008, sz * 0.036, min(v0, min(v1, v2)))) * leaf_mask;
                     let mask = clamp(max(leaf_mask, stem_mask * 0.88), 0.0, 1.0);
                     let grad = clamp(r / max(sz, 0.001), 0.0, 1.0);
                     return vec4(mask, rnd2, grad, clamp(vein + stem_mask * 0.6, 0.0, 1.0));
@@ -955,13 +957,14 @@ live_design! {
                 if (length(qp) > sz * 1.25) {
                     return vec4(0.0, rnd2, 0.0, 0.0);
                 }
-                let taper = 0.66 + 0.44 * smoothstep(sz * 0.90, -sz * 0.60, qp.y);
+                let taper = 0.66 + 0.44 * (1.0 - smoothstep(-sz * 0.60, sz * 0.90, qp.y));
                 let el = length(vec2(qp.x / max(taper, 0.35), qp.y * 0.80));
-                let body = smoothstep(sz, sz * 0.54, el);
-                let cleft = smoothstep(sz * 0.38, sz * 0.04, abs(qp.x)) * smoothstep(-sz * 0.42, -sz * 0.86, qp.y);
+                let body = 1.0 - smoothstep(sz * 0.54, sz, el);
+                let cleft = (1.0 - smoothstep(sz * 0.04, sz * 0.38, abs(qp.x)))
+                    * (1.0 - smoothstep(-sz * 0.86, -sz * 0.42, qp.y));
                 let mask = clamp(body - cleft * 0.96, 0.0, 1.0);
                 let grad = clamp((sz - qp.y) / max(sz * 2.0, 0.001), 0.0, 1.0);
-                let crease = smoothstep(sz * 0.08, 0.0, abs(qp.x)) * smoothstep(-sz * 0.48, sz * 0.55, qp.y);
+                let crease = (1.0 - smoothstep(0.0, sz * 0.08, abs(qp.x))) * smoothstep(-sz * 0.48, sz * 0.55, qp.y);
                 let sheen = tumble * 0.55 - crease * 0.32;
                 return vec4(mask, rnd2, grad, clamp(sheen, 0.0, 1.0));
             }
@@ -1037,7 +1040,7 @@ live_design! {
                                 let core = exp(-sd * sd * (240.0 + fsl * 140.0));
                                 let cross_x = exp(-abs(sp.y) * 68.0) * exp(-abs(sp.x) * 11.0);
                                 let cross_y = exp(-abs(sp.x) * 68.0) * exp(-abs(sp.y) * 11.0);
-                                let sky_fade = smoothstep(0.84, 0.42, uv.y);
+                                let sky_fade = 1.0 - smoothstep(0.42, 0.84, uv.y);
                                 let sa = clamp(core + (cross_x + cross_y) * (0.62 - fsl * 0.22), 0.0, 1.0)
                                     * tw
                                     * (0.52 - fsl * 0.16)
@@ -1057,7 +1060,7 @@ live_design! {
                         let speed_m = 0.13 + fi * 0.032;
                         let cycle = fract(t * speed_m + fi * 0.34);
                         let period_id = floor(t * speed_m + fi * 0.34);
-                        let active_m = smoothstep(0.0, 0.04, cycle) * smoothstep(0.40, 0.16, cycle);
+                        let active_m = smoothstep(0.0, 0.04, cycle) * (1.0 - smoothstep(0.16, 0.40, cycle));
                         let start = vec2(
                             0.22 + self.h21(vec2(fi * 3.1, period_id)) * 0.74,
                             0.03 + fi * 0.12 + self.h21(vec2(period_id, fi * 7.3)) * 0.08
@@ -1068,7 +1071,7 @@ live_design! {
                         let proj = dot(rel, -dir);
                         let perp = length(rel + dir * proj);
                         let tail_len = 0.28 + fi * 0.045;
-                        let tail = smoothstep(0.0, 0.012, proj) * smoothstep(tail_len, 0.0, proj);
+                        let tail = smoothstep(0.0, 0.012, proj) * (1.0 - smoothstep(0.0, tail_len, proj));
                         let h_core = exp(-length(rel) * length(rel) * 1850.0);
                         let h_flare = (exp(-abs(rel.x) * 210.0) * exp(-abs(rel.y) * 22.0)
                             + exp(-abs(rel.y) * 210.0) * exp(-abs(rel.x) * 22.0)) * 0.75;
@@ -1137,9 +1140,9 @@ live_design! {
                         if (rnd > 0.74 + fi * 0.03) {
                             let cx_drop = 0.18 + rnd * 0.64;
                             let taper_w = 0.008 + 0.017 * f.y;
-                            let streak_x = smoothstep(taper_w, 0.0, abs(f.x - cx_drop));
-                            let streak_y = smoothstep(0.10, 0.88, f.y) * smoothstep(0.995, 0.91, f.y);
-                            let tip_glint = smoothstep(0.022, 0.0, length(vec2((f.x - cx_drop) * 1.3, (f.y - 0.91) * 0.45))) * 0.55;
+                            let streak_x = 1.0 - smoothstep(0.0, taper_w, abs(f.x - cx_drop));
+                            let streak_y = smoothstep(0.10, 0.88, f.y) * (1.0 - smoothstep(0.91, 0.995, f.y));
+                            let tip_glint = (1.0 - smoothstep(0.0, 0.022, length(vec2((f.x - cx_drop) * 1.3, (f.y - 0.91) * 0.45)))) * 0.55;
                             let w_drop = (streak_x * streak_y + tip_glint * streak_x) * (0.34 - fi * 0.085);
                             let drop_c = mix(vec3(0.76, 0.89, 1.0), vec3(0.98, 0.99, 1.0), tip_glint + rnd2 * 0.25);
                             ra += w_drop;
@@ -1158,9 +1161,9 @@ live_design! {
                             let dist = length(dp);
                             let rad1 = 0.006 + life * 0.044;
                             let rad2 = max(0.002, rad1 * 0.58 - 0.004);
-                            let ring1 = smoothstep(0.0028, 0.0005, abs(dist - rad1));
-                            let ring2 = smoothstep(0.0024, 0.0005, abs(dist - rad2)) * smoothstep(0.16, 0.34, life) * 0.55;
-                            let impact = exp(-dist * dist * 9500.0) * smoothstep(0.18, 0.0, life) * 0.65;
+                            let ring1 = 1.0 - smoothstep(0.0005, 0.0028, abs(dist - rad1));
+                            let ring2 = (1.0 - smoothstep(0.0005, 0.0024, abs(dist - rad2))) * smoothstep(0.16, 0.34, life) * 0.55;
+                            let impact = exp(-dist * dist * 9500.0) * (1.0 - smoothstep(0.0, 0.18, life)) * 0.65;
                             let fade = (1.0 - life) * (1.0 - life) * (1.0 - life * 0.3);
                             let rw = (ring1 + ring2 + impact) * fade * 0.34;
                             ra += rw;
@@ -1195,10 +1198,10 @@ live_design! {
                             }
                             let rad = 0.15 + r2 * 0.15;
                             let breath = 0.80 + 0.20 * sin(t * 0.55 + r1 * 12.0);
-                            let disc = smoothstep(rad, rad * 0.44, d) * (0.12 - fi * 0.025);
+                            let disc = (1.0 - smoothstep(rad * 0.44, rad, d)) * (0.12 - fi * 0.025);
                             let dr = (d - rad * 0.84) / max(rad * 0.09, 0.001);
                             let rim = exp(-(dr * dr)) * (0.14 - fi * 0.028);
-                            let w = (disc + rim) * smoothstep(rad * 1.06, rad * 0.92, d) * breath;
+                            let w = (disc + rim) * (1.0 - smoothstep(rad * 0.92, rad * 1.06, d)) * breath;
                             ba += w;
                             let warm_c = mix(self.accent.xyz, vec3(1.0, 0.92, 0.78), r2);
                             let cool_c = vec3(0.74, 0.90, 1.0);
@@ -1257,15 +1260,17 @@ live_design! {
                     let cd = min(dx_corner, r);
                     corner_drop = r - sqrt(max(r * r - cd * cd, 0.0));
                 }
-                // Distance above the true curved top rim (dy > 0 is above the rim)
-                let dy = (ledge.z + corner_drop) - px.y;
+                // Distance above the true curved top rim (dy > 0 is above the rim); seat +1.2px
+                // onto the card rim so snow/petals rest flush with zero floating gap.
+                let dy = (ledge.z + corner_drop + 1.2) - px.y;
                 if (dy < -5.0 || dy > 22.0) {
                     return vec4(0.0, 0.0, 0.0, 0.0);
                 }
-                let inset = r * 0.62;
-                let corner = max(r * 1.15, 10.0);
+                let inset = r * 0.96;
+                let corner = max(r * 0.85, 12.0);
                 let end_taper = smoothstep(inset, inset + corner, x_in)
                     * smoothstep(inset, inset + corner, width - x_in);
+                let end_alpha = smoothstep(0.0, 0.26, end_taper);
                 if (end_taper <= 0.005) {
                     return vec4(0.0, 0.0, 0.0, 0.0);
                 }
@@ -1283,16 +1288,16 @@ live_design! {
                         + 0.78 * sin(x_in * 0.085 - seed * 2.1)
                         + 0.40 * sin(x_in * 0.19 + seed * 3.7);
                     let h_px = drift_shape * end_taper * lvl * (0.68 + 0.32 * inten);
-                    let drape = (1.4 + 0.9 * (0.5 + 0.5 * sin(x_in * 0.068 + seed * 1.4))) * end_taper * min(lvl, 1.2);
+                    let drape = (1.6 + 0.9 * (0.5 + 0.5 * sin(x_in * 0.068 + seed * 1.4))) * end_taper * min(lvl, 1.2);
                     // Subtle contact ambient occlusion tucked underneath the draping frost lip
-                    let ao = smoothstep(-drape - 2.4, -drape * 0.4, dy)
-                        * smoothstep(0.6, -drape * 0.3, dy)
-                        * end_taper
+                    let ao = smoothstep(-drape - 2.0, -drape * 0.35, dy)
+                        * (1.0 - smoothstep(-drape * 0.3, 0.2, dy))
+                        * end_alpha
                         * smoothstep(0.16, 0.75, lvl)
-                        * mix(0.28, 0.18, self.light_mode);
-                    let top_edge = smoothstep(h_px + 1.35, h_px - 0.95, dy);
-                    let bot_edge = smoothstep(-drape - 0.8, 0.55, dy);
-                    let mask = top_edge * bot_edge;
+                        * mix(0.18, 0.11, self.light_mode);
+                    let top_edge = 1.0 - smoothstep(h_px - 0.85, h_px + 1.15, dy);
+                    let bot_edge = smoothstep(-drape - 0.7, 0.45, dy);
+                    let mask = top_edge * bot_edge * end_alpha;
                     if (mask <= 0.004 && ao <= 0.004) {
                         return vec4(0.0, 0.0, 0.0, 0.0);
                     }
@@ -1332,8 +1337,8 @@ live_design! {
                                 let sa = sin(ang);
                                 let lp = vec2(px_c * ca - py_c * sa, px_c * sa + py_c * ca);
                                 let el = length(vec2(lp.x * 0.16, lp.y * 0.42));
-                                let notch = smoothstep(0.45, 0.05, abs(lp.x * 0.20)) * smoothstep(0.25, 0.75, lp.y * 0.36);
-                                let m = clamp(smoothstep(1.0, 0.48, el) - notch * 0.55, 0.0, 1.0)
+                                let notch = (1.0 - smoothstep(0.05, 0.45, abs(lp.x * 0.20))) * smoothstep(0.25, 0.75, lp.y * 0.36);
+                                let m = clamp((1.0 - smoothstep(0.48, 1.0, el)) - notch * 0.55, 0.0, 1.0)
                                     * end_taper
                                     * smoothstep(-1.6, 0.5, dy);
                                 if (m > 0.01) {
@@ -1373,7 +1378,7 @@ live_design! {
                                 let r = length(lp);
                                 let th = atan(lp.y, lp.x + 0.0001);
                                 let lobes = 5.6 + 2.8 * (0.5 + 0.5 * cos(5.0 * th));
-                                let mask = smoothstep(lobes, lobes * 0.52, r) * end_taper * smoothstep(-1.6, 0.5, dy);
+                                let mask = (1.0 - smoothstep(lobes * 0.52, lobes, r)) * end_taper * smoothstep(-1.6, 0.5, dy);
                                 if (mask > 0.01) {
                                     let gold = vec3(1.0, 0.80, 0.30);
                                     let amber = vec3(0.94, 0.45, 0.16);
@@ -1744,6 +1749,330 @@ live_design! {
         }
     }
 
+    pub FerricStreakFlame = {{FerricStreakFlame}} {
+        width: 24,
+        height: 24,
+        draw_bg: {
+            anim_t: 0.0
+            tier: 1.0
+            burst: 0.0
+            shockwave: 0.0
+            intro: 1.0
+
+            fn smin(self, a: float, b: float, k: float) -> float {
+                let h = clamp(0.5 + 0.5 * (b - a) / max(k, 0.0001), 0.0, 1.0);
+                return mix(b, a, h) - k * h * (1.0 - h);
+            }
+
+            fn smax(self, a: float, b: float, k: float) -> float {
+                return -self.smin(-a, -b, k);
+            }
+
+            fn sd_flame_lick(
+                self,
+                p: vec2,
+                base_x: float,
+                base_y: float,
+                height: float,
+                max_r: float,
+                lean: float,
+                s_curl: float,
+                ripple_amp: float,
+                t: float,
+                phase: float
+            ) -> float {
+                let h_safe = max(height, 0.05);
+                let u = clamp((p.y - base_y) / h_safe, 0.0, 1.0);
+                let u_s = clamp(u, 0.0001, 0.9999);
+                // Upward-racing living flame waves along spine and silhouette edges
+                let wave_spine = ripple_amp
+                    * sin(u * 7.8 - t * 6.0 + phase)
+                    * pow(u_s, 1.15);
+                let wave_edge = ripple_amp * 0.78
+                    * sin(u * 10.8 - t * 7.0 + phase * 1.7 + p.x * 3.0)
+                    * sin(u * 3.14159265);
+                let spine_x = base_x
+                    + lean * pow(u_s, 1.45)
+                    + s_curl * sin(u * 3.45) * u
+                    + wave_spine;
+                let w_env = max(
+                    max_r * sin(pow(u_s, 0.56) * 3.14159265) * (1.0 - 0.14 * u) + wave_edge,
+                    0.004
+                );
+                let d_spine = (lean * 1.45 * pow(max(u, 0.01), 0.45)
+                    + s_curl * (sin(u * 3.45) + u * 3.45 * cos(u * 3.45)))
+                    / h_safe;
+                let slope_corr = 1.0 / sqrt(1.0 + 0.32 * d_spine * d_spine);
+                let d_side = (abs(p.x - spine_x) - w_env) * slope_corr;
+                let d_below = length(vec2(p.x - base_x, p.y - base_y)) - 0.01;
+                let mut d = mix(d_side, d_below, step(p.y, base_y));
+                let d_bottom = length(vec2(p.x - base_x, p.y - (base_y + max_r * 0.80))) - max_r * 0.94;
+                d = self.smin(d, d_bottom, 0.065);
+                d = self.smax(d, (p.y - (base_y + h_safe)) * 0.92, 0.020);
+                d = self.smax(d, base_y - max_r * 0.14 - p.y, 0.030);
+                return d;
+            }
+
+            fn gleam_star(self, p: vec2, cx: float, cy: float, sr: float) -> float {
+                let dx = abs(p.x - cx);
+                let dy = abs(p.y - cy);
+                let s_safe = max(sr, 0.006);
+                let r_eu = sqrt(dx * dx + dy * dy);
+                let ny = dy / (s_safe * 0.095);
+                let nx = dx / (s_safe * 0.095);
+                let nc = r_eu / (s_safe * 0.24);
+                let ray_h = exp(-(ny * ny)) * (1.0 - smoothstep(0.0, s_safe, dx));
+                let ray_v = exp(-(nx * nx)) * (1.0 - smoothstep(0.0, s_safe, dy));
+                let core_gl = exp(-(nc * nc));
+                return clamp(max(max(ray_h, ray_v) * 0.84, core_gl), 0.0, 1.0);
+            }
+
+            fn pixel(self) -> vec4 {
+                let min_d = max(min(self.rect_size.x, self.rect_size.y), 1.0);
+                let is_mini = step(self.rect_size.x, 42.0);
+                let p_raw = (self.pos - 0.5) * 2.0 * (self.rect_size / min_d);
+                let edge_fade = 1.0 - smoothstep(0.76, 0.99, max(abs(p_raw.x), abs(p_raw.y)));
+                if (edge_fade <= 0.001) {
+                    return vec4(0.0, 0.0, 0.0, 0.0);
+                }
+
+                let t = self.anim_t;
+                let tr = self.tier;
+                let b = clamp(self.burst, 0.0, 1.0);
+                let sw = clamp(self.shockwave, 0.0, 1.0);
+                let lit = step(0.5, tr);
+                let t_live = t * lit;
+
+                // Spring-overshoot ignition bloom on modal open
+                let it = clamp(self.intro, 0.0, 1.0);
+                let inv_it = 1.0 - it;
+                let spring_s = mix(0.28, 1.0, 1.0 - inv_it * inv_it * inv_it)
+                    + sin(it * 3.14159265) * 0.14 * inv_it;
+                let scale_f = mix(1.0, 0.82, is_mini);
+                let p = vec2(p_raw.x, -p_raw.y) * (scale_f / max(spring_s, 0.25));
+                let aa = (2.0 * scale_f) / min_d;
+
+                let sw1 = sin(t_live * 3.0) * lit;
+                let sw2 = sin(t_live * 5.0 + 0.9) * lit;
+                let sw3 = cos(t_live * 4.0 + 1.7) * lit;
+                let pulse = (0.5 + 0.5 * sin(t_live * 3.5)) * lit;
+                let rip = lit;
+
+                // 6-tier Full-HD roaring palettes (synchronized 1:1 with Android AGSL)
+                let mut core_c = vec3(0.88, 0.91, 0.96);
+                let mut mt_c   = vec3(0.72, 0.76, 0.82);
+                let mut mb_c   = vec3(0.48, 0.52, 0.59);
+                let mut ot_c   = vec3(0.42, 0.46, 0.54);
+                let mut ob_c   = vec3(0.22, 0.25, 0.32);
+                let mut glow_c = vec3(0.40, 0.44, 0.54);
+
+                if (tr >= 0.5 && tr < 1.5) {
+                    // Tier 1 (1-9d): Ember Spark
+                    core_c = vec3(1.00, 0.99, 0.88);
+                    mt_c   = vec3(1.00, 0.86, 0.24);
+                    mb_c   = vec3(1.00, 0.44, 0.08);
+                    ot_c   = vec3(1.00, 0.30, 0.06);
+                    ob_c   = vec3(0.76, 0.09, 0.04);
+                    glow_c = vec3(1.00, 0.46, 0.10);
+                } else if (tr >= 1.5 && tr < 2.5) {
+                    // Tier 2 (10-49d): Solar Blaze
+                    core_c = vec3(1.00, 1.00, 0.94);
+                    mt_c   = vec3(1.00, 0.92, 0.34);
+                    mb_c   = vec3(1.00, 0.34, 0.08);
+                    ot_c   = vec3(1.00, 0.16, 0.14);
+                    ob_c   = vec3(0.66, 0.03, 0.16);
+                    glow_c = vec3(1.00, 0.28, 0.12);
+                } else if (tr >= 2.5 && tr < 3.5) {
+                    // Tier 3 (50-99d): Cobalt Plasma
+                    core_c = vec3(0.95, 1.00, 1.00);
+                    mt_c   = vec3(0.54, 0.97, 1.00);
+                    mb_c   = vec3(0.12, 0.60, 1.00);
+                    ot_c   = vec3(0.10, 0.44, 1.00);
+                    ob_c   = vec3(0.05, 0.14, 0.74);
+                    glow_c = vec3(0.18, 0.70, 1.00);
+                } else if (tr >= 3.5 && tr < 4.5) {
+                    // Tier 4 (100-499d): Amethyst Nova
+                    core_c = vec3(1.00, 0.97, 1.00);
+                    mt_c   = vec3(0.96, 0.68, 1.00);
+                    mb_c   = vec3(0.78, 0.26, 0.98);
+                    ot_c   = vec3(0.62, 0.14, 0.96);
+                    ob_c   = vec3(0.28, 0.05, 0.68);
+                    glow_c = vec3(0.76, 0.34, 1.00);
+                } else if (tr >= 4.5 && tr < 5.5) {
+                    // Tier 5 (500-999d): Aurora Sovereign
+                    core_c = vec3(0.94, 1.00, 0.98);
+                    mt_c   = vec3(0.54, 1.00, 0.84);
+                    mb_c   = vec3(0.08, 0.82, 0.56);
+                    ot_c   = vec3(0.04, 0.66, 0.48);
+                    ob_c   = vec3(0.01, 0.28, 0.30);
+                    glow_c = vec3(0.10, 0.86, 0.62);
+                } else if (tr >= 5.5) {
+                    // Tier 6 (1000d+): Eternal Prism
+                    let sh1 = 0.5 + 0.5 * sin(t_live * 2.0 + p.y * 2.4 + p.x * 1.2);
+                    let sh2 = 0.5 + 0.5 * sin(t_live * 2.0 - p.x * 2.2 + 2.094);
+                    core_c = vec3(1.00, 1.00, 1.00);
+                    mt_c   = mix(vec3(0.68, 0.97, 1.00), vec3(0.98, 0.82, 1.00), sh1 * 0.45);
+                    mb_c   = mix(vec3(1.00, 0.84, 0.38), vec3(0.46, 0.92, 1.00), sh2 * 0.45);
+                    ot_c   = mix(vec3(0.96, 0.36, 0.76), vec3(0.66, 0.40, 1.00), sh1 * 0.45);
+                    ob_c   = mix(vec3(0.44, 0.20, 0.96), vec3(0.92, 0.22, 0.60), sh2 * 0.45);
+                    glow_c = mix(vec3(0.48, 0.82, 1.00), vec3(1.00, 0.44, 0.80), sh2);
+                }
+
+                // === FULL-HD ROARING DYNAMIC MULTI-LICK FLAME SILHOUETTE ===
+                let h_b = 1.0 + 0.055 * pulse + 0.11 * b;
+                let d_main = self.sd_flame_lick(
+                    p, 0.02, -0.58, 1.32 * h_b, 0.40,
+                    0.04 + 0.075 * sw1, 0.16 + 0.048 * sw2, 0.042 * rip, t_live, 0.0
+                );
+                let d_left = self.sd_flame_lick(
+                    p, -0.10, -0.54, 0.82 * h_b, 0.24,
+                    -0.24 - 0.052 * sw2, -0.10 + 0.025 * sw3, 0.036 * rip, t_live, 1.6
+                );
+                let mut d_outer = self.smin(d_main, d_left, 0.095);
+
+                if (tr >= 1.5) {
+                    let d_right = self.sd_flame_lick(
+                        p, 0.14, -0.52, 0.80 * h_b, 0.22,
+                        0.26 + 0.052 * sw1, 0.10 - 0.025 * sw3, 0.034 * rip, t_live, 2.9
+                    );
+                    d_outer = self.smin(d_outer, d_right, 0.090);
+                }
+                if (tr >= 2.5) {
+                    let d_spear = self.sd_flame_lick(
+                        p, -0.08, -0.32, 0.84 * h_b, 0.15,
+                        -0.28 - 0.045 * sw1, -0.06 + 0.02 * sw2, 0.030 * rip, t_live, 4.1
+                    );
+                    d_outer = self.smin(d_outer, d_spear, 0.085);
+                }
+                if (tr >= 4.5) {
+                    let d_wing = self.sd_flame_lick(
+                        p, 0.10, -0.28, 0.86 * h_b, 0.14,
+                        0.30 + 0.045 * sw2, 0.08 - 0.02 * sw1, 0.030 * rip, t_live, 5.2
+                    );
+                    d_outer = self.smin(d_outer, d_wing, 0.085);
+                }
+
+                // Vivid 2-tongue sculpted inner mid-flame dancing independently
+                let d_mid_m = self.sd_flame_lick(
+                    p, 0.00, -0.55, 0.96 * h_b, 0.28,
+                    0.02 + 0.055 * sw2, 0.08 + 0.03 * sw3, 0.032 * rip, t_live, 0.7
+                );
+                let d_mid_l = self.sd_flame_lick(
+                    p, -0.06, -0.52, 0.56 * h_b, 0.16,
+                    -0.15 - 0.032 * sw1, -0.05, 0.024 * rip, t_live, 2.2
+                );
+                let d_mid = self.smin(d_mid_m, d_mid_l, 0.075);
+
+                // Blazing incandescent inner heart
+                let d_core = self.sd_flame_lick(
+                    p, 0.00, -0.54, 0.62 * h_b, 0.17,
+                    0.01 + 0.040 * sw3, 0.03 + 0.02 * sw1, 0.022 * rip, t_live, 1.3
+                );
+
+                // Razor-sharp Full-HD antialiased vector contours (zero blurry fog)
+                let m_outer = clamp(0.5 - d_outer / aa, 0.0, 1.0) * edge_fade;
+                let m_mid = clamp(0.5 - d_mid / (aa * 2.1), 0.0, 1.0) * m_outer;
+                let m_core = clamp(0.5 - d_core / (aa * 1.9), 0.0, 1.0) * m_outer;
+
+                // 3D depth shading + directional rim catchlight (v * v only, never pow(signed, 2.0)!)
+                let gy = clamp((p.y + 0.62) / 1.32, 0.0, 1.0);
+                let bevel = smoothstep(0.0, 0.20, -d_outer);
+                let rv = (d_outer + 0.022) / 0.030;
+                let rim_band = exp(-(rv * rv));
+                let rim_dir = clamp(0.60 - p.x * 0.45 + p.y * 0.35, 0.0, 1.0);
+                let rim = rim_band * rim_dir;
+
+                let outer_col = mix(ob_c, ot_c, gy) * (0.84 + 0.22 * bevel)
+                    + mix(mt_c, core_c, 0.45) * rim * 0.48;
+
+                let gy_m = clamp((p.y + 0.58) / 0.96, 0.0, 1.0);
+                let mid_bevel = smoothstep(0.0, 0.15, -d_mid);
+                let mid_col = mix(mb_c, mt_c, gy_m) * (0.90 + 0.15 * mid_bevel);
+
+                let gy_c = clamp((p.y + 0.56) / 0.62, 0.0, 1.0);
+                let core_col = mix(mix(mt_c, core_c, 0.72), core_c, gy_c);
+
+                let mut col = mix(outer_col, mid_col, m_mid * 0.94);
+                col = mix(col, core_col, m_core * 0.96);
+
+                // Gliding specular highlight sheen (strict v * v, safe in DX11 HLSL)
+                let sx_n = (p.x + 0.11) / 0.14;
+                let sy_n = (p.y + 0.14 - sin(t_live * 2.0) * 0.05) / 0.30;
+                let spec = exp(-(sx_n * sx_n + sy_n * sy_n) * 2.6) * (0.22 + 0.14 * b) * m_outer;
+                col = clamp(col + core_c * spec, 0.0, 1.0);
+
+                // Soft radial bloom aura behind flame
+                let halo_d = length(vec2(p.x * 1.04, (p.y + 0.06) * 0.94));
+                let halo = exp(-(halo_d * halo_d) * (3.8 - 0.7 * b)) * (0.46 * lit + 0.08 + 0.34 * b) * edge_fade;
+                let mut add_rgb = glow_c * halo * (1.0 - m_outer * 0.65);
+
+                // Crisp gleaming starlight flares + rising micro-embers (hero size only)
+                if (lit > 0.5 && is_mini < 0.5) {
+                    let tw1 = 0.74 + 0.26 * sin(t_live * 3.0);
+                    let tw2 = 0.74 + 0.26 * sin(t_live * 3.5 + 1.9);
+                    let tw3 = 0.74 + 0.26 * sin(t_live * 2.5 + 3.8);
+                    let mut sp = self.gleam_star(p, -0.48, 0.42 + 0.04 * sin(t_live * 2.0), 0.14 * tw1);
+                    sp = max(sp, self.gleam_star(p, 0.44, 0.52 + 0.04 * cos(t_live * 2.0), 0.12 * tw2));
+                    sp = max(sp, self.gleam_star(p, 0.50, -0.06 + 0.03 * sin(t_live * 2.5), 0.095 * tw3));
+                    if (tr >= 3.5) {
+                        let tw4 = 0.74 + 0.26 * sin(t_live * 4.0 + 4.7);
+                        let tw5 = 0.74 + 0.26 * sin(t_live * 3.0 + 0.8);
+                        sp = max(sp, self.gleam_star(p, -0.56, -0.08 + 0.03 * cos(t_live * 1.5), 0.11 * tw4));
+                        sp = max(sp, self.gleam_star(p, 0.04, 0.82 + 0.03 * sin(t_live * 2.0), 0.13 * tw5));
+                    }
+                    add_rgb = add_rgb + mix(mt_c, core_c, 0.75) * sp * (0.95 + 0.25 * b) * edge_fade;
+
+                    // 3 rising glowing micro-sparks lifting off the roaring tips
+                    for k in 0..3 {
+                        let fk = float(k);
+                        let raw_p = t_live * 0.4774648 + fk * 0.3333;
+                        let life = raw_p - floor(raw_p);
+                        let sp_x = sin(fk * 2.5 + t_live * 1.5) * (0.24 + 0.14 * life) + 0.04 * sw1;
+                        let sp_y = 0.08 + life * 0.78;
+                        let sp_d = length(p - vec2(sp_x, sp_y));
+                        let sp_r = 0.024 * (1.0 - life * 0.60);
+                        let rn = sp_d / max(sp_r, 0.005);
+                        let sp_vis = sin(life * 3.14159265) * exp(-(rn * rn) * 1.8);
+                        add_rgb = add_rgb + mix(mt_c, core_c, 0.55) * sp_vis * 0.85 * edge_fade;
+                    }
+                }
+
+                // Cinematic TikTok shockwave ring + erupting radial starburst on modal ignition / tap
+                if (sw > 0.005 && sw < 0.995) {
+                    let dist = length(p_raw);
+                    let sw_ease = 1.0 - pow(max(1.0 - sw, 0.0001), 2.2);
+                    let ring_r1 = 0.14 + 0.72 * sw_ease;
+                    let ring_r2 = 0.08 + 0.58 * sw_ease;
+                    let fade_sw = (1.0 - sw) * (1.0 - sw * 0.35);
+                    let dr1 = (dist - ring_r1) * 28.0;
+                    let dr2 = (dist - ring_r2) * 20.0;
+                    let r1 = exp(-(dr1 * dr1)) * fade_sw;
+                    let r2 = exp(-(dr2 * dr2)) * fade_sw * 0.55;
+                    add_rgb = add_rgb + core_c * r1 * 1.15 + mt_c * r2 * 0.85;
+                    for j in 0..14 {
+                        let fj = float(j);
+                        let ang = fj * 0.44879895 + sw * 0.32;
+                        let m3 = fj - floor(fj / 3.0) * 3.0;
+                        let m2 = fj - floor(fj * 0.5) * 2.0;
+                        let sp_r = 0.12 + (0.58 + m3 * 0.09) * sw_ease;
+                        let sp_p = vec2(cos(ang) * sp_r, sin(ang) * sp_r + sw * 0.10);
+                        let sd = length(vec2(p_raw.x, -p_raw.y) - sp_p);
+                        let sa = exp(-sd * sd * 360.0) * fade_sw;
+                        add_rgb = add_rgb + mix(mt_c, core_c, m2) * sa * 1.2;
+                    }
+                }
+
+                // True valid premultiplied alpha (rgb <= a): razor-sharp Full-HD flame + luminous glow halo
+                let intro_a = clamp(it * 1.35, 0.0, 1.0);
+                let add_f = add_rgb * edge_fade;
+                let max_add = max(add_f.x, max(add_f.y, add_f.z));
+                let out_a = clamp(max(m_outer, max_add * 0.92) * intro_a, 0.0, 1.0);
+                let pm_rgb = min((col * m_outer + add_f) * intro_a, vec3(out_a, out_a, out_a));
+                return vec4(clamp(pm_rgb, 0.0, 1.0), out_a);
+            }
+        }
+    }
+
     pub FerricCoverArt = {{FerricCoverArt}} {
         width: 48,
         height: 48,
@@ -1818,16 +2147,21 @@ live_design! {
                 sdf.stroke(rim_col, 1.0);
 
                 if (self.playing > 0.5) {
-                    let bw = max(min_dim * 0.095, 2.5);
-                    let gap = max(min_dim * 0.055, 2.0);
-                    let base_y = self.rect_size.y * 0.76;
-                    let h1 = min_dim * (0.20 + 0.28 * self.level);
-                    let h2 = min_dim * (0.36 + 0.22 * (1.0 - self.level * 0.45));
-                    let h3 = min_dim * (0.26 + 0.30 * self.level);
+                    let bw = max(min_dim * 0.095, 2.6);
+                    let gap = max(min_dim * 0.058, 2.0);
+                    let base_y = self.rect_size.y * 0.77;
+                    let t = self.eq_time;
+                    let energy = clamp(0.48 + 0.52 * self.level, 0.35, 1.0);
+                    let w1 = 0.5 + 0.5 * (0.62 * sin(t * 5.8 + 0.25) + 0.38 * sin(t * 9.3 + 1.9));
+                    let w2 = 0.5 + 0.5 * (0.58 * sin(t * 7.1 + 2.15) + 0.42 * sin(t * 11.2 + 0.45));
+                    let w3 = 0.5 + 0.5 * (0.60 * sin(t * 6.3 + 4.05) + 0.40 * sin(t * 10.1 + 2.8));
+                    let h1 = min_dim * (0.14 + (0.14 + 0.30 * w1) * energy);
+                    let h2 = min_dim * (0.18 + (0.16 + 0.34 * w2) * energy);
+                    let h3 = min_dim * (0.14 + (0.14 + 0.30 * w3) * energy);
 
-                    let br1 = min(1.2, min(bw, h1) * 0.24);
-                    let br2 = min(1.2, min(bw, h2) * 0.24);
-                    let br3 = min(1.2, min(bw, h3) * 0.24);
+                    let br1 = min(bw * 0.48, h1 * 0.45);
+                    let br2 = min(bw * 0.48, h2 * 0.45);
+                    let br3 = min(bw * 0.48, h3 * 0.45);
                     sdf.box(c.x - bw * 1.5 - gap, base_y - h1, bw, h1, br1);
                     sdf.fill(self.accent);
                     sdf.box(c.x - bw * 0.5, base_y - h2, bw, h2, br2);
@@ -1907,54 +2241,86 @@ live_design! {
         width: 28,
         height: 28,
         draw_bg: {
+            texture backdrop: texture2d
             fg_col: #9A9CA8
             fg_hover: #F4F4F7
+
+            fn lg_sample_bg(self, uv: vec2) -> vec3 {
+                let c_uv = clamp(uv, vec2(0.002, 0.002), vec2(0.998, 0.998));
+                let s = sample2d_rt(self.backdrop, c_uv);
+                return s.xyz / max(s.w, 0.001);
+            }
 
             fn pixel(self) -> vec4 {
                 let p = self.pos * self.rect_size;
                 let c = self.rect_size * 0.5;
                 let u = min(self.rect_size.x, self.rect_size.y) / 28.0;
 
-                // Button pill (smooth hover/active surface, zero bouncy ring flash)
+                // Button pill (optical Liquid Glass refraction when acrylic_on > 1.4)
                 let sdf_bg = Sdf2d::viewport(p);
                 let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
                 let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
-                let inset = 1.0 + self.down * 0.25;
-                let bw = self.rect_size.x - inset * 2.0;
-                let bh = self.rect_size.y - inset * 2.0;
-                let br = mix(6.0 * u, min(bw, bh) * 0.245, is_lg);
-                sdf_bg.box(inset, inset, bw, bh, br);
-                let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
-                let hov = mix(mix(#212432, vec4(0.05, 0.06, 0.10, 0.09), self.light_mode), vec4(ink, 0.13), is_acr);
-                let act = mix(mix(#321E14, vec4(0.05, 0.06, 0.10, 0.14), self.light_mode), vec4(ink, 0.18), is_acr);
                 let is_act = step(0.5, self.mode);
-                let lg_top = 1.0 - smoothstep(0.0, 0.40, self.pos.y);
-                let lg_sheen = lg_top * lg_top * 0.22;
-                let lg_idle = vec4(
-                    mix(clamp(vec3(0.06, 0.075, 0.108) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
-                    mix(0.32 + 0.16 * self.hover, 0.46 + 0.14 * lg_top + 0.10 * self.hover, self.light_mode)
-                );
-                let lg_act = vec4(
-                    mix(clamp(vec3(0.11, 0.14, 0.20) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
-                    mix(0.50, 0.64 + 0.12 * lg_top, self.light_mode)
-                );
-                let bg = mix(
-                    mix(mix(vec4(0.0, 0.0, 0.0, 0.0), hov, self.hover), act, is_act),
-                    mix(lg_idle, lg_act, is_act),
-                    is_lg
-                );
                 let pt = clamp(self.pulse, 0.0, 1.0);
-                let mut soft_glow = 0.0;
-                if (pt > 0.001 && pt < 0.999) {
-                    soft_glow = (1.0 - pt) * (1.0 - pt) * 0.10;
+                let mut bg_r = vec4(0.0, 0.0, 0.0, 0.0);
+                if (self.acrylic_on > 1.4) {
+                    let sz = max(self.rect_size, vec2(2.0, 2.0));
+                    let hs = sz * 0.5;
+                    let cc = p - hs;
+                    let rad = min(hs.x, hs.y);
+                    let d = rad - length(cc);
+                    let mask = smoothstep(-0.85, 0.85, d);
+                    if (mask > 0.001) {
+                        let ref_rad = max(rad, 8.0);
+                        let u_dom = cc / (ref_rad * 1.35);
+                        let dome_px = -(u_dom / (1.0 + 0.42 * dot(u_dom, u_dom))) * min(ref_rad * 0.28, 12.0);
+                        let edge_t = clamp(1.0 - d / max(rad * 0.55, 4.0), 0.0, 1.0);
+                        let dir = normalize(cc + vec2(0.0001, 0.0));
+                        let ref_px = dome_px - dir * (edge_t * edge_t * 14.0);
+                        let tint = mix(
+                            mix(vec3(0.055, 0.068, 0.098), vec3(0.96, 0.96, 0.98), self.light_mode),
+                            mix(vec3(0.11, 0.14, 0.20), vec3(0.98, 0.98, 1.0), self.light_mode),
+                            is_act
+                        );
+                        let ta = mix(0.14 + 0.14 * self.hover, 0.36 + 0.10 * self.hover, self.light_mode) + 0.10 * is_act;
+                        let mut col = tint;
+                        if (self.has_backdrop > 0.5 && self.stage_size.x > 1.0 && self.stage_size.y > 1.0) {
+                            let inv_stage = vec2(1.0 / self.stage_size.x, 1.0 / self.stage_size.y);
+                            let uv0 = (self.rect_pos + p - self.stage_pos) * inv_stage;
+                            let raw = self.lg_sample_bg(uv0 + ref_px * inv_stage);
+                            let luma = dot(raw, vec3(0.299, 0.587, 0.114));
+                            let vib = clamp(mix(vec3(luma, luma, luma), raw, 1.18), 0.0, 1.0);
+                            let bright_guard = smoothstep(0.46, 0.84, luma) * 0.26 * (1.0 - self.light_mode);
+                            col = mix(vib, tint, clamp(ta + bright_guard, 0.0, 0.72));
+                        }
+                        let ts = 1.0 - smoothstep(0.0, 0.24, self.pos.y);
+                        let top_sheen = ts * ts * mix(0.11, 0.18, self.light_mode);
+                        let rim_band = 1.0 - smoothstep(0.0, 1.45, d);
+                        let diag = abs(dot(dir, vec2(0.7071068, 0.7071068)));
+                        let rim_a = rim_band * clamp(0.20 + 0.58 * diag * diag * diag + 0.18 * (self.hover + is_act), 0.0, 0.96);
+                        col = clamp(col + vec3(1.0, 1.0, 1.0) * (top_sheen + edge_t * 0.10 + rim_a), 0.0, 1.0);
+                        let a = mask * mix(clamp(ta + 0.22, 0.34, 0.88), 1.0, self.has_backdrop);
+                        bg_r = mix(vec4(col * a, a), vec4(col * a * 0.84, a), self.down * 0.25);
+                    }
+                } else {
+                    let inset = 1.0 + self.down * 0.25;
+                    let bw = self.rect_size.x - inset * 2.0;
+                    let bh = self.rect_size.y - inset * 2.0;
+                    let br = mix(6.0 * u, min(bw, bh) * 0.245, is_lg);
+                    sdf_bg.box(inset, inset, bw, bh, br);
+                    let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
+                    let hov = mix(mix(#212432, vec4(0.05, 0.06, 0.10, 0.09), self.light_mode), vec4(ink, 0.13), is_acr);
+                    let act = mix(mix(#321E14, vec4(0.05, 0.06, 0.10, 0.14), self.light_mode), vec4(ink, 0.18), is_acr);
+                    let bg = mix(mix(vec4(0.0, 0.0, 0.0, 0.0), hov, self.hover), act, is_act);
+                    let mut soft_glow = 0.0;
+                    if (pt > 0.001 && pt < 0.999) {
+                        soft_glow = (1.0 - pt) * (1.0 - pt) * 0.10;
+                    }
+                    sdf_bg.fill_keep(mix(bg, vec4(ink, 0.18), self.down * 0.20 + soft_glow));
+                    let rim = vec4(ink, 0.12 * self.hover + 0.16 * is_act);
+                    sdf_bg.stroke(rim, 1.0);
+                    bg_r = sdf_bg.result;
                 }
-                sdf_bg.fill_keep(mix(bg, vec4(ink, 0.18), self.down * 0.20 + soft_glow));
-                let rim = mix(
-                    vec4(ink, 0.12 * self.hover + 0.16 * is_act),
-                    vec4(1.0, 1.0, 1.0, 0.14 + 0.20 * self.hover + 0.18 * is_act),
-                    is_lg
-                );
-                sdf_bg.stroke(rim, 1.0);
 
                 // Smooth monotonic 180-deg cubic ease-out rotation on mode switch (constant scale, zero bounce)
                 let scale = 1.0 - 0.03 * self.down;
@@ -2006,7 +2372,6 @@ live_design! {
                     sdf_ic.fill(col);
                 }
 
-                let bg_r = sdf_bg.result;
                 let ic_r = sdf_ic.result;
                 return ic_r + bg_r * (1.0 - ic_r.w);
             }
@@ -2017,54 +2382,86 @@ live_design! {
         width: 28,
         height: 28,
         draw_bg: {
+            texture backdrop: texture2d
             fg_col: #9A9CA8
             fg_hover: #F4F4F7
+
+            fn lg_sample_bg(self, uv: vec2) -> vec3 {
+                let c_uv = clamp(uv, vec2(0.002, 0.002), vec2(0.998, 0.998));
+                let s = sample2d_rt(self.backdrop, c_uv);
+                return s.xyz / max(s.w, 0.001);
+            }
 
             fn pixel(self) -> vec4 {
                 let p = self.pos * self.rect_size;
                 let c = self.rect_size * 0.5;
                 let u = min(self.rect_size.x, self.rect_size.y) / 28.0;
 
-                // Button pill (calm smooth mute/unmute transition, zero shake or bounce)
+                // Button pill (optical Liquid Glass refraction when acrylic_on > 1.4)
                 let sdf_bg = Sdf2d::viewport(p);
                 let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);
                 let is_acr = clamp(self.acrylic_on, 0.0, 1.0) * (1.0 - is_lg);
-                let inset = 1.0 + self.down * 0.25;
-                let bw = self.rect_size.x - inset * 2.0;
-                let bh = self.rect_size.y - inset * 2.0;
-                let br = mix(6.0 * u, min(bw, bh) * 0.245, is_lg);
-                sdf_bg.box(inset, inset, bw, bh, br);
-                let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
-                let hov = mix(mix(#212432, vec4(0.05, 0.06, 0.10, 0.09), self.light_mode), vec4(ink, 0.13), is_acr);
-                let act = mix(mix(#321E14, vec4(0.05, 0.06, 0.10, 0.14), self.light_mode), vec4(ink, 0.18), is_acr);
                 let is_muted = 1.0 - step(0.5, self.level_mode);
-                let lg_top = 1.0 - smoothstep(0.0, 0.40, self.pos.y);
-                let lg_sheen = lg_top * lg_top * 0.22;
-                let lg_idle = vec4(
-                    mix(clamp(vec3(0.06, 0.075, 0.108) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
-                    mix(0.32 + 0.16 * self.hover, 0.46 + 0.14 * lg_top + 0.10 * self.hover, self.light_mode)
-                );
-                let lg_act = vec4(
-                    mix(clamp(vec3(0.11, 0.14, 0.20) + vec3(lg_sheen, lg_sheen, lg_sheen), 0.0, 1.0), vec3(1.0, 1.0, 1.0), self.light_mode),
-                    mix(0.50, 0.64 + 0.12 * lg_top, self.light_mode)
-                );
-                let bg = mix(
-                    mix(mix(vec4(0.0, 0.0, 0.0, 0.0), hov, self.hover), act, is_muted),
-                    mix(lg_idle, lg_act, is_muted),
-                    is_lg
-                );
                 let pt = clamp(self.pulse, 0.0, 1.0);
-                let mut soft_glow = 0.0;
-                if (pt > 0.001 && pt < 0.999) {
-                    soft_glow = (1.0 - pt) * (1.0 - pt) * 0.10;
+                let mut bg_r = vec4(0.0, 0.0, 0.0, 0.0);
+                if (self.acrylic_on > 1.4) {
+                    let sz = max(self.rect_size, vec2(2.0, 2.0));
+                    let hs = sz * 0.5;
+                    let cc = p - hs;
+                    let rad = min(hs.x, hs.y);
+                    let d = rad - length(cc);
+                    let mask = smoothstep(-0.85, 0.85, d);
+                    if (mask > 0.001) {
+                        let ref_rad = max(rad, 8.0);
+                        let u_dom = cc / (ref_rad * 1.35);
+                        let dome_px = -(u_dom / (1.0 + 0.42 * dot(u_dom, u_dom))) * min(ref_rad * 0.28, 12.0);
+                        let edge_t = clamp(1.0 - d / max(rad * 0.55, 4.0), 0.0, 1.0);
+                        let dir = normalize(cc + vec2(0.0001, 0.0));
+                        let ref_px = dome_px - dir * (edge_t * edge_t * 14.0);
+                        let tint = mix(
+                            mix(vec3(0.055, 0.068, 0.098), vec3(0.96, 0.96, 0.98), self.light_mode),
+                            mix(vec3(0.11, 0.14, 0.20), vec3(0.98, 0.98, 1.0), self.light_mode),
+                            is_muted
+                        );
+                        let ta = mix(0.14 + 0.14 * self.hover, 0.36 + 0.10 * self.hover, self.light_mode) + 0.10 * is_muted;
+                        let mut col = tint;
+                        if (self.has_backdrop > 0.5 && self.stage_size.x > 1.0 && self.stage_size.y > 1.0) {
+                            let inv_stage = vec2(1.0 / self.stage_size.x, 1.0 / self.stage_size.y);
+                            let uv0 = (self.rect_pos + p - self.stage_pos) * inv_stage;
+                            let raw = self.lg_sample_bg(uv0 + ref_px * inv_stage);
+                            let luma = dot(raw, vec3(0.299, 0.587, 0.114));
+                            let vib = clamp(mix(vec3(luma, luma, luma), raw, 1.18), 0.0, 1.0);
+                            let bright_guard = smoothstep(0.46, 0.84, luma) * 0.26 * (1.0 - self.light_mode);
+                            col = mix(vib, tint, clamp(ta + bright_guard, 0.0, 0.72));
+                        }
+                        let ts = 1.0 - smoothstep(0.0, 0.24, self.pos.y);
+                        let top_sheen = ts * ts * mix(0.11, 0.18, self.light_mode);
+                        let rim_band = 1.0 - smoothstep(0.0, 1.45, d);
+                        let diag = abs(dot(dir, vec2(0.7071068, 0.7071068)));
+                        let rim_a = rim_band * clamp(0.20 + 0.58 * diag * diag * diag + 0.18 * (self.hover + is_muted), 0.0, 0.96);
+                        col = clamp(col + vec3(1.0, 1.0, 1.0) * (top_sheen + edge_t * 0.10 + rim_a), 0.0, 1.0);
+                        let a = mask * mix(clamp(ta + 0.22, 0.34, 0.88), 1.0, self.has_backdrop);
+                        bg_r = mix(vec4(col * a, a), vec4(col * a * 0.84, a), self.down * 0.25);
+                    }
+                } else {
+                    let inset = 1.0 + self.down * 0.25;
+                    let bw = self.rect_size.x - inset * 2.0;
+                    let bh = self.rect_size.y - inset * 2.0;
+                    let br = mix(6.0 * u, min(bw, bh) * 0.245, is_lg);
+                    sdf_bg.box(inset, inset, bw, bh, br);
+                    let ink = mix(vec3(1.0, 1.0, 1.0), vec3(0.05, 0.06, 0.10), self.light_mode);
+                    let hov = mix(mix(#212432, vec4(0.05, 0.06, 0.10, 0.09), self.light_mode), vec4(ink, 0.13), is_acr);
+                    let act = mix(mix(#321E14, vec4(0.05, 0.06, 0.10, 0.14), self.light_mode), vec4(ink, 0.18), is_acr);
+                    let bg = mix(mix(vec4(0.0, 0.0, 0.0, 0.0), hov, self.hover), act, is_muted);
+                    let mut soft_glow = 0.0;
+                    if (pt > 0.001 && pt < 0.999) {
+                        soft_glow = (1.0 - pt) * (1.0 - pt) * 0.10;
+                    }
+                    sdf_bg.fill_keep(mix(bg, vec4(ink, 0.18), self.down * 0.20 + soft_glow));
+                    let rim = vec4(ink, 0.12 * self.hover + 0.16 * is_muted);
+                    sdf_bg.stroke(rim, 1.0);
+                    bg_r = sdf_bg.result;
                 }
-                sdf_bg.fill_keep(mix(bg, vec4(ink, 0.18), self.down * 0.20 + soft_glow));
-                let rim = mix(
-                    vec4(ink, 0.12 * self.hover + 0.16 * is_muted),
-                    vec4(1.0, 1.0, 1.0, 0.14 + 0.20 * self.hover + 0.18 * is_muted),
-                    is_lg
-                );
-                sdf_bg.stroke(rim, 1.0);
 
                 let scale = 1.0 - 0.03 * self.down;
                 let ang = 0.0;
@@ -2111,7 +2508,6 @@ live_design! {
                     }
                 }
 
-                let bg_r = sdf_bg.result;
                 let ic_r = sdf_ic.result;
                 return ic_r + bg_r * (1.0 - ic_r.w);
             }
@@ -3567,6 +3963,12 @@ pub struct DrawFerricRepeatBtn {
     fg_col: Vec4,
     #[live]
     fg_hover: Vec4,
+    #[live]
+    stage_pos: Vec2,
+    #[live]
+    stage_size: Vec2,
+    #[live(0.0_f32)]
+    has_backdrop: f32,
 }
 
 #[derive(Live, LiveHook, Widget)]
@@ -3649,6 +4051,35 @@ impl Widget for FerricRepeatBtn {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.draw_bg.acrylic_on > 1.4 {
+            let snap = LIQUID_GLASS_BACKDROP
+                .with(|cell| cell.borrow().clone())
+                .or_else(|| {
+                    LIQUID_GLASS_BG_BLUR.with(|cell| {
+                        cell.borrow().as_ref().map(|(tex, sz)| {
+                            (
+                                tex.clone(),
+                                Rect {
+                                    pos: dvec2(0.0, 0.0),
+                                    size: dvec2(f64::from(sz.x), f64::from(sz.y)),
+                                },
+                            )
+                        })
+                    })
+                });
+            if let Some((tex, stage_rect)) = snap {
+                self.draw_bg.draw_vars.set_texture(0, &tex);
+                self.draw_bg.stage_pos = stage_rect.pos.into();
+                self.draw_bg.stage_size = stage_rect.size.into();
+                self.draw_bg.has_backdrop = 1.0;
+            } else {
+                self.draw_bg.draw_vars.empty_texture(0);
+                self.draw_bg.has_backdrop = 0.0;
+            }
+        } else {
+            self.draw_bg.draw_vars.empty_texture(0);
+            self.draw_bg.has_backdrop = 0.0;
+        }
         let _ = self.draw_bg.draw_walk(cx, walk);
         DrawStep::done()
     }
@@ -3719,6 +4150,12 @@ pub struct DrawFerricVolumeBtn {
     fg_col: Vec4,
     #[live]
     fg_hover: Vec4,
+    #[live]
+    stage_pos: Vec2,
+    #[live]
+    stage_size: Vec2,
+    #[live(0.0_f32)]
+    has_backdrop: f32,
 }
 
 #[derive(Live, LiveHook, Widget)]
@@ -3801,6 +4238,35 @@ impl Widget for FerricVolumeBtn {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.draw_bg.acrylic_on > 1.4 {
+            let snap = LIQUID_GLASS_BACKDROP
+                .with(|cell| cell.borrow().clone())
+                .or_else(|| {
+                    LIQUID_GLASS_BG_BLUR.with(|cell| {
+                        cell.borrow().as_ref().map(|(tex, sz)| {
+                            (
+                                tex.clone(),
+                                Rect {
+                                    pos: dvec2(0.0, 0.0),
+                                    size: dvec2(f64::from(sz.x), f64::from(sz.y)),
+                                },
+                            )
+                        })
+                    })
+                });
+            if let Some((tex, stage_rect)) = snap {
+                self.draw_bg.draw_vars.set_texture(0, &tex);
+                self.draw_bg.stage_pos = stage_rect.pos.into();
+                self.draw_bg.stage_size = stage_rect.size.into();
+                self.draw_bg.has_backdrop = 1.0;
+            } else {
+                self.draw_bg.draw_vars.empty_texture(0);
+                self.draw_bg.has_backdrop = 0.0;
+            }
+        } else {
+            self.draw_bg.draw_vars.empty_texture(0);
+            self.draw_bg.has_backdrop = 0.0;
+        }
         let _ = self.draw_bg.draw_walk(cx, walk);
         DrawStep::done()
     }
@@ -4023,6 +4489,8 @@ pub struct DrawFerricCoverArt {
     #[live(0.5_f32)]
     level: f32,
     #[live(0.0_f32)]
+    eq_time: f32,
+    #[live(0.0_f32)]
     hover: f32,
     #[live(0.5_f32)]
     hover_x: f32,
@@ -4056,7 +4524,44 @@ pub struct FerricCoverArt {
     #[rust]
     last_anim_t: f64,
     #[rust]
+    frame_scheduled: bool,
+    #[rust]
+    missed_draws: u8,
+    #[rust]
     anim_frame: NextFrame,
+}
+
+thread_local! {
+    static COVER_ART_ANIM_PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_cover_art_anim_paused(paused: bool) {
+    COVER_ART_ANIM_PAUSED.with(|c| c.set(paused));
+}
+
+#[inline]
+fn cover_art_anim_paused() -> bool {
+    COVER_ART_ANIM_PAUSED.with(std::cell::Cell::get)
+}
+
+impl FerricCoverArt {
+    fn sync_anim_frame(&mut self, cx: &mut Cx) {
+        let want_hover = (self.hover_target - self.draw_bg.hover).abs() >= 0.006
+            || (self.hover_tx - self.draw_bg.hover_x).abs() >= 0.006
+            || (self.hover_ty - self.draw_bg.hover_y).abs() >= 0.006;
+        let want_eq = self.visible && self.draw_bg.playing > 0.5 && !cover_art_anim_paused();
+        if want_hover || want_eq {
+            if !self.frame_scheduled {
+                self.frame_scheduled = true;
+                self.last_anim_t = 0.0;
+                self.anim_frame = cx.new_next_frame();
+            }
+        } else {
+            self.frame_scheduled = false;
+            self.last_anim_t = 0.0;
+            self.anim_frame = NextFrame::default();
+        }
+    }
 }
 
 impl Widget for FerricCoverArt {
@@ -4065,8 +4570,17 @@ impl Widget for FerricCoverArt {
             return;
         }
         if let Some(nf) = self.anim_frame.is_event(event) {
+            let want_eq = self.visible && self.draw_bg.playing > 0.5 && !cover_art_anim_paused();
+            self.missed_draws = self.missed_draws.saturating_add(1);
+            if self.missed_draws > 2 {
+                // Parent View is hidden (visible: false); stop spinning NextFrame until draw_walk runs again.
+                self.frame_scheduled = false;
+                self.last_anim_t = 0.0;
+                self.anim_frame = NextFrame::default();
+                return;
+            }
             let dt = if self.last_anim_t > 0.0 {
-                (nf.time - self.last_anim_t).clamp(0.004, 0.045)
+                (nf.time - self.last_anim_t).clamp(0.004, 0.05)
             } else {
                 0.016
             };
@@ -4075,16 +4589,24 @@ impl Widget for FerricCoverArt {
             self.draw_bg.hover += (self.hover_target - self.draw_bg.hover) * k;
             self.draw_bg.hover_x += (self.hover_tx - self.draw_bg.hover_x) * k;
             self.draw_bg.hover_y += (self.hover_ty - self.draw_bg.hover_y) * k;
-            let done = (self.hover_target - self.draw_bg.hover).abs() < 0.006
+            let hover_done = (self.hover_target - self.draw_bg.hover).abs() < 0.006
                 && (self.hover_tx - self.draw_bg.hover_x).abs() < 0.006
                 && (self.hover_ty - self.draw_bg.hover_y).abs() < 0.006;
-            if done {
+            if hover_done {
                 self.draw_bg.hover = self.hover_target;
                 self.draw_bg.hover_x = self.hover_tx;
                 self.draw_bg.hover_y = self.hover_ty;
-                self.last_anim_t = 0.0;
-            } else {
+            }
+            if want_eq {
+                self.draw_bg.eq_time = (self.draw_bg.eq_time + dt as f32) % 628.3185;
+            }
+            if !hover_done || want_eq {
+                self.frame_scheduled = true;
                 self.anim_frame = cx.new_next_frame();
+            } else {
+                self.frame_scheduled = false;
+                self.last_anim_t = 0.0;
+                self.anim_frame = NextFrame::default();
             }
             self.draw_bg.redraw(cx);
         }
@@ -4098,13 +4620,15 @@ impl Widget for FerricCoverArt {
                     self.hover_ty = ((fh.abs.y - rect.pos.y) / rect.size.y).clamp(0.0, 1.0) as f32;
                 }
                 self.hover_target = 1.0;
-                self.anim_frame = cx.new_next_frame();
+                self.missed_draws = 0;
+                self.sync_anim_frame(cx);
             }
             Hit::FingerHoverOut(_) => {
                 self.hover_target = 0.0;
                 self.hover_tx = 0.5;
                 self.hover_ty = 0.5;
-                self.anim_frame = cx.new_next_frame();
+                self.missed_draws = 0;
+                self.sync_anim_frame(cx);
             }
             Hit::FingerUp(fe) if fe.is_over && (fe.abs - fe.abs_start).length() < 16.0 => {
                 cx.widget_action(uid, &scope.path, FerricCoverArtAction::Clicked);
@@ -4116,6 +4640,18 @@ impl Widget for FerricCoverArt {
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         if !self.visible {
             return DrawStep::done();
+        }
+        self.missed_draws = 0;
+        if self.draw_bg.playing > 0.5 && !cover_art_anim_paused() {
+            if !self.frame_scheduled {
+                self.last_anim_t = 0.0;
+                self.frame_scheduled = true;
+            }
+            // Re-arm NextFrame on draw so switching pages or un-hiding a parent View
+            // always resumes the animated 3-bar equalizer cleanly.
+            self.anim_frame = cx.new_next_frame();
+        } else {
+            self.sync_anim_frame(cx);
         }
         if let Some(tex) = &self.texture {
             self.draw_bg.draw_vars.set_texture(0, tex);
@@ -4135,6 +4671,7 @@ impl FerricCoverArtRef {
             && inner.visible != visible
         {
             inner.visible = visible;
+            inner.sync_anim_frame(cx);
             inner.draw_bg.redraw(cx);
         }
     }
@@ -4192,6 +4729,8 @@ impl FerricCoverArtRef {
             inner.draw_bg.level = level;
             inner.draw_bg.accent = accent;
             inner.draw_bg.circle = next_circ;
+            inner.missed_draws = 0;
+            inner.sync_anim_frame(cx);
             inner.draw_bg.redraw(cx);
         }
     }
@@ -4444,9 +4983,9 @@ pub struct DrawSeasonalOverlay {
     brush_amt: f32,
 }
 
-/// Non-interactive, zero-texture GPU seasonal ambient particle overlay driven by native VSync
-/// (`NextFrame`) for butter-smooth 60/120/144 Hz motion. Emits 0 GPU vertices and stops scheduling
-/// frames completely when `effect_id == 0` or hidden/minimized.
+/// Non-interactive, zero-texture GPU seasonal ambient particle overlay driven by a paced 30 Hz
+/// timer so Windows sleeps in EventFlow::Wait between frames (0% idle CPU spin) and stops
+/// completely when `effect_id == 0` or hidden/minimized.
 #[derive(Live, LiveHook, Widget)]
 pub struct FerricSeasonalOverlay {
     #[walk]
@@ -4461,9 +5000,7 @@ pub struct FerricSeasonalOverlay {
     #[rust(1.0_f32)]
     speed: f32,
     #[rust]
-    anim_frame: NextFrame,
-    #[rust]
-    frame_scheduled: bool,
+    anim_timer: Timer,
     #[rust]
     last_anim_t: f64,
 }
@@ -4474,14 +5011,13 @@ impl FerricSeasonalOverlay {
             && !self.paused
             && self.draw_bg.effect_id >= 0.5
             && self.draw_bg.intensity > 0.01;
-        if want && !self.frame_scheduled {
-            self.frame_scheduled = true;
+        if want && self.anim_timer.is_empty() {
             self.last_anim_t = 0.0;
-            self.anim_frame = cx.new_next_frame();
-        } else if !want && self.frame_scheduled {
-            self.frame_scheduled = false;
+            self.anim_timer = cx.start_interval(0.033);
+        } else if !want && !self.anim_timer.is_empty() {
+            cx.stop_timer(self.anim_timer);
+            self.anim_timer = Timer::empty();
             self.last_anim_t = 0.0;
-            self.anim_frame = NextFrame::default();
         }
     }
 }
@@ -4516,30 +5052,27 @@ impl Widget for FerricSeasonalOverlay {
                 }
             }
         }
-        if let Some(nf) = self.anim_frame.is_event(event) {
+        if let Some(te) = self.anim_timer.is_event(event) {
             let want = self.active
                 && !self.paused
                 && self.draw_bg.effect_id >= 0.5
                 && self.draw_bg.intensity > 0.01;
             if !want {
-                self.frame_scheduled = false;
-                self.last_anim_t = 0.0;
-                self.anim_frame = NextFrame::default();
+                self.sync_frame(cx);
                 return;
             }
-            let dt = if self.last_anim_t > 0.0 {
-                nf.time - self.last_anim_t
-            } else {
-                0.033
+            let dt = match te.time {
+                Some(t) if self.last_anim_t > 0.0 => {
+                    let d = t - self.last_anim_t;
+                    self.last_anim_t = t;
+                    d.clamp(0.004, 0.06)
+                }
+                Some(t) => {
+                    self.last_anim_t = t;
+                    0.033
+                }
+                None => 0.033,
             };
-            // Throttle ambient particle redraws to ~30 FPS (~33 ms) so 144-240 Hz monitors
-            // do not spin continuous full-screen GPU redraws for subtle background motion.
-            if self.last_anim_t > 0.0 && dt < 0.032 {
-                self.anim_frame = cx.new_next_frame();
-                return;
-            }
-            let dt = dt.clamp(0.001, 0.06);
-            self.last_anim_t = nf.time;
             let dt_f = dt as f32;
             self.draw_bg.phase = (self.draw_bg.phase + dt_f * self.speed) % 6283.18;
             if self.draw_bg.accum < 1.85 {
@@ -4548,7 +5081,6 @@ impl Widget for FerricSeasonalOverlay {
             if self.draw_bg.brush_amt > 0.0 {
                 self.draw_bg.brush_amt = (self.draw_bg.brush_amt - dt_f * 0.14).max(0.0);
             }
-            self.anim_frame = cx.new_next_frame();
             self.draw_bg.redraw(cx);
         }
     }
@@ -4646,6 +5178,208 @@ impl FerricSeasonalOverlayRef {
     }
 }
 
+#[derive(Live, LiveHook, LiveRegister)]
+#[repr(C)]
+pub struct DrawStreakFlame {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    anim_t: f32,
+    #[live]
+    tier: f32,
+    #[live]
+    burst: f32,
+    #[live]
+    shockwave: f32,
+    #[live]
+    intro: f32,
+}
+
+#[derive(Live, LiveHook, Widget)]
+pub struct FerricStreakFlame {
+    #[redraw]
+    #[live]
+    draw_bg: DrawStreakFlame,
+    #[walk]
+    walk: Walk,
+    #[rust]
+    anim_frame: NextFrame,
+    #[rust]
+    drift_timer: Timer,
+    #[rust]
+    frame_scheduled: bool,
+    #[rust]
+    timer_running: bool,
+    #[rust]
+    last_width: f64,
+    #[rust]
+    missed_draws: u8,
+    #[rust]
+    last_t: f64,
+    #[rust]
+    paused: bool,
+    #[rust]
+    celebrating: bool,
+}
+
+impl FerricStreakFlame {
+    fn is_high_motion(&self) -> bool {
+        self.last_width > 48.0
+            || self.draw_bg.burst > 0.01
+            || self.draw_bg.intro < 0.999
+            || self.celebrating
+    }
+
+    fn stop_all_clocks(&mut self, cx: &mut Cx) {
+        self.frame_scheduled = false;
+        self.last_t = 0.0;
+        self.anim_frame = NextFrame::default();
+        if self.timer_running {
+            cx.stop_timer(self.drift_timer);
+            self.drift_timer = Timer::default();
+            self.timer_running = false;
+        }
+    }
+
+    fn sync_frame(&mut self, cx: &mut Cx) {
+        let want = !self.paused
+            && (self.draw_bg.tier >= 0.5
+                || self.draw_bg.burst > 0.01
+                || self.draw_bg.intro < 0.999
+                || self.celebrating);
+        if !want {
+            self.stop_all_clocks(cx);
+            return;
+        }
+        if self.is_high_motion() {
+            if self.timer_running {
+                cx.stop_timer(self.drift_timer);
+                self.drift_timer = Timer::default();
+                self.timer_running = false;
+            }
+            if !self.frame_scheduled {
+                self.frame_scheduled = true;
+                self.last_t = 0.0;
+                self.anim_frame = cx.new_next_frame();
+            }
+        } else {
+            // Steady-state compact top-bar icon: 30 FPS Timer avoids forcing 60 Hz full-window
+            // Liquid Glass 3-pass blur repaints while keeping silky living flame motion.
+            self.frame_scheduled = false;
+            self.anim_frame = NextFrame::default();
+            if !self.timer_running {
+                self.last_t = 0.0;
+                self.drift_timer = cx.start_interval(0.033);
+                self.timer_running = true;
+            }
+        }
+    }
+
+    fn step_flame(&mut self, cx: &mut Cx, dt: f32) {
+        self.draw_bg.anim_t = (self.draw_bg.anim_t + dt) % 628.3185;
+        if self.draw_bg.intro < 0.999 {
+            self.draw_bg.intro = (self.draw_bg.intro + dt * 2.15).min(1.0);
+        }
+        if self.draw_bg.burst > 0.0 {
+            self.draw_bg.burst = (self.draw_bg.burst - dt * 1.65).max(0.0);
+        }
+        if self.celebrating {
+            self.draw_bg.shockwave = (self.draw_bg.shockwave + dt * 1.08).min(1.0);
+            if self.draw_bg.shockwave >= 0.999 {
+                self.celebrating = false;
+                self.draw_bg.shockwave = 0.0;
+            }
+        }
+        self.draw_bg.redraw(cx);
+    }
+}
+
+impl Widget for FerricStreakFlame {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        if let Some(nf) = self.anim_frame.is_event(event) {
+            let want = !self.paused
+                && (self.draw_bg.tier >= 0.5
+                    || self.draw_bg.burst > 0.01
+                    || self.draw_bg.intro < 0.999
+                    || self.celebrating);
+            self.missed_draws = self.missed_draws.saturating_add(1);
+            if !want || self.missed_draws > 2 {
+                self.stop_all_clocks(cx);
+                return;
+            }
+            let dt = if self.last_t > 0.0 {
+                (nf.time - self.last_t).clamp(0.008, 0.05) as f32
+            } else {
+                0.016
+            };
+            self.last_t = nf.time;
+            self.step_flame(cx, dt);
+            if self.is_high_motion() {
+                self.anim_frame = cx.new_next_frame();
+            } else {
+                self.sync_frame(cx);
+            }
+        } else if self.timer_running && self.drift_timer.is_event(event).is_some() {
+            let want = !self.paused && self.draw_bg.tier >= 0.5;
+            self.missed_draws = self.missed_draws.saturating_add(1);
+            if !want || self.missed_draws > 2 {
+                self.stop_all_clocks(cx);
+                return;
+            }
+            self.step_flame(cx, 0.033);
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.missed_draws = 0;
+        self.draw_bg.draw_walk(cx, walk);
+        let w = self.draw_bg.area().rect(cx).size.x;
+        if w > 1.0 {
+            self.last_width = w;
+        }
+        self.sync_frame(cx);
+        DrawStep::done()
+    }
+}
+
+impl FerricStreakFlameRef {
+    pub fn set_state(&self, cx: &mut Cx, tier: f32, paused: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            let changed = (inner.draw_bg.tier - tier).abs() > 0.05 || inner.paused != paused;
+            inner.draw_bg.tier = tier;
+            inner.paused = paused;
+            inner.missed_draws = 0;
+            inner.sync_frame(cx);
+            if changed {
+                inner.draw_bg.redraw(cx);
+            }
+        }
+    }
+
+    pub fn trigger_burst(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.draw_bg.burst = 1.0;
+            inner.missed_draws = 0;
+            inner.sync_frame(cx);
+            inner.draw_bg.redraw(cx);
+        }
+    }
+
+    pub fn trigger_celebration(&self, cx: &mut Cx, tier: f32) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.draw_bg.tier = tier;
+            inner.draw_bg.burst = 1.0;
+            inner.draw_bg.shockwave = 0.01;
+            inner.draw_bg.intro = 0.02;
+            inner.celebrating = true;
+            inner.paused = false;
+            inner.missed_draws = 0;
+            inner.sync_frame(cx);
+            inner.draw_bg.redraw(cx);
+        }
+    }
+}
+
 #[derive(Clone, Debug, DefaultNone)]
 pub enum FerricRecapStageAction {
     JumpSlide(usize),
@@ -4732,6 +5466,8 @@ pub struct FerricRecapStage {
     auto_play: bool,
     #[rust]
     anim_frame: NextFrame,
+    #[rust]
+    drift_timer: Timer,
     #[rust]
     frame_scheduled: bool,
     #[rust]
@@ -4895,15 +5631,46 @@ impl FerricRecapStage {
         )
     }
 
+    fn is_high_motion(&self) -> bool {
+        self.draw_bg.wipe_t > 0.005
+            || self.auto_play
+            || self.cursor_target_active > 0.5
+            || (self.draw_bg.cursor_x - self.cursor_tx).abs() > 0.004
+            || (self.draw_bg.cursor_y - self.cursor_ty).abs() > 0.004
+    }
+
     fn sync_frame(&mut self, cx: &mut Cx) {
-        if self.active && !self.frame_scheduled {
-            self.frame_scheduled = true;
+        if !self.active {
+            if self.frame_scheduled {
+                self.frame_scheduled = false;
+                self.anim_frame = NextFrame::default();
+            }
+            if !self.drift_timer.is_empty() {
+                cx.stop_timer(self.drift_timer);
+                self.drift_timer = Timer::empty();
+            }
             self.last_anim_t = 0.0;
-            self.anim_frame = cx.new_next_frame();
-        } else if !self.active && self.frame_scheduled {
-            self.frame_scheduled = false;
-            self.last_anim_t = 0.0;
-            self.anim_frame = NextFrame::default();
+            return;
+        }
+        if self.is_high_motion() {
+            if !self.drift_timer.is_empty() {
+                cx.stop_timer(self.drift_timer);
+                self.drift_timer = Timer::empty();
+            }
+            if !self.frame_scheduled {
+                self.frame_scheduled = true;
+                self.last_anim_t = 0.0;
+                self.anim_frame = cx.new_next_frame();
+            }
+        } else {
+            if self.frame_scheduled {
+                self.frame_scheduled = false;
+                self.anim_frame = NextFrame::default();
+            }
+            if self.drift_timer.is_empty() {
+                self.last_anim_t = 0.0;
+                self.drift_timer = cx.start_interval(0.033);
+            }
         }
     }
 }
@@ -4911,30 +5678,26 @@ impl FerricRecapStage {
 impl Widget for FerricRecapStage {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         let uid = self.widget_uid();
-        if let Some(nf) = self.anim_frame.is_event(event) {
+        let step_time = if let Some(nf) = self.anim_frame.is_event(event) {
+            Some((nf.time, true))
+        } else if let Some(te) = self.drift_timer.is_event(event) {
+            Some((te.time.unwrap_or(self.last_anim_t + 0.033), false))
+        } else {
+            None
+        };
+        if let Some((now_t, from_vsync)) = step_time {
             if !self.active {
-                self.frame_scheduled = false;
-                self.last_anim_t = 0.0;
-                self.anim_frame = NextFrame::default();
+                self.sync_frame(cx);
                 return;
             }
-            let dt_raw = if self.last_anim_t > 0.0 {
-                (nf.time - self.last_anim_t).clamp(0.001, 0.10) as f32
-            } else {
+            let dt = if self.last_anim_t > 0.0 {
+                (now_t - self.last_anim_t).clamp(0.004, 0.05) as f32
+            } else if from_vsync {
                 0.016
+            } else {
+                0.033
             };
-            // Smooth GPU pacing: 60fps during transitions/hover/auto-play, 30fps during calm silk drift (~50% lower GPU load).
-            let high_motion = self.draw_bg.wipe_t > 0.005
-                || self.auto_play
-                || self.cursor_target_active > 0.5
-                || (self.draw_bg.cursor_x - self.cursor_tx).abs() > 0.004
-                || (self.draw_bg.cursor_y - self.cursor_ty).abs() > 0.004;
-            if !high_motion && self.last_anim_t > 0.0 && dt_raw < 0.030 {
-                self.anim_frame = cx.new_next_frame();
-                return;
-            }
-            let dt = dt_raw.min(0.05);
-            self.last_anim_t = nf.time;
+            self.last_anim_t = now_t;
             self.draw_bg.phase = (self.draw_bg.phase + dt) % 6283.18;
             if self.auto_play {
                 self.draw_bg.story_prog += dt * 0.105;
@@ -4968,7 +5731,20 @@ impl Widget for FerricRecapStage {
             self.draw_bg.cursor_y += (self.cursor_ty - self.draw_bg.cursor_y) * ck;
             self.draw_bg.cursor_active +=
                 (self.cursor_target_active - self.draw_bg.cursor_active) * ck;
-            self.anim_frame = cx.new_next_frame();
+            if self.is_high_motion() {
+                if !self.drift_timer.is_empty() {
+                    cx.stop_timer(self.drift_timer);
+                    self.drift_timer = Timer::empty();
+                }
+                self.frame_scheduled = true;
+                self.anim_frame = cx.new_next_frame();
+            } else {
+                self.frame_scheduled = false;
+                self.anim_frame = NextFrame::default();
+                if self.drift_timer.is_empty() {
+                    self.drift_timer = cx.start_interval(0.033);
+                }
+            }
             self.draw_bg.redraw(cx);
         }
 
@@ -4998,6 +5774,7 @@ impl Widget for FerricRecapStage {
                             self.cursor_target_active = 0.0;
                             self.draw_bg.hover_seg = -1.0;
                         }
+                        self.sync_frame(cx);
                     }
                     Event::MouseDown(md) => {
                         let ly = md.abs.y - rect.pos.y;
@@ -6566,11 +7343,25 @@ pub struct FerricCustomBackdrop {
     #[rust]
     lerp_frame: NextFrame,
     #[rust]
+    dirty_next_frame: NextFrame,
+    #[rust]
+    vram_free_frame: NextFrame,
+    #[rust]
     last_time: f64,
 }
 
 impl Widget for FerricCustomBackdrop {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        if self.vram_free_frame.is_event(event).is_some() && !self.lg_enabled {
+            cx.textures.free_unused_textures();
+        }
+        if self.dirty_next_frame.is_event(event).is_some()
+            && self.lg_enabled
+            && self.dirty_frames > 0
+        {
+            self.draw_bg.redraw(cx);
+            self.draw_blit.redraw(cx);
+        }
         if let Some(nf) = self.lerp_frame.is_event(event) {
             let dt = if self.last_time > 0.0 {
                 (nf.time - self.last_time).clamp(0.004, 0.05) as f32
@@ -6772,7 +7563,7 @@ impl Widget for FerricCustomBackdrop {
             cx.end_pass(blur_v_pass);
 
             if self.dirty_frames > 0 {
-                self.draw_blit.redraw(cx);
+                self.dirty_next_frame = cx.new_next_frame();
             }
         }
 
@@ -6811,12 +7602,37 @@ impl FerricCustomBackdropRef {
         adaptive_bg: bool,
     ) {
         if let Some(mut inner) = self.borrow_mut() {
+            let was_lg = inner.lg_enabled;
             inner.lg_enabled = lg_enabled;
             inner.draw_bg.accent_col = accent;
             inner.draw_bg.tint_col = tint;
             inner.draw_bg.stage_flags.y = if adaptive_bg { 1.0 } else { 0.0 };
             inner.draw_bg.stage_flags.z = 0.0;
             inner.draw_bg.stage_flags.w = light_mode;
+            if !lg_enabled && was_lg {
+                inner.draw_blur_h.draw_vars.empty_texture(0);
+                inner.draw_blur_v.draw_vars.empty_texture(0);
+                inner.draw_blit.draw_vars.empty_texture(0);
+                // Keep Pass/DrawList2d handles allocated so monotonic PassId ordering
+                // (Backdrop < Stage) is never inverted by IdPool LIFO reuse on re-entry;
+                // detach passes and drop Texture handles so D3D11 RTV/SRVs actually free.
+                if let Some(p) = &inner.raw_pass {
+                    p.detach_and_clear_color_textures(cx);
+                }
+                if let Some(p) = &inner.blur_h_pass {
+                    p.detach_and_clear_color_textures(cx);
+                }
+                if let Some(p) = &inner.blur_v_pass {
+                    p.detach_and_clear_color_textures(cx);
+                }
+                inner.raw_texture = None;
+                inner.blur_h_texture = None;
+                inner.blur_v_texture = None;
+                LIQUID_GLASS_BG_BLUR.with(|cell| *cell.borrow_mut() = None);
+                makepad_draw::shader::draw_color::set_global_glass_backdrop(None);
+                cx.textures.free_unused_textures();
+                inner.vram_free_frame = cx.new_next_frame();
+            }
             inner.dirty_frames = inner.dirty_frames.max(2);
             inner.draw_bg.redraw(cx);
             inner.draw_blit.redraw(cx);
@@ -7170,8 +7986,16 @@ impl Widget for FerricGlassStage {
 
             let tex_clone = blur_v_tex.clone();
             LIQUID_GLASS_BACKDROP.with(|cell| {
-                *cell.borrow_mut() = Some((tex_clone, parent_rect));
+                *cell.borrow_mut() = Some((tex_clone.clone(), parent_rect));
             });
+            // Switch global glass backdrop to the live blurred scene so floating controls inside
+            // the bottom bar, toasts, and modals refract the actual content behind them (not the
+            // dark bottom edge of the static wallpaper).
+            makepad_draw::shader::draw_color::set_global_glass_backdrop(Some((
+                tex_clone,
+                vec2(parent_rect.pos.x as f32, parent_rect.pos.y as f32),
+                vec2(parent_rect.size.x as f32, parent_rect.size.y as f32),
+            )));
         } else {
             LIQUID_GLASS_BACKDROP.with(|cell| *cell.borrow_mut() = None);
         }
@@ -7192,12 +8016,36 @@ impl FerricGlassStageRef {
         adaptive_bg: bool,
     ) {
         if let Some(mut inner) = self.borrow_mut() {
+            let was_enabled = inner.capture_enabled;
             inner.capture_enabled = enabled;
             inner.draw_aurora.accent_col = accent;
             inner.draw_aurora.tint_col = tint;
             inner.draw_aurora.stage_flags.y = if adaptive_bg { 1.0 } else { 0.0 };
             inner.draw_aurora.stage_flags.w = light_mode;
             inner.draw_aurora.bg_params1.w = 0.0;
+            if !enabled && was_enabled {
+                inner.draw_blur_h.draw_vars.empty_texture(0);
+                inner.draw_blur_v.draw_vars.empty_texture(0);
+                inner.draw_blit.draw_vars.empty_texture(0);
+                // Keep Pass/DrawList2d handles allocated so monotonic PassId ordering
+                // (Backdrop < Stage) is never inverted on Liquid Glass toggle; detach passes
+                // and drop Texture handles so D3D11 RTV/SRVs are reclaimed cleanly.
+                if let Some(p) = &inner.pass {
+                    p.detach_and_clear_color_textures(cx);
+                }
+                if let Some(p) = &inner.blur_h_pass {
+                    p.detach_and_clear_color_textures(cx);
+                }
+                if let Some(p) = &inner.blur_v_pass {
+                    p.detach_and_clear_color_textures(cx);
+                }
+                inner.color_texture = None;
+                inner.blur_h_texture = None;
+                inner.blur_v_texture = None;
+                LIQUID_GLASS_BACKDROP.with(|cell| *cell.borrow_mut() = None);
+                makepad_draw::shader::draw_color::set_global_glass_backdrop(None);
+                cx.textures.free_unused_textures();
+            }
             inner.draw_aurora.redraw(cx);
             inner.draw_blur_h.redraw(cx);
             inner.draw_blur_v.redraw(cx);
@@ -7334,6 +8182,8 @@ impl Widget for FerricGlassPanel {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         if !self.glass_on {
+            self.draw_glass.draw_vars.empty_texture(0);
+            self.draw_glass.has_backdrop = 0.0;
             return self.view.draw_walk(cx, scope, walk);
         }
         let snap = LIQUID_GLASS_BACKDROP.with(|cell| cell.borrow().clone());
@@ -7376,6 +8226,10 @@ impl FerricGlassPanelRef {
     ) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.glass_on = enabled;
+            if !enabled {
+                inner.draw_glass.draw_vars.empty_texture(0);
+                inner.draw_glass.has_backdrop = 0.0;
+            }
             inner.draw_glass.accent_col = accent;
             inner.draw_glass.tint_col = tint;
             inner.draw_glass.tint_alpha = tint_alpha;

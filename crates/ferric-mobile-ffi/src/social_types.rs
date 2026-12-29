@@ -16,6 +16,7 @@ pub struct FfiSocialProfileSummary {
     pub bio: String,
     pub avatar_url: Option<String>,
     pub spotify_user_id: Option<String>,
+    pub auth_provider: String,
     pub is_public: bool,
     pub share_activity: bool,
     pub private_session_active: bool,
@@ -25,6 +26,7 @@ pub struct FfiSocialProfileSummary {
     pub follows_you: bool,
     pub is_friend: bool,
     pub is_self: bool,
+    pub is_online: bool,
     pub now_playing_title: Option<String>,
     pub now_playing_artist: Option<String>,
     pub now_playing_track_id: Option<String>,
@@ -42,6 +44,7 @@ impl From<SocialProfileSummary> for FfiSocialProfileSummary {
             bio: p.bio,
             avatar_url: p.avatar_url,
             spotify_user_id: p.spotify_user_id,
+            auth_provider: p.auth_provider,
             is_public: p.is_public,
             share_activity: p.share_activity,
             private_session_active: p.private_session_active,
@@ -51,6 +54,7 @@ impl From<SocialProfileSummary> for FfiSocialProfileSummary {
             follows_you: p.follows_you,
             is_friend: p.is_friend,
             is_self: p.is_self,
+            is_online: p.is_online,
             now_playing_title: p.now_playing_title,
             now_playing_artist: p.now_playing_artist,
             now_playing_track_id: p.now_playing_track_id,
@@ -572,6 +576,8 @@ pub struct FfiSpotifyPublicProfile {
     pub profile_url: String,
     pub is_following: bool,
     pub playlists: Vec<FfiSpotifyPublicPlaylistSummary>,
+    pub matched_ferric_handle: Option<String>,
+    pub matched_ferric_display_name: Option<String>,
 }
 
 impl From<SpotifyPublicProfile> for FfiSpotifyPublicProfile {
@@ -584,6 +590,8 @@ impl From<SpotifyPublicProfile> for FfiSpotifyPublicProfile {
             profile_url: p.profile_url,
             is_following: p.is_following,
             playlists: p.playlists.into_iter().map(Into::into).collect(),
+            matched_ferric_handle: p.matched_ferric_handle,
+            matched_ferric_display_name: p.matched_ferric_display_name,
         }
     }
 }

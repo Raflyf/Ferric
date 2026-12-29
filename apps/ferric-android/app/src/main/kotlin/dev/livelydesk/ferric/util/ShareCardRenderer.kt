@@ -447,6 +447,7 @@ object ShareCardRenderer {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         withContext(Dispatchers.Main) {
+            (context.applicationContext as? dev.livelydesk.ferric.FerricApp)?.suppressNextResumeSplash()
             context.startActivity(chooser)
         }
     }
@@ -765,7 +766,7 @@ object ShareCardRenderer {
                 )
 
                 if (isGlassCard) {
-                    val pad = 120
+                    val pad = 160
                     val localBg = createBitmap(cw + pad * 2, ch + pad * 2, Bitmap.Config.ARGB_8888)
                     val glassBmp = try {
                         val localCanvas = Canvas(localBg)
@@ -802,7 +803,7 @@ object ShareCardRenderer {
                             cornerRadius = corner,
                             glassTintArgb = coverShade.glassTint.toArgb(),
                             sharpDiagonals = false,
-                            blurRadius = if (isFrostedCard) 14 else 4,
+                            blurRadius = if (isFrostedCard) 14 else 2,
                             frosted = isFrostedCard,
                         )
                     } finally {
@@ -3006,7 +3007,7 @@ object ShareCardRenderer {
 
         if (backdropBmp != null && isGlass) {
             val glassCardBmp = if (cardTransformMatrix != null) {
-                val pad = 96
+                val pad = 160
                 val cw = cardRect.width().roundToInt().coerceAtLeast(4)
                 val ch = cardRect.height().roundToInt().coerceAtLeast(4)
                 val localBg = createBitmap(cw + pad * 2, ch + pad * 2, Bitmap.Config.ARGB_8888)
@@ -3039,7 +3040,7 @@ object ShareCardRenderer {
                         cornerRadius = corner,
                         glassTintArgb = shade.glassTint.toArgb(),
                         sharpDiagonals = sharpDiagonals,
-                        blurRadius = if (isFrosted) 14 else 4,
+                        blurRadius = if (isFrosted) 14 else 2,
                         frosted = isFrosted,
                     )
                 } finally {
@@ -3052,7 +3053,7 @@ object ShareCardRenderer {
                     cornerRadius = corner,
                     glassTintArgb = shade.glassTint.toArgb(),
                     sharpDiagonals = sharpDiagonals,
-                    blurRadius = if (isFrosted) 14 else 4,
+                    blurRadius = if (isFrosted) 14 else 2,
                     frosted = isFrosted,
                 )
             }
@@ -3296,13 +3297,13 @@ object ShareCardRenderer {
         val srcH = (cropB - cropT).coerceAtLeast(2)
 
         val rawCrop = Bitmap.createBitmap(backdropBmp, cropL, cropT, srcW, srcH)
-        // Use 0.50x crisp crystal optical blur (radius 3..5 -> ~6dp live preview parity!) for LIQUID_GLASS
-        // so Snell refraction visibly distorts sharp shapes/colors instead of turning into matte frosted blur.
+        // Match Ferric's crystal-clear 1.8-2.0dp live AGSL optical softening (avoid cloudy double-blur
+        // on LIQUID_GLASS while keeping FROSTED richly frosted).
         val blurredCrop = buildVibratedGaussianCrop(
             rawCrop,
-            radius = if (frosted) blurRadius.coerceIn(12, 20) else blurRadius.coerceIn(3, 5),
-            saturation = if (frosted) 1.32f else 1.56f,
-            scale = if (frosted) 0.25f else 0.50f,
+            radius = if (frosted) blurRadius.coerceIn(12, 20) else blurRadius.coerceIn(1, 3),
+            saturation = if (frosted) 1.30f else 1.24f,
+            scale = if (frosted) 0.25f else 0.72f,
         )
         rawCrop.recycle()
 
@@ -3348,30 +3349,31 @@ object ShareCardRenderer {
             return (rr shl 16) or (gg shl 8) or bb
         }
 
-        // 1:1 CPU mirror of FerricLiquidGlass's C3-continuous MaterialGlass / Android Home Pill
-        // Snell refraction shader: crisp thick curved optical bevel bending + chromatic prism edge
-        // + mirrored 45-degree Fresnel catchlight rim, with ZERO inner rectangular box seam.
+        // 1:1 CPU mirror of FerricLiquidGlass's achromatic full-dome + C3-continuous meniscus
+        // Snell refraction shader (REFRACTION_DISPERSION_AGSL): matching live preview & app theme 1:1.
         val minDim = min(cardW.toFloat(), cardH.toFloat())
+        val refRad = max(min(halfW, halfH), 16f)
+        val domeMag = if (frosted) min(refRad * 0.12f, minDim * 0.05f) else min(refRad * 0.24f, minDim * 0.105f)
         val bevelWidth = if (frosted) {
-            (minDim * 0.14f).coerceIn(28f, 76f)
+            (minDim * 0.12f).coerceIn(24f, 72f)
         } else {
-            (minDim * 0.16f).coerceIn(54f, 132f)
+            (minDim * 0.14f).coerceIn(28f, 96f)
         }
         val extrusion = if (frosted) {
-            (bevelWidth * 0.26f).coerceIn(8f, 24f)
+            (bevelWidth * 0.26f).coerceIn(6f, 24f)
         } else {
-            (bevelWidth * 0.34f).coerceIn(14f, 44f)
+            (bevelWidth * 0.42f).coerceIn(8f, 44f)
         }
         val refStrength = if (frosted) {
             (minDim * 0.032f).coerceIn(14f, 32f)
         } else {
-            (minDim * 0.18f).coerceIn(88f, 175f)
+            (minDim * 0.11f).coerceIn(36f, 92f)
         }
-        val abStrength = if (frosted) 2.5f else (minDim * 0.030f).coerceIn(14f, 30f)
-        val rimStr = if (frosted) 0.22f else 0.76f
-        val rimFloor = 0.14f
+        val abStrength = 0f
+        val rimStr = if (frosted) 0.22f else 0.78f
+        val rimFloor = 0.16f
         val eta = 1f / 1.5f
-        val eps = 2.2f
+        val eps = 2.0f
 
         fun sdInside(px: Float, py: Float): Float {
             val qx = abs(px) - innerBoxW
@@ -3410,8 +3412,12 @@ object ShareCardRenderer {
                 val cx = px - halfW
                 val d = sdInside(cx, cy)
 
-                var refX = px + offX
-                var refY = py + offY
+                // Exact same C-infinity isotropic convex full-dome magnification as REFRACTION_DISPERSION_AGSL
+                val uDomX = cx / (refRad * 1.40f)
+                val uDomY = cy / (refRad * 1.40f)
+                val domeDenom = 1f + 0.42f * (uDomX * uDomX + uDomY * uDomY)
+                var refX = px + offX - (uDomX / domeDenom) * domeMag
+                var refY = py + offY - (uDomY / domeDenom) * domeMag
                 var abX = 0f
                 var abY = 0f
                 var rimAdd = 0f

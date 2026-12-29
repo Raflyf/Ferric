@@ -50,6 +50,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -81,6 +82,7 @@ fun ConnectSheet(
     onSetConnectEnabled: (Boolean) -> Unit,
     onSwitchSpeaker: (String) -> Unit,
     onSetVolume: (String, Float) -> Unit,
+    onPreviewVolume: (String, Float) -> Unit = onSetVolume,
     onOpenSystemOutputSwitcher: () -> Unit,
     onLoadQrCode: (Boolean) -> Unit,
     onCopyPairingUri: (String) -> Unit,
@@ -124,10 +126,15 @@ fun ConnectSheet(
 
     var isDraggingVol by remember { mutableStateOf(false) }
     var sliderVol by remember(activeTargetId) { mutableFloatStateOf(remoteVol.coerceIn(0f, 1f)) }
+    var lastVolPushUptimeMs by remember { mutableLongStateOf(0L) }
+    var lastVolCommitUptimeMs by remember { mutableLongStateOf(0L) }
     var showGuestQr by remember { mutableStateOf(false) }
     var manualUri by remember { mutableStateOf("") }
 
     LaunchedEffect(remoteVol, isDraggingVol) {
+        if (isDraggingVol) return@LaunchedEffect
+        val rem = 1_200L - (android.os.SystemClock.uptimeMillis() - lastVolCommitUptimeMs)
+        if (rem > 0L) kotlinx.coroutines.delay(rem)
         if (!isDraggingVol) {
             sliderVol = remoteVol.coerceIn(0f, 1f)
         }
@@ -183,7 +190,7 @@ fun ConnectSheet(
                         onSetConnectEnabled(enabled)
                     },
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = if (palette.isLight) Color.White else Color.Black,
+                        checkedThumbColor = palette.onAccent,
                         checkedTrackColor = palette.accent,
                         uncheckedThumbColor = palette.textSecondary,
                         uncheckedTrackColor = palette.elevated,
@@ -293,9 +300,15 @@ fun ConnectSheet(
                             onValueChange = { nextVol ->
                                 isDraggingVol = true
                                 sliderVol = nextVol
+                                val nowUp = android.os.SystemClock.uptimeMillis()
+                                if (nowUp - lastVolPushUptimeMs >= 20L) {
+                                    lastVolPushUptimeMs = nowUp
+                                    onPreviewVolume(activeTargetId, nextVol)
+                                }
                             },
                             onValueChangeFinished = {
                                 isDraggingVol = false
+                                lastVolCommitUptimeMs = android.os.SystemClock.uptimeMillis()
                                 onSetVolume(activeTargetId, sliderVol)
                             },
                             valueRange = 0f..1f,

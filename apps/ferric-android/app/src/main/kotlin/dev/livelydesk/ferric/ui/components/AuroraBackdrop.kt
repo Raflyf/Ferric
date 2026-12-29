@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.request.transformations
 import coil3.size.Precision
 import java.io.File
 import androidx.lifecycle.Lifecycle
@@ -205,11 +206,27 @@ fun FerricCustomPhotoBackdrop(
     val context = LocalContext.current
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
     var imgAspect by remember(imagePath) { mutableFloatStateOf(0f) }
-    val request = remember(context, imagePath) {
+    val legacyBlurStep = if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S && blur > 0.02f) {
+        (blur * 6f).toInt().coerceIn(1, 6)
+    } else {
+        0
+    }
+    val request = remember(context, imagePath, legacyBlurStep) {
         ImageRequest.Builder(context)
             .data(File(imagePath))
             .size(coil3.size.Size(1440, 2560))
             .precision(Precision.INEXACT)
+            .apply {
+                if (legacyBlurStep > 0) {
+                    transformations(
+                        dev.livelydesk.ferric.ui.theme.LegacyBlurTransformation(
+                            radius = (legacyBlurStep * 3).coerceIn(3, 18),
+                            saturation = 1.0f,
+                            maxDim = 540,
+                        ),
+                    )
+                }
+            }
             .build()
     }
     val zoom = scale.coerceIn(0.5f, 3.0f)

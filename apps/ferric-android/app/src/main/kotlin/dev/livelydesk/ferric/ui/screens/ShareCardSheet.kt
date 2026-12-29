@@ -1067,11 +1067,11 @@ fun ShareCardSheet(
                                                 )
                                                 .ferricLiquidGlass(
                                                     cornerRadius = cardCorner,
-                                                    blurRadius = 6.dp,
-                                                    refractionHeight = 26.dp,
-                                                    refractionAmount = 22.dp,
-                                                    chromaticDispersion = 0.85f,
-                                                    saturation = 1.56f,
+                                                    blurRadius = 2.dp,
+                                                    refractionHeight = 20.dp,
+                                                    refractionAmount = 18.dp,
+                                                    chromaticDispersion = 0f,
+                                                    saturation = 1.24f,
                                                     anchorAlphaOverride = 0.08f,
                                                     alwaysGlass = true,
                                                     tier = GlassTier.HERO_LENS,
@@ -1464,6 +1464,7 @@ fun ShareCardSheet(
                                         label = if (customBackgroundUri != null) "Gallery Photo" else "Custom BG",
                                         selected = customBackgroundUri != null,
                                         onClick = {
+                                            (context.applicationContext as? dev.livelydesk.ferric.FerricApp)?.suppressNextResumeSplash()
                                             galleryBgPicker.launch(
                                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                                             )

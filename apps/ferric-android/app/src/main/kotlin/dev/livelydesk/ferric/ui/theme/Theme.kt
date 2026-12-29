@@ -80,10 +80,11 @@ data class FerricVisualPalette(
         get() = if (accent.luminance() > 0.179f) Color.Black else Color.White
 }
 
-val FerricEaseOut = CubicBezierEasing(0.16f, 1.0f, 0.30f, 1.0f)
-const val FERRIC_MOTION_MS = 380
-const val FERRIC_PAGE_MS = 420
-const val FERRIC_SHEET_MS = 440
+val FerricEaseOut = CubicBezierEasing(0.25f, 0.80f, 0.25f, 1.0f)
+val FerricPageEasing = CubicBezierEasing(0.30f, 0.05f, 0.18f, 1.0f)
+const val FERRIC_MOTION_MS = 400
+const val FERRIC_PAGE_MS = 440
+const val FERRIC_SHEET_MS = 480
 val FerricSheetSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 260f)
 val FerricDockSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 240f)
 val FerricTapSpring = spring<Float>(dampingRatio = 0.62f, stiffness = 340f)
@@ -159,6 +160,7 @@ private fun variableFontFamily(resId: Int, maxWeight: Int = 900): FontFamily = F
 private object VariableFontApi29Bridge {
     private val cache = HashMap<Long, FontFamily>()
 
+    @androidx.annotation.DoNotInline
     fun heavyFontFamily(context: Context, resId: Int, weight: Int): FontFamily {
         val key = (resId.toLong() shl 16) or weight.toLong()
         cache[key]?.let { return it }

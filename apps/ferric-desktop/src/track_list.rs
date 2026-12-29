@@ -496,16 +496,29 @@ live_design! {
                     instance hover: 0.0
                     instance down: 0.0
                     uniform light_mode: 0.0
+                    uniform acrylic_on: 0.0
                     fn pixel(self) -> vec4 {
                         let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                         let inset = 0.5;
-                        sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, 6.0);
+                        let is_glass = step(0.5, self.acrylic_on);
+                        let rad = mix(6.0, 12.0, step(1.4, self.acrylic_on));
+                        sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, rad);
                         let dark_bg = mix(mix(#181A22, #252836, self.hover), #2D3042, self.down);
                         let light_bg = mix(mix(#E7E0D1, #DDD5C4, self.hover), #CFC6B2, self.down);
+                        let glass_bg = mix(
+                            vec4(1.0, 1.0, 1.0, 0.08 + 0.08 * self.hover + 0.05 * self.down),
+                            vec4(1.0, 1.0, 1.0, 0.52 + 0.14 * self.hover),
+                            self.light_mode
+                        );
                         let dark_b = mix(#2A2C38, #444861, self.hover);
                         let light_b = mix(vec4(0.08, 0.09, 0.14, 0.18), vec4(0.08, 0.09, 0.14, 0.30), self.hover);
-                        sdf.fill_keep(mix(dark_bg, light_bg, self.light_mode));
-                        sdf.stroke(mix(dark_b, light_b, self.light_mode), 1.0);
+                        let glass_b = mix(
+                            vec4(1.0, 1.0, 1.0, 0.20 + 0.16 * self.hover),
+                            vec4(0.10, 0.11, 0.16, 0.16 + 0.12 * self.hover),
+                            self.light_mode
+                        );
+                        sdf.fill_keep(mix(mix(dark_bg, light_bg, self.light_mode), glass_bg, is_glass));
+                        sdf.stroke(mix(mix(dark_b, light_b, self.light_mode), glass_b, is_glass), 1.0);
                         return sdf.result;
                     }
                 }
@@ -540,16 +553,29 @@ live_design! {
                     instance hover: 0.0
                     instance down: 0.0
                     uniform light_mode: 0.0
+                    uniform acrylic_on: 0.0
                     fn pixel(self) -> vec4 {
                         let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                         let inset = 0.5;
-                        sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, 6.0);
+                        let is_glass = step(0.5, self.acrylic_on);
+                        let rad = mix(6.0, 12.0, step(1.4, self.acrylic_on));
+                        sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, rad);
                         let dark_bg = mix(mix(#181A22, #252836, self.hover), #2D3042, self.down);
                         let light_bg = mix(mix(#E7E0D1, #DDD5C4, self.hover), #CFC6B2, self.down);
+                        let glass_bg = mix(
+                            vec4(1.0, 1.0, 1.0, 0.08 + 0.08 * self.hover + 0.05 * self.down),
+                            vec4(1.0, 1.0, 1.0, 0.52 + 0.14 * self.hover),
+                            self.light_mode
+                        );
                         let dark_b = mix(#2A2C38, #444861, self.hover);
                         let light_b = mix(vec4(0.08, 0.09, 0.14, 0.18), vec4(0.08, 0.09, 0.14, 0.30), self.hover);
-                        sdf.fill_keep(mix(dark_bg, light_bg, self.light_mode));
-                        sdf.stroke(mix(dark_b, light_b, self.light_mode), 1.0);
+                        let glass_b = mix(
+                            vec4(1.0, 1.0, 1.0, 0.20 + 0.16 * self.hover),
+                            vec4(0.10, 0.11, 0.16, 0.16 + 0.12 * self.hover),
+                            self.light_mode
+                        );
+                        sdf.fill_keep(mix(mix(dark_bg, light_bg, self.light_mode), glass_bg, is_glass));
+                        sdf.stroke(mix(mix(dark_b, light_b, self.light_mode), glass_b, is_glass), 1.0);
                         return sdf.result;
                     }
                 }
@@ -584,16 +610,25 @@ live_design! {
                     instance hover: 0.0
                     instance down: 0.0
                     uniform light_mode: 0.0
+                    uniform acrylic_on: 0.0
                     fn pixel(self) -> vec4 {
                         let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                         let inset = 0.5;
-                        sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, 6.0);
+                        let is_glass = step(0.5, self.acrylic_on);
+                        let rad = mix(6.0, 12.0, step(1.4, self.acrylic_on));
+                        sdf.box(inset, inset, self.rect_size.x - inset * 2.0, self.rect_size.y - inset * 2.0, rad);
                         let dark_bg = mix(mix(#241710, #382216, self.hover), #472A1B, self.down);
                         let light_bg = mix(mix(#F3DFD3, #ECCFBE, self.hover), #E4BEA9, self.down);
+                        let glass_bg = mix(
+                            vec4(0.91, 0.42, 0.17, 0.18 + 0.10 * self.hover + 0.06 * self.down),
+                            vec4(0.91, 0.42, 0.17, 0.16 + 0.10 * self.hover),
+                            self.light_mode
+                        );
                         let dark_b = mix(#6E3920, #B85A2C, self.hover);
                         let light_b = mix(#C67B52, #B35526, self.hover);
-                        sdf.fill_keep(mix(dark_bg, light_bg, self.light_mode));
-                        sdf.stroke(mix(dark_b, light_b, self.light_mode), 1.0);
+                        let glass_b = vec4(0.91, 0.42, 0.17, 0.42 + 0.20 * self.hover);
+                        sdf.fill_keep(mix(mix(dark_bg, light_bg, self.light_mode), glass_bg, is_glass));
+                        sdf.stroke(mix(mix(dark_b, light_b, self.light_mode), glass_b, is_glass), 1.0);
                         return sdf.result;
                     }
                 }
@@ -909,7 +944,7 @@ impl Widget for TrackList {
                                 empty.button(btn_id).apply_over(
                                     cx,
                                     live! {
-                                        draw_bg: { light_mode: (light_mode) }
+                                        draw_bg: { light_mode: (light_mode), acrylic_on: (acrylic_on) }
                                         draw_text: {
                                             color: (btn_text_col),
                                             color_hover: (btn_hover_col),
@@ -933,7 +968,7 @@ impl Widget for TrackList {
                             empty.button(id!(empty_demo_btn)).apply_over(
                                 cx,
                                 live! {
-                                    draw_bg: { light_mode: (light_mode) }
+                                    draw_bg: { light_mode: (light_mode), acrylic_on: (acrylic_on) }
                                     draw_text: {
                                         color: (demo_txt),
                                         color_hover: (btn_hover_col),

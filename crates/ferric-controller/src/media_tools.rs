@@ -428,14 +428,16 @@ impl FerricController {
     }
 
     pub fn export_theme_json(&self) -> ControllerResult<String> {
-        let theme = self.get_theme();
+        let mut theme = self.get_theme().sanitized();
+        theme.custom_bg_image_path = None;
         serde_json::to_string_pretty(&theme).map_err(|e| ControllerError::State(e.to_string()))
     }
 
     pub fn import_theme_json(&self, raw_json: &str) -> ControllerResult<ThemeConfig> {
         let parsed: ThemeConfig = serde_json::from_str(raw_json)
             .map_err(|e| ControllerError::State(format!("Invalid .ferric-theme.json: {e}")))?;
-        let sanitized = parsed.sanitized();
+        let mut sanitized = parsed.sanitized();
+        sanitized.custom_bg_image_path = None;
         self.set_theme(sanitized.clone())?;
         self.sink
             .on_toast(format!("Imported theme \"{}\"", sanitized.name));

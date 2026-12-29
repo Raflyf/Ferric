@@ -332,6 +332,8 @@ fun LegacyStaticBackdropBlurEffect(
                 if (blurred != null) {
                     backdrop.legacyBlurredBitmap = blurred
                     backdrop.legacyBlurredVersion = targetVersion
+                    backdrop.staticShaderRevision++
+                    backdrop.notifyObservers(scheduleDeferred = true)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -474,6 +476,7 @@ fun StaticLiquidGlassShaderEffect(
                     backdrop.staticShaderSize = targetSize
                     backdrop.staticBlurredShader = shader
                     backdrop.staticShaderVersion = targetVersion
+                    backdrop.staticShaderRevision++
                     backdrop.notifyObservers(scheduleDeferred = true)
                 }
             } catch (e: CancellationException) {

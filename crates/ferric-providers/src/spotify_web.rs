@@ -42,6 +42,12 @@ const HASH_FETCH_PLAYLIST: &str =
     "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf";
 const HASH_HOME: &str = "5fb7da7a03ee2776c0670856609cb85a189a3cecc36cc160b91cde79063b9cf1";
 const HASH_SEARCH_USERS: &str = "8f358dd82e62f61dd4ceaa9f8cd0889e644c9b707f1b724fbfb356a757cb7e5a";
+const HASH_ASSISTED_CURATION_SEARCH: &str =
+    "f78953bf9207d73493c27284103f5aeb6e728876d5793851bf79bc706127ff70";
+const HASH_SEARCH_SUGGESTIONS: &str =
+    "384b40abf8539c17d0627bc004f87b92b98bead65ff7173f68895633c66b1c06";
+const HASH_ADD_TO_PLAYLIST: &str =
+    "b907ad6b088d5bf7680fa81198996d58398c2d55dfcdf59fcc959e0be98a418a";
 
 /// A personalized Recommended Station returned directly by Spotify's Pathfinder `home` query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +335,9 @@ fn refresh_hashes_from_web_bundle(agent: &ureq::Agent) -> Option<HashMap<String,
         "fetchPlaylist",
         "home",
         "searchUsers",
+        "assistedCurationSearch",
+        "searchSuggestions",
+        "addToPlaylist",
     ] {
         if let Some(hash) = extract_operation_hash_from_bundle(&js, op) {
             refreshed.insert(op.to_string(), hash);
@@ -362,6 +371,8 @@ fn refresh_hashes_from_web_bundle(agent: &ureq::Agent) -> Option<HashMap<String,
 struct WebTokenResponse {
     #[serde(rename = "accessToken")]
     access_token: Option<String>,
+    #[serde(rename = "accessTokenExpirationTimestampMs", default)]
+    access_token_expiration_ms: Option<i64>,
     #[serde(rename = "isAnonymous", default)]
     is_anonymous: bool,
 }
@@ -383,11 +394,8 @@ pub fn extract_sp_dc(cookie_header: &str) -> Option<String> {
     None
 }
 
-/// Parse the token JSON captured from the signed-in web player.
-///
-/// WebView2's `ExecuteScript` returns the result JSON-encoded, so the payload may arrive as a
-/// quoted, escaped string rather than raw JSON.
-pub fn parse_web_token_json(raw: &str) -> ProviderResult<String> {
+/// Parse the token JSON captured from the signed-in web player, returning `(access_token, expires_at_ms)`.
+pub fn parse_web_token_with_expiry(raw: &str) -> ProviderResult<(String, i64)> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(ProviderError::Http(
@@ -415,11 +423,21 @@ pub fn parse_web_token_json(raw: &str) -> ProviderResult<String> {
         ));
     }
     match parsed.access_token {
-        Some(token) if !token.trim().is_empty() => Ok(token),
+        Some(token) if !token.trim().is_empty() => {
+            Ok((token, parsed.access_token_expiration_ms.unwrap_or(0)))
+        }
         _ => Err(ProviderError::Http(
             "Spotify token response had no access token".to_string(),
         )),
     }
+}
+
+/// Parse the token JSON captured from the signed-in web player.
+///
+/// WebView2's `ExecuteScript` returns the result JSON-encoded, so the payload may arrive as a
+/// quoted, escaped string rather than raw JSON.
+pub fn parse_web_token_json(raw: &str) -> ProviderResult<String> {
+    parse_web_token_with_expiry(raw).map(|(token, _)| token)
 }
 
 fn pathfinder_agent() -> ureq::Agent {
@@ -2973,7 +2991,7 @@ pub fn clean_spotify_playlist_id(raw: &str) -> Option<&str> {
     Some(candidate)
 }
 
-fn clean_spotify_track_uri(raw: &str) -> Option<String> {
+pub fn clean_spotify_track_uri(raw: &str) -> Option<String> {
     let stripped = raw
         .trim()
         .strip_prefix("spotify:track:")
@@ -3096,7 +3114,11 @@ fn spotify_rest_json(
             return Err(SpotifyWebSyncError::AuthExpired);
         }
         if status == 429 {
-            note_spotify_rest_429_secs(retry_after_secs.unwrap_or(90));
+            let wait_secs = retry_after_secs.unwrap_or(90).clamp(15, 300);
+            note_spotify_rest_429_secs(wait_secs);
+            return Err(SpotifyWebSyncError::FallbackToRest(format!(
+                "Spotify rate-limited (HTTP 429, retry in ~{wait_secs}s)"
+            )));
         }
         if status == 403 && attempt == 0 {
             invalidate_cached_client_token();
@@ -3137,7 +3159,478 @@ fn percent_encode_query(s: &str) -> String {
     out
 }
 
+fn spclient_playlist_post_json(
+    agent: &ureq::Agent,
+    access_token: &str,
+    client_token: &mut String,
+    path_and_query: &str,
+    body: &Value,
+) -> Result<Value, SpotifyWebSyncError> {
+    let payload = body.to_string();
+    let mut last_err = "Spotify spclient playlist request failed".to_string();
+    for host in [
+        "https://spclient.wg.spotify.com",
+        "https://guc-spclient.spotify.com",
+    ] {
+        let url = format!("{host}/playlist/v2{path_and_query}");
+        for attempt in 0..2 {
+            let mut req = agent
+                .post(&url)
+                .header("Authorization", &format!("Bearer {access_token}"))
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json;charset=UTF-8")
+                .header("Origin", "https://open.spotify.com")
+                .header("Referer", "https://open.spotify.com/")
+                .header("app-platform", "WebPlayer")
+                .header("spotify-app-version", SPOTIFY_WEB_CLIENT_VERSION)
+                .header("User-Agent", SPOTIFY_WEB_UA);
+            if !client_token.is_empty() {
+                req = req.header("client-token", client_token.as_str());
+            }
+            let resp = match req.send(payload.as_bytes()) {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("spclient net: {e}");
+                    break;
+                }
+            };
+            let status = resp.status().as_u16();
+            let bytes = resp
+                .into_body()
+                .into_with_config()
+                .limit(2 * 1024 * 1024)
+                .read_to_vec()
+                .unwrap_or_default();
+            if status == 401 {
+                return Err(SpotifyWebSyncError::AuthExpired);
+            }
+            if status == 403 && attempt == 0 {
+                invalidate_cached_client_token();
+                if let Ok(fresh) = fetch_client_token(agent) {
+                    *client_token = fresh;
+                    continue;
+                }
+            }
+            if (200..300).contains(&status) {
+                if bytes.is_empty() {
+                    return Ok(Value::Null);
+                }
+                return Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null));
+            }
+            let snippet: String = String::from_utf8_lossy(&bytes).chars().take(140).collect();
+            last_err = format!("spclient HTTP {status}: {snippet}");
+            break;
+        }
+    }
+    Err(SpotifyWebSyncError::FallbackToRest(last_err))
+}
+
+fn fetch_spotify_username_pathfinder(
+    agent: &ureq::Agent,
+    access_token: &str,
+    client_token: &mut String,
+) -> Result<Option<String>, SpotifyWebSyncError> {
+    let val = call_pathfinder(
+        agent,
+        access_token,
+        client_token,
+        "profileAttributes",
+        HASH_PROFILE_ATTRIBUTES,
+        json!({}),
+    )?;
+    let prof = val.pointer("/data/me/profile");
+    if let Some(u) = prof
+        .and_then(|p| p.get("username"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(u.to_string()));
+    }
+    if let Some(uri) = prof
+        .and_then(|p| p.get("uri"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        && let Some(uid) = uri.strip_prefix("spotify:user:")
+        && !uid.trim().is_empty()
+    {
+        return Ok(Some(uid.trim().to_string()));
+    }
+    Ok(None)
+}
+
+fn extract_track_uri_from_pathfinder_node(node: &Value) -> Option<String> {
+    for ptr in [
+        "/item/data/uri",
+        "/item/data/trackUnion/uri",
+        "/data/uri",
+        "/uri",
+    ] {
+        if let Some(uri) = node
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .and_then(clean_spotify_track_uri)
+        {
+            return Some(uri);
+        }
+    }
+    None
+}
+
+fn pathfinder_has_errors(val: &Value) -> Option<String> {
+    let errors = val.get("errors").and_then(Value::as_array)?;
+    if errors.is_empty() {
+        return None;
+    }
+    let msg = errors[0]
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("GraphQL error");
+    Some(msg.to_string())
+}
+
+fn search_spotify_track_uri_pathfinder(
+    agent: &ureq::Agent,
+    access_token: &str,
+    client_token: &mut String,
+    query: &str,
+) -> Result<Option<String>, SpotifyWebSyncError> {
+    let mut had_valid_search_response = false;
+    let mut last_err: Option<String> = None;
+
+    let val = call_pathfinder(
+        agent,
+        access_token,
+        client_token,
+        "assistedCurationSearch",
+        HASH_ASSISTED_CURATION_SEARCH,
+        json!({
+            "term": query,
+            "limit": 5,
+            "numberOfTopResults": 5
+        }),
+    );
+    match val {
+        Ok(val) => {
+            if let Some(items) = val
+                .pointer("/data/searchV2/tracksV2/items")
+                .and_then(Value::as_array)
+            {
+                for it in items {
+                    if let Some(uri) = extract_track_uri_from_pathfinder_node(it) {
+                        return Ok(Some(uri));
+                    }
+                }
+            }
+            if let Some(items) = val
+                .pointer("/data/searchV2/topResultsV2/itemsV2")
+                .and_then(Value::as_array)
+            {
+                for it in items {
+                    if let Some(uri) = extract_track_uri_from_pathfinder_node(it) {
+                        return Ok(Some(uri));
+                    }
+                }
+            }
+            if let Some(err) = pathfinder_has_errors(&val) {
+                last_err = Some(format!("assistedCurationSearch: {err}"));
+            } else if val.pointer("/data/searchV2").is_some_and(|v| !v.is_null()) {
+                had_valid_search_response = true;
+            } else {
+                last_err = Some("assistedCurationSearch missing searchV2".to_string());
+            }
+        }
+        Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+        Err(SpotifyWebSyncError::FallbackToRest(err)) => {
+            last_err = Some(err);
+        }
+    }
+
+    // Secondary Pathfinder fallback (immune to public REST 429s)
+    match call_pathfinder(
+        agent,
+        access_token,
+        client_token,
+        "searchSuggestions",
+        HASH_SEARCH_SUGGESTIONS,
+        json!({
+            "searchTerm": query,
+            "limit": 5,
+            "numberOfTopResults": 5,
+            "includeAudiobooks": false,
+            "includeArtistHasConcertsField": false,
+            "includePreReleases": false,
+            "includeAuthors": false
+        }),
+    ) {
+        Ok(sugg) => {
+            for arr_ptr in [
+                "/data/searchV2/tracksV2/items",
+                "/data/searchV2/topResultsV2/itemsV2",
+                "/data/searchV2/suggestions/items",
+            ] {
+                if let Some(items) = sugg.pointer(arr_ptr).and_then(Value::as_array) {
+                    for it in items {
+                        if let Some(uri) = extract_track_uri_from_pathfinder_node(it) {
+                            return Ok(Some(uri));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = pathfinder_has_errors(&sugg) {
+                last_err = Some(format!("searchSuggestions: {err}"));
+            } else if sugg.pointer("/data/searchV2").is_some_and(|v| !v.is_null()) {
+                had_valid_search_response = true;
+            } else {
+                last_err = Some("searchSuggestions missing searchV2".to_string());
+            }
+        }
+        Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+        Err(SpotifyWebSyncError::FallbackToRest(err)) => {
+            last_err = Some(err);
+        }
+    }
+
+    if had_valid_search_response {
+        Ok(None)
+    } else {
+        Err(SpotifyWebSyncError::FallbackToRest(
+            last_err.unwrap_or_else(|| "Pathfinder track search unavailable".to_string()),
+        ))
+    }
+}
+
+fn add_tracks_chunk_pathfinder(
+    agent: &ureq::Agent,
+    access_token: &str,
+    client_token: &mut String,
+    playlist_uri: &str,
+    chunk: &[String],
+) -> Result<(), SpotifyWebSyncError> {
+    let val = call_pathfinder(
+        agent,
+        access_token,
+        client_token,
+        "addToPlaylist",
+        HASH_ADD_TO_PLAYLIST,
+        json!({
+            "playlistUri": playlist_uri,
+            "playlistItemUris": chunk,
+            "newPosition": {
+                "moveType": "BOTTOM_OF_PLAYLIST",
+                "fromUid": Value::Null
+            },
+            "interactionId": Value::Null
+        }),
+    )?;
+    if let Some(err) = pathfinder_has_errors(&val) {
+        return Err(SpotifyWebSyncError::FallbackToRest(format!(
+            "addToPlaylist: {err}"
+        )));
+    }
+    let Some(add_res) = val.pointer("/data/addItemsToPlaylist") else {
+        return Err(SpotifyWebSyncError::FallbackToRest(
+            "addToPlaylist returned missing data payload".to_string(),
+        ));
+    };
+    if add_res.is_null() {
+        return Err(SpotifyWebSyncError::FallbackToRest(
+            "addToPlaylist returned null payload".to_string(),
+        ));
+    }
+    if add_res
+        .get("__typename")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.contains("Error"))
+    {
+        return Err(SpotifyWebSyncError::FallbackToRest(
+            "addToPlaylist returned GraphQL error type".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Append validated Spotify track URIs per 100-item chunk, preferring Pathfinder `addToPlaylist`
+/// and falling back to public REST strictly for failed chunks (never duplicating prior chunks).
+fn add_tracks_to_spotify_playlist_chunked(
+    agent: &ureq::Agent,
+    access_token: &str,
+    client_token: &mut String,
+    pid: &str,
+    clean_uris: &[String],
+) -> Result<(), SpotifyWebSyncError> {
+    if clean_uris.is_empty() {
+        return Ok(());
+    }
+    let playlist_uri = format!("spotify:playlist:{pid}");
+    let rest_url = format!("https://api.spotify.com/v1/playlists/{pid}/tracks");
+    for chunk in clean_uris.chunks(100) {
+        match add_tracks_chunk_pathfinder(agent, access_token, client_token, &playlist_uri, chunk) {
+            Ok(()) => continue,
+            Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+            Err(SpotifyWebSyncError::FallbackToRest(pf_err)) => {
+                if let Some(rem) = spotify_rest_429_remaining_secs() {
+                    return Err(SpotifyWebSyncError::FallbackToRest(format!(
+                        "{pf_err}; REST cooldown ~{rem}s"
+                    )));
+                }
+                let body = json!({ "uris": chunk });
+                let _ = spotify_rest_json(
+                    agent,
+                    "POST",
+                    &rest_url,
+                    access_token,
+                    client_token,
+                    Some(&body),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+enum SpclientCreateError {
+    PreCreate(SpotifyWebSyncError),
+    PostCreate {
+        pid: String,
+        err: SpotifyWebSyncError,
+    },
+}
+
+fn create_spotify_playlist_spclient(
+    agent: &ureq::Agent,
+    access_token: &str,
+    client_token: &mut String,
+    clean_name: &str,
+    description: &str,
+    clean_uris: &[String],
+) -> Result<String, SpclientCreateError> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+        .to_string();
+    // Exact Spotify Web Player `n6.toJSON(delta)` wire format:
+    // - Top-level object has ONLY `ops` (NO `info`; strict protobuf-JSON rejects unknown fields)
+    // - Omit empty repeated fields (`noValue`, `formatAttributes`, `pictureSize`, `availableSignals`)
+    let mut values = serde_json::Map::new();
+    values.insert("name".to_string(), json!(clean_name));
+    if !description.trim().is_empty() {
+        values.insert("description".to_string(), json!(description.trim()));
+    }
+
+    let mut ops = vec![json!({
+        "kind": "UPDATE_LIST_ATTRIBUTES",
+        "updateListAttributes": {
+            "newAttributes": {
+                "values": Value::Object(values)
+            }
+        }
+    })];
+    let initial_chunk = &clean_uris[..clean_uris.len().min(100)];
+    if !initial_chunk.is_empty() {
+        let items: Vec<Value> = initial_chunk
+            .iter()
+            .map(|uri| {
+                json!({
+                    "uri": uri,
+                    "attributes": {
+                        "timestamp": now_ms
+                    }
+                })
+            })
+            .collect();
+        ops.push(json!({
+            "kind": "ADD",
+            "add": {
+                "addLast": true,
+                "items": items
+            }
+        }));
+    }
+
+    let create_req = json!({ "ops": ops });
+    let created = match spclient_playlist_post_json(
+        agent,
+        access_token,
+        client_token,
+        "/playlist?base-permission=BLOCKED",
+        &create_req,
+    ) {
+        Ok(v) => v,
+        Err(SpotifyWebSyncError::AuthExpired) => {
+            return Err(SpclientCreateError::PreCreate(
+                SpotifyWebSyncError::AuthExpired,
+            ));
+        }
+        Err(_) => {
+            spclient_playlist_post_json(agent, access_token, client_token, "/playlist", &create_req)
+                .map_err(SpclientCreateError::PreCreate)?
+        }
+    };
+    let raw_uri = created
+        .get("uri")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let pid = clean_spotify_playlist_id(raw_uri)
+        .ok_or_else(|| {
+            SpclientCreateError::PreCreate(SpotifyWebSyncError::FallbackToRest(
+                "spclient playlist URI missing".to_string(),
+            ))
+        })?
+        .to_string();
+    let canonical_uri = format!("spotify:playlist:{pid}");
+
+    // File the new playlist into the signed-in user's rootlist using exact `ad.toJSON` schema
+    // so it appears immediately across Spotify Desktop, Web Player, and Ferric mobile/desktop.
+    // Propagate errors fail-closed so an unfiled orphan playlist never replaces the local copy.
+    let username = fetch_spotify_username_pathfinder(agent, access_token, client_token)
+        .map_err(SpclientCreateError::PreCreate)?
+        .filter(|u| !u.trim().is_empty())
+        .ok_or_else(|| {
+            SpclientCreateError::PreCreate(SpotifyWebSyncError::FallbackToRest(
+                "Spotify username unavailable for rootlist filing".to_string(),
+            ))
+        })?;
+    let rootlist_body = json!({
+        "deltas": [{
+            "ops": [{
+                "kind": "ADD",
+                "add": {
+                    "addFirst": true,
+                    "items": [{
+                        "uri": canonical_uri,
+                        "attributes": {
+                            "timestamp": now_ms
+                        }
+                    }]
+                }
+            }],
+            "info": { "source": { "client": "WEBPLAYER" } }
+        }]
+    });
+    let path = format!("/user/{}/rootlist/changes", percent_encode_query(&username));
+    let _ = spclient_playlist_post_json(agent, access_token, client_token, &path, &rootlist_body)
+        .map_err(SpclientCreateError::PreCreate)?;
+
+    if clean_uris.len() > 100
+        && let Err(err) = add_tracks_to_spotify_playlist_chunked(
+            agent,
+            access_token,
+            client_token,
+            &pid,
+            &clean_uris[100..],
+        )
+    {
+        return Err(SpclientCreateError::PostCreate { pid, err });
+    }
+    Ok(canonical_uri)
+}
+
 /// Resolve a Spotify track URI (`spotify:track:<id>`) for a non-Spotify song by title + artist.
+/// Prefers Spotify Web Player's Pathfinder `assistedCurationSearch` (immune to public REST 429s)
+/// and falls back to `api.spotify.com/v1/search` only when Pathfinder is unavailable.
 pub fn search_spotify_track_uri(
     access_token: &str,
     title: &str,
@@ -3153,6 +3646,16 @@ pub fn search_spotify_track_uri(
     }
     let agent = pathfinder_agent();
     let mut client_token = fetch_client_token(&agent)?;
+    match search_spotify_track_uri_pathfinder(&agent, access_token, &mut client_token, &q_raw) {
+        Ok(uri) => return Ok(uri),
+        Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+        Err(_) => {}
+    }
+    if let Some(rem) = spotify_rest_429_remaining_secs() {
+        return Err(SpotifyWebSyncError::FallbackToRest(format!(
+            "Spotify rate-limited (HTTP 429, retry in ~{rem}s)"
+        )));
+    }
     let url = format!(
         "https://api.spotify.com/v1/search?q={}&type=track&limit=1",
         percent_encode_query(&q_raw)
@@ -3167,6 +3670,8 @@ pub fn search_spotify_track_uri(
 
 /// Create a new private playlist on the signed-in Spotify account and populate any track URIs.
 /// Returns the canonical Ferric playlist ID (`spotify:playlist:<id>`).
+/// Uses Spotify Web Player's native `spclient` `/playlist/v2` + `rootlist/changes` first so web
+/// sessions never get blocked by public REST API `HTTP 429` limits.
 pub fn create_spotify_playlist(
     access_token: &str,
     name: &str,
@@ -3179,8 +3684,50 @@ pub fn create_spotify_playlist(
             "Playlist name cannot be empty".to_string(),
         ));
     }
+    let clean_uris: Vec<String> = track_uris
+        .iter()
+        .filter_map(|u| clean_spotify_track_uri(u))
+        .collect();
     let agent = pathfinder_agent();
     let mut client_token = fetch_client_token(&agent)?;
+
+    let spclient_err = match create_spotify_playlist_spclient(
+        &agent,
+        access_token,
+        &mut client_token,
+        clean_name,
+        description,
+        &clean_uris,
+    ) {
+        Ok(uri) => return Ok(uri),
+        Err(SpclientCreateError::PreCreate(SpotifyWebSyncError::AuthExpired)) => {
+            return Err(SpotifyWebSyncError::AuthExpired);
+        }
+        Err(SpclientCreateError::PreCreate(SpotifyWebSyncError::FallbackToRest(err))) => Some(err),
+        Err(SpclientCreateError::PostCreate { pid, err }) => {
+            // Playlist was already created & filed; never fall through to REST POST (which would
+            // spawn a duplicate playlist). Best-effort unfollow to avoid stranding a partial copy.
+            if spotify_rest_429_remaining_secs().is_none() {
+                let unfollow_url = format!("https://api.spotify.com/v1/playlists/{pid}/followers");
+                let _ = spotify_rest_json(
+                    &agent,
+                    "DELETE",
+                    &unfollow_url,
+                    access_token,
+                    &mut client_token,
+                    None,
+                );
+            }
+            return Err(err);
+        }
+    };
+
+    if let Some(rem) = spotify_rest_429_remaining_secs() {
+        let detail = spclient_err
+            .map(|e| format!("{e}; REST cooldown ~{rem}s"))
+            .unwrap_or_else(|| format!("Spotify rate-limited (HTTP 429, retry in ~{rem}s)"));
+        return Err(SpotifyWebSyncError::FallbackToRest(detail));
+    }
     let body = json!({
         "name": clean_name,
         "description": description.trim(),
@@ -3197,6 +3744,11 @@ pub fn create_spotify_playlist(
     ) {
         Ok(v) => v,
         Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+        Err(SpotifyWebSyncError::FallbackToRest(err))
+            if is_spotify_rest_in_429_cooldown() || err.contains("429") =>
+        {
+            return Err(SpotifyWebSyncError::FallbackToRest(err));
+        }
         Err(_) => {
             let me = spotify_rest_json(
                 &agent,
@@ -3238,27 +3790,34 @@ pub fn create_spotify_playlist(
         })?
         .to_string();
 
-    let clean_uris: Vec<String> = track_uris
-        .iter()
-        .filter_map(|u| clean_spotify_track_uri(u))
-        .collect();
-    for chunk in clean_uris.chunks(100) {
-        let add_url = format!("https://api.spotify.com/v1/playlists/{pid}/tracks");
-        let add_body = json!({ "uris": chunk });
-        let _ = spotify_rest_json(
+    if !clean_uris.is_empty()
+        && let Err(err) = add_tracks_to_spotify_playlist_chunked(
             &agent,
-            "POST",
-            &add_url,
             access_token,
             &mut client_token,
-            Some(&add_body),
-        )?;
+            &pid,
+            &clean_uris,
+        )
+    {
+        if spotify_rest_429_remaining_secs().is_none() {
+            let unfollow_url = format!("https://api.spotify.com/v1/playlists/{pid}/followers");
+            let _ = spotify_rest_json(
+                &agent,
+                "DELETE",
+                &unfollow_url,
+                access_token,
+                &mut client_token,
+                None,
+            );
+        }
+        return Err(err);
     }
 
     Ok(format!("spotify:playlist:{pid}"))
 }
 
 /// Append validated Spotify track URIs to an existing playlist on the user's Spotify account.
+/// Uses Pathfinder `addToPlaylist` first per 100-item chunk to avoid public REST `HTTP 429` limits.
 pub fn add_tracks_to_spotify_playlist(
     access_token: &str,
     playlist_id: &str,
@@ -3276,19 +3835,13 @@ pub fn add_tracks_to_spotify_playlist(
     }
     let agent = pathfinder_agent();
     let mut client_token = fetch_client_token(&agent)?;
-    let url = format!("https://api.spotify.com/v1/playlists/{pid}/tracks");
-    for chunk in clean_uris.chunks(100) {
-        let body = json!({ "uris": chunk });
-        let _ = spotify_rest_json(
-            &agent,
-            "POST",
-            &url,
-            access_token,
-            &mut client_token,
-            Some(&body),
-        )?;
-    }
-    Ok(())
+    add_tracks_to_spotify_playlist_chunked(
+        &agent,
+        access_token,
+        &mut client_token,
+        pid,
+        &clean_uris,
+    )
 }
 
 /// Remove one or more Spotify track URIs from an existing playlist on the user's Spotify account.
@@ -3325,7 +3878,8 @@ pub fn remove_tracks_from_spotify_playlist(
     Ok(())
 }
 
-/// Replace all tracks in a Spotify playlist (used when deduplicating a synced Spotify playlist).
+/// Replace all tracks in a Spotify playlist atomically (strictly <= 100 URIs so a failed
+/// follow-up chunk can never leave the playlist truncated on Spotify's servers).
 pub fn replace_spotify_playlist_tracks(
     access_token: &str,
     playlist_id: &str,
@@ -3338,29 +3892,111 @@ pub fn replace_spotify_playlist_tracks(
         .iter()
         .filter_map(|u| clean_spotify_track_uri(u))
         .collect();
+    if !track_uris.is_empty() && clean_uris.is_empty() {
+        return Err(SpotifyWebSyncError::FallbackToRest(
+            "No valid Spotify track URIs to replace playlist".to_string(),
+        ));
+    }
+    if clean_uris.len() > 100 {
+        return Err(SpotifyWebSyncError::FallbackToRest(
+            "Playlist exceeds 100-track atomic replace limit".to_string(),
+        ));
+    }
+    if let Some(wait) = spotify_rest_429_remaining_secs() {
+        return Err(SpotifyWebSyncError::FallbackToRest(format!(
+            "Spotify rate limited (retry in ~{wait}s)"
+        )));
+    }
     let agent = pathfinder_agent();
     let mut client_token = fetch_client_token(&agent)?;
     let url = format!("https://api.spotify.com/v1/playlists/{pid}/tracks");
-    let first = &clean_uris[..clean_uris.len().min(100)];
     let _ = spotify_rest_json(
         &agent,
         "PUT",
         &url,
         access_token,
         &mut client_token,
-        Some(&json!({ "uris": first })),
+        Some(&json!({ "uris": clean_uris })),
     )?;
-    if clean_uris.len() > 100 {
-        for chunk in clean_uris[100..].chunks(100) {
-            let _ = spotify_rest_json(
-                &agent,
-                "POST",
-                &url,
-                access_token,
-                &mut client_token,
-                Some(&json!({ "uris": chunk })),
-            )?;
+    Ok(())
+}
+
+/// Plan non-destructive delta removal (`(remove_only, duplicated_kept_uris_to_readd_once)`).
+/// Returned lists are strictly disjoint so callers can remove `remove_only` first and then
+/// remove+re-add `readd_once` per chunk without leaving earlier chunks deleted on mid-loop errors.
+fn plan_dedup_uri_delta(
+    original_uris: &[String],
+    kept_uris: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut orig_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for u in original_uris {
+        *orig_counts.entry(u.as_str()).or_insert(0) += 1;
+    }
+    let kept_set: HashSet<&str> = kept_uris.iter().map(String::as_str).collect();
+
+    let mut remove_only = Vec::new();
+    let mut seen_remove = HashSet::new();
+    for u in original_uris {
+        if !kept_set.contains(u.as_str()) && seen_remove.insert(u.as_str()) {
+            remove_only.push(u.clone());
         }
+    }
+
+    let mut readd_once = Vec::new();
+    let mut seen_readd = HashSet::new();
+    for u in kept_uris {
+        if orig_counts.get(u.as_str()).copied().unwrap_or(0) > 1 && seen_readd.insert(u.as_str()) {
+            readd_once.push(u.clone());
+        }
+    }
+    (remove_only, readd_once)
+}
+
+/// Mirror playlist deduplication to Spotify without ever risking >100-track truncation:
+/// - `<= 100` kept tracks: single atomic `PUT /v1/playlists/{id}/tracks` (exact order preserved).
+/// - `> 100` kept tracks: non-destructive delta removal of only duplicate URIs (removing `remove_only`
+///   first, then removing & immediately re-adding `readd_once` per 100-item chunk via Pathfinder-first
+///   `addToPlaylist`), leaving all other tracks untouched.
+pub fn deduplicate_spotify_playlist_tracks(
+    access_token: &str,
+    playlist_id: &str,
+    original_track_uris: &[String],
+    kept_track_uris: &[String],
+) -> Result<(), SpotifyWebSyncError> {
+    let pid = clean_spotify_playlist_id(playlist_id).ok_or_else(|| {
+        SpotifyWebSyncError::FallbackToRest("Invalid Spotify playlist ID".to_string())
+    })?;
+    let kept_clean: Vec<String> = kept_track_uris
+        .iter()
+        .filter_map(|u| clean_spotify_track_uri(u))
+        .collect();
+    if !kept_track_uris.is_empty() && kept_clean.is_empty() {
+        return Err(SpotifyWebSyncError::FallbackToRest(
+            "No valid Spotify track URIs to deduplicate playlist".to_string(),
+        ));
+    }
+    if kept_clean.len() <= 100 {
+        return replace_spotify_playlist_tracks(access_token, pid, &kept_clean);
+    }
+    let orig_clean: Vec<String> = original_track_uris
+        .iter()
+        .filter_map(|u| clean_spotify_track_uri(u))
+        .collect();
+    let (remove_only, readd_once) = plan_dedup_uri_delta(&orig_clean, &kept_clean);
+    if remove_only.is_empty() && readd_once.is_empty() {
+        return Ok(());
+    }
+    if let Some(wait) = spotify_rest_429_remaining_secs() {
+        return Err(SpotifyWebSyncError::FallbackToRest(format!(
+            "Spotify rate limited (retry in ~{wait}s)"
+        )));
+    }
+    if !remove_only.is_empty() {
+        remove_tracks_from_spotify_playlist(access_token, pid, &remove_only)?;
+    }
+    for chunk in readd_once.chunks(100) {
+        remove_tracks_from_spotify_playlist(access_token, pid, chunk)?;
+        add_tracks_to_spotify_playlist(access_token, pid, chunk)?;
     }
     Ok(())
 }
@@ -3460,6 +4096,8 @@ pub struct SpotifyPublicProfile {
     pub profile_url: String,
     pub is_following: bool,
     pub playlists: Vec<SpotifyPublicPlaylistSummary>,
+    pub matched_ferric_handle: Option<String>,
+    pub matched_ferric_display_name: Option<String>,
 }
 
 /// Best-effort Spotify Friend Activity item from `presence-view/v1/buddylist`.
@@ -3648,6 +4286,8 @@ fn parse_spotify_user_profile_json(
         profile_url,
         is_following,
         playlists,
+        matched_ferric_handle: None,
+        matched_ferric_display_name: None,
     }
 }
 
@@ -3669,10 +4309,20 @@ fn spotify_token_fingerprint(access_token: &str) -> String {
     out
 }
 
-fn is_spotify_rest_in_429_cooldown() -> bool {
+pub fn spotify_rest_429_remaining_secs() -> Option<u64> {
     let lock = SPOTIFY_REST_429_COOLDOWN.get_or_init(|| Mutex::new(None));
     let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-    guard.is_some_and(|until| Instant::now() < until)
+    let until = (*guard)?;
+    let now = Instant::now();
+    if now < until {
+        Some((until - now).as_secs().max(1))
+    } else {
+        None
+    }
+}
+
+pub fn is_spotify_rest_in_429_cooldown() -> bool {
+    spotify_rest_429_remaining_secs().is_some()
 }
 
 fn note_spotify_rest_429_secs(secs: u64) {
@@ -3884,6 +4534,8 @@ fn parse_spotify_spclient_profile_json(user_id: &str, val: &Value) -> SpotifyPub
         profile_url,
         is_following,
         playlists,
+        matched_ferric_handle: None,
+        matched_ferric_display_name: None,
     }
 }
 
@@ -3977,6 +4629,8 @@ fn parse_spotify_profile_html_og(user_id: &str, html: &str) -> Option<SpotifyPub
         ),
         is_following: false,
         playlists: Vec::new(),
+        matched_ferric_handle: None,
+        matched_ferric_display_name: None,
     })
 }
 
@@ -5759,5 +6413,30 @@ mod tests {
         );
         assert_eq!(users[1].user_id, "djea.id");
         assert_eq!(users[1].display_name, "d'jea");
+    }
+
+    #[test]
+    fn dedup_uri_delta_separates_remove_only_and_readd_once() {
+        let orig: Vec<String> = [
+            "spotify:track:aaa",
+            "spotify:track:bbb",
+            "spotify:track:aaa",
+            "spotify:track:remaster_of_b",
+            "spotify:track:ccc",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let kept: Vec<String> = [
+            "spotify:track:aaa",
+            "spotify:track:bbb",
+            "spotify:track:ccc",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (remove_only, readd_once) = plan_dedup_uri_delta(&orig, &kept);
+        assert_eq!(remove_only, vec!["spotify:track:remaster_of_b"]);
+        assert_eq!(readd_once, vec!["spotify:track:aaa"]);
     }
 }

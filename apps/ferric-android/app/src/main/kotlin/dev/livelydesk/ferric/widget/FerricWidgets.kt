@@ -46,10 +46,12 @@ import dev.livelydesk.ferric.core.activeDisplayTrack
 import dev.livelydesk.ferric.core.runCatchingCancelSafe
 import dev.livelydesk.ferric.formatDurationMs
 import dev.livelydesk.ferric.playback.FerricPlaybackService
+import dev.livelydesk.ferric.ui.components.streakTierFor
 import dev.livelydesk.ferric.ui.theme.CoverShadeColors
 import dev.livelydesk.ferric.ui.theme.CoverShadeExtractor
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -58,6 +60,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -181,7 +184,7 @@ data class FerricWidgetConfig(
     val style: FerricWidgetStyle = FerricWidgetStyle.GLASS,
     val accentSwatchIndex: Int = -1, // -1 = From cover; 0..7 = preset swatches
     val glassShine: Float = 1.0f,
-    val glassThickness: Float = 0.15f,
+    val glassThickness: Float = 0.50f,
     val cornerRoundness: Float = 0.59f,
     val frost: Float = 0.15f,
     val coverShape: WidgetCoverShape = WidgetCoverShape.ROUNDED,
@@ -219,7 +222,7 @@ object FerricWidgetPrefs {
             style = FerricWidgetStyle.fromId(sp.getString("${p}style", null)),
             accentSwatchIndex = sp.getInt("${p}accent", -1).coerceIn(-1, FerricWidgetConfig.ACCENT_SWATCHES.lastIndex),
             glassShine = sp.getFloat("${p}shine", 1.0f).coerceIn(0f, 1f),
-            glassThickness = sp.getFloat("${p}thick", 0.15f).coerceIn(0f, 1f),
+            glassThickness = sp.getFloat("${p}thick", 0.50f).coerceIn(0f, 1f),
             cornerRoundness = sp.getFloat("${p}corner", 0.59f).coerceIn(0f, 1f),
             frost = sp.getFloat("${p}frost", 0.15f).coerceIn(0f, 1f),
             coverShape = WidgetCoverShape.fromId(sp.getString("${p}shape", null)),
@@ -416,6 +419,7 @@ class CompactStripWidgetProvider : AppWidgetProvider() {
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         FerricWidgetUpdater.invalidateWidgetPresenceCache()
+        FerricWidgetUpdater.clearWidgetBgCache(appWidgetIds)
         FerricWidgetPrefs.deleteForIds(context, appWidgetIds)
     }
 }
@@ -440,6 +444,7 @@ class SquareCoverWidgetProvider : AppWidgetProvider() {
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         FerricWidgetUpdater.invalidateWidgetPresenceCache()
+        FerricWidgetUpdater.clearWidgetBgCache(appWidgetIds)
         FerricWidgetPrefs.deleteForIds(context, appWidgetIds)
     }
 }
@@ -464,6 +469,7 @@ class LiquidGlassWidgetProvider : AppWidgetProvider() {
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         FerricWidgetUpdater.invalidateWidgetPresenceCache()
+        FerricWidgetUpdater.clearWidgetBgCache(appWidgetIds)
         FerricWidgetPrefs.deleteForIds(context, appWidgetIds)
     }
 }
@@ -670,6 +676,7 @@ object FerricWidgetRenderer {
         coverShade: CoverShadeColors,
         pxPerDp: Float = 1.6f,
         wallpaperTintArgb: Int? = null,
+        isCancelled: () -> Boolean = { false },
     ): Bitmap {
         val rawW = max(24, widthPx)
         val rawH = max(24, heightPx)
@@ -681,8 +688,9 @@ object FerricWidgetRenderer {
 
         val inset = 1.5f
         val usableMin = (min(w, h) - inset * 2f).coerceAtLeast(8f)
+        val maxCorner = usableMin * 0.5f
         val cornerPx = ((4f + config.cornerRoundness.coerceIn(0f, 1f) * 36f) * scale)
-            .coerceIn(4f * scale, usableMin * 0.5f)
+            .coerceIn(min(4f * scale, maxCorner), maxCorner)
         val shine = config.glassShine.coerceIn(0f, 1f)
         val thickness = config.glassThickness.coerceIn(0f, 1f)
         val frost = config.frost.coerceIn(0f, 1f)
@@ -708,41 +716,46 @@ object FerricWidgetRenderer {
             frostedPixels = boxBlur3Pass(basePixels, w, h, (1.5f + frost * 12.5f) * scale)
         }
 
-        val refractionHeight = if (isClear || thickness < 0.02f) {
+        // 1:1 optical Liquid Glass parity with in-app REFRACTION_DISPERSION_AGSL:
+        // full-dome convex magnification across the entire glass body + analytical C3-continuous
+        // meniscus bevel with Snell's Law refraction + pure achromatic 45° Fresnel specular rim.
+        val maxBevel = usableMin * 0.46f
+        val bevelWidth = ((0.14f + 0.24f * thickness) * usableMin)
+            .coerceIn(min(10f * scale, maxBevel), maxBevel)
+        val extrusion = (bevelWidth * (0.38f + 0.20f * thickness))
+            .coerceIn(5.5f * scale, 44f * scale)
+        val refractionStrength = if (isClear) {
             0f
         } else {
-            ((0.14f * thickness + 0.08f) * usableMin)
-                .coerceIn(5f * scale, 30f * scale)
-                .coerceAtMost(usableMin * 0.5f)
+            ((1.05f + 1.35f * thickness) * bevelWidth)
+                .coerceIn(28f * scale, 96f * scale)
         }
-        val refractionAmount = ((thickness * 2.4f + 0.8f) * refractionHeight)
-            .coerceAtMost(usableMin * 0.4f)
+        val domeGain = if (isClear) 0f else (0.62f + 0.58f * thickness)
 
         val veils = if (isClear) {
-            // Smoked translucent crystal panel tuned like the in-app Home pill:
-            // dark crystal anchor + sampled wallpaper tone + cool white frost veil so content pops over any wallpaper.
+            // Smoked achromatic crystal panel tuned 1:1 with the in-app Liquid Glass Home pill:
+            // dark crystal anchor + sampled wallpaper tone + clean achromatic frost veil.
             val wp = wallpaperTintArgb ?: Color.rgb(22, 30, 44)
-            val wpR = (Color.red(wp) * 0.55f + 16f).toInt().coerceIn(12, 130)
-            val wpG = (Color.green(wp) * 0.55f + 20f).toInt().coerceIn(14, 135)
-            val wpB = (Color.blue(wp) * 0.55f + 30f).toInt().coerceIn(18, 150)
-            val smokeAlpha = (0.24f + frost * 0.34f).coerceIn(0.24f, 0.58f)
-            val frostMist = (0.06f + frost * 0.16f).coerceIn(0.06f, 0.22f)
+            val wpR = (Color.red(wp) * 0.50f + 14f).toInt().coerceIn(10, 120)
+            val wpG = (Color.green(wp) * 0.50f + 16f).toInt().coerceIn(12, 124)
+            val wpB = (Color.blue(wp) * 0.50f + 22f).toInt().coerceIn(16, 134)
+            val smokeAlpha = (0.22f + frost * 0.30f).coerceIn(0.22f, 0.52f)
+            val frostMist = (0.05f + frost * 0.14f).coerceIn(0.05f, 0.19f)
             intArrayOf(
                 floatArgb(smokeAlpha, wpR, wpG, wpB),
-                floatArgb(frostMist, 244, 248, 255),
+                floatArgb(frostMist, 248, 250, 255),
             )
         } else {
             val avgLuma = averageLuma(frostedPixels)
             intArrayOf(
-                floatArgb(0.10f + avgLuma.coerceIn(0f, 1f) * 0.32f, 0, 0, 0),
-                floatArgb(0.05f, 255, 255, 255),
+                floatArgb(0.08f + avgLuma.coerceIn(0f, 1f) * 0.30f, 6, 8, 12),
+                floatArgb(0.04f + shine * 0.03f, 255, 255, 255),
             )
         }
 
-        val highlightAlpha = if (isClear) shine * 0.72f + 0.24f else shine * 0.62f + 0.18f
-        val highlightWidth = if (isClear) (thickness * 0.9f + 1.25f) * scale else (thickness * 0.7f + 1.1f) * scale
-        val glowAlpha = if (isClear) (shine * 0.65f + 0.35f) * (0.14f + 0.18f * thickness) else (shine * 0.7f + 0.3f) * (0.03f + 0.06f * thickness)
-        val glowWidth = if (refractionHeight > 0f) refractionHeight else (thickness * 12f + 4f) * scale
+        val highlightAlpha = if (isClear) shine * 0.72f + 0.24f else shine * 0.66f + 0.20f
+        val highlightWidth = ((1.25f + thickness * 0.95f) * scale).coerceAtLeast(1.2f)
+        val rimGain = (0.42f + 0.58f * shine) * (if (isClear) 0.92f else 0.84f)
 
         val outPixels = renderOpticalGlassPixels(
             frostedPixels = frostedPixels,
@@ -750,17 +763,20 @@ object FerricWidgetRenderer {
             w = w,
             h = h,
             inset = inset,
+            scale = scale,
             radius = cornerPx,
-            refractionHeight = refractionHeight,
-            refractionAmount = refractionAmount,
-            saturation = 1.5f,
+            bevelWidth = bevelWidth,
+            extrusion = extrusion,
+            refractionStrength = refractionStrength,
+            domeGain = domeGain,
+            saturation = 1.26f,
             veils = veils,
             highlightAlpha = highlightAlpha,
             highlightWidth = highlightWidth,
-            glowAlpha = glowAlpha,
-            glowWidth = glowWidth,
-            homePillCrystal = isClear,
+            rimGain = rimGain,
+            isClearGlass = isClear,
             shine = shine,
+            isCancelled = isCancelled,
         )
 
         val out = createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -902,7 +918,7 @@ object FerricWidgetRenderer {
 
     private fun boxBlur3Pass(src: IntArray, w: Int, h: Int, sigma: Float): IntArray {
         val r = (0.6f * sigma).toInt()
-        if (r < 1) return src.copyOf()
+        if (r < 1) return src
         val n = w * h
         val rCh = FloatArray(n)
         val gCh = FloatArray(n)
@@ -1047,17 +1063,20 @@ object FerricWidgetRenderer {
         w: Int,
         h: Int,
         inset: Float,
+        scale: Float,
         radius: Float,
-        refractionHeight: Float,
-        refractionAmount: Float,
+        bevelWidth: Float,
+        extrusion: Float,
+        refractionStrength: Float,
+        domeGain: Float,
         saturation: Float,
         veils: IntArray,
         highlightAlpha: Float,
         highlightWidth: Float,
-        glowAlpha: Float,
-        glowWidth: Float,
-        homePillCrystal: Boolean = false,
+        rimGain: Float,
+        isClearGlass: Boolean = false,
         shine: Float = 1.0f,
+        isCancelled: () -> Boolean = { false },
     ): IntArray {
         val out = IntArray(w * h)
         val innerW = w.toFloat() - 2f * inset
@@ -1069,14 +1088,22 @@ object FerricWidgetRenderer {
         val halfInnerW = innerW * 0.5f
         val halfInnerH = innerH * 0.5f
         val r = radius.coerceIn(0f, min(halfInnerW, halfInnerH))
-        val lensGradR = min(1.5f * r, min(halfInnerW, halfInnerH))
-        val refractionActive = frostedPixels != null && refractionHeight > 0.5f && refractionAmount > 0.5f
-        val sharpFadeW = 1.15f * refractionHeight
-        val rimRange = max(highlightWidth, glowWidth) + 1.5f
+        val safeBw = max(bevelWidth, 1f)
+        val extrOverBw = extrusion / safeBw
+        val refractionActive = frostedPixels != null && refractionStrength > 0.5f
+        val sharpFadeW = safeBw * 1.15f
+        val refRad = max(min(halfInnerW, halfInnerH), 16f)
+        val invDomeRad = 1f / (refRad * 1.40f)
+        val domeMax = min(refRad * 0.24f, 34f * scale) * domeGain
+        val eta = 1f / 1.5f
+        val etaSq = eta * eta
         val grad = FloatArray(2)
-        val invArea = 1f / max(halfInnerW * halfInnerH, 1f)
+        val sheenScale = 0.35f + 0.65f * shine
 
         for (y in 0 until h) {
+            if ((y and 15) == 0 && isCancelled()) {
+                throw kotlinx.coroutines.CancellationException("widget optical glass render cancelled")
+            }
             val yf = y.toFloat()
             val ny = (yf + 0.5f) / h.toFloat()
             val py = yf + 0.5f - halfH
@@ -1084,14 +1111,20 @@ object FerricWidgetRenderer {
             val qy = ay - (halfInnerH - r)
             val row = y * w
 
-            // Top dome crystal sheen + delicate bottom bounce matching the Home Pill shader
-            val sheenAlpha = if (homePillCrystal) {
-                val topSheen = if (ny < 0.40f) ((1f - ny / 0.40f) * 0.22f * (0.35f + 0.65f * shine)) else 0f
-                val botBounce = if (ny > 0.76f) (((ny - 0.76f) / 0.24f) * 0.08f * (0.35f + 0.65f * shine)) else 0f
-                topSheen + botBounce
+            // Delicate achromatic curved crystal dome sheen (top catchlight + subtle lower bounce)
+            val topSheen = if (ny < 0.38f) {
+                val uTop = 1f - ny / 0.38f
+                uTop * uTop * (if (isClearGlass) 0.20f else 0.10f) * sheenScale
             } else {
                 0f
             }
+            val botBounce = if (ny > 0.78f) {
+                val uBot = (ny - 0.78f) / 0.22f
+                uBot * uBot * (if (isClearGlass) 0.08f else 0.045f) * sheenScale
+            } else {
+                0f
+            }
+            val sheenAlpha = topSheen + botBounce
 
             for (x in 0 until w) {
                 val xf = x.toFloat()
@@ -1103,47 +1136,63 @@ object FerricWidgetRenderer {
                 val cov = (0.5f - d).coerceIn(0f, 1f)
                 if (cov <= 0f) continue
 
+                val inward = max(-d, 0f)
+                val inBevel = inward < safeBw
+
+                var nx = 0f
+                var nyNorm = 0f
+                var nz = 1f
+                if (inBevel) {
+                    gradSdRoundedRect(px, py, halfInnerW, halfInnerH, r, grad)
+                    val tB = (inward / safeBw).coerceIn(0f, 1f)
+                    val uB = 1f - tB
+                    val mB = uB * uB * (2f - uB)
+                    val dhdd = extrOverBw * mB * uB * (4f - 3f * uB) / sqrt(max(1f - mB * mB, 0.028f))
+                    // gradSdRoundedRect is outward normal; gradIn = -grad -> -dhdd * gradIn = +dhdd * grad
+                    val nxRaw = dhdd * grad[0]
+                    val nyRaw = dhdd * grad[1]
+                    val invLen = 1f / sqrt(nxRaw * nxRaw + nyRaw * nyRaw + 1f)
+                    nx = nxRaw * invLen
+                    nyNorm = nyRaw * invLen
+                    nz = invLen
+                }
+
                 var outR = 0f
                 var outG = 0f
                 var outB = 0f
                 var outA = 0f
 
                 if (frostedPixels != null) {
-                    var sx = xf + 0.5f
-                    var sy = yf + 0.5f
-                    val inward = -d
-                    if (refractionActive && inward < refractionHeight) {
-                        val depthIn = -min(d, 0f)
-                        val u = depthIn / refractionHeight
-                        val oneMinusU = 1f - u
-                        val meniscus = 1f - sqrt(max(0f, 1f - oneMinusU * oneMinusU))
-                        val disp = -meniscus * refractionAmount
+                    // Full-dome isotropic convex magnification across the ENTIRE glass body
+                    val uDomX = px * invDomeRad
+                    val uDomY = py * invDomeRad
+                    val domeDenom = 1f + 0.42f * (uDomX * uDomX + uDomY * uDomY)
+                    var offX = -(uDomX / domeDenom) * domeMax
+                    var offY = -(uDomY / domeDenom) * domeMax
 
-                        gradSdRoundedRect(px, py, halfInnerW, halfInnerH, lensGradR, grad)
-                        var dirX = grad[0]
-                        var dirY = grad[1]
-                        val pLen = hypot(px, py)
-                        if (pLen > 1e-4f) {
-                            dirX += px / pLen
-                            dirY += py / pLen
-                        }
-                        val nLen = hypot(dirX, dirY)
-                        if (nLen > 1e-4f) {
-                            sx = xf + 0.5f + disp * (dirX / nLen)
-                            sy = yf + 0.5f + disp * (dirY / nLen)
+                    // Snell's Law curved meniscus bevel refraction (1:1 with REFRACTION_DISPERSION_AGSL)
+                    if (refractionActive && inBevel) {
+                        val kSnell = 1f - etaSq * (1f - nz * nz)
+                        if (kSnell > 0f) {
+                            val snellF = -(eta * nz + sqrt(kSnell))
+                            offX += (snellF * nx) * refractionStrength
+                            offY += (snellF * nyNorm) * refractionStrength
                         }
                     }
 
+                    val sx = (xf + 0.5f + offX).coerceIn(0.5f, w - 0.5f)
+                    val sy = (yf + 0.5f + offY).coerceIn(0.5f, h - 0.5f)
+
                     var c = sampleBilinear(frostedPixels, w, h, sx, sy)
                     if (sharpPixels != null && refractionActive && inward < sharpFadeW) {
-                        val t = (1f - inward / sharpFadeW).coerceIn(0f, 1f)
-                        val mix = t * t * (3f - 2f * t)
-                        if (mix > 0.001f) {
+                        val tS = (1f - inward / sharpFadeW).coerceIn(0f, 1f)
+                        val mixS = tS * tS * (3f - 2f * tS)
+                        if (mixS > 0.001f) {
                             val sharpC = sampleBilinear(sharpPixels, w, h, sx, sy)
-                            val invMix = 1f - mix
-                            val mr = (((c ushr 16) and 0xFF) * invMix + ((sharpC ushr 16) and 0xFF) * mix + 0.5f).toInt().coerceIn(0, 255)
-                            val mg = (((c ushr 8) and 0xFF) * invMix + ((sharpC ushr 8) and 0xFF) * mix + 0.5f).toInt().coerceIn(0, 255)
-                            val mb = ((c and 0xFF) * invMix + (sharpC and 0xFF) * mix + 0.5f).toInt().coerceIn(0, 255)
+                            val invMix = 1f - mixS
+                            val mr = (((c ushr 16) and 0xFF) * invMix + ((sharpC ushr 16) and 0xFF) * mixS + 0.5f).toInt().coerceIn(0, 255)
+                            val mg = (((c ushr 8) and 0xFF) * invMix + ((sharpC ushr 8) and 0xFF) * mixS + 0.5f).toInt().coerceIn(0, 255)
+                            val mb = ((c and 0xFF) * invMix + (sharpC and 0xFF) * mixS + 0.5f).toInt().coerceIn(0, 255)
                             c = (0xFF shl 24) or (mr shl 16) or (mg shl 8) or mb
                         }
                     }
@@ -1189,41 +1238,28 @@ object FerricWidgetRenderer {
                 var premulB = outB * cov
                 var premulA = outA * cov
 
-                val inwardDist = -d
-                if (inwardDist < rimRange) {
-                    gradSdRoundedRect(px, py, halfInnerW, halfInnerH, lensGradR, grad)
-                    val diag = abs(grad[0] * 0.707107f + grad[1] * 0.707107f)
-                    val dirFactor = if (homePillCrystal) 0.18f + 0.82f * diag else diag
+                // Pure achromatic 45° Fresnel bevel catchlight + crisp hairline crystal rim (zero RGB rainbow)
+                if (inBevel) {
+                    val fresnel = (1f - nz).coerceIn(0f, 1f)
+                    val nxyLen = hypot(nx, nyNorm).coerceAtLeast(1e-5f)
+                    val dotL = abs((nx / nxyLen) * 0.70710677f + (nyNorm / nxyLen) * 0.70710677f)
+                    val dotL2 = dotL * dotL
+                    val directional = dotL2 * dotL2
+                    var rim = fresnel * (0.16f + 0.84f * directional) * rimGain
 
-                    var rim = 0f
-                    if (inwardDist < highlightWidth + 1f) {
-                        val hw = ((highlightWidth - inwardDist) / (highlightWidth * 0.5f + 0.5f)).coerceIn(0f, 1f)
-                        rim += highlightAlpha * dirFactor * hw
-                    }
-                    if (glowWidth > 0f && glowAlpha > 0f && inwardDist < glowWidth) {
-                        val gw = 1f - inwardDist / glowWidth
-                        rim += glowAlpha * dirFactor * gw * gw
+                    if (inward < highlightWidth + 1.2f) {
+                        val hw = ((highlightWidth - inward) / (highlightWidth * 0.5f + 0.5f)).coerceIn(0f, 1f)
+                        val diag = abs(grad[0] * 0.70710677f + grad[1] * 0.70710677f)
+                        val dirF = 0.22f + 0.78f * diag
+                        rim += highlightAlpha * dirF * hw * 0.78f
                     }
                     rim *= cov
                     if (rim > 0f) {
-                        if (homePillCrystal) {
-                            // Subtle RGB corner chromatic dispersion along the crystal bevel (sky-cyan <-> rose-violet)
-                            val quadChroma = ((px * py) * invArea).coerceIn(-1f, 1f)
-                            val rimShift = (quadChroma * 0.36f)
-                            val rW = (1f + rimShift).coerceIn(0.62f, 1.38f)
-                            val gW = (1f + 0.05f * abs(quadChroma)).coerceIn(0.9f, 1.08f)
-                            val bW = (1f - rimShift).coerceIn(0.62f, 1.38f)
-                            premulR += rim * rW * 255f
-                            premulG += rim * gW * 255f
-                            premulB += rim * bW * 255f
-                            premulA += rim
-                        } else {
-                            val add = rim * 255f
-                            premulR += add
-                            premulG += add
-                            premulB += add
-                            premulA += rim
-                        }
+                        val add = rim * 255f
+                        premulR += add
+                        premulG += add
+                        premulB += add
+                        premulA += rim
                     }
                 }
 
@@ -1295,7 +1331,16 @@ object FerricWidgetRenderer {
     }.getOrNull()
 
     fun renderStreakBadgeBitmap(days: Int, isLight: Boolean): Bitmap {
-        val label = "${days.coerceAtLeast(0)}d"
+        val safeDays = days.coerceAtLeast(0)
+        val tier = streakTierFor(safeDays)
+        val glowRgb = tier.glowColor.toArgb()
+        val tipRgb = tier.tipColor.toArgb()
+        val midRgb = tier.midColor.toArgb()
+        val baseRgb = tier.baseColor.toArgb()
+        val coreTopRgb = tier.coreTopColor.toArgb()
+        val coreBotRgb = tier.coreBottomColor.toArgb()
+
+        val label = "${safeDays}d"
         val h = 64
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
@@ -1313,7 +1358,7 @@ object FerricWidgetRenderer {
         val clip = Path().apply { addRoundRect(rect, r, r, Path.Direction.CW) }
         c.withSave {
             clipPath(clip)
-            // Smoked warm obsidian glass capsule
+            // Smoked achromatic crystal capsule
             c.drawRect(
                 rect,
                 Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1322,13 +1367,13 @@ object FerricWidgetRenderer {
                         0f,
                         w.toFloat(),
                         h.toFloat(),
-                        if (isLight) Color.argb(232, 34, 28, 36) else Color.argb(214, 28, 22, 26),
-                        if (isLight) Color.argb(232, 18, 20, 28) else Color.argb(214, 13, 15, 22),
+                        if (isLight) Color.argb(232, 34, 28, 36) else Color.argb(214, 22, 22, 28),
+                        if (isLight) Color.argb(232, 18, 20, 28) else Color.argb(214, 12, 14, 20),
                         Shader.TileMode.CLAMP,
                     )
                 },
             )
-            // Soft amber ember aura behind the left flame glyph
+            // Tier-synced ember aura behind the left flame glyph
             c.drawCircle(
                 29f,
                 32f,
@@ -1338,7 +1383,7 @@ object FerricWidgetRenderer {
                         29f,
                         32f,
                         28f,
-                        Color.argb(104, 255, 118, 38),
+                        ColorUtils.setAlphaComponent(glowRgb, 114),
                         Color.TRANSPARENT,
                         Shader.TileMode.CLAMP,
                     )
@@ -1346,7 +1391,7 @@ object FerricWidgetRenderer {
             )
         }
 
-        // Specular warm amber-to-crystal capsule rim
+        // Specular tier-to-crystal capsule rim
         c.drawRoundRect(
             rect,
             r,
@@ -1359,14 +1404,14 @@ object FerricWidgetRenderer {
                     0f,
                     w.toFloat(),
                     h.toFloat(),
-                    Color.argb(165, 255, 198, 132),
-                    Color.argb(58, 255, 255, 255),
+                    ColorUtils.setAlphaComponent(tipRgb, 175),
+                    Color.argb(64, 255, 255, 255),
                     Shader.TileMode.CLAMP,
                 )
             },
         )
 
-        // Sculpted dual-tone asymmetrical vector flame
+        // Sculpted dual-tone roaring asymmetrical vector flame synced with all 6 streak tiers
         val outerFlame = Path().apply {
             moveTo(29.5f, 13f)
             cubicTo(32.5f, 20.5f, 40.5f, 25f, 40.5f, 35.5f)
@@ -1385,11 +1430,7 @@ object FerricWidgetRenderer {
                     13f,
                     28f,
                     50f,
-                    intArrayOf(
-                        Color.rgb(255, 224, 92),
-                        Color.rgb(255, 132, 36),
-                        Color.rgb(245, 66, 26),
-                    ),
+                    intArrayOf(tipRgb, midRgb, baseRgb),
                     null,
                     Shader.TileMode.CLAMP,
                 )
@@ -1412,8 +1453,8 @@ object FerricWidgetRenderer {
                     28f,
                     28f,
                     47.4f,
-                    Color.rgb(255, 248, 214),
-                    Color.rgb(255, 186, 62),
+                    coreTopRgb,
+                    coreBotRgb,
                     Shader.TileMode.CLAMP,
                 )
             },
@@ -1518,17 +1559,21 @@ object FerricWidgetUpdater {
     private val renderDispatcher = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ferric-widget-render").apply { isDaemon = true }
     }.asCoroutineDispatcher()
-    private val scope = CoroutineScope(SupervisorJob() + renderDispatcher)
+    private val renderExceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(SupervisorJob() + renderDispatcher + renderExceptionHandler)
     private val updateGeneration = AtomicLong(0L)
+    private val widgetApplyLock = Any()
+
+    private data class CachedWidgetArt(
+        val url: String,
+        val bitmap: Bitmap,
+        val accentArgb: Int,
+    )
 
     @Volatile
-    private var cachedArtUrl: String? = null
+    private var cachedArt: CachedWidgetArt? = null
 
-    @Volatile
-    private var cachedArtBitmap: Bitmap? = null
-
-    @Volatile
-    private var lastExtractedWidgetAccentArgb: Int? = null
+    private val bgCache = ConcurrentHashMap<Int, Pair<String, Bitmap>>()
 
     // Last elapsed-time Chronometer anchor pushed to the launcher. The Chronometer ticks every
     // second inside the launcher process on its own, so we only re-anchor on real drift
@@ -1632,8 +1677,9 @@ object FerricWidgetUpdater {
             val title = chosen.title.ifBlank { diskFallback?.title.orEmpty() }.ifBlank { "Ready to play" }
             val artist = chosen.artist.ifBlank { diskFallback?.artist.orEmpty() }.ifBlank { "Ferric" }
             val liked = chosen.liked || state.likedTracks.any { it.id == chosen.id }
-            val accent = if (chosen.thumbnailUrl == cachedArtUrl && lastExtractedWidgetAccentArgb != null) {
-                lastExtractedWidgetAccentArgb
+            val artSnap = cachedArt
+            val accent = if (!chosen.thumbnailUrl.isNullOrBlank() && artSnap != null && chosen.thumbnailUrl == artSnap.url) {
+                artSnap.accentArgb
             } else if (diskFallback?.trackId == chosen.id && diskFallback.accentArgb != 0) {
                 diskFallback.accentArgb
             } else {
@@ -1704,10 +1750,13 @@ object FerricWidgetUpdater {
         scope.launch { block() }
     }
 
+    fun clearWidgetBgCache(ids: IntArray) {
+        ids.forEach { bgCache.remove(it) }
+    }
+
     fun clearCachedArt() {
-        cachedArtUrl = null
-        cachedArtBitmap = null
-        lastExtractedWidgetAccentArgb = null
+        cachedArt = null
+        bgCache.clear()
     }
 
     fun hasAnyWidgets(context: Context): Boolean {
@@ -1727,7 +1776,9 @@ object FerricWidgetUpdater {
 
     fun updateProgressOnly(context: Context, state: PlaybackUiState, progress: PlaybackProgress) {
         val appCtx = context.applicationContext
+        val gen = updateGeneration.get()
         scope.launch {
+            if (gen != updateGeneration.get()) return@launch
             val manager = AppWidgetManager.getInstance(appCtx)
             val glassIds = cachedGlassIds ?: manager
                 .getAppWidgetIds(ComponentName(appCtx, LiquidGlassWidgetProvider::class.java))
@@ -1739,6 +1790,7 @@ object FerricWidgetUpdater {
                 0L,
                 if (durMs > 0L) durMs else progress.positionMs.coerceAtLeast(0L),
             )
+            if (gen != updateGeneration.get()) return@launch
             if (state.activeDisplayTrack() != null) {
                 FerricWidgetPrefs.updateLastTrackPosition(appCtx, posMs)
             }
@@ -1747,48 +1799,63 @@ object FerricWidgetUpdater {
             val frac = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
             val totalStr = formatWidgetClock(durMs)
             val snap = resolveDisplaySnapshot(appCtx, state, progress, persistToPrefs = false)
-            val memArt = if (!snap.thumbnailUrl.isNullOrBlank() && snap.thumbnailUrl == cachedArtUrl) cachedArtBitmap else null
+            val artSnap = cachedArt
+            val memArt = if (!snap.thumbnailUrl.isNullOrBlank() && artSnap != null && snap.thumbnailUrl == artSnap.url) {
+                artSnap.bitmap
+            } else {
+                null
+            }
 
             val nowMono = SystemClock.elapsedRealtime()
             val expectedBase = nowMono - posMs
             val interactive = (appCtx.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive != false
-            val needChrono = synchronized(chronoLock) {
-                val changed = snap.isPlaying != lastChronoPlaying ||
-                    snap.trackId != lastChronoTrackId ||
-                    abs(expectedBase - lastChronoBaseMs) > 1_500L
-                if (changed) {
-                    lastChronoBaseMs = expectedBase
-                    lastChronoPlaying = snap.isPlaying
-                    lastChronoTrackId = snap.trackId
-                }
-                changed
-            }
-            if (!needChrono && !interactive) return@launch
 
-            glassIds.forEach { widgetId ->
-                val cfg = FerricWidgetPrefs.load(appCtx, widgetId)
-                if (!cfg.showProgressBar && !cfg.showTime) return@forEach
-                val isLight = cfg.style == FerricWidgetStyle.LIGHT
-                val accent = FerricWidgetRenderer.resolveAccentArgb(
-                    cfg,
-                    state.coverShade,
-                    artBitmap = memArt,
-                    cachedAccentArgb = snap.cachedAccentArgb ?: lastExtractedWidgetAccentArgb,
-                    isLight = isLight,
-                )
-                val views = RemoteViews(appCtx.packageName, R.layout.widget_liquid_glass).apply {
-                    if (cfg.showTime) {
-                        if (needChrono) {
-                            setChronometer(R.id.widget_time_elapsed, expectedBase, null, snap.isPlaying)
-                        }
-                        setTextViewText(R.id.widget_time_total, totalStr)
+            synchronized(widgetApplyLock) {
+                if (gen != updateGeneration.get()) return@launch
+                val needChrono = synchronized(chronoLock) {
+                    val changed = snap.isPlaying != lastChronoPlaying ||
+                        snap.trackId != lastChronoTrackId ||
+                        abs(expectedBase - lastChronoBaseMs) > 1_500L
+                    if (changed) {
+                        lastChronoBaseMs = expectedBase
+                        lastChronoPlaying = snap.isPlaying
+                        lastChronoTrackId = snap.trackId
                     }
-                    if (cfg.showProgressBar && interactive) {
-                        val progBmp = FerricWidgetRenderer.renderProgressBitmap(frac, accent, isLight)
-                        setImageViewBitmap(R.id.widget_progress_track, progBmp)
+                    changed
+                }
+                if (!needChrono && !interactive) return@launch
+
+                glassIds.forEach { widgetId ->
+                    if (gen != updateGeneration.get()) return@launch
+                    val cfg = FerricWidgetPrefs.load(appCtx, widgetId)
+                    if (!cfg.showProgressBar && !cfg.showTime) return@forEach
+                    val isLight = cfg.style == FerricWidgetStyle.LIGHT
+                    val accent = FerricWidgetRenderer.resolveAccentArgb(
+                        cfg,
+                        state.coverShade,
+                        artBitmap = memArt,
+                        cachedAccentArgb = snap.cachedAccentArgb ?: artSnap?.accentArgb,
+                        isLight = isLight,
+                    )
+                    var progBmp: Bitmap? = null
+                    val views = RemoteViews(appCtx.packageName, R.layout.widget_liquid_glass).apply {
+                        if (cfg.showTime) {
+                            if (needChrono) {
+                                setChronometer(R.id.widget_time_elapsed, expectedBase, null, snap.isPlaying)
+                            }
+                            setTextViewText(R.id.widget_time_total, totalStr)
+                        }
+                        if (cfg.showProgressBar && interactive) {
+                            progBmp = FerricWidgetRenderer.renderProgressBitmap(frac, accent, isLight)
+                            setImageViewBitmap(R.id.widget_progress_track, progBmp)
+                        }
+                    }
+                    try {
+                        runCatching { manager.partiallyUpdateAppWidget(widgetId, views) }
+                    } finally {
+                        progBmp?.let { if (!it.isRecycled) it.recycle() }
                     }
                 }
-                runCatching { manager.partiallyUpdateAppWidget(widgetId, views) }
             }
         }
     }
@@ -1827,19 +1894,22 @@ object FerricWidgetUpdater {
             if (noWidgets) return@launch
 
             val artUrl = snap.thumbnailUrl
-            val cachedBmp = resolveCachedCoverBitmap(appCtx, artUrl)
+            val resolvedArt = resolveCachedCoverArt(appCtx, artUrl)
+            val cachedBmp = resolvedArt?.bitmap
             applyWidgets(
                 appCtx,
                 manager,
                 state,
-                snap.copy(cachedAccentArgb = snap.cachedAccentArgb ?: lastExtractedWidgetAccentArgb),
+                snap.copy(cachedAccentArgb = snap.cachedAccentArgb ?: resolvedArt?.accentArgb),
                 cachedBmp,
                 stripIds,
                 squareIds,
                 glassIds,
+                gen = gen,
+                allowColdBgRender = true,
             )
 
-            if (!forceStopped && !artUrl.isNullOrBlank() && (artUrl != cachedArtUrl || cachedBmp == null) && gen == updateGeneration.get()) {
+            if (!forceStopped && !artUrl.isNullOrBlank() && (cachedArt?.url != artUrl || cachedBmp == null) && gen == updateGeneration.get()) {
                 val bmp = runCatchingCancelSafe {
                     val loader = SingletonImageLoader.get(appCtx)
                     val req = ImageRequest.Builder(appCtx)
@@ -1852,9 +1922,7 @@ object FerricWidgetUpdater {
                 }.getOrNull()
                 if (bmp != null) {
                     val extracted = CoverShadeExtractor.extractFromBitmap(bmp).accent.toArgb()
-                    cachedArtUrl = artUrl
-                    cachedArtBitmap = bmp
-                    lastExtractedWidgetAccentArgb = extracted
+                    cachedArt = CachedWidgetArt(artUrl, bmp, extracted)
                     FerricWidgetPrefs.saveLastCoverBitmap(appCtx, artUrl, bmp)
                     FerricWidgetPrefs.updateLastTrackAccent(appCtx, extracted)
                     val latest = overrideState ?: app?.store?.uiState?.value ?: state
@@ -1867,7 +1935,18 @@ object FerricWidgetUpdater {
                         forceStopped = forceStopped,
                     )
                     if (gen == updateGeneration.get() && latestSnap.thumbnailUrl == artUrl) {
-                        applyWidgets(appCtx, manager, latest, latestSnap.copy(cachedAccentArgb = extracted), bmp, stripIds, squareIds, glassIds)
+                        applyWidgets(
+                            appCtx,
+                            manager,
+                            latest,
+                            latestSnap.copy(cachedAccentArgb = extracted),
+                            bmp,
+                            stripIds,
+                            squareIds,
+                            glassIds,
+                            gen = gen,
+                            allowColdBgRender = true,
+                        )
                     }
                 }
             }
@@ -1884,7 +1963,8 @@ object FerricWidgetUpdater {
         val appCtx = context.applicationContext
         val app = appCtx as? FerricApp
         val progress = overrideProgress ?: app?.store?.playbackProgress?.value ?: PlaybackProgress()
-        updateGeneration.incrementAndGet()
+        val gen = updateGeneration.incrementAndGet()
+        val isMainThread = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
         val manager = AppWidgetManager.getInstance(appCtx)
         val stripIds = manager.getAppWidgetIds(ComponentName(appCtx, CompactStripWidgetProvider::class.java))
         val squareIds = manager.getAppWidgetIds(ComponentName(appCtx, SquareCoverWidgetProvider::class.java))
@@ -1904,33 +1984,34 @@ object FerricWidgetUpdater {
         )
         if (noWidgets) return
 
-        val cachedBmp = resolveCachedCoverBitmap(appCtx, snap.thumbnailUrl)
+        val resolvedArt = resolveCachedCoverArt(appCtx, snap.thumbnailUrl)
         applyWidgets(
             appCtx,
             manager,
             overrideState,
-            snap.copy(cachedAccentArgb = snap.cachedAccentArgb ?: lastExtractedWidgetAccentArgb),
-            cachedBmp,
+            snap.copy(cachedAccentArgb = snap.cachedAccentArgb ?: resolvedArt?.accentArgb),
+            resolvedArt?.bitmap,
             stripIds,
             squareIds,
             glassIds,
+            gen = gen,
+            allowColdBgRender = !isMainThread,
         )
     }
 
-    private fun resolveCachedCoverBitmap(appCtx: Context, artUrl: String?): Bitmap? {
-        return if (!artUrl.isNullOrBlank() && artUrl == cachedArtUrl && cachedArtBitmap != null) {
-            cachedArtBitmap
-        } else {
-            FerricWidgetPrefs.loadLastCoverBitmap(appCtx, artUrl)?.also { diskBmp ->
-                if (!artUrl.isNullOrBlank()) {
-                    cachedArtUrl = artUrl
-                    cachedArtBitmap = diskBmp
-                    val extracted = CoverShadeExtractor.extractFromBitmap(diskBmp).accent.toArgb()
-                    lastExtractedWidgetAccentArgb = extracted
-                    FerricWidgetPrefs.updateLastTrackAccent(appCtx, extracted)
-                }
-            }
+    private fun resolveCachedCoverArt(appCtx: Context, artUrl: String?): CachedWidgetArt? {
+        val existing = cachedArt
+        if (!artUrl.isNullOrBlank() && existing != null && existing.url == artUrl && !existing.bitmap.isRecycled) {
+            return existing
         }
+        val diskBmp = FerricWidgetPrefs.loadLastCoverBitmap(appCtx, artUrl) ?: return null
+        val extracted = CoverShadeExtractor.extractFromBitmap(diskBmp).accent.toArgb()
+        val entry = CachedWidgetArt(artUrl.orEmpty(), diskBmp, extracted)
+        if (!artUrl.isNullOrBlank()) {
+            cachedArt = entry
+            FerricWidgetPrefs.updateLastTrackAccent(appCtx, extracted)
+        }
+        return entry
     }
 
     private fun applyWidgets(
@@ -1942,6 +2023,8 @@ object FerricWidgetUpdater {
         stripIds: IntArray,
         squareIds: IntArray,
         glassIds: IntArray,
+        gen: Long,
+        allowColdBgRender: Boolean,
     ) {
         val activePlaying = snap.isPlaying
         val title = snap.title
@@ -2021,7 +2104,8 @@ object FerricWidgetUpdater {
             btnDpForSize: (WidgetTextSize) -> Float,
             playDpForSize: (WidgetTextSize) -> Float,
             hasProgressViews: Boolean,
-        ) {
+            ephemeral: MutableList<Bitmap>,
+        ): Boolean {
             val cfg = FerricWidgetPrefs.load(context, widgetId)
             val isLight = cfg.style == FerricWidgetStyle.LIGHT
             val fgPrimary = if (isLight) Color.rgb(20, 22, 28) else Color.WHITE
@@ -2035,8 +2119,37 @@ object FerricWidgetUpdater {
             )
 
             val (wPx, hPx, pxPerDp) = measureTargetPx(widgetId, defWdp, defHdp)
-            val bgBmp = FerricWidgetRenderer.renderGlassBackgroundBitmap(wPx, hPx, cfg, artBitmap, state.coverShade, pxPerDp, wallpaperTint)
-            views.setImageViewBitmap(R.id.widget_glass_bg, bgBmp)
+            val bgKey = buildString(96) {
+                append(wPx).append('x').append(hPx).append('|')
+                append(cfg.style.name).append('|')
+                append((cfg.glassShine * 100f).roundToInt()).append('|')
+                append((cfg.glassThickness * 100f).roundToInt()).append('|')
+                append((cfg.cornerRoundness * 100f).roundToInt()).append('|')
+                append((cfg.frost * 100f).roundToInt()).append('|')
+                if (artBitmap != null) append(snap.thumbnailUrl.orEmpty())
+                append('|').append(state.coverShade.accent.toArgb())
+                append('|').append(wallpaperTint ?: 0)
+            }
+            val cachedBg = bgCache[widgetId]?.takeIf { it.first == bgKey && !it.second.isRecycled }?.second
+            val fullUpdate = cachedBg != null || allowColdBgRender
+            if (fullUpdate) {
+                val bgBmp = cachedBg ?: runCatching {
+                    FerricWidgetRenderer.renderGlassBackgroundBitmap(
+                        wPx,
+                        hPx,
+                        cfg,
+                        artBitmap,
+                        state.coverShade,
+                        pxPerDp,
+                        wallpaperTint,
+                    )
+                }.getOrNull()?.also { fresh ->
+                    bgCache[widgetId] = bgKey to fresh
+                }
+                if (bgBmp != null) {
+                    views.setImageViewBitmap(R.id.widget_glass_bg, bgBmp)
+                }
+            }
 
             val artDp = coverDpForSize(cfg.textSize)
             val btnDp = btnDpForSize(cfg.textSize)
@@ -2058,7 +2171,7 @@ object FerricWidgetUpdater {
                     FerricWidgetRenderer.shapeCoverBitmap(artBitmap, cfg.coverShape)
                 } else {
                     FerricWidgetRenderer.renderFerricFallbackCover(context, cfg.coverShape, accent, isLight)
-                }
+                }.also { ephemeral.add(it) }
                 views.setImageViewBitmap(R.id.widget_art, coverBmp)
             } else {
                 views.setViewVisibility(R.id.widget_art, View.GONE)
@@ -2070,17 +2183,16 @@ object FerricWidgetUpdater {
                 FerricWidgetRenderer.renderTransportIcon(playKind, iconTint, accent)
             } else {
                 FerricWidgetRenderer.renderTransportIcon(playKind, fgPrimary, null)
-            }
+            }.also { ephemeral.add(it) }
             views.setImageViewBitmap(R.id.widget_btn_play, playBmp)
 
             if (hasProgressViews) {
                 val showStreakPill = cfg.showStreak && streakDays > 0
                 views.setViewVisibility(R.id.widget_streak_badge, if (showStreakPill) View.VISIBLE else View.GONE)
                 if (showStreakPill) {
-                    views.setImageViewBitmap(
-                        R.id.widget_streak_badge,
-                        FerricWidgetRenderer.renderStreakBadgeBitmap(streakDays, isLight),
-                    )
+                    val streakBmp = FerricWidgetRenderer.renderStreakBadgeBitmap(streakDays, isLight)
+                        .also { ephemeral.add(it) }
+                    views.setImageViewBitmap(R.id.widget_streak_badge, streakBmp)
                 }
 
                 applySquareDpSize(views, R.id.widget_btn_prev, btnDp)
@@ -2096,10 +2208,9 @@ object FerricWidgetUpdater {
                 if (cfg.showLikeButton) {
                     val liked = snap.liked
                     val likeColor = if (liked) accent else fgPrimary
-                    views.setImageViewBitmap(
-                        R.id.widget_btn_like,
-                        FerricWidgetRenderer.renderTransportIcon(if (liked) "heart_on" else "heart_off", likeColor),
-                    )
+                    val likeBmp = FerricWidgetRenderer.renderTransportIcon(if (liked) "heart_on" else "heart_off", likeColor)
+                        .also { ephemeral.add(it) }
+                    views.setImageViewBitmap(R.id.widget_btn_like, likeBmp)
                 }
 
                 val prevNextVis = if (cfg.showPrevNext) View.VISIBLE else View.GONE
@@ -2108,8 +2219,10 @@ object FerricWidgetUpdater {
                 views.setViewVisibility(R.id.widget_transport_gap_left, prevNextVis)
                 views.setViewVisibility(R.id.widget_transport_gap_right, prevNextVis)
                 if (cfg.showPrevNext) {
-                    views.setImageViewBitmap(R.id.widget_btn_prev, FerricWidgetRenderer.renderTransportIcon("prev", fgPrimary))
-                    views.setImageViewBitmap(R.id.widget_btn_next, FerricWidgetRenderer.renderTransportIcon("next", fgPrimary))
+                    val prevBmp = FerricWidgetRenderer.renderTransportIcon("prev", fgPrimary).also { ephemeral.add(it) }
+                    val nextBmp = FerricWidgetRenderer.renderTransportIcon("next", fgPrimary).also { ephemeral.add(it) }
+                    views.setImageViewBitmap(R.id.widget_btn_prev, prevBmp)
+                    views.setImageViewBitmap(R.id.widget_btn_next, nextBmp)
                 }
 
                 val showBottomRow = cfg.showProgressBar || cfg.showTime
@@ -2139,56 +2252,86 @@ object FerricWidgetUpdater {
                     views.setTextViewTextSize(R.id.widget_time_total, TypedValue.COMPLEX_UNIT_SP, cfg.textSize.timeSp)
                 }
                 if (cfg.showProgressBar) {
-                    views.setImageViewBitmap(
-                        R.id.widget_progress_track,
-                        FerricWidgetRenderer.renderProgressBitmap(frac, accent, isLight),
+                    val progBmp = FerricWidgetRenderer.renderProgressBitmap(frac, accent, isLight)
+                        .also { ephemeral.add(it) }
+                    views.setImageViewBitmap(R.id.widget_progress_track, progBmp)
+                }
+            }
+            return fullUpdate
+        }
+
+        fun commitWidgetViews(
+            widgetId: Int,
+            layoutResId: Int,
+            views: RemoteViews,
+            fullUpdate: Boolean,
+        ) {
+            synchronized(widgetApplyLock) {
+                if (gen != updateGeneration.get()) return
+                if (fullUpdate) {
+                    updateAppWidgetSafe(
+                        context = context,
+                        manager = manager,
+                        widgetId = widgetId,
+                        layoutResId = layoutResId,
+                        views = views,
+                        title = title,
+                        artist = artist,
+                        openAppIntent = openAppIntent,
                     )
+                } else {
+                    // Main-thread teardown after TRIM_MEMORY cleared bgCache: apply partial update
+                    // (play icon, stopped Chronometer, text, progress) without blocking Main thread
+                    // on CPU glass rendering and without wiping the launcher's existing glass bitmap.
+                    runCatching { manager.partiallyUpdateAppWidget(widgetId, views) }
                 }
             }
         }
 
         stripIds.forEach { widgetId ->
+            if (gen != updateGeneration.get()) return
             val cfg = FerricWidgetPrefs.load(context, widgetId)
             val isLight = cfg.style == FerricWidgetStyle.LIGHT
             val fgPrimary = if (isLight) Color.rgb(20, 22, 28) else Color.WHITE
-            val views = RemoteViews(context.packageName, R.layout.widget_compact_strip).apply {
-                bindThemedCommon(
-                    this,
-                    widgetId,
-                    320,
-                    76,
-                    coverDpForSize = { it.compactCoverDp },
-                    btnDpForSize = { it.compactBtnDp },
-                    playDpForSize = { it.compactPlayDp },
-                    hasProgressViews = false,
-                )
-                applySquareDpSize(this, R.id.widget_btn_prev, cfg.textSize.compactBtnDp)
-                applySquareDpSize(this, R.id.widget_btn_next, cfg.textSize.compactBtnDp)
-                val prevNextVis = if (cfg.showPrevNext) View.VISIBLE else View.GONE
-                setViewVisibility(R.id.widget_btn_prev, prevNextVis)
-                setViewVisibility(R.id.widget_btn_next, prevNextVis)
-                if (cfg.showPrevNext) {
-                    setImageViewBitmap(R.id.widget_btn_prev, FerricWidgetRenderer.renderTransportIcon("prev", fgPrimary))
-                    setImageViewBitmap(R.id.widget_btn_next, FerricWidgetRenderer.renderTransportIcon("next", fgPrimary))
+            val ephemeral = ArrayList<Bitmap>(6)
+            try {
+                var fullUpdate = true
+                val views = RemoteViews(context.packageName, R.layout.widget_compact_strip).apply {
+                    fullUpdate = bindThemedCommon(
+                        this,
+                        widgetId,
+                        320,
+                        76,
+                        coverDpForSize = { it.compactCoverDp },
+                        btnDpForSize = { it.compactBtnDp },
+                        playDpForSize = { it.compactPlayDp },
+                        hasProgressViews = false,
+                        ephemeral = ephemeral,
+                    )
+                    applySquareDpSize(this, R.id.widget_btn_prev, cfg.textSize.compactBtnDp)
+                    applySquareDpSize(this, R.id.widget_btn_next, cfg.textSize.compactBtnDp)
+                    val prevNextVis = if (cfg.showPrevNext) View.VISIBLE else View.GONE
+                    setViewVisibility(R.id.widget_btn_prev, prevNextVis)
+                    setViewVisibility(R.id.widget_btn_next, prevNextVis)
+                    if (cfg.showPrevNext) {
+                        val prevBmp = FerricWidgetRenderer.renderTransportIcon("prev", fgPrimary).also { ephemeral.add(it) }
+                        val nextBmp = FerricWidgetRenderer.renderTransportIcon("next", fgPrimary).also { ephemeral.add(it) }
+                        setImageViewBitmap(R.id.widget_btn_prev, prevBmp)
+                        setImageViewBitmap(R.id.widget_btn_next, nextBmp)
+                    }
+                    setOnClickPendingIntent(R.id.widget_root, openAppIntent)
+                    setOnClickPendingIntent(R.id.widget_btn_prev, actionPi(101, ACTION_WIDGET_PREV))
+                    setOnClickPendingIntent(R.id.widget_btn_play, actionPi(102, ACTION_WIDGET_PLAY_PAUSE))
+                    setOnClickPendingIntent(R.id.widget_btn_next, actionPi(103, ACTION_WIDGET_NEXT))
                 }
-                setOnClickPendingIntent(R.id.widget_root, openAppIntent)
-                setOnClickPendingIntent(R.id.widget_btn_prev, actionPi(101, ACTION_WIDGET_PREV))
-                setOnClickPendingIntent(R.id.widget_btn_play, actionPi(102, ACTION_WIDGET_PLAY_PAUSE))
-                setOnClickPendingIntent(R.id.widget_btn_next, actionPi(103, ACTION_WIDGET_NEXT))
+                commitWidgetViews(widgetId, R.layout.widget_compact_strip, views, fullUpdate)
+            } finally {
+                ephemeral.forEach { if (!it.isRecycled) it.recycle() }
             }
-            updateAppWidgetSafe(
-                context = context,
-                manager = manager,
-                widgetId = widgetId,
-                layoutResId = R.layout.widget_compact_strip,
-                views = views,
-                title = title,
-                artist = artist,
-                openAppIntent = openAppIntent,
-            )
         }
 
         squareIds.forEach { widgetId ->
+            if (gen != updateGeneration.get()) return
             val cfg = FerricWidgetPrefs.load(context, widgetId)
             val isLight = cfg.style == FerricWidgetStyle.LIGHT
             val fgPrimary = if (isLight) Color.rgb(20, 22, 28) else Color.WHITE
@@ -2200,75 +2343,74 @@ object FerricWidgetUpdater {
                 isLight = isLight,
             )
             val liked = snap.liked
-            val views = RemoteViews(context.packageName, R.layout.widget_square_cover).apply {
-                bindThemedCommon(
-                    this,
-                    widgetId,
-                    180,
-                    180,
-                    coverDpForSize = { it.squareCoverDp },
-                    btnDpForSize = { it.compactBtnDp },
-                    playDpForSize = { it.compactPlayDp },
-                    hasProgressViews = false,
-                )
-                applySquareDpSize(this, R.id.widget_btn_next, cfg.textSize.compactBtnDp)
-                applySquareDpSize(this, R.id.widget_btn_like, cfg.textSize.compactBtnDp)
-                setViewVisibility(R.id.widget_btn_next, if (cfg.showPrevNext) View.VISIBLE else View.GONE)
-                if (cfg.showPrevNext) {
-                    setImageViewBitmap(R.id.widget_btn_next, FerricWidgetRenderer.renderTransportIcon("next", fgPrimary))
-                }
-                setViewVisibility(R.id.widget_btn_like, if (cfg.showLikeButton) View.VISIBLE else View.GONE)
-                if (cfg.showLikeButton) {
-                    setImageViewBitmap(
-                        R.id.widget_btn_like,
-                        FerricWidgetRenderer.renderTransportIcon(if (liked) "heart_on" else "heart_off", if (liked) accent else fgPrimary),
+            val ephemeral = ArrayList<Bitmap>(6)
+            try {
+                var fullUpdate = true
+                val views = RemoteViews(context.packageName, R.layout.widget_square_cover).apply {
+                    fullUpdate = bindThemedCommon(
+                        this,
+                        widgetId,
+                        180,
+                        180,
+                        coverDpForSize = { it.squareCoverDp },
+                        btnDpForSize = { it.compactBtnDp },
+                        playDpForSize = { it.compactPlayDp },
+                        hasProgressViews = false,
+                        ephemeral = ephemeral,
                     )
+                    applySquareDpSize(this, R.id.widget_btn_next, cfg.textSize.compactBtnDp)
+                    applySquareDpSize(this, R.id.widget_btn_like, cfg.textSize.compactBtnDp)
+                    setViewVisibility(R.id.widget_btn_next, if (cfg.showPrevNext) View.VISIBLE else View.GONE)
+                    if (cfg.showPrevNext) {
+                        val nextBmp = FerricWidgetRenderer.renderTransportIcon("next", fgPrimary).also { ephemeral.add(it) }
+                        setImageViewBitmap(R.id.widget_btn_next, nextBmp)
+                    }
+                    setViewVisibility(R.id.widget_btn_like, if (cfg.showLikeButton) View.VISIBLE else View.GONE)
+                    if (cfg.showLikeButton) {
+                        val likeBmp = FerricWidgetRenderer.renderTransportIcon(
+                            if (liked) "heart_on" else "heart_off",
+                            if (liked) accent else fgPrimary,
+                        ).also { ephemeral.add(it) }
+                        setImageViewBitmap(R.id.widget_btn_like, likeBmp)
+                    }
+                    setOnClickPendingIntent(R.id.widget_root, openAppIntent)
+                    setOnClickPendingIntent(R.id.widget_btn_play, actionPi(202, ACTION_WIDGET_PLAY_PAUSE))
+                    setOnClickPendingIntent(R.id.widget_btn_next, actionPi(203, ACTION_WIDGET_NEXT))
+                    setOnClickPendingIntent(R.id.widget_btn_like, actionPi(204, ACTION_WIDGET_LIKE))
                 }
-                setOnClickPendingIntent(R.id.widget_root, openAppIntent)
-                setOnClickPendingIntent(R.id.widget_btn_play, actionPi(202, ACTION_WIDGET_PLAY_PAUSE))
-                setOnClickPendingIntent(R.id.widget_btn_next, actionPi(203, ACTION_WIDGET_NEXT))
-                setOnClickPendingIntent(R.id.widget_btn_like, actionPi(204, ACTION_WIDGET_LIKE))
+                commitWidgetViews(widgetId, R.layout.widget_square_cover, views, fullUpdate)
+            } finally {
+                ephemeral.forEach { if (!it.isRecycled) it.recycle() }
             }
-            updateAppWidgetSafe(
-                context = context,
-                manager = manager,
-                widgetId = widgetId,
-                layoutResId = R.layout.widget_square_cover,
-                views = views,
-                title = title,
-                artist = artist,
-                openAppIntent = openAppIntent,
-            )
         }
 
         glassIds.forEach { widgetId ->
-            val views = RemoteViews(context.packageName, R.layout.widget_liquid_glass).apply {
-                bindThemedCommon(
-                    this,
-                    widgetId,
-                    340,
-                    175,
-                    coverDpForSize = { it.coverDp },
-                    btnDpForSize = { it.prevNextDp },
-                    playDpForSize = { it.playDp },
-                    hasProgressViews = true,
-                )
-                setOnClickPendingIntent(R.id.widget_root, openAppIntent)
-                setOnClickPendingIntent(R.id.widget_btn_prev, actionPi(301, ACTION_WIDGET_PREV))
-                setOnClickPendingIntent(R.id.widget_btn_play, actionPi(302, ACTION_WIDGET_PLAY_PAUSE))
-                setOnClickPendingIntent(R.id.widget_btn_next, actionPi(303, ACTION_WIDGET_NEXT))
-                setOnClickPendingIntent(R.id.widget_btn_like, actionPi(304, ACTION_WIDGET_LIKE))
+            if (gen != updateGeneration.get()) return
+            val ephemeral = ArrayList<Bitmap>(8)
+            try {
+                var fullUpdate = true
+                val views = RemoteViews(context.packageName, R.layout.widget_liquid_glass).apply {
+                    fullUpdate = bindThemedCommon(
+                        this,
+                        widgetId,
+                        340,
+                        175,
+                        coverDpForSize = { it.coverDp },
+                        btnDpForSize = { it.prevNextDp },
+                        playDpForSize = { it.playDp },
+                        hasProgressViews = true,
+                        ephemeral = ephemeral,
+                    )
+                    setOnClickPendingIntent(R.id.widget_root, openAppIntent)
+                    setOnClickPendingIntent(R.id.widget_btn_prev, actionPi(301, ACTION_WIDGET_PREV))
+                    setOnClickPendingIntent(R.id.widget_btn_play, actionPi(302, ACTION_WIDGET_PLAY_PAUSE))
+                    setOnClickPendingIntent(R.id.widget_btn_next, actionPi(303, ACTION_WIDGET_NEXT))
+                    setOnClickPendingIntent(R.id.widget_btn_like, actionPi(304, ACTION_WIDGET_LIKE))
+                }
+                commitWidgetViews(widgetId, R.layout.widget_liquid_glass, views, fullUpdate)
+            } finally {
+                ephemeral.forEach { if (!it.isRecycled) it.recycle() }
             }
-            updateAppWidgetSafe(
-                context = context,
-                manager = manager,
-                widgetId = widgetId,
-                layoutResId = R.layout.widget_liquid_glass,
-                views = views,
-                title = title,
-                artist = artist,
-                openAppIntent = openAppIntent,
-            )
         }
     }
 
@@ -2318,11 +2460,16 @@ internal fun computeSafeWidgetBgDimensions(
         wPx = (wPx * ratio).roundToInt().coerceAtLeast(120)
         hPx = (hPx * ratio).roundToInt().coerceAtLeast(64)
     }
-    return Triple(wPx, hPx, wPx.toFloat() / safeWDp.toFloat())
+    return Triple(
+        wPx,
+        hPx,
+        min(wPx.toFloat() / safeWDp.toFloat(), hPx.toFloat() / safeHDp.toFloat()),
+    )
 }
 
 @androidx.annotation.RequiresApi(Build.VERSION_CODES.S)
 private object WidgetApi31Bridge {
+    @androidx.annotation.DoNotInline
     fun setSquareDpSize(views: RemoteViews, viewId: Int, dp: Float) {
         views.setViewLayoutWidth(viewId, dp, TypedValue.COMPLEX_UNIT_DIP)
         views.setViewLayoutHeight(viewId, dp, TypedValue.COMPLEX_UNIT_DIP)

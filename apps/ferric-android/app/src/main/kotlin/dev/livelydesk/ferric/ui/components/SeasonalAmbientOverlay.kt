@@ -886,17 +886,26 @@ private fun advancePool(
             val curRootY = ovY + pool.y[i] * ovH
             val curRootX = ovX + pool.x[i] * ovW
             if (pool.depth[i] > 0.30f) {
+                val sheetTopRootY = ledges.ledges.firstOrNull {
+                    it.id == "sheet_card" &&
+                        it.visible &&
+                        (allowedLedgeIds == null || it.id in allowedLedgeIds) &&
+                        it.effectiveAlpha() > 0.05f
+                }?.effectiveTopRootPx()
                 for (lIdx in 0 until ledges.ledges.size) {
                     val ledge = ledges.ledges[lIdx]
                     if (!ledge.visible) continue
                     if (allowedLedgeIds != null && ledge.id !in allowedLedgeIds) continue
                     if (ledge.effectiveAlpha() <= 0.05f) continue
+                    val effTop = ledge.effectiveTopRootPx()
+                    if (sheetTopRootY != null && ledge.id != "sheet_card" && effTop >= sheetTopRootY - 6f) {
+                        continue
+                    }
                     val effCorner = ledge.effectiveCornerPx()
                     val inset = effCorner * 0.34f
                     val effLeft = ledge.effectiveLeftRootPx()
                     val effRight = ledge.effectiveRightRootPx()
                     if (curRootX < effLeft + inset || curRootX > effRight - inset) continue
-                    val effTop = ledge.effectiveTopRootPx()
                     val surfY = ledgeSurfaceY(curRootX, effLeft, effRight, effTop, effCorner)
                     if (prevRootY <= surfY + 3f && curRootY >= surfY - 1f) {
                         val w = (effRight - effLeft).coerceAtLeast(1f)
@@ -984,6 +993,13 @@ private fun DrawScope.drawSeasonalLedges(
     canvas.clipRect(0f, clipTopPx.coerceAtLeast(0f), size.width, size.height)
     try {
 
+    val sheetTopLocalY = registry.ledges.firstOrNull {
+        it.id == "sheet_card" &&
+            it.visible &&
+            (allowedLedgeIds == null || it.id in allowedLedgeIds) &&
+            it.effectiveAlpha() > 0.05f
+    }?.let { it.effectiveTopRootPx() - originY }
+
     for (lIdx in 0 until registry.ledges.size) {
         val ledge = registry.ledges[lIdx]
         if (!ledge.visible) continue
@@ -993,6 +1009,11 @@ private fun DrawScope.drawSeasonalLedges(
         val left = ledge.effectiveLeftRootPx() - originX
         val right = ledge.effectiveRightRootPx() - originX
         val top = ledge.effectiveTopRootPx() - originY
+        // Keep background snowdrifts above an open bottom sheet intact while hiding only ledges
+        // physically covered beneath the sheet body (e.g. mini_player / nav_pill).
+        if (sheetTopLocalY != null && ledge.id != "sheet_card" && top >= sheetTopLocalY - 6f) {
+            continue
+        }
         val w = right - left
         if (w < 24f || top < -24f || top > size.height + 24f) continue
         val trueCorner = ledge.effectiveCornerPx()

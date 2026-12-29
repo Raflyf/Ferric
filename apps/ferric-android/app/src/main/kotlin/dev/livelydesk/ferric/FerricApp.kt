@@ -2,6 +2,7 @@ package dev.livelydesk.ferric
 
 import android.app.Application
 import android.content.Context
+import android.os.SystemClock
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.disk.DiskCache
@@ -21,6 +22,75 @@ import java.io.File
 class FerricApp : Application(), SingletonImageLoader.Factory {
     lateinit var store: CoreStateStore
         private set
+
+    @Volatile
+    var initialLaunchCompleted: Boolean = false
+
+    @Volatile
+    private var lastBackgroundedElapsedMs: Long = 0L
+
+    @Volatile
+    private var trimmedWhileInBackground: Boolean = false
+
+    @Volatile
+    private var suppressResumeSplashUntilMs: Long = 0L
+
+    private val shaderPrewarmRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun suppressNextResumeSplash(windowMs: Long = 180_000L) {
+        suppressResumeSplashUntilMs = SystemClock.elapsedRealtime() + windowMs
+    }
+
+    fun clearPendingResumeSplash() {
+        lastBackgroundedElapsedMs = 0L
+        trimmedWhileInBackground = false
+        suppressResumeSplashUntilMs = 0L
+    }
+
+    fun markAppBackgrounded(isChangingConfigurations: Boolean = false) {
+        if (isChangingConfigurations) return
+        if (lastBackgroundedElapsedMs == 0L) {
+            lastBackgroundedElapsedMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    /**
+     * Returns true when returning to the foreground after a long leave (`>= thresholdMs`) or after
+     * Android evicted process caches under memory pressure while away (`>= 8s`), so MainActivity
+     * can route smoothly through Ferric's opening animation while shaders/backdrop/Coil re-warm.
+     * Suppressed automatically for in-app child launches (WebLogin, pickers, QR scanner).
+     */
+    fun shouldPlayResumeOpeningAnimation(thresholdMs: Long = 30_000L): Boolean {
+        val stoppedAt = lastBackgroundedElapsedMs
+        val trimmed = trimmedWhileInBackground
+        val suppressedUntil = suppressResumeSplashUntilMs
+        lastBackgroundedElapsedMs = 0L
+        trimmedWhileInBackground = false
+        suppressResumeSplashUntilMs = 0L
+        val now = SystemClock.elapsedRealtime()
+        if (suppressedUntil > now) return false
+        if (stoppedAt <= 0L) return false
+        val elapsedAway = (now - stoppedAt).coerceAtLeast(0L)
+        return elapsedAway >= thresholdMs || (trimmed && elapsedAway >= 8_000L)
+    }
+
+    fun triggerBackgroundShaderPrewarm() {
+        if (!shaderPrewarmRunning.compareAndSet(false, true)) return
+        Thread(
+            {
+                try {
+                    runCatching {
+                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                        SingletonImageLoader.get(applicationContext).diskCache
+                        dev.livelydesk.ferric.ui.theme.prewarmGlassShaders()
+                    }
+                } finally {
+                    shaderPrewarmRunning.set(false)
+                }
+            },
+            "ferric-resume-warm",
+        ).start()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -63,8 +133,12 @@ class FerricApp : Application(), SingletonImageLoader.Factory {
                 SingletonImageLoader.get(applicationContext).memoryCache?.clear()
             }
         }
-        if (::store.isInitialized && level >= TRIM_MEMORY_BACKGROUND) {
-            store.onTrimMemory()
+        if (level >= TRIM_MEMORY_BACKGROUND) {
+            trimmedWhileInBackground = true
+            runCatching { dev.livelydesk.ferric.widget.FerricWidgetUpdater.clearCachedArt() }
+            if (::store.isInitialized) {
+                store.onTrimMemory()
+            }
         }
     }
 

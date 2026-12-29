@@ -20,7 +20,10 @@ use {
                 UI::{
                     WindowsAndMessaging::{
                         WNDCLASSEXW,
+                        MSG,
                         PM_REMOVE,
+                        PM_NOREMOVE,
+                        WM_MOUSEMOVE,
                         LoadIconW,
                         RegisterClassExW,
                         IsGUIThread,
@@ -160,6 +163,7 @@ pub struct Win32App {
     pub currently_clicked_window_id: Option<WindowId >,
     pub start_dragging_items: Option<Vec<DragItem >>,
     pub is_dragging_internal: Cell<bool>,
+    pub last_paint_time: f64,
 }
 
 #[derive(Clone)]
@@ -244,14 +248,54 @@ impl Win32App {
             current_cursor: None,
             currently_clicked_window_id: None,
             is_dragging_internal: Cell::new(false),
+            last_paint_time: 0.0,
         };
         win32_app.dpi_functions.become_dpi_aware();
         
         win32_app
     }
     
+    unsafe fn coalesce_mouse_move(mut msg: MSG) -> MSG {
+        if msg.message != WM_MOUSEMOVE {
+            return msg;
+        }
+        // Collapse consecutive identical-state WM_MOUSEMOVE messages so 250-1000 Hz mice
+        // and Precision Touchpads never backlog stale intermediate pointer coordinates.
+        for _ in 0..64 {
+            let mut next = std::mem::MaybeUninit::uninit();
+            if PeekMessageW(next.as_mut_ptr(), None, 0, 0, PM_NOREMOVE) == FALSE {
+                break;
+            }
+            let next = next.assume_init();
+            if next.message != WM_MOUSEMOVE || next.hwnd != msg.hwnd || next.wParam != msg.wParam {
+                break;
+            }
+            let mut popped = std::mem::MaybeUninit::uninit();
+            // Filter strictly to WM_MOUSEMOVE on the same hwnd so a concurrent PostMessageW
+            // (e.g. WM_USER_WAKE_SIGNAL or WM_QUIT) arriving between peek and remove is never stolen.
+            if PeekMessageW(
+                popped.as_mut_ptr(),
+                msg.hwnd,
+                WM_MOUSEMOVE,
+                WM_MOUSEMOVE,
+                PM_REMOVE,
+            ) == FALSE
+            {
+                break;
+            }
+            let popped = popped.assume_init();
+            if popped.wParam != msg.wParam {
+                msg = popped;
+                break;
+            }
+            msg = popped;
+        }
+        msg
+    }
+
     pub fn event_loop() {
         unsafe {
+            with_win32_app(|app| app.last_paint_time = app.time_now());
             loop {
                 let event_flow = with_win32_app(|app| app.event_flow.clone());
                 match event_flow {
@@ -263,8 +307,10 @@ impl Win32App {
                             // Only happens if the message is `WM_QUIT`.
                             debug_assert_eq!(msg.message, WM_QUIT);
                             with_win32_app(|app| app.event_flow = EventFlow::Exit);
+                            break;
                         }
                         else {
+                            let msg = Self::coalesce_mouse_move(msg);
                             let _ = TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                             if !with_win32_app(|app| app.was_signal_poll()) {
@@ -277,14 +323,28 @@ impl Win32App {
                         let ret = PeekMessageW(msg.as_mut_ptr(), None, 0, 0, PM_REMOVE);
                         let msg = msg.assume_init();
                         if ret == FALSE {
-                            Win32App::do_callback(Win32Event::Paint)
+                            Win32App::do_callback(Win32Event::Paint);
+                        }
+                        else if msg.message == WM_QUIT {
+                            with_win32_app(|app| app.event_flow = EventFlow::Exit);
+                            break;
                         }
                         else {
+                            let msg = Self::coalesce_mouse_move(msg);
                             let _ = TranslateMessage(&msg);
                             DispatchMessageW(&msg);
+                            // Prevent continuous high-Hz pointer streams (WM_MOUSEMOVE / WM_NCHITTEST)
+                            // from keeping PeekMessageW non-empty and starving Win32Event::Paint.
+                            let should_paint = with_win32_app(|app| {
+                                matches!(app.event_flow, EventFlow::Poll)
+                                    && app.time_now() - app.last_paint_time >= 0.008
+                            });
+                            if should_paint {
+                                Win32App::do_callback(Win32Event::Paint);
+                            }
                         }
                     }
-                    EventFlow::Exit => panic!()
+                    EventFlow::Exit => break,
                 }
                 Win32App::poll_start_drag_drop();
             }
@@ -292,10 +352,16 @@ impl Win32App {
     }
     
     pub fn do_callback(event: Win32Event) {
+        let is_paint = matches!(event, Win32Event::Paint);
         let cb = with_win32_app(|app| app.event_callback.take());
         if let Some(mut callback) = cb {
             let event_flow = callback(event);
-            with_win32_app(|app| app.event_flow = event_flow);
+            with_win32_app(|app| {
+                app.event_flow = event_flow;
+                if is_paint {
+                    app.last_paint_time = app.time_now();
+                }
+            });
             if let EventFlow::Exit = event_flow {
                 unsafe {ExitProcess(0);}
             }

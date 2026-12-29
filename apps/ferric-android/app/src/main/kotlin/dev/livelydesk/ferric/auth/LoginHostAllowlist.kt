@@ -146,6 +146,22 @@ object LoginHostAllowlist {
         return match.groupValues[1]
     }
 
+    fun parseAccessTokenExpiryMsFromJson(rawJsResult: String?): Long {
+        if (rawJsResult.isNullOrBlank()) return 0L
+        val trimmed = rawJsResult.trim()
+        if (trimmed == "null" || trimmed.isEmpty()) return 0L
+        val unescaped = if (trimmed.startsWith("\"") && trimmed.endsWith("\"") && trimmed.length >= 2) {
+            trimmed.substring(1, trimmed.length - 1)
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        } else {
+            trimmed
+        }
+        val match = Regex("\"accessTokenExpirationTimestampMs\"\\s*:\\s*(\\d{10,16})").find(unescaped)
+            ?: return 0L
+        return match.groupValues[1].toLongOrNull() ?: 0L
+    }
+
     const val SPOTIFY_TOKEN_HOOK_JS: String = """
 (() => {
   if (window.__ferricTokenHook) return;

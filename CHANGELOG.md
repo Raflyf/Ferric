@@ -4,6 +4,24 @@ All notable changes to Ferric are documented in this file.
 
 ---
 
+## v0.1.6 (2026-12-30)
+
+Unified Windows Desktop and Android polish, social, streak, and stability release making Crystal Liquid Glass the default first-run experience, introducing 6-tier interactive Streak Flames, upgrading Ferric Social presence and Spotify friend discovery, hardening cloud playlist sync, and tightening CPU, RAM, and GPU efficiency across both platforms.
+
+### Highlights
+
+- **Liquid Glass Default & Visual Consistency (Desktop & Android):** Set crystal Liquid Glass as the default first-run theme across Desktop and Android with real-time theme/backdrop refraction updates, true edge-to-edge Full-Bleed player artwork, matching Liquid Glass refraction on pop-up cards, Android home-screen widgets, and Share Studio Poster preview/export, plus smooth launch-splash return after long Android background resumes.
+- **6-Tier Interactive Streak Flames (Desktop & Android):** Animated multi-tier listening streak flames (`1d`, `10d`, `50d`, `100d`, `500d`, `1000d`) with milestone-only celebration popups, locked mystery future tiers, real playback-based tracking, and synchronized counts across Cloud, LAN Connect, and backup restore.
+- **Ferric Social Presence, Filtering & Spotify Messaging (Desktop & Android):** Live online/offline & *Listening To* status on Discover cards, sorting/filtering by Online, Offline, and Platform, automatic Spotify/YouTube Music account profile name sync without duplicate guest entries, direct Chat / Invite actions on Spotify friend profiles, and smooth Social tab transitions on Desktop.
+- **Reliable Save Playlist & Two-Way Cloud Sync:** Fixed Spotify rate-limit & duplicate-save bugs when saving playlists/albums, added Save Playlist on Android, added >100-track YouTube Music playlist sync pagination and two-way Spotify/YTM deduplication, and protected imported public playlists from unintended remote modifications.
+
+### Key Fixes & Performance
+
+- **Real-Time Controls & Smoother Motion:** Fixed laggy Android page transitions and delayed slider dragging across Volume, Equalizer, and Theme Studio, restored full Desktop seasonal snow/ambient rendering across Social, Recap, and Streak modals, and stabilized centered Desktop top-bar search layout across maximize/restore.
+- **Stability, Security & Resource Efficiency:** Fixed Desktop DX11 VRAM reclamation and clean shutdown on Alt+F4 / Taskbar Close / Windows shutdown, eliminated Android narrow-widget layout crashes and Spotify login/logout token races, hardened portable `.ferric-theme.json` export/import against local path leaks, and reduced idle CPU/GPU wakeups while keeping Liquid Glass optics unchanged.
+
+---
+
 ## v0.1.5 (2026-12-28)
 
 Unified Windows Desktop and Android release bringing iOS 26-style crystal Liquid Glass and custom photo backdrops to both platforms, Ferric Social & Jam, Year in Sound Annual Recap, 3D Share Studio upgrades, Seasonal Ambient Effects, permanent YouTube `HTTP 403` fixes, and 120 FPS performance tuning.

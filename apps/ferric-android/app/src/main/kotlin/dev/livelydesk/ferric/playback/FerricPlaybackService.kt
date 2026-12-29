@@ -962,6 +962,7 @@ private class RustBridgePlayer(
 
 @RequiresApi(Build.VERSION_CODES.S)
 private object ForegroundServiceApi31Bridge {
+    @androidx.annotation.DoNotInline
     fun isStartNotAllowed(err: IllegalStateException): Boolean =
         err is ForegroundServiceStartNotAllowedException
 }

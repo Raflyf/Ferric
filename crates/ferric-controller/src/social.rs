@@ -87,7 +87,8 @@ impl FerricController {
 
     fn extract_social_auth(&self) -> ControllerResult<(CloudAuthProof, Option<CloudSyncSession>)> {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let proof = extract_cloud_auth_proof(&st.accounts, None)
+        let existing_guest = st.db.get_existing_guest_sync_secret().ok().flatten();
+        let proof = extract_cloud_auth_proof(&st.accounts, existing_guest.as_deref())
             .or_else(|| {
                 let guest_secret = st.db.get_or_create_guest_sync_secret().ok();
                 extract_cloud_auth_proof(&st.accounts, guest_secret.as_deref())
@@ -389,6 +390,32 @@ impl FerricController {
         is_playing: bool,
         position_ms: u64,
     ) {
+        self.enqueue_social_presence(crate::SocialPresencePending::Track {
+            track: Box::new(track),
+            is_playing,
+            position_ms,
+        });
+    }
+
+    /// Fire-and-forget online/offline idle presence heartbeat (non-blocking, coalesced single-flight).
+    pub fn social_update_idle_presence_async(self: &Arc<Self>, online: bool) {
+        self.social_update_idle_presence_ex_async(online, false);
+    }
+
+    /// Fire-and-forget idle presence update with explicit pause flag so stopping playback or
+    /// clearing the queue clears "Listening to ..." immediately without waiting for TTL.
+    pub fn social_update_idle_presence_ex_async(
+        self: &Arc<Self>,
+        online: bool,
+        explicit_pause: bool,
+    ) {
+        self.enqueue_social_presence(crate::SocialPresencePending::Idle {
+            online,
+            explicit_pause,
+        });
+    }
+
+    fn enqueue_social_presence(self: &Arc<Self>, pending: crate::SocialPresencePending) {
         if self.cfg.headless_audio {
             return;
         }
@@ -401,7 +428,7 @@ impl FerricController {
                 .social_presence_state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            st.1 = Some((track, is_playing, position_ms));
+            st.1 = Some(pending);
             if st.0 {
                 return;
             }
@@ -441,7 +468,7 @@ impl FerricController {
                             None
                         }
                     };
-                    let Some((track, is_playing, position_ms)) = next_item else {
+                    let Some(item) = next_item else {
                         break;
                     };
                     let last_401 = this.last_social_401_unix.load(Ordering::Relaxed);
@@ -465,17 +492,33 @@ impl FerricController {
                         guard.1 = true;
                         break;
                     };
-                    match ferric_providers::social::social_update_presence(
-                        &proof,
-                        cached,
-                        &track.id,
-                        &track.title,
-                        &track.artist,
-                        &track.album,
-                        track.thumbnail_url.as_deref(),
-                        is_playing,
-                        position_ms,
-                    ) {
+                    let res = match item {
+                        crate::SocialPresencePending::Track {
+                            track,
+                            is_playing,
+                            position_ms,
+                        } => ferric_providers::social::social_update_presence(
+                            &proof,
+                            cached,
+                            &track.id,
+                            &track.title,
+                            &track.artist,
+                            &track.album,
+                            track.thumbnail_url.as_deref(),
+                            is_playing,
+                            position_ms,
+                        ),
+                        crate::SocialPresencePending::Idle {
+                            online,
+                            explicit_pause,
+                        } => ferric_providers::social::social_update_idle_presence_ex(
+                            &proof,
+                            cached,
+                            online,
+                            explicit_pause,
+                        ),
+                    };
+                    match res {
                         Ok(session) => {
                             this.last_social_401_unix.store(0, Ordering::Relaxed);
                             this.store_social_session(session);
@@ -914,7 +957,28 @@ impl FerricController {
             )
         })?;
         match fetch_spotify_user_profile(&tok, &raw_input) {
-            Ok(profile) => Ok(profile),
+            Ok(mut profile) => {
+                if !profile.user_id.trim().is_empty()
+                    && let Ok((proof, cached)) = self.extract_social_auth()
+                    && let Ok((session, matched)) =
+                        ferric_providers::social::social_match_spotify_users(
+                            &proof,
+                            cached,
+                            std::slice::from_ref(&profile.user_id),
+                        )
+                {
+                    self.store_social_session(session);
+                    if let Some(fp) = matched.into_iter().find(|p| {
+                        p.spotify_user_id
+                            .as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(&profile.user_id))
+                    }) {
+                        profile.matched_ferric_handle = Some(fp.handle);
+                        profile.matched_ferric_display_name = Some(fp.display_name);
+                    }
+                }
+                Ok(profile)
+            }
             Err(SpotifyWebSyncError::AuthExpired) => {
                 self.sink.on_spotify_auth_expired();
                 Err(ControllerError::State(

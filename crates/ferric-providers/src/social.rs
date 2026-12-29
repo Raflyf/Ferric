@@ -58,6 +58,8 @@ pub struct SocialProfileSummary {
     pub avatar_url: Option<String>,
     #[serde(default)]
     pub spotify_user_id: Option<String>,
+    #[serde(default)]
+    pub auth_provider: String,
     #[serde(default = "default_true")]
     pub is_public: bool,
     #[serde(default = "default_true")]
@@ -76,6 +78,8 @@ pub struct SocialProfileSummary {
     pub is_friend: bool,
     #[serde(default)]
     pub is_self: bool,
+    #[serde(default)]
+    pub is_online: bool,
     #[serde(default)]
     pub now_playing_title: Option<String>,
     #[serde(default)]
@@ -1010,6 +1014,7 @@ pub fn social_update_presence(
         "social_update_presence",
         &json!({
             "action": "social_update_presence",
+            "online": true,
             "track_id": track_id,
             "title": title,
             "artist": artist,
@@ -1017,6 +1022,39 @@ pub fn social_update_presence(
             "thumbnail_url": thumbnail_url.unwrap_or(""),
             "is_playing": is_playing,
             "position_ms": position_ms,
+        }),
+    )
+}
+
+pub fn social_update_idle_presence(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    online: bool,
+) -> ProviderResult<CloudSyncSession> {
+    social_update_idle_presence_ex(proof, cached, online, false)
+}
+
+pub fn social_update_idle_presence_ex(
+    proof: &CloudAuthProof,
+    cached: Option<CloudSyncSession>,
+    online: bool,
+    explicit_pause: bool,
+) -> ProviderResult<CloudSyncSession> {
+    call_social_ok(
+        proof,
+        cached,
+        "social_update_presence",
+        &json!({
+            "action": "social_update_presence",
+            "online": online,
+            "explicit_pause": explicit_pause,
+            "track_id": "",
+            "title": "",
+            "artist": "",
+            "album": "",
+            "thumbnail_url": "",
+            "is_playing": false,
+            "position_ms": 0,
         }),
     )
 }

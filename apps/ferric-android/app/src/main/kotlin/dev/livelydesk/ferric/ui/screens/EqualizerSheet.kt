@@ -752,7 +752,14 @@ fun EqualizerSheet(
                                         }
                                         FerricSlimSlider(
                                             value = draftCrossfadeSec,
-                                            onValueChange = { sec -> draftCrossfadeSec = sec },
+                                            onValueChange = { sec ->
+                                                val prevRounded = draftCrossfadeSec.roundToInt()
+                                                draftCrossfadeSec = sec
+                                                val nextRounded = sec.roundToInt()
+                                                if (nextRounded != prevRounded) {
+                                                    onUpdateDsp(dspSettings.copy(crossfadeMs = (nextRounded * 1000).toUInt()))
+                                                }
+                                            },
                                             onValueChangeFinished = {
                                                 onUpdateDsp(dspSettings.copy(crossfadeMs = (draftCrossfadeSec.roundToInt() * 1000).toUInt()))
                                             },

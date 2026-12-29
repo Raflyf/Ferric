@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
@@ -85,6 +86,8 @@ fun DetailScreen(
     onPlayQueue: (List<FfiTrack>, Int, String) -> Unit,
     onShuffleQueue: (List<FfiTrack>, String) -> Unit,
     onSaveToLibrary: (() -> Unit)? = null,
+    saveToLibraryLabel: String = "Save to Library",
+    isAlreadySavedInLibrary: Boolean = false,
     onCreatePoster: () -> Unit = {},
     onCycleSort: () -> Unit,
     onDeduplicate: () -> Unit,
@@ -261,17 +264,29 @@ fun DetailScreen(
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (onSaveToLibrary != null && detail.tracks.isNotEmpty()) {
                             item(key = "act_save_lib") {
-                                Button(
-                                    onClick = onSaveToLibrary,
-                                    shape = RoundedCornerShape(999.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.accent,
-                                        contentColor = palette.onAccent,
-                                    ),
-                                ) {
-                                    Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Save to Library", fontWeight = FontWeight.SemiBold)
+                                if (isAlreadySavedInLibrary) {
+                                    OutlinedButton(
+                                        onClick = onSaveToLibrary,
+                                        shape = RoundedCornerShape(999.dp),
+                                        border = BorderStroke(1.dp, palette.accent),
+                                    ) {
+                                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(saveToLibraryLabel, fontWeight = FontWeight.SemiBold, color = palette.accent)
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = onSaveToLibrary,
+                                        shape = RoundedCornerShape(999.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = palette.accent,
+                                            contentColor = palette.onAccent,
+                                        ),
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(saveToLibraryLabel, fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                             }
                         }
@@ -474,6 +489,22 @@ fun DetailScreen(
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (onSaveToLibrary != null && detail.tracks.isNotEmpty()) {
+                    DetailActionSheetRow(
+                        icon = if (isAlreadySavedInLibrary) Icons.Rounded.CheckCircle else Icons.AutoMirrored.Rounded.PlaylistAdd,
+                        title = saveToLibraryLabel,
+                        subtitle = if (isAlreadySavedInLibrary) {
+                            "Already saved in your Playlists · Tap to open"
+                        } else {
+                            "Save these ${detail.tracks.size} songs as a playlist in Library"
+                        },
+                        accentHighlight = true,
+                        onClick = {
+                            showMoreActionsSheet = false
+                            onSaveToLibrary()
+                        },
+                    )
+                }
                 DetailActionSheetRow(
                     icon = Icons.Rounded.PhotoLibrary,
                     title = "Create Poster",

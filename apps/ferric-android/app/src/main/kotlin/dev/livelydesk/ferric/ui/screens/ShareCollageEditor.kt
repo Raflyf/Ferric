@@ -782,11 +782,11 @@ fun ShareCollageEditor(
                                     )
                                     .ferricLiquidGlass(
                                         cornerRadius = cornerDp,
-                                        blurRadius = 6.dp,
-                                        refractionHeight = 22.dp,
-                                        refractionAmount = 20.dp,
-                                        chromaticDispersion = 0.85f,
-                                        saturation = 1.56f,
+                                        blurRadius = 2.dp,
+                                        refractionHeight = 20.dp,
+                                        refractionAmount = 18.dp,
+                                        chromaticDispersion = 0f,
+                                        saturation = 1.24f,
                                         anchorAlphaOverride = 0.08f,
                                         alwaysGlass = true,
                                         tier = GlassTier.HERO_LENS,
@@ -1145,6 +1145,7 @@ fun ShareCollageEditor(
                                         selected = customBgUri != null,
                                         icon = Icons.Rounded.PhotoLibrary,
                                         onClick = {
+                                            (context.applicationContext as? dev.livelydesk.ferric.FerricApp)?.suppressNextResumeSplash()
                                             galleryPicker.launch(
                                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                                             )

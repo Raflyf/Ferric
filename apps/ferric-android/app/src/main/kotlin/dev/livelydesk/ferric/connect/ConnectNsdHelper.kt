@@ -397,6 +397,7 @@ class ConnectNsdHelper(
 private object NsdApi34Bridge {
     private const val MAX_ACTIVE_INFO_CALLBACKS = 16
 
+    @androidx.annotation.DoNotInline
     fun registerResolveCallback(
         mgr: NsdManager,
         serviceInfo: NsdServiceInfo,
@@ -456,6 +457,7 @@ private object NsdApi34Bridge {
         }
     }
 
+    @androidx.annotation.DoNotInline
     fun unregisterCallbacks(mgr: NsdManager, callbacks: List<Any>) {
         callbacks.forEach { cb ->
             (cb as? NsdManager.ServiceInfoCallback)?.let {
@@ -464,6 +466,7 @@ private object NsdApi34Bridge {
         }
     }
 
+    @androidx.annotation.DoNotInline
     fun pickHostAddress(resolved: NsdServiceInfo): String? {
         val addrs = resolved.hostAddresses
         return (addrs.firstOrNull { it is Inet4Address }

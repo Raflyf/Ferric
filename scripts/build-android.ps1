@@ -100,6 +100,7 @@ try {
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
     $rustFlags = @(
         '-C', 'link-arg=-Wl,-z,max-page-size=16384',
+        '-C', 'link-arg=-Wl,--icf=safe',
         "--remap-path-prefix=${freeDrive}\=/s",
         "--remap-path-prefix=${freeDrive}/=/s",
         "--remap-path-prefix=$ws=/s",

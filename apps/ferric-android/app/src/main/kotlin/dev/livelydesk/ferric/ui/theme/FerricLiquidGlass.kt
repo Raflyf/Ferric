@@ -190,6 +190,7 @@ class FerricBackdropState(
     var staticBlurredShader by mutableStateOf<BitmapShader?>(null)
     var staticShaderSize: IntSize = IntSize.Zero
     internal var staticShaderVersion: Long = -1L
+    internal var staticShaderRevision: Long = 0L
     internal var staticShaderConsumers: Int = 0
     internal var legacyBlurredBitmap by mutableStateOf<ImageBitmap?>(null)
     internal var legacyBlurredVersion: Long = -1L
@@ -262,6 +263,7 @@ private class FerricBackdropTargetNode(
 ) : Modifier.Node(), DrawModifierNode, GlobalPositionAwareModifierNode, FerricBackdropObserver {
     private var subscribedTo: FerricBackdropState? = null
     private var lastDrawnVersion: Long = -1L
+    private var lastDrawnShaderRev: Long = -1L
 
     override fun onAttach() {
         syncSubscription()
@@ -271,6 +273,7 @@ private class FerricBackdropTargetNode(
         subscribedTo?.detachObserver(this)
         subscribedTo = null
         lastDrawnVersion = -1L
+        lastDrawnShaderRev = -1L
     }
 
     fun update(nextBackdrop: FerricBackdropState?, nextCache: GlassCache, nextTrackPosition: Boolean) {
@@ -292,6 +295,7 @@ private class FerricBackdropTargetNode(
         next?.attachObserver(this)
         subscribedTo = next
         lastDrawnVersion = -1L
+        lastDrawnShaderRev = -1L
     }
 
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
@@ -309,13 +313,15 @@ private class FerricBackdropTargetNode(
 
     override fun onBackdropUpdated() {
         val currentVersion = backdrop?.version ?: -1L
-        if (isAttached && currentVersion != lastDrawnVersion) {
+        val currentShaderRev = backdrop?.staticShaderRevision ?: -1L
+        if (isAttached && (currentVersion != lastDrawnVersion || currentShaderRev != lastDrawnShaderRev)) {
             invalidateDraw()
         }
     }
 
     override fun ContentDrawScope.draw() {
         lastDrawnVersion = backdrop?.version ?: -1L
+        lastDrawnShaderRev = backdrop?.staticShaderRevision ?: -1L
         drawContent()
     }
 }
@@ -503,10 +509,10 @@ half4 main(float2 coord) {
     float2 safeMax = min(max(bufferSize - float2(0.5), float2(1.0)), max(backdropBounds.zw, safeMin + float2(1.0)));
 
     // Smooth C-infinity isotropic convex lens magnification across the ENTIRE glass body so the
-    // center feels like genuine curved liquid crystal rather than flat transparent glass.
+    // center feels like genuine curved liquid crystal on both pills and large bottom sheets.
     float refRad = max(min(halfSize.x, halfSize.y), 16.0);
     float2 uDom = centered / (refRad * 1.40);
-    float2 domeOffset = -(uDom / (1.0 + 0.42 * dot(uDom, uDom))) * min(refRad * 0.24, 18.0);
+    float2 domeOffset = -(uDom / (1.0 + 0.42 * dot(uDom, uDom))) * min(refRad * 0.24, 34.0);
 
     if (d >= bevelWidth) {
         half4 domeS = content.eval(clamp(coord + domeOffset, safeMin, safeMax));
@@ -605,10 +611,10 @@ half4 main(float2 coord) {
     float2 screenCoord = cardOrigin + coord;
 
     // Smooth C-infinity isotropic convex lens magnification across the ENTIRE glass body so the
-    // center feels like genuine curved liquid crystal rather than flat transparent glass.
+    // center feels like genuine curved liquid crystal on both pills and large bottom sheets.
     float refRad = max(min(halfSize.x, halfSize.y), 16.0);
     float2 uDom = centered / (refRad * 1.40);
-    float2 domeOffset = -(uDom / (1.0 + 0.42 * dot(uDom, uDom))) * min(refRad * 0.24, 18.0);
+    float2 domeOffset = -(uDom / (1.0 + 0.42 * dot(uDom, uDom))) * min(refRad * 0.24, 34.0);
 
     if (d >= bevelWidth) {
         half4 domeS = content.eval(clamp(screenCoord + domeOffset, safeMin, safeMax));
@@ -753,6 +759,7 @@ private class GlassCache {
 
 @RequiresApi(Build.VERSION_CODES.S)
 private object GlassApi31Bridge {
+    @androidx.annotation.DoNotInline
     fun buildPreBlurEffect(
         blurPx: Float,
         saturation: Float,
@@ -770,6 +777,7 @@ private object GlassApi31Bridge {
         ).asComposeRenderEffect()
     }
 
+    @androidx.annotation.DoNotInline
     fun buildEffect(
         cache: GlassCache,
         paddedWidthPx: Float,
@@ -876,10 +884,12 @@ private object GlassApi31Bridge {
         )
     }
 
+    @androidx.annotation.DoNotInline
     fun isCrossWindowBlurEnabled(context: android.content.Context): Boolean = runCatching {
         context.getSystemService(android.view.WindowManager::class.java)?.isCrossWindowBlurEnabled == true
     }.getOrDefault(false)
 
+    @androidx.annotation.DoNotInline
     fun applyWindowBlur(window: android.view.Window, radiusPx: Int, dimAmount: Float? = null) {
         runCatching {
             if (radiusPx > 0) {
@@ -898,6 +908,7 @@ private object GlassApi31Bridge {
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 private object GlassApi33Bridge {
+    @androidx.annotation.DoNotInline
     fun chainRefraction(
         cache: GlassCache,
         baseBlur: RenderEffect?,
@@ -939,19 +950,19 @@ private object GlassApi33Bridge {
             blRadiusPx.coerceAtMost(minHalf),
         )
         // Crystal-clear achromatic iOS 26 / MaterialGlass convex optical bevel across ALL sizes:
-        // full-surface dome magnification + sculpted curved edge refraction with chromaticAberration=0
-        // for 100% pure crystal color fidelity (zero rainbow color fringe & 3x fewer bevel texture taps).
+        // preserve true ~0.42 meniscus slope even on large bottom sheets (avoiding the old 16px
+        // extrusion cap that flattened large sheet refraction >4x compared to pills).
         val minDim = min(widthPx, heightPx)
-        val bevelPx = (refractionHeightPx * 0.95f).coerceIn(minDim * 0.16f, minHalf * 0.62f)
-        val extrusionPx = (bevelPx * 0.40f).coerceIn(4.5f, 16f)
-        val refStrengthPx = (refractionAmountPx * 0.90f).coerceIn(26f, 48f)
+        val bevelPx = refractionHeightPx.coerceIn(minDim * 0.06f, minHalf * 0.48f)
+        val extrusionPx = (bevelPx * 0.42f).coerceIn(5.0f, 44.0f)
+        val refStrengthPx = (refractionAmountPx * 1.10f).coerceIn(28f, 96f)
         val aberrationPx = 0f
         shader.setFloatUniform("bevelWidth", bevelPx)
         shader.setFloatUniform("extrusion", extrusionPx)
         shader.setFloatUniform("refractionStrength", refStrengthPx)
         shader.setFloatUniform("chromaticAberration", aberrationPx)
-        shader.setFloatUniform("rimStrength", 0.70f)
-        shader.setFloatUniform("rimFloor", 0.15f)
+        shader.setFloatUniform("rimStrength", 0.80f)
+        shader.setFloatUniform("rimFloor", 0.16f)
         shader.setFloatUniform("brightGuard", brightGuard)
         val lensEffect = RenderEffect.createRuntimeShaderEffect(shader, "content")
         if (baseBlur != null) {
@@ -963,6 +974,7 @@ private object GlassApi33Bridge {
         (baseBlur ?: RenderEffect.createBlurEffect(6f, 6f, Shader.TileMode.CLAMP)).asComposeRenderEffect()
     }
 
+    @androidx.annotation.DoNotInline
     fun buildRimBrush(
         cache: GlassCache,
         widthPx: Float,
@@ -996,6 +1008,7 @@ private object GlassApi33Bridge {
         ShaderBrush(shader).also { cache.cachedRimBrush = it }
     }.getOrNull()
 
+    @androidx.annotation.DoNotInline
     fun prepareDirectShader(
         cache: GlassCache,
         bgShader: BitmapShader,
@@ -1045,9 +1058,9 @@ private object GlassApi33Bridge {
             val halfH = (heightPx * 0.5f).coerceAtLeast(1f)
             val minHalf = min(halfW, halfH)
             val minDim = min(widthPx, heightPx)
-            val bevelPx = (refractionHeightPx * 0.95f).coerceIn(minDim * 0.16f, minHalf * 0.62f)
-            val extrusionPx = (bevelPx * 0.40f).coerceIn(4.5f, 16f)
-            val refStrengthPx = (refractionAmountPx * 0.90f).coerceIn(26f, 48f)
+            val bevelPx = refractionHeightPx.coerceIn(minDim * 0.06f, minHalf * 0.48f)
+            val extrusionPx = (bevelPx * 0.42f).coerceIn(5.0f, 44.0f)
+            val refStrengthPx = (refractionAmountPx * 1.10f).coerceIn(28f, 96f)
             val aberrationPx = 0f
             shader.setFloatUniform("backdropSize", bgSize.width.toFloat(), bgSize.height.toFloat())
             shader.setFloatUniform("halfSize", halfW, halfH)
@@ -1071,6 +1084,7 @@ private object GlassApi33Bridge {
         true
     }.getOrDefault(false)
 
+    @androidx.annotation.DoNotInline
     fun prewarm() {
         runCatching {
             RuntimeShader(DIRECT_REFRACTION_AGSL).apply {
@@ -1300,7 +1314,7 @@ fun Modifier.ferricLiquidGlass(
             val isLargeCard = iosGlassOptics || min(w, h) >= 290f
             val blurScale = if (iosGlassOptics) 1.0f else (0.76f + opacityNorm * 0.34f).coerceIn(0.68f, 1.15f)
             val baseBlurPx = blurRadius.toPx() * blurScale
-            val blurPx = baseBlurPx.coerceIn(if (iosGlassOptics) 2.5f else 1.5f, 16f)
+            val blurPx = baseBlurPx.coerceIn(1.5f, 16f)
             val halfMinPx = min(w, h) * 0.5f
             val refHeightPx = effRefHeight.toPx().coerceAtMost(halfMinPx * 0.85f)
             val refAmountPx = effRefAmount.toPx().coerceAtMost(halfMinPx * 0.90f)
@@ -2070,12 +2084,12 @@ private fun FerricSheetWindowItem(
                                 .matchParentSize()
                                 .ferricLiquidGlass(
                                     cornerRadius = sheetCorner,
-                                    blurRadius = 3.2.dp,
-                                    refractionHeight = 22.dp,
-                                    refractionAmount = 20.dp,
-                                    chromaticDispersion = 0.75f,
-                                    saturation = 1.15f,
-                                    veilScale = 0.78f,
+                                    blurRadius = 2.6.dp,
+                                    refractionHeight = 38.dp,
+                                    refractionAmount = 36.dp,
+                                    chromaticDispersion = 0.0f,
+                                    saturation = 1.24f,
+                                    veilScale = 0.44f,
                                     alwaysGlass = true,
                                     tier = GlassTier.HERO_LENS,
                                     screenOffsetProvider = {
@@ -2442,11 +2456,12 @@ fun FerricSlimSlider(
                                 }
                                 val dx = abs(change.position.x - down.position.x)
                                 val dy = abs(change.position.y - down.position.y)
-                                if (dy > touchSlop && dy >= dx * 0.95f) {
+                                val horizSlop = (touchSlop * 0.48f).coerceAtLeast(4f)
+                                if (dy > touchSlop && dy >= dx * 1.15f) {
                                     // Vertical scroll intent: release immediately without consuming so parent scrolls smoothly
                                     break
                                 }
-                                if (dx > touchSlop && dx > dy * 1.15f) {
+                                if (dx > horizSlop && dx >= dy * 1.10f) {
                                     lockedHorizontal = true
                                     isDragging = true
                                     change.consume()
@@ -2687,7 +2702,8 @@ private fun FerricDialogWindowItem(
                 val x = rawX.coerceIn(marginPx, (screenW - estW - marginPx).coerceAtLeast(marginPx))
                 val belowFits = anchorBottom + estH + marginPx <= screenH
                 val rawY = if (belowFits) anchorBottom + 6 else (pl.anchorOffset.y.roundToInt() - estH - 6)
-                val y = rawY.coerceIn(marginPx + with(density) { 32.dp.toPx() }.roundToInt(), (screenH - estH - marginPx).coerceAtLeast(marginPx))
+                val minY = marginPx + with(density) { 32.dp.toPx() }.roundToInt()
+                val y = rawY.coerceIn(minY, (screenH - estH - marginPx).coerceAtLeast(minY))
                 Modifier
                     .offset { IntOffset(x, y) }
                     .widthIn(min = 204.dp, max = 256.dp)

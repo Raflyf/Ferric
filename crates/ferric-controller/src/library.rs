@@ -16,14 +16,15 @@ use ferric_core::text::{
     is_single_release, primary_artist_display, split_track_artists,
 };
 use ferric_providers::spotify_web::{
-    SpotifyWebSyncError, add_tracks_to_spotify_playlist, create_spotify_playlist,
-    remove_tracks_from_spotify_playlist, rename_spotify_playlist, replace_spotify_playlist_tracks,
-    search_spotify_track_uri, set_spotify_track_liked, unfollow_spotify_playlist,
+    SpotifyWebSyncError, add_tracks_to_spotify_playlist, clean_spotify_track_uri,
+    create_spotify_playlist, deduplicate_spotify_playlist_tracks,
+    remove_tracks_from_spotify_playlist, rename_spotify_playlist, search_spotify_track_uri,
+    set_spotify_track_liked, unfollow_spotify_playlist,
 };
 use ferric_providers::ytmusic::{
-    add_videos_to_ytm_playlist, create_ytm_playlist, delete_ytm_playlist,
-    remove_video_from_ytm_playlist, rename_ytm_playlist, resolve_best_video_id_for_track,
-    set_ytm_track_liked,
+    add_videos_to_ytm_playlist, create_ytm_playlist, deduplicate_ytm_playlist_videos,
+    delete_ytm_playlist, is_valid_video_id, remove_video_from_ytm_playlist, rename_ytm_playlist,
+    resolve_best_video_id_for_track, set_ytm_track_liked,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -492,6 +493,53 @@ impl FerricController {
         Ok(pl)
     }
 
+    /// Save any collection (Artist, Album, YTM Playlist, Radio Station, etc.) into the user's
+    /// local library as a new editable playlist, upserting remote tracks first so playback and
+    /// metadata stay complete offline/online.
+    pub fn save_tracks_as_playlist(
+        &self,
+        name: String,
+        description: String,
+        thumbnail_url: Option<String>,
+        tracks: Vec<Track>,
+    ) -> ControllerResult<Playlist> {
+        let clean_name = name.trim().to_string();
+        if clean_name.is_empty() {
+            return Err(ControllerError::State(
+                "Playlist name cannot be empty".to_string(),
+            ));
+        }
+        if tracks.is_empty() {
+            return Err(ControllerError::State(
+                "No tracks available to save".to_string(),
+            ));
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = st.db.find_matching_saved_playlist(&clean_name, &tracks)? {
+            return Ok(existing);
+        }
+        let id = format!("local:pl:{:016x}", fastrand::u64(..));
+        let track_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        let resolved_thumb = thumbnail_url
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| tracks.iter().find_map(|t| t.thumbnail_url.clone()));
+        let pl = Playlist {
+            id,
+            name: clean_name,
+            source: TrackSource::Local,
+            etag: None,
+            track_count: track_ids.len(),
+            description: description.trim().to_string(),
+            thumbnail_url: resolved_thumb,
+        };
+        st.db.upsert_tracks(&tracks)?;
+        st.db.upsert_playlist(&pl, &track_ids)?;
+        let _ = st.db.match_cloud_tracks_to_local();
+        drop(st);
+        self.sink.on_library_changed();
+        Ok(pl)
+    }
+
     /// Rename a playlist locally and mirror to Spotify / YouTube Music if synced.
     pub fn rename_playlist(
         self: &Arc<Self>,
@@ -723,9 +771,9 @@ impl FerricController {
         Ok(())
     }
 
-    /// Deduplicate tracks inside a playlist in-place (`O(N)`) and mirror replacement to Spotify if synced.
+    /// Deduplicate tracks inside a playlist in-place (`O(N)`) and mirror changes to Spotify/YTM if synced.
     pub fn deduplicate_playlist(self: &Arc<Self>, playlist_id: String) -> ControllerResult<usize> {
-        let (removed, kept_tracks, sp_tok, is_imported) = {
+        let (removed, orig_tracks, kept_tracks, sp_tok, ytm_sess, is_imported) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let imported = st
                 .db
@@ -741,8 +789,10 @@ impl FerricController {
             }
             (
                 removed,
+                tracks,
                 deduped,
                 active_spotify_token(&st.accounts),
+                active_ytm_session(&st.accounts),
                 imported,
             )
         };
@@ -754,21 +804,69 @@ impl FerricController {
                 && !is_imported
                 && let Some(tok) = sp_tok
             {
-                let uris: Vec<String> = kept_tracks
+                let kept_len = kept_tracks.len();
+                let orig_uris: Vec<String> = orig_tracks
                     .into_iter()
-                    .filter_map(|t| t.spotify_id)
+                    .filter_map(|t| t.spotify_id.as_deref().and_then(clean_spotify_track_uri))
                     .collect();
-                let this = Arc::clone(self);
-                let pid = playlist_id;
-                let _ = thread::Builder::new()
-                    .name("ferric-sp-dedup".to_string())
-                    .spawn(move || {
-                        if let Err(SpotifyWebSyncError::AuthExpired) =
-                            replace_spotify_playlist_tracks(&tok, &pid, &uris)
-                        {
-                            this.sink.on_spotify_auth_expired();
-                        }
-                    });
+                let kept_uris: Vec<String> = kept_tracks
+                    .into_iter()
+                    .filter_map(|t| t.spotify_id.as_deref().and_then(clean_spotify_track_uri))
+                    .collect();
+                if !kept_uris.is_empty() && kept_uris.len() == kept_len {
+                    let this = Arc::clone(self);
+                    let pid = playlist_id;
+                    let _ = thread::Builder::new()
+                        .name("ferric-sp-dedup".to_string())
+                        .spawn(move || {
+                            match deduplicate_spotify_playlist_tracks(
+                                &tok, &pid, &orig_uris, &kept_uris,
+                            ) {
+                                Ok(()) => {}
+                                Err(SpotifyWebSyncError::AuthExpired) => {
+                                    this.sink.on_spotify_auth_expired();
+                                }
+                                Err(SpotifyWebSyncError::FallbackToRest(err)) => {
+                                    this.sink.on_toast(format!(
+                                        "Spotify playlist dedup sync failed: {err}"
+                                    ));
+                                }
+                            }
+                        });
+                }
+            } else if playlist_id.starts_with("ytm:pl:") && !is_imported && ytm_sess.is_signed_in()
+            {
+                let orig_vids: Vec<String> = orig_tracks
+                    .into_iter()
+                    .filter_map(|t| {
+                        t.youtube_video_id
+                            .map(|v| v.trim().to_string())
+                            .filter(|v| is_valid_video_id(v))
+                    })
+                    .collect();
+                let kept_vids: Vec<String> = kept_tracks
+                    .into_iter()
+                    .filter_map(|t| {
+                        t.youtube_video_id
+                            .map(|v| v.trim().to_string())
+                            .filter(|v| is_valid_video_id(v))
+                    })
+                    .collect();
+                if !orig_vids.is_empty() {
+                    let this = Arc::clone(self);
+                    let pid = playlist_id;
+                    let _ = thread::Builder::new()
+                        .name("ferric-ytm-dedup".to_string())
+                        .spawn(move || {
+                            if let Err(err) = deduplicate_ytm_playlist_videos(
+                                &ytm_sess, &pid, &orig_vids, &kept_vids,
+                            ) {
+                                this.sink.on_toast(format!(
+                                    "YouTube Music playlist dedup sync failed: {err}"
+                                ));
+                            }
+                        });
+                }
             }
         } else {
             self.sink.on_toast("No duplicates found".to_string());
@@ -810,10 +908,18 @@ impl FerricController {
             .spawn(move || {
                 if let Some(tok) = sp_tok {
                     let mut uris = Vec::with_capacity(tracks.len());
+                    let mut search_lookups = 0usize;
+                    let mut hit_rate_limit = false;
+                    let mut lookup_failed = false;
                     for t in &tracks {
-                        if let Some(sp) = &t.spotify_id {
-                            uris.push(sp.clone());
-                        } else {
+                        if let Some(sp) = t.spotify_id.as_deref().and_then(clean_spotify_track_uri)
+                        {
+                            uris.push(sp);
+                        } else if !hit_rate_limit {
+                            search_lookups += 1;
+                            if search_lookups > 20 {
+                                thread::sleep(std::time::Duration::from_millis(15));
+                            }
                             match search_spotify_track_uri(&tok, &t.title, &t.artist) {
                                 Ok(Some(found)) => uris.push(found),
                                 Ok(None) => {}
@@ -824,35 +930,75 @@ impl FerricController {
                                     );
                                     return;
                                 }
-                                Err(_) => {}
+                                Err(SpotifyWebSyncError::FallbackToRest(err)) => {
+                                    if err.contains("429") {
+                                        hit_rate_limit = true;
+                                    } else {
+                                        lookup_failed = true;
+                                    }
+                                }
                             }
                         }
                     }
-                    match create_spotify_playlist(&tok, &pl.name, &pl.description, &uris) {
-                        Ok(new_id) => {
-                            {
-                                let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                                let _ = st.db.migrate_playlist_id(
-                                    &pl.id,
-                                    &new_id,
-                                    TrackSource::Spotify,
-                                );
-                            }
-                            this.sink.on_library_changed();
-                            this.sink
-                                .on_toast(format!("Synced \"{}\" to Spotify", pl.name));
-                            return;
-                        }
-                        Err(SpotifyWebSyncError::AuthExpired) => {
-                            this.sink.on_spotify_auth_expired();
+                    if hit_rate_limit && uris.len() < tracks.len() {
+                        if !ytm_sess.is_signed_in() {
                             this.sink.on_toast(
-                                "Spotify token expired; refreshing session...".to_string(),
+                                "Spotify is temporarily rate-limited; playlist remains saved locally"
+                                    .to_string(),
                             );
                             return;
                         }
-                        Err(SpotifyWebSyncError::FallbackToRest(err)) => {
-                            this.sink
-                                .on_toast(format!("Spotify playlist sync failed: {err}"));
+                    } else if !tracks.is_empty() && uris.is_empty() {
+                        if !ytm_sess.is_signed_in() {
+                            this.sink.on_toast(
+                                if lookup_failed {
+                                    "Could not resolve tracks on Spotify; playlist remains saved locally"
+                                } else {
+                                    "No matching tracks found on Spotify; playlist remains saved locally"
+                                }
+                                .to_string(),
+                            );
+                            return;
+                        }
+                    } else {
+                        match create_spotify_playlist(&tok, &pl.name, &pl.description, &uris) {
+                            Ok(new_id) => {
+                                // Only replace the local playlist ID when 100% of tracks matched on
+                                // Spotify; otherwise keep the full local playlist intact so the next
+                                // Spotify sync cannot delete unmatched local/YTM tracks.
+                                if uris.len() == tracks.len() {
+                                    let mut st =
+                                        this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    let _ = st.db.migrate_playlist_id(
+                                        &pl.id,
+                                        &new_id,
+                                        TrackSource::Spotify,
+                                    );
+                                    drop(st);
+                                    this.sink.on_library_changed();
+                                    this.sink
+                                        .on_toast(format!("Synced \"{}\" to Spotify", pl.name));
+                                } else {
+                                    this.sink.on_toast(format!(
+                                        "Exported {}/{} matched tracks of \"{}\" to Spotify (full local copy kept)",
+                                        uris.len(),
+                                        tracks.len(),
+                                        pl.name
+                                    ));
+                                }
+                                return;
+                            }
+                            Err(SpotifyWebSyncError::AuthExpired) => {
+                                this.sink.on_spotify_auth_expired();
+                                this.sink.on_toast(
+                                    "Spotify token expired; refreshing session...".to_string(),
+                                );
+                                return;
+                            }
+                            Err(SpotifyWebSyncError::FallbackToRest(err)) => {
+                                this.sink
+                                    .on_toast(format!("Spotify playlist sync failed: {err}"));
+                            }
                         }
                     }
                 }
@@ -860,27 +1006,51 @@ impl FerricController {
                 if ytm_sess.is_signed_in() {
                     let mut vids = Vec::with_capacity(tracks.len());
                     for t in &tracks {
-                        if let Some(v) = &t.youtube_video_id {
-                            vids.push(v.clone());
+                        if let Some(v) = t
+                            .youtube_video_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| is_valid_video_id(v))
+                        {
+                            vids.push(v.to_string());
                         } else if let Ok(Some(found)) =
                             resolve_best_video_id_for_track(&ytm_sess, &t.artist, &t.title)
                         {
                             vids.push(found);
                         }
                     }
+                    if !tracks.is_empty() && vids.is_empty() {
+                        this.sink.on_toast(
+                            "No matching tracks found on YouTube Music; playlist remains saved locally"
+                                .to_string(),
+                        );
+                        return;
+                    }
                     match create_ytm_playlist(&ytm_sess, &pl.name, &pl.description, &vids) {
                         Ok(new_id) => {
-                            {
-                                let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
-                                let _ = st.db.migrate_playlist_id(
-                                    &pl.id,
-                                    &new_id,
-                                    TrackSource::YouTubeMusic,
-                                );
+                            if vids.len() == tracks.len() {
+                                {
+                                    let mut st =
+                                        this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    let _ = st.db.migrate_playlist_id(
+                                        &pl.id,
+                                        &new_id,
+                                        TrackSource::YouTubeMusic,
+                                    );
+                                }
+                                this.sink.on_library_changed();
+                                this.sink.on_toast(format!(
+                                    "Synced \"{}\" to YouTube Music",
+                                    pl.name
+                                ));
+                            } else {
+                                this.sink.on_toast(format!(
+                                    "Exported {}/{} matched tracks of \"{}\" to YouTube Music (full local copy kept)",
+                                    vids.len(),
+                                    tracks.len(),
+                                    pl.name
+                                ));
                             }
-                            this.sink.on_library_changed();
-                            this.sink
-                                .on_toast(format!("Synced \"{}\" to YouTube Music", pl.name));
                         }
                         Err(err) => {
                             this.sink

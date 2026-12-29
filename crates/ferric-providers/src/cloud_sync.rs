@@ -23,9 +23,18 @@ pub const DEFAULT_CLOUD_PULL_LIMIT: u32 = 300;
 /// Credentials used strictly in-memory over TLS 1.3 to prove account ownership to `ferric-recap-sync`.
 #[derive(Clone)]
 pub enum CloudAuthProof {
-    Spotify { access_token: String },
-    Ytm { cookie: String, sapisid: String },
-    Guest { guest_secret: String },
+    Spotify {
+        access_token: String,
+        guest_secret: Option<String>,
+    },
+    Ytm {
+        cookie: String,
+        sapisid: String,
+        guest_secret: Option<String>,
+    },
+    Guest {
+        guest_secret: String,
+    },
 }
 
 impl CloudAuthProof {
@@ -56,14 +65,20 @@ pub fn extract_cloud_auth_proof(
     accounts: &AccountSettings,
     guest_secret: Option<&str>,
 ) -> Option<CloudAuthProof> {
+    let clean_guest = guest_secret
+        .map(str::trim)
+        .filter(|s| s.len() >= 32)
+        .map(str::to_string);
     if accounts.spotify_web_connected && !accounts.spotify_web_access_token.trim().is_empty() {
         return Some(CloudAuthProof::Spotify {
             access_token: accounts.spotify_web_access_token.trim().to_string(),
+            guest_secret: clean_guest,
         });
     }
     if accounts.spotify_connected && !accounts.spotify_access_token.trim().is_empty() {
         return Some(CloudAuthProof::Spotify {
             access_token: accounts.spotify_access_token.trim().to_string(),
+            guest_secret: clean_guest,
         });
     }
     if accounts.youtube_connected
@@ -73,14 +88,10 @@ pub fn extract_cloud_auth_proof(
         return Some(CloudAuthProof::Ytm {
             cookie: accounts.youtube_cookie.trim().to_string(),
             sapisid: accounts.youtube_sapisid.trim().to_string(),
+            guest_secret: clean_guest,
         });
     }
-    guest_secret
-        .map(str::trim)
-        .filter(|s| s.len() >= 32)
-        .map(|s| CloudAuthProof::Guest {
-            guest_secret: s.to_string(),
-        })
+    clean_guest.map(|guest_secret| CloudAuthProof::Guest { guest_secret })
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,22 +182,47 @@ struct AuthResponse {
     owner_account: String,
     token: String,
     expires_at: i64,
+    #[serde(default)]
+    guest_migrated: usize,
 }
 
 /// Exchange live Spotify/YouTube Music session proof for a scoped 7-day Ferric Cloud Sync token.
 pub fn authenticate_cloud_sync(proof: &CloudAuthProof) -> ProviderResult<CloudSyncSession> {
+    authenticate_cloud_sync_with_meta(proof).map(|(sess, _)| sess)
+}
+
+fn authenticate_cloud_sync_with_meta(
+    proof: &CloudAuthProof,
+) -> ProviderResult<(CloudSyncSession, usize)> {
     let body = match proof {
-        CloudAuthProof::Spotify { access_token } => json!({
-            "action": "auth",
-            "provider": "spotify",
-            "access_token": access_token,
-        }),
-        CloudAuthProof::Ytm { cookie, sapisid } => json!({
-            "action": "auth",
-            "provider": "ytm",
-            "cookie": cookie,
-            "sapisid": sapisid,
-        }),
+        CloudAuthProof::Spotify {
+            access_token,
+            guest_secret,
+        } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("action".to_string(), json!("auth"));
+            obj.insert("provider".to_string(), json!("spotify"));
+            obj.insert("access_token".to_string(), json!(access_token));
+            if let Some(gs) = guest_secret.as_deref().filter(|s| s.len() >= 32) {
+                obj.insert("guest_secret".to_string(), json!(gs));
+            }
+            serde_json::Value::Object(obj)
+        }
+        CloudAuthProof::Ytm {
+            cookie,
+            sapisid,
+            guest_secret,
+        } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("action".to_string(), json!("auth"));
+            obj.insert("provider".to_string(), json!("ytm"));
+            obj.insert("cookie".to_string(), json!(cookie));
+            obj.insert("sapisid".to_string(), json!(sapisid));
+            if let Some(gs) = guest_secret.as_deref().filter(|s| s.len() >= 32) {
+                obj.insert("guest_secret".to_string(), json!(gs));
+            }
+            serde_json::Value::Object(obj)
+        }
         CloudAuthProof::Guest { guest_secret } => json!({
             "action": "auth",
             "provider": "guest",
@@ -212,11 +248,14 @@ pub fn authenticate_cloud_sync(proof: &CloudAuthProof) -> ProviderResult<CloudSy
             "cloud sync auth returned empty session".to_string(),
         ));
     }
-    Ok(CloudSyncSession {
-        owner_account: parsed.owner_account.trim().to_ascii_lowercase(),
-        token: parsed.token,
-        expires_at: parsed.expires_at,
-    })
+    Ok((
+        CloudSyncSession {
+            owner_account: parsed.owner_account.trim().to_ascii_lowercase(),
+            token: parsed.token,
+            expires_at: parsed.expires_at,
+        },
+        parsed.guest_migrated,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -330,12 +369,17 @@ pub fn run_cloud_history_sync_with_db(
 ) -> ProviderResult<(CloudSyncSession, CloudSyncOutcome)> {
     let now_unix = unix_now_secs();
     let mut reused_cached = false;
+    let mut auth_guest_migrated = 0usize;
     let mut session = match cached_session {
         Some(s) if s.is_fresh(now_unix) && s.owner_account.starts_with(proof.owner_prefix()) => {
             reused_cached = true;
             s
         }
-        _ => authenticate_cloud_sync(proof)?,
+        _ => {
+            let (s, migrated) = authenticate_cloud_sync_with_meta(proof)?;
+            auth_guest_migrated = migrated;
+            s
+        }
     };
 
     let mut db = LibraryDb::open_existing(db_path)
@@ -354,28 +398,40 @@ pub fn run_cloud_history_sync_with_db(
             cursor.push_row_id = 0;
             let _ = db.set_cloud_sync_cursor(&session.owner_account, &cursor);
         }
-        if let Ok(guest_secret) = db.get_or_create_guest_sync_secret() {
+        if let Ok(Some(guest_secret)) = db.get_existing_guest_sync_secret() {
             let guest_tag: String = guest_secret.chars().take(16).collect();
+            if auth_guest_migrated > 0 {
+                cursor.pull_played_at = 0;
+                cursor.pull_uid.clear();
+                let _ = db.set_cloud_sync_cursor(&session.owner_account, &cursor);
+            }
             if cursor.claimed_guest_key != guest_tag {
                 let claim_res = match claim_cloud_guest_history(&session.token, &guest_secret) {
                     Ok(n) => Ok(n),
                     Err(ProviderError::Http(msg)) if msg.contains("HTTP 401") && reused_cached => {
                         reused_cached = false;
                         let prev_owner = session.owner_account.clone();
-                        session = authenticate_cloud_sync(proof)?;
+                        let (next_sess, next_migrated) = authenticate_cloud_sync_with_meta(proof)?;
+                        session = next_sess;
                         if session.owner_account != prev_owner {
                             cursor = db.get_cloud_sync_cursor(&session.owner_account);
+                        }
+                        if next_migrated > 0 {
+                            cursor.pull_played_at = 0;
+                            cursor.pull_uid.clear();
+                            let _ = db.set_cloud_sync_cursor(&session.owner_account, &cursor);
                         }
                         claim_cloud_guest_history(&session.token, &guest_secret)
                     }
                     Err(e) => Err(e),
                 };
-                if let Ok(migrated) = claim_res {
+                if claim_res.is_ok() {
                     cursor.claimed_guest_key = guest_tag;
-                    if migrated > 0 {
-                        cursor.pull_played_at = 0;
-                        cursor.pull_uid.clear();
-                    }
+                    // Always rewind pull cursor on the first claim for this guest vault:
+                    // an earlier `social_*` auth call may have already migrated and retired
+                    // the guest rows while caching the session (yielding 0 here).
+                    cursor.pull_played_at = 0;
+                    cursor.pull_uid.clear();
                     let _ = db.set_cloud_sync_cursor(&session.owner_account, &cursor);
                 }
             }

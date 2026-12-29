@@ -198,12 +198,22 @@ impl FerricController {
         }
         let (proof, cached_session, dev_tag) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let guest_secret = st.db.get_or_create_guest_sync_secret().ok();
-            let Some(proof) = ferric_providers::cloud_sync::extract_cloud_auth_proof(
+            let existing_guest = st.db.get_existing_guest_sync_secret().ok().flatten();
+            let proof = match ferric_providers::cloud_sync::extract_cloud_auth_proof(
                 &st.accounts,
-                guest_secret.as_deref(),
-            ) else {
-                return;
+                existing_guest.as_deref(),
+            ) {
+                Some(p) => p,
+                None => {
+                    let created = st.db.get_or_create_guest_sync_secret().ok();
+                    let Some(p) = ferric_providers::cloud_sync::extract_cloud_auth_proof(
+                        &st.accounts,
+                        created.as_deref(),
+                    ) else {
+                        return;
+                    };
+                    p
+                }
             };
             if !force
                 && st

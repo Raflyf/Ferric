@@ -1188,6 +1188,75 @@ fn extract_continuation_token(val: &Value) -> Option<String> {
     }
 }
 
+fn find_json_value_by_key<'a>(val: &'a Value, target_key: &str) -> Option<&'a Value> {
+    match val {
+        Value::Object(map) => {
+            if let Some(found) = map.get(target_key) {
+                return Some(found);
+            }
+            for child in map.values() {
+                if let Some(found) = find_json_value_by_key(child, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_json_value_by_key(child, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Extract a playlist shelf continuation token strictly within a scoped playlist node
+/// (`musicPlaylistShelfRenderer`, `musicPlaylistShelfContinuation`, or `continuationItems`),
+/// supporting both modern `continuationItemRenderer.continuationEndpoint.continuationCommand.token`
+/// and legacy `nextContinuationData.continuation`.
+fn extract_playlist_continuation_token(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(tok) = map
+                .get("continuationItemRenderer")
+                .and_then(|r| r.get("continuationEndpoint"))
+                .and_then(|e| e.get("continuationCommand"))
+                .and_then(|c| c.get("token"))
+                .and_then(Value::as_str)
+                && !tok.trim().is_empty()
+            {
+                return Some(tok.to_string());
+            }
+            if let Some(tok) = map
+                .get("nextContinuationData")
+                .and_then(|d| d.get("continuation"))
+                .and_then(Value::as_str)
+                && !tok.trim().is_empty()
+            {
+                return Some(tok.to_string());
+            }
+            for child in map.values() {
+                if let Some(found) = extract_playlist_continuation_token(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = extract_playlist_continuation_token(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn tracks_to_song_cards(tracks: &[Track]) -> Vec<YtmShelfCard> {
     tracks
         .iter()
@@ -5731,6 +5800,8 @@ pub fn fetch_account_library(session: &YtmSession) -> ProviderResult<YtmAccountL
         collect_playlist_refs(&pl_root, PLAYLIST_CAP, &mut discovered);
         discovered_len = discovered.len();
         for (browse_id, name) in discovered {
+            const PLAYLIST_TRACK_CAP: usize = 2000;
+            const MAX_PLAYLIST_CONT_PAGES: usize = 20;
             let item_body = json!({
                 "browseId": browse_id,
                 "context": web_remix_context(&auth_sess),
@@ -5739,7 +5810,79 @@ pub fn fetch_account_library(session: &YtmSession) -> ProviderResult<YtmAccountL
                 Ok(item_root) => {
                     let mut pl_tracks = Vec::new();
                     let mut seen_pl = HashSet::new();
-                    collect_music_items(&item_root, &name, 100, &mut seen_pl, &mut pl_tracks);
+                    // Scope extraction & pagination strictly to `musicPlaylistShelfRenderer` so
+                    // outer `sectionListRenderer` "Suggestions" continuations never pollute the playlist.
+                    let (page1_node, mut next_tok) = if let Some(shelf) =
+                        find_json_value_by_key(&item_root, "musicPlaylistShelfRenderer")
+                    {
+                        (shelf, extract_playlist_continuation_token(shelf))
+                    } else {
+                        (&item_root, None)
+                    };
+                    collect_music_items(
+                        page1_node,
+                        &name,
+                        PLAYLIST_TRACK_CAP,
+                        &mut seen_pl,
+                        &mut pl_tracks,
+                    );
+                    let mut seen_tokens = HashSet::new();
+                    let mut cont_pages = 0usize;
+                    let mut cont_failed = false;
+                    while pl_tracks.len() < PLAYLIST_TRACK_CAP
+                        && cont_pages < MAX_PLAYLIST_CONT_PAGES
+                    {
+                        let Some(tok) = next_tok.take() else {
+                            break;
+                        };
+                        if !seen_tokens.insert(tok.clone()) {
+                            break;
+                        }
+                        cont_pages += 1;
+                        let cont_body = json!({
+                            "continuation": tok,
+                            "context": web_remix_context(&auth_sess),
+                        });
+                        match post_ytm_json("browse", &cont_body, &auth_sess) {
+                            Ok(cont_root) => {
+                                let cont_node = find_json_value_by_key(
+                                    &cont_root,
+                                    "musicPlaylistShelfContinuation",
+                                )
+                                .or_else(|| {
+                                    find_json_value_by_key(
+                                        &cont_root,
+                                        "appendContinuationItemsAction",
+                                    )
+                                    .and_then(|a| a.get("continuationItems"))
+                                });
+                                let Some(node) = cont_node else {
+                                    break;
+                                };
+                                let prev_len = pl_tracks.len();
+                                collect_music_items(
+                                    node,
+                                    &name,
+                                    PLAYLIST_TRACK_CAP,
+                                    &mut seen_pl,
+                                    &mut pl_tracks,
+                                );
+                                next_tok = extract_playlist_continuation_token(node);
+                                if pl_tracks.len() == prev_len && next_tok.is_none() {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                cont_failed = true;
+                                all_playlists_fetched = false;
+                                break;
+                            }
+                        }
+                    }
+                    if cont_failed {
+                        // Never overwrite a full local playlist with a truncated partial page.
+                        continue;
+                    }
                     if !pl_tracks.is_empty() {
                         let pl_thumb = pl_tracks.first().and_then(|t| t.thumbnail_url.clone());
                         let pl = Playlist {
@@ -8420,11 +8563,11 @@ pub fn create_ytm_playlist(
             "Playlist title cannot be empty".to_string(),
         ));
     }
-    let clean_vids: Vec<&str> = video_ids
+    let clean_vids: Vec<String> = video_ids
         .iter()
-        .map(String::as_str)
+        .map(|v| v.trim())
         .filter(|v| is_valid_video_id(v))
-        .take(100)
+        .map(ToOwned::to_owned)
         .collect();
     let mut body = json!({
         "context": web_remix_context(session),
@@ -8433,7 +8576,7 @@ pub fn create_ytm_playlist(
         "privacyStatus": "PRIVATE",
     });
     if !clean_vids.is_empty() {
-        body["videoIds"] = json!(clean_vids);
+        body["videoIds"] = json!(&clean_vids[..clean_vids.len().min(100)]);
     }
     let resp = post_ytm_json_fast("playlist/create", &body, session)?;
     let pid = resp
@@ -8443,7 +8586,15 @@ pub fn create_ytm_playlist(
         .ok_or_else(|| {
             ProviderError::Metadata("YouTube Music did not return a playlistId".to_string())
         })?;
-    Ok(format!("ytm:pl:VL{pid}"))
+    let canonical = format!("ytm:pl:VL{pid}");
+    if clean_vids.len() > 100
+        && let Err(err) = add_videos_to_ytm_playlist(session, &canonical, &clean_vids[100..])
+    {
+        // Best-effort cleanup so a chunk failure never leaves a partial orphan playlist on YTM.
+        let _ = delete_ytm_playlist(session, &canonical);
+        return Err(err);
+    }
+    Ok(canonical)
 }
 
 /// Append one or more video IDs to an existing playlist on the signed-in YouTube Music account.
@@ -8511,6 +8662,70 @@ pub fn remove_video_from_ytm_playlist(
     Ok(())
 }
 
+/// Mirror playlist deduplication to a signed-in YouTube Music playlist via delta removals:
+/// - Dropped video IDs absent from `kept_video_ids` are removed directly.
+/// - Video IDs duplicated in `original_video_ids` and still in `kept_video_ids` are removed
+///   (`ACTION_REMOVE_VIDEO_BY_VIDEO_ID` strips all copies) and then re-added once.
+pub fn deduplicate_ytm_playlist_videos(
+    session: &YtmSession,
+    playlist_id: &str,
+    original_video_ids: &[String],
+    kept_video_ids: &[String],
+) -> ProviderResult<()> {
+    if !session.is_signed_in() {
+        return Err(ProviderError::Http(
+            "YouTube Music sign-in required".to_string(),
+        ));
+    }
+    if clean_ytm_playlist_id(playlist_id).is_none() {
+        return Err(ProviderError::Metadata(
+            "Invalid YouTube playlist ID".to_string(),
+        ));
+    }
+    let mut orig_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let orig_clean: Vec<&str> = original_video_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|v| is_valid_video_id(v))
+        .collect();
+    for &v in &orig_clean {
+        *orig_counts.entry(v).or_insert(0) += 1;
+    }
+    let kept_clean: Vec<&str> = kept_video_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|v| is_valid_video_id(v))
+        .collect();
+    let kept_set: HashSet<&str> = kept_clean.iter().copied().collect();
+
+    let mut remove_only = Vec::new();
+    let mut seen_removed = HashSet::new();
+    for &v in &orig_clean {
+        if !kept_set.contains(v) && seen_removed.insert(v) {
+            remove_only.push(v);
+        }
+    }
+    let mut readd_once = Vec::new();
+    let mut seen_readd = HashSet::new();
+    for &v in &kept_clean {
+        if orig_counts.get(v).copied().unwrap_or(0) > 1 && seen_readd.insert(v) {
+            readd_once.push(v.to_string());
+        }
+    }
+    for vid in remove_only {
+        remove_video_from_ytm_playlist(session, playlist_id, vid)?;
+    }
+    for vid in &readd_once {
+        // Remove all copies and immediately restore 1 copy per video ID so a later error never
+        // leaves previously processed duplicate tracks permanently deleted.
+        remove_video_from_ytm_playlist(session, playlist_id, vid)?;
+        add_videos_to_ytm_playlist(session, playlist_id, std::slice::from_ref(vid))?;
+    }
+    Ok(())
+}
+
 /// Rename a playlist on the signed-in YouTube Music account.
 pub fn rename_ytm_playlist(
     session: &YtmSession,
@@ -8573,7 +8788,7 @@ pub fn set_ytm_track_liked(
     Ok(())
 }
 
-fn is_valid_video_id(id: &str) -> bool {
+pub fn is_valid_video_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 32
         && id
@@ -9856,6 +10071,89 @@ mod tests {
             )
             .as_deref(),
             Some("STUDIO_JP_ID")
+        );
+    }
+
+    #[test]
+    fn scoped_playlist_continuation_supports_modern_and_ignores_outer_suggestions() {
+        let page1 = json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "continuations": [{
+                                "nextContinuationData": {
+                                    "continuation": "OUTER_SUGGESTIONS_DECOY_TOKEN"
+                                }
+                            }],
+                            "contents": [{
+                                "musicPlaylistShelfRenderer": {
+                                    "contents": [
+                                        {
+                                            "continuationItemRenderer": {
+                                                "continuationEndpoint": {
+                                                    "continuationCommand": {
+                                                        "token": "PLAYLIST_PAGE_2_TOKEN"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let shelf = find_json_value_by_key(&page1, "musicPlaylistShelfRenderer")
+            .expect("must locate playlist shelf");
+        assert_eq!(
+            extract_playlist_continuation_token(shelf).as_deref(),
+            Some("PLAYLIST_PAGE_2_TOKEN")
+        );
+
+        let page1_short = json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "continuations": [{
+                        "nextContinuationData": {
+                            "continuation": "OUTER_SUGGESTIONS_DECOY_TOKEN"
+                        }
+                    }],
+                    "contents": [{
+                        "musicPlaylistShelfRenderer": {
+                            "contents": []
+                        }
+                    }]
+                }
+            }
+        });
+        let short_shelf = find_json_value_by_key(&page1_short, "musicPlaylistShelfRenderer")
+            .expect("must locate short playlist shelf");
+        assert_eq!(extract_playlist_continuation_token(short_shelf), None);
+
+        let page2_modern = json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [{
+                        "continuationItemRenderer": {
+                            "continuationEndpoint": {
+                                "continuationCommand": {
+                                    "token": "PLAYLIST_PAGE_3_TOKEN"
+                                }
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+        let cont_items = find_json_value_by_key(&page2_modern, "appendContinuationItemsAction")
+            .and_then(|a| a.get("continuationItems"))
+            .expect("must locate continuationItems");
+        assert_eq!(
+            extract_playlist_continuation_token(cont_items).as_deref(),
+            Some("PLAYLIST_PAGE_3_TOKEN")
         );
     }
 

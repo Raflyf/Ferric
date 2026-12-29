@@ -1,7 +1,6 @@
 package dev.livelydesk.ferric.ui.screens
 
 import android.app.Activity
-import android.graphics.RuntimeShader
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedContent
@@ -275,10 +274,15 @@ half4 main(float2 fragCoord) {
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 private object RecapSilkApi33Bridge {
-    fun createShader(): RuntimeShader? = runCatching { RuntimeShader(RECAP_LIQUID_SILK_AGSL) }.getOrNull()
+    @androidx.annotation.DoNotInline
+    fun createShaderAndBrush(): Pair<Any, ShaderBrush>? = runCatching {
+        val shader = android.graphics.RuntimeShader(RECAP_LIQUID_SILK_AGSL)
+        shader as Any to ShaderBrush(shader)
+    }.getOrNull()
 
+    @androidx.annotation.DoNotInline
     fun updateUniforms(
-        shader: RuntimeShader,
+        shaderObj: Any,
         width: Float,
         height: Float,
         time: Float,
@@ -289,6 +293,7 @@ private object RecapSilkApi33Bridge {
         silkB: Color,
         silkC: Color,
     ) {
+        val shader = shaderObj as? android.graphics.RuntimeShader ?: return
         shader.setFloatUniform("uRes", width, height)
         shader.setFloatUniform("uTime", time)
         shader.setFloatUniform("uAudio", audio)
@@ -827,16 +832,9 @@ private fun RecapLiquidSilkBackdrop(
 ) {
     val frameTick = remember { mutableLongStateOf(0L) }
     val state = remember { floatArrayOf(0f, 0f) } // [0]=elapsed, [1]=smoothed audio
-    val agslShader = remember {
+    val agslHolder = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            RecapSilkApi33Bridge.createShader()
-        } else {
-            null
-        }
-    }
-    val agslBrush = remember(agslShader) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && agslShader != null) {
-            ShaderBrush(agslShader)
+            RecapSilkApi33Bridge.createShaderAndBrush()
         } else {
             null
         }
@@ -886,9 +884,10 @@ private fun RecapLiquidSilkBackdrop(
         val t = state[0]
         val audio = state[1]
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && agslShader != null && agslBrush != null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && agslHolder != null) {
+            val (shaderObj, agslBrush) = agslHolder
             RecapSilkApi33Bridge.updateUniforms(
-                shader = agslShader,
+                shaderObj = shaderObj,
                 width = w,
                 height = h,
                 time = t,

@@ -117,6 +117,7 @@ import dev.livelydesk.ferric.playback.OutputRouteHelper
 import dev.livelydesk.ferric.ui.components.AddToPlaylistDialog
 import dev.livelydesk.ferric.ui.components.AuroraBackdrop
 import dev.livelydesk.ferric.ui.components.FerricCustomPhotoBackdrop
+import dev.livelydesk.ferric.ui.components.StreakCelebrationOverlay
 import dev.livelydesk.ferric.ui.components.FerricLaunchSplash
 import dev.livelydesk.ferric.ui.components.FerricSnackbar
 import dev.livelydesk.ferric.ui.components.FerricTab
@@ -152,6 +153,7 @@ import dev.livelydesk.ferric.ui.theme.FERRIC_SHEET_MS
 import dev.livelydesk.ferric.ui.theme.FerricAlertDialog
 import dev.livelydesk.ferric.ui.theme.FerricDialogPortalOverlay
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
+import dev.livelydesk.ferric.ui.theme.FerricPageEasing
 import dev.livelydesk.ferric.ui.theme.FerricSheetPortalOverlay
 import dev.livelydesk.ferric.ui.theme.FerricTheme
 import dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect
@@ -186,15 +188,54 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
-        val store = (application as FerricApp).store
+        val app = application as FerricApp
+        val store = app.store
         store.bootstrapLibrary()
         if (savedInstanceState == null) {
             handlePairingIntent(intent, store)
         }
 
         setContent {
-            var showLaunchSplash by rememberSaveable { mutableStateOf(true) }
-            var shellMounted by rememberSaveable { mutableStateOf(false) }
+            val initialQuickResume = remember(app) {
+                app.initialLaunchCompleted && app.shouldPlayResumeOpeningAnimation()
+            }
+            var showLaunchSplash by remember { mutableStateOf(!app.initialLaunchCompleted || initialQuickResume) }
+            var shellMounted by remember { mutableStateOf(app.initialLaunchCompleted) }
+            var isQuickResumeSplash by remember { mutableStateOf(initialQuickResume) }
+
+            LaunchedEffect(initialQuickResume) {
+                if (initialQuickResume) {
+                    app.triggerBackgroundShaderPrewarm()
+                    store.refreshStorageAndStats(allowCelebration = false)
+                }
+            }
+
+            val rootLifecycleOwner = LocalLifecycleOwner.current
+            DisposableEffect(rootLifecycleOwner, app, store) {
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_STOP -> app.markAppBackgrounded(isChangingConfigurations)
+                        Lifecycle.Event.ON_START -> {
+                            if (showLaunchSplash) {
+                                // Clear any timestamp stamped if backgrounded mid-splash so a quick
+                                // return later does not trigger a bogus resume splash.
+                                app.clearPendingResumeSplash()
+                            } else if (app.initialLaunchCompleted &&
+                                shellMounted &&
+                                app.shouldPlayResumeOpeningAnimation()
+                            ) {
+                                isQuickResumeSplash = true
+                                showLaunchSplash = true
+                                app.triggerBackgroundShaderPrewarm()
+                                store.refreshStorageAndStats(allowCelebration = false)
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+                rootLifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { rootLifecycleOwner.lifecycle.removeObserver(observer) }
+            }
 
             LaunchedEffect(showLaunchSplash) {
                 if (!showLaunchSplash) {
@@ -216,19 +257,31 @@ class MainActivity : ComponentActivity() {
                     }.collectAsStateWithLifecycle(initialValue = initialThemePair)
                     val (themeConfig, coverShade) = themePair
                     val backdropState = rememberFerricBackdropState()
-                    val onLaunchWebLogin = remember(this@MainActivity) {
+                    LaunchedEffect(showLaunchSplash) {
+                        if (!showLaunchSplash) {
+                            backdropState.requestRefresh()
+                            withFrameNanos {}
+                            backdropState.requestRefresh()
+                        }
+                    }
+                    val onLaunchWebLogin = remember(this@MainActivity, app) {
                         { target: WebLoginTarget ->
+                            app.suppressNextResumeSplash()
                             startActivity(WebLoginActivity.createIntent(this@MainActivity, target))
                         }
                     }
-                    val onOpenOutputSwitcher = remember(this@MainActivity, store) {
+                    val onOpenOutputSwitcher = remember(this@MainActivity, app, store) {
                         {
+                            app.suppressNextResumeSplash()
                             OutputRouteHelper.openSystemOutputSwitcher(this@MainActivity)
                             store.refreshOutputRoute()
                         }
                     }
-                    val onScanConnectQr = remember(this@MainActivity, store) {
-                        { launchConnectQrScanner(store) }
+                    val onScanConnectQr = remember(this@MainActivity, app, store) {
+                        {
+                            app.suppressNextResumeSplash()
+                            launchConnectQrScanner(store)
+                        }
                     }
 
                     val isLightTheme = themeConfig?.backgroundMode == uniffi.ferric_mobile_ffi.FfiBackgroundMode.WARM_CREAM
@@ -269,8 +322,15 @@ class MainActivity : ComponentActivity() {
 
                 if (showLaunchSplash) {
                     val onReadyToMount = remember { { shellMounted = true } }
-                    val onSplashFinished = remember { { showLaunchSplash = false } }
+                    val onSplashFinished = remember(app) {
+                        {
+                            app.initialLaunchCompleted = true
+                            showLaunchSplash = false
+                            isQuickResumeSplash = false
+                        }
+                    }
                     FerricLaunchSplash(
+                        quickResume = isQuickResumeSplash,
                         onReadyToMountContent = onReadyToMount,
                         onFinished = onSplashFinished,
                     )
@@ -327,10 +387,13 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         val token = SessionToken(this, ComponentName(this, FerricPlaybackService::class.java))
         controllerFuture = MediaController.Builder(this, token).buildAsync()
-        (application as FerricApp).store.refreshOutputRoute()
+        val store = (application as FerricApp).store
+        store.refreshOutputRoute()
+        store.onAppForegrounded()
     }
 
     override fun onStop() {
+        (application as FerricApp).store.onAppBackgrounded()
         currentFocus?.let { focused ->
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.hideSoftInputFromWindow(focused.windowToken, 0)
@@ -425,10 +488,17 @@ private fun FerricMainShell(
     }
 
     fun selectTab(nextTab: FerricTab) {
-        dismissSoftKeyboard()
+        if (activeTab == FerricTab.SEARCH && nextTab != FerricTab.SEARCH) {
+            dismissSoftKeyboard()
+        }
         pendingSocialPreviewId = null
-        store.closeDetail()
-        dockCollapsed = false
+        if (state.activeDetail != null) {
+            store.closeDetail()
+        }
+        if (dockCollapsed) {
+            dockCollapsed = false
+        }
+        val wasWarmed = warmedTabs[nextTab] == true
         mountedTabs[nextTab] = true
         warmedTabs[nextTab] = true
         if (nextTab == activeTab) {
@@ -448,8 +518,11 @@ private fun FerricMainShell(
         tabAnimJobHolder[0]?.cancel()
         tabAnimJobHolder[0] = ioScope.launch(start = CoroutineStart.UNDISPATCHED) {
             tabAnim.snapTo(0f)
+            if (!wasWarmed) {
+                withFrameNanos { }
+            }
             try {
-                tabAnim.animateTo(1f, tween(durationMillis = FERRIC_PAGE_MS, easing = FerricEaseOut))
+                tabAnim.animateTo(1f, tween(durationMillis = 400, easing = FerricPageEasing))
             } finally {
                 if (tabAnimGen == seq) {
                     outgoingTab = null
@@ -508,8 +581,28 @@ private fun FerricMainShell(
         }
     }
 
-    LaunchedEffect(hasActiveSheets, showFullPlayer, activeTab, state.activeDetail?.id, palette.isLiquidGlass) {
-        if (palette.isLiquidGlass && hasActiveSheets) {
+    val freezeBgForSheet = hasActiveSheets && !showThemeSheet
+
+    LaunchedEffect(
+        hasActiveSheets,
+        showFullPlayer,
+        showBgFramingEditor,
+        activeTab,
+        state.activeDetail?.id,
+        palette.isLiquidGlass,
+        palette.isLight,
+        palette.accent,
+        state.customBgImagePath,
+        state.customBgDim,
+        state.customBgBlur,
+        state.customBgScale,
+        state.customBgOffsetX,
+        state.customBgOffsetY,
+        bgBackdropState.staticBlurredShader,
+    ) {
+        if (palette.isLiquidGlass && hasActiveSheets && !showBgFramingEditor) {
+            sheetBackdrop.requestRefresh()
+            withFrameNanos { }
             sheetBackdrop.requestRefresh()
             withFrameNanos { }
             sheetBackdrop.requestRefresh()
@@ -542,6 +635,10 @@ private fun FerricMainShell(
         state.coverShade,
         palette.isLiquidGlass,
         palette.isLight,
+        palette.canvas,
+        palette.accent,
+        state.themeConfig?.acrylicOpacity,
+        state.themeConfig?.cornerRadiusPx,
         state.customBgImagePath,
         state.customBgDim,
         state.customBgBlur,
@@ -554,6 +651,10 @@ private fun FerricMainShell(
             withFrameNanos { }
             bgBackdropState.requestRefresh()
             backdropState.requestRefresh()
+            if (hasActiveSheets) {
+                withFrameNanos { }
+                sheetBackdrop.requestRefresh()
+            }
         }
     }
 
@@ -564,6 +665,7 @@ private fun FerricMainShell(
         hasFullScreenOverlay,
         state.currentTrack?.id,
         palette.isLiquidGlass,
+        showLaunchSplash,
         state.customBgImagePath,
         state.customBgDim,
         state.customBgBlur,
@@ -571,9 +673,14 @@ private fun FerricMainShell(
         state.customBgOffsetX,
         state.customBgOffsetY,
     ) {
-        if (palette.isLiquidGlass && !hasFullScreenOverlay) {
+        if (palette.isLiquidGlass && !hasFullScreenOverlay && !showLaunchSplash) {
+            bgBackdropState.requestRefresh()
             backdropState.requestRefresh()
+            if (hasActiveSheets) {
+                sheetBackdrop.requestRefresh()
+            }
             withFrameNanos { }
+            bgBackdropState.requestRefresh()
             backdropState.requestRefresh()
             if (outgoingTab == null) {
                 withFrameNanos { }
@@ -582,9 +689,8 @@ private fun FerricMainShell(
         }
     }
 
-    // Keep floating bottom nav pill & mini-player optical refraction live on every frame of a
-    // tab slide so the background inside the glass updates with zero delay (in-page cards run
-    // zero-FBO Direct RuntimeShader, so live dock refraction stays locked at 120 FPS).
+    // Keep floating bottom nav pill & mini-player optical refraction 100% real-time on every
+    // frame of a tab slide so the glass behind the dock updates immediately with zero delay.
     LaunchedEffect(outgoingTab, hasFullScreenOverlay, palette.isLiquidGlass) {
         if (palette.isLiquidGlass && outgoingTab != null && !hasFullScreenOverlay) {
             snapshotFlow { tabAnim.value }.collect {
@@ -596,13 +702,13 @@ private fun FerricMainShell(
     StaticLiquidGlassShaderEffect(
         backdrop = bgBackdropState,
         enabled = palette.isLiquidGlass,
-        paused = hasActiveSheets || hasFullScreenOverlay,
+        paused = freezeBgForSheet || hasFullScreenOverlay,
     )
 
     LegacyStaticBackdropBlurEffect(
         backdrop = backdropState,
         enabled = palette.isLiquidGlass,
-        paused = hasActiveSheets || hasFullScreenOverlay || (!showLaunchSplash && state.startupUpdatePopup != null),
+        paused = freezeBgForSheet || hasFullScreenOverlay || (!showLaunchSplash && state.startupUpdatePopup != null),
         // API 28-30 toImageBitmap() is a blocking full-screen Picture render; keep transition and
         // scroll captures bounded so Mali/PowerVR/low-RAM devices stay smooth without jitter.
         throttleMs = if (outgoingTab != null) 64L else 100L,
@@ -661,16 +767,12 @@ private fun FerricMainShell(
         }
     }
 
-    // Pause background mDNS NSD discovery and dismiss keyboard focus whenever the app moves to the background.
+    // Dismiss keyboard focus whenever the activity moves to background (MainActivity.onStart/onStop
+    // owns store.onAppForegrounded()/onAppBackgrounded() -> setAppForeground() so there is no duplicate race).
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_START -> store.setAppForeground(true)
-                Lifecycle.Event.ON_STOP -> {
-                    dismissSoftKeyboard()
-                    store.setAppForeground(false)
-                }
-                else -> {}
+            if (event == Lifecycle.Event.ON_STOP) {
+                dismissSoftKeyboard()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -691,6 +793,7 @@ private fun FerricMainShell(
                 Manifest.permission.POST_NOTIFICATIONS,
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
+                (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
@@ -749,6 +852,7 @@ private fun FerricMainShell(
             ApkInstallLaunchResult.NeedsPermission -> {
                 store.markUpdateNeedsPermission(tag, apkPath)
                 runCatching {
+                    (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
                     unknownSourcesLauncher.launch(
                         InAppApkInstaller.buildUnknownSourcesSettingsIntent(context),
                     )
@@ -960,6 +1064,46 @@ private fun FerricMainShell(
                     .fillMaxSize()
                     .ferricBackdropSource(popupSceneBackdrop, enabled = palette.isLiquidGlass && hasTopPopup),
             ) {
+            // Layer 1A: Static background (Custom Photo or CoverShade Aurora) sits as a sibling
+            // BEFORE sheetBackdrop so it always records at recordDepth == 0 even while Theme Studio
+            // or any other sheet is open — guaranteeing instant real-time wallpaper & glass updates.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .ferricBackdropSource(
+                        backdrop = bgBackdropState,
+                        enabled = palette.isLiquidGlass && !hasFullScreenOverlay,
+                        freezeCapture = freezeBgForSheet,
+                    ),
+            ) {
+                val customBgPath = state.customBgImagePath
+                if (!customBgPath.isNullOrBlank()) {
+                    FerricCustomPhotoBackdrop(
+                        imagePath = customBgPath,
+                        dim = state.customBgDim,
+                        blur = state.customBgBlur,
+                        scale = state.customBgScale,
+                        offsetX = state.customBgOffsetX,
+                        offsetY = state.customBgOffsetY,
+                        isLight = palette.isLight,
+                        onLoaded = {
+                            bgBackdropState.requestRefresh()
+                            backdropState.requestRefresh()
+                            if (hasActiveSheets) {
+                                sheetBackdrop.requestRefresh()
+                            }
+                        },
+                    )
+                } else if (palette.isLiquidGlass) {
+                    AuroraBackdrop(
+                        colors = state.coverShade,
+                        baseCanvas = palette.canvas,
+                        isPlaying = false,
+                        intensity = 0.86f,
+                    )
+                }
+            }
+
             // Active screen host captured into sheetBackdrop ONLY when a sheet is open
             Box(
                 modifier = Modifier
@@ -968,54 +1112,16 @@ private fun FerricMainShell(
             ) {
                 val isTabSliding = outgoingTab != null
 
-                // Layer 1A: Static background (Custom Photo or CoverShade Aurora) captured ONCE and
-                // pre-blurred into bgBackdropState so EVERY card, pill, chip, search bar, and genre
-                // tile inside Home/Search/Library/You/Detail runs 1-pass AGSL optical Liquid Glass
-                // refraction with ZERO redundant per-card blur cost during scroll.
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .ferricBackdropSource(
-                            backdrop = bgBackdropState,
-                            enabled = palette.isLiquidGlass && !hasFullScreenOverlay,
-                            freezeCapture = hasActiveSheets,
-                        ),
-                ) {
-                    val customBgPath = state.customBgImagePath
-                    if (!customBgPath.isNullOrBlank()) {
-                        FerricCustomPhotoBackdrop(
-                            imagePath = customBgPath,
-                            dim = state.customBgDim,
-                            blur = state.customBgBlur,
-                            scale = state.customBgScale,
-                            offsetX = state.customBgOffsetX,
-                            offsetY = state.customBgOffsetY,
-                            isLight = palette.isLight,
-                            onLoaded = {
-                                bgBackdropState.requestRefresh()
-                                backdropState.requestRefresh()
-                            },
-                        )
-                    } else if (palette.isLiquidGlass) {
-                        AuroraBackdrop(
-                            colors = state.coverShade,
-                            baseCanvas = palette.canvas,
-                            isPlaying = false,
-                            intensity = 0.86f,
-                        )
-                    }
-                }
-
                 // Layer 1B: Full-screen scrollable canvas captured into backdropState so the
                 // floating Liquid Glass dock & mini-player refract scrolling album art & cards
-                // AND update immediately during tab transitions with zero delay.
+                // in real-time during both scrolling and tab transitions.
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .ferricBackdropSource(
                             backdrop = backdropState,
                             enabled = palette.isLiquidGlass && !hasFullScreenOverlay,
-                            freezeCapture = hasActiveSheets,
+                            freezeCapture = freezeBgForSheet,
                         ),
                 ) {
                     if (palette.isLiquidGlass) {
@@ -1137,17 +1243,32 @@ private fun FerricMainShell(
                             showCreatePlaylistDialog = true
                         }
                     }
-                    val importPlaylistCb: () -> Unit = remember { { importPlaylistLauncher.launch(arrayOf("*/*")) } }
+                    val importPlaylistCb: () -> Unit = remember(context) {
+                        {
+                            (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
+                            importPlaylistLauncher.launch(arrayOf("*/*"))
+                        }
+                    }
                     val scanPhoneMusicCb: () -> Unit = remember(context, store) {
                         {
                             val hasPerm = ContextCompat.checkSelfPermission(
                                 context,
                                 audioPermission,
                             ) == PackageManager.PERMISSION_GRANTED
-                            if (hasPerm) store.scanDeviceMediaStore() else audioPermissionLauncher.launch(audioPermission)
+                            if (hasPerm) {
+                                store.scanDeviceMediaStore()
+                            } else {
+                                (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
+                                audioPermissionLauncher.launch(audioPermission)
+                            }
                         }
                     }
-                    val pickSafFolderCb: () -> Unit = remember { { safFolderLauncher.launch(null) } }
+                    val pickSafFolderCb: () -> Unit = remember(context) {
+                        {
+                            (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
+                            safFolderLauncher.launch(null)
+                        }
+                    }
                     val openHistoryCb: () -> Unit = remember(store) {
                         {
                             val rec = store.uiState.value.recentTracks
@@ -1167,6 +1288,8 @@ private fun FerricMainShell(
                     val openAccountsCb: () -> Unit = remember { { showAccountsSheet = true } }
                     val openSettingsCb: () -> Unit = remember { { showSettingsSheet = true } }
                     val openAboutCb: () -> Unit = remember { { showAboutSheet = true } }
+                    val searchQueryChangeCb: (String) -> Unit = remember { { q -> searchQuery = q } }
+                    val searchGenreChangeCb: (String?) -> Unit = remember { { g -> activeSearchGenre = g } }
 
                     CompositionLocalProvider(
                         LocalBackdropState provides if (palette.isLiquidGlass) bgBackdropState else null,
@@ -1215,10 +1338,10 @@ private fun FerricMainShell(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .layout { measurable, constraints ->
+                                    val placeable = measurable.measure(constraints)
                                     if (!isIncoming && !isOutgoing && !needsWarmMeasure) {
-                                        layout(0, 0) {}
+                                        layout(placeable.width, placeable.height) {}
                                     } else {
-                                        val placeable = measurable.measure(constraints)
                                         layout(placeable.width, placeable.height) {
                                             placeable.placeRelative(0, 0)
                                         }
@@ -1241,25 +1364,37 @@ private fun FerricMainShell(
                                             alpha = 1f
                                         }
                                         else -> {
-                                            compositingStrategy = CompositingStrategy.ModulateAlpha
                                             val p = tabAnim.value
-                                            val shiftPx = 46.dp.toPx()
+                                            val shiftPx = 44.dp.toPx()
                                             when {
                                                 isIncoming -> {
-                                                    val sc = 0.965f + 0.035f * p
-                                                    alpha = p.coerceIn(0f, 1f)
+                                                    val a = ((p - 0.12f) / 0.58f).coerceIn(0f, 1f)
+                                                    compositingStrategy = if (a < 0.995f) {
+                                                        CompositingStrategy.Offscreen
+                                                    } else {
+                                                        CompositingStrategy.Auto
+                                                    }
+                                                    val s = 0.976f + 0.024f * p
+                                                    alpha = a
                                                     translationX = slideDirection * shiftPx * (1f - p)
-                                                    scaleX = sc
-                                                    scaleY = sc
+                                                    scaleX = s
+                                                    scaleY = s
                                                 }
                                                 isOutgoing -> {
-                                                    val sc = 1f - 0.025f * p
-                                                    alpha = (1f - p).coerceIn(0f, 1f)
-                                                    translationX = -slideDirection * shiftPx * p
-                                                    scaleX = sc
-                                                    scaleY = sc
+                                                    val a = (1f - p / 0.46f).coerceIn(0f, 1f)
+                                                    compositingStrategy = if (a in 0.005f..0.995f) {
+                                                        CompositingStrategy.Offscreen
+                                                    } else {
+                                                        CompositingStrategy.Auto
+                                                    }
+                                                    val s = 1f - 0.024f * p
+                                                    alpha = a
+                                                    translationX = -slideDirection * shiftPx * 0.55f * p
+                                                    scaleX = s
+                                                    scaleY = s
                                                 }
                                                 else -> {
+                                                    compositingStrategy = CompositingStrategy.Auto
                                                     alpha = 0f
                                                     translationX = 0f
                                                     scaleX = 1f
@@ -1301,9 +1436,9 @@ private fun FerricMainShell(
                                     state = tabState,
                                     listState = searchListState,
                                     query = searchQuery,
-                                    onQueryChange = { searchQuery = it },
+                                    onQueryChange = searchQueryChangeCb,
                                     activeGenre = activeSearchGenre,
-                                    onActiveGenreChange = { activeSearchGenre = it },
+                                    onActiveGenreChange = searchGenreChangeCb,
                                     onInstantLocalSearch = instantLocalSearchCb,
                                     onOnlineSearch = onlineSearchCb,
                                     onBrowseGenre = browseGenreCb,
@@ -1370,25 +1505,54 @@ private fun FerricMainShell(
 
                 AnimatedVisibility(
                     visible = isDetailShowing,
-                    enter = slideInHorizontally(animationSpec = tween(durationMillis = 400, easing = FerricEaseOut)) { it / 4 } +
-                        scaleIn(initialScale = 0.96f, animationSpec = tween(durationMillis = 400, easing = FerricEaseOut)) +
-                        fadeIn(tween(durationMillis = 360, easing = FerricEaseOut)),
-                    exit = slideOutHorizontally(animationSpec = tween(durationMillis = 280, easing = FerricEaseOut)) { it / 5 } +
-                        scaleOut(targetScale = 0.97f, animationSpec = tween(durationMillis = 280, easing = FerricEaseOut)) +
-                        fadeOut(tween(durationMillis = 260, easing = FerricEaseOut)),
+                    enter = slideInHorizontally(animationSpec = tween(durationMillis = FERRIC_PAGE_MS, easing = FerricPageEasing)) { it / 4 } +
+                        scaleIn(initialScale = 0.965f, animationSpec = tween(durationMillis = FERRIC_PAGE_MS, easing = FerricPageEasing)) +
+                        fadeIn(tween(durationMillis = 360, easing = FerricPageEasing)),
+                    exit = slideOutHorizontally(animationSpec = tween(durationMillis = 340, easing = FerricPageEasing)) { it / 5 } +
+                        scaleOut(targetScale = 0.97f, animationSpec = tween(durationMillis = 340, easing = FerricPageEasing)) +
+                        fadeOut(tween(durationMillis = 300, easing = FerricPageEasing)),
                 ) {
                     val detail = state.activeDetail ?: cachedDetail
                     if (detail != null) {
-                        val detailSaveAction: (() -> Unit)? = when {
+                        val savedMatch = remember(detail.id, detail.title, state.playlists) {
+                            if (detail.isEditablePlaylist || detail.id == "liked") {
+                                null
+                            } else {
+                                store.findMatchingSavedPlaylist(detail)
+                            }
+                        }
+                        val (detailSaveAction, detailSaveLabel, detailAlreadySaved) = when {
+                            savedMatch != null -> {
+                                Triple<(() -> Unit)?, String, Boolean>(
+                                    { store.openPlaylistDetail(savedMatch.id, state.detailSort) },
+                                    "Saved · Open",
+                                    true,
+                                )
+                            }
                             detail.id.startsWith("sp:playlist:") -> {
                                 val pid = detail.id.removePrefix("sp:playlist:")
-                                ({ store.followAndImportSpotifyPlaylist(pid) })
+                                Triple<(() -> Unit)?, String, Boolean>(
+                                    { store.followAndImportSpotifyPlaylist(pid) },
+                                    "Save to Library",
+                                    false,
+                                )
                             }
                             detail.id.startsWith("social:playlist:") -> {
                                 val pid = detail.id.removePrefix("social:playlist:")
-                                ({ store.saveSocialSharedPlaylist(pid) })
+                                Triple<(() -> Unit)?, String, Boolean>(
+                                    { store.saveSocialSharedPlaylist(pid) },
+                                    "Save to Library",
+                                    false,
+                                )
                             }
-                            else -> null
+                            !detail.isEditablePlaylist && detail.id != "liked" && detail.tracks.isNotEmpty() -> {
+                                Triple<(() -> Unit)?, String, Boolean>(
+                                    { store.saveCollectionAsPlaylist(detail) },
+                                    "Save as Playlist",
+                                    false,
+                                )
+                            }
+                            else -> Triple<(() -> Unit)?, String, Boolean>(null, "Save to Library", false)
                         }
                         DetailScreen(
                             detail = detail,
@@ -1409,6 +1573,8 @@ private fun FerricMainShell(
                             onPlayQueue = { list, idx, ctx -> store.playQueue(list, idx, ctx) },
                             onShuffleQueue = { list, ctx -> store.shuffleQueue(list, ctx) },
                             onSaveToLibrary = detailSaveAction,
+                            saveToLibraryLabel = detailSaveLabel,
+                            isAlreadySavedInLibrary = detailAlreadySaved,
                             onCreatePoster = {
                                 shareCardInitialPosMs = store.playbackProgress.value.positionMs
                                 shareCardInitialMode = ShareStudioMode.POSTER
@@ -1434,6 +1600,7 @@ private fun FerricMainShell(
                             onExportCsv = {
                                 store.buildDetailCsv(detail) { csv ->
                                     store.setPendingExportText(csv)
+                                    (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
                                     exportDocLauncher.launch("${detail.title.replace(' ', '_')}.csv")
                                 }
                             },
@@ -1490,12 +1657,12 @@ private fun FerricMainShell(
         // Layer 3: Full Player rendered as sibling overlay (preserves all tab scroll positions!)
         AnimatedVisibility(
             visible = showFullPlayer,
-            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) { it / 3 } +
-                scaleIn(initialScale = 0.94f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) +
-                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
-            exit = slideOutVertically(animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) { it / 4 } +
-                scaleOut(targetScale = 0.96f, animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) +
-                fadeOut(tween(durationMillis = 280, easing = FerricEaseOut)),
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricPageEasing)) { it / 3 } +
+                scaleIn(initialScale = 0.95f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricPageEasing)) +
+                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricPageEasing)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 360, easing = FerricPageEasing)) { it / 4 } +
+                scaleOut(targetScale = 0.965f, animationSpec = tween(durationMillis = 360, easing = FerricPageEasing)) +
+                fadeOut(tween(durationMillis = 320, easing = FerricPageEasing)),
         ) {
             FullPlayerScreen(
                 state = state,
@@ -1507,7 +1674,8 @@ private fun FerricMainShell(
                 onNext = { store.next() },
                 onPrev = { store.prev() },
                 onSeek = { pos -> store.seekTo(pos) },
-                onSetVolume = { id, vol -> store.setConnectVolume(id, vol) },
+                onSetVolume = { id, vol -> store.setConnectVolume(id, vol, persist = true) },
+                onPreviewVolume = { id, vol -> store.setConnectVolume(id, vol, persist = false) },
                 onToggleShuffle = { store.toggleShuffle() },
                 onCycleRepeat = { store.cycleRepeat() },
                 onToggleLike = { id -> store.toggleLike(id) },
@@ -1547,12 +1715,12 @@ private fun FerricMainShell(
         }
         AnimatedVisibility(
             visible = showShareCardSheet && hasShareStudioContent,
-            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) { it / 3 } +
-                scaleIn(initialScale = 0.94f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) +
-                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
-            exit = slideOutVertically(animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) { it / 4 } +
-                scaleOut(targetScale = 0.96f, animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) +
-                fadeOut(tween(durationMillis = 260, easing = FerricEaseOut)),
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricPageEasing)) { it / 3 } +
+                scaleIn(initialScale = 0.95f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricPageEasing)) +
+                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricPageEasing)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 360, easing = FerricPageEasing)) { it / 4 } +
+                scaleOut(targetScale = 0.965f, animationSpec = tween(durationMillis = 360, easing = FerricPageEasing)) +
+                fadeOut(tween(durationMillis = 320, easing = FerricPageEasing)),
         ) {
             ShareCardSheet(
                 state = state,
@@ -1580,12 +1748,12 @@ private fun FerricMainShell(
         // Layer 3c: Full-Screen Annual Recap ("Ferric Year in Sound")
         AnimatedVisibility(
             visible = showRecapSheet,
-            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) { it / 3 } +
-                scaleIn(initialScale = 0.94f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) +
-                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
-            exit = slideOutVertically(animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) { it / 4 } +
-                scaleOut(targetScale = 0.96f, animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) +
-                fadeOut(tween(durationMillis = 260, easing = FerricEaseOut)),
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricPageEasing)) { it / 3 } +
+                scaleIn(initialScale = 0.95f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricPageEasing)) +
+                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricPageEasing)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 360, easing = FerricPageEasing)) { it / 4 } +
+                scaleOut(targetScale = 0.965f, animationSpec = tween(durationMillis = 360, easing = FerricPageEasing)) +
+                fadeOut(tween(durationMillis = 320, easing = FerricPageEasing)),
         ) {
             RecapSheet(
                 recap = state.annualRecap,
@@ -1721,12 +1889,12 @@ private fun FerricMainShell(
         // Layer 3d: Full-Screen Ferric Social Hub (Friend Activity, Profiles, Blend, Jam, Song Drops)
         AnimatedVisibility(
             visible = showSocialSheet,
-            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) { it / 3 } +
-                scaleIn(initialScale = 0.94f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricEaseOut)) +
-                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricEaseOut)),
-            exit = slideOutVertically(animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) { it / 4 } +
-                scaleOut(targetScale = 0.96f, animationSpec = tween(durationMillis = 300, easing = FerricEaseOut)) +
-                fadeOut(tween(durationMillis = 260, easing = FerricEaseOut)),
+            enter = slideInVertically(animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricPageEasing)) { it / 3 } +
+                scaleIn(initialScale = 0.95f, animationSpec = tween(durationMillis = FERRIC_SHEET_MS, easing = FerricPageEasing)) +
+                fadeIn(tween(durationMillis = FERRIC_MOTION_MS, easing = FerricPageEasing)),
+            exit = slideOutVertically(animationSpec = tween(durationMillis = 360, easing = FerricPageEasing)) { it / 4 } +
+                scaleOut(targetScale = 0.965f, animationSpec = tween(durationMillis = 360, easing = FerricPageEasing)) +
+                fadeOut(tween(durationMillis = 320, easing = FerricPageEasing)),
         ) {
             SocialSheet(
                 social = socialState,
@@ -1741,6 +1909,8 @@ private fun FerricMainShell(
                 mySpotifyUserId = state.accountStatus.spotifyUserId.ifBlank {
                     socialState.myProfile?.profile?.spotifyUserId.orEmpty()
                 },
+                mySpotifyUserName = state.accountStatus.spotifyUserName,
+                myYtmUserName = state.accountStatus.youtubeChannelName,
                 activeTabIdx = socialTabIdx,
                 onSelectTab = { socialTabIdx = it },
                 onRefreshAll = { store.refreshSocialAll() },
@@ -1981,8 +2151,7 @@ private fun FerricMainShell(
             state.activeDetail != null,
             activeTab,
         ) {
-            when {
-                hasActiveSheets -> setOf("sheet_card")
+            val baseLedges = when {
                 showSocialSheet || overlayExiting -> emptySet()
                 showFullPlayer -> setOf("fp_mode_pill", "fp_artwork")
                 state.activeDetail != null -> setOf("mini_player", "nav_pill")
@@ -1990,6 +2159,7 @@ private fun FerricMainShell(
                 activeTab == FerricTab.SEARCH -> setOf("search_pill", "mini_player", "nav_pill")
                 else -> setOf("mini_player", "nav_pill")
             }
+            if (hasActiveSheets) baseLedges + "sheet_card" else baseLedges
         }
         SeasonalAmbientOverlay(
             effectSetting = state.themeConfig?.ambientEffect,
@@ -2123,7 +2293,8 @@ private fun FerricMainShell(
             onSheetVisibilityChanged = { open -> store.setConnectSheetOpen(open) },
             onSetConnectEnabled = { enabled -> store.setConnectEnabled(enabled) },
             onSwitchSpeaker = { id -> store.switchConnectSpeaker(id) },
-            onSetVolume = { id, vol -> store.setConnectVolume(id, vol) },
+            onSetVolume = { id, vol -> store.setConnectVolume(id, vol, persist = true) },
+            onPreviewVolume = { id, vol -> store.setConnectVolume(id, vol, persist = false) },
             onOpenSystemOutputSwitcher = onOpenOutputSwitcher,
             onLoadQrCode = { regen -> store.loadConnectQrCode(regen) },
             onCopyPairingUri = { uri ->
@@ -2149,10 +2320,14 @@ private fun FerricMainShell(
             onApplyPreset = { name -> store.applyEqPreset(name) },
             onSearchAutoEq = { q -> store.searchAutoEq(q) },
             onApplyAutoEq = { name -> store.applyAutoEqProfile(name) },
-            onImportApo = { importApoLauncher.launch(arrayOf("text/plain", "*/*")) },
+            onImportApo = {
+                (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
+                importApoLauncher.launch(arrayOf("text/plain", "*/*"))
+            },
             onExportApo = {
                 store.exportEqApo { apo ->
                     store.setPendingExportText(apo)
+                    (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
                     runCatching { exportDocLauncher.launch("ferric-eq.txt") }
                         .onFailure { store.postToast("Could not open file saver") }
                 }
@@ -2187,10 +2362,14 @@ private fun FerricMainShell(
             onApplyPreset = { name -> store.applyThemePreset(name) },
             onUpdateTheme = { theme -> store.updateTheme(theme) },
             onPreviewTheme = { theme -> store.previewTheme(theme) },
-            onImportThemeJson = { importThemeLauncher.launch(arrayOf("application/json", "*/*")) },
+            onImportThemeJson = {
+                (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
+                importThemeLauncher.launch(arrayOf("application/json", "*/*"))
+            },
             onExportThemeJson = {
                 store.exportThemeJson { json ->
                     store.setPendingExportText(json)
+                    (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
                     runCatching { exportDocLauncher.launch("ferric-android.ferric-theme.json") }
                         .onFailure { store.postToast("Could not open file saver") }
                 }
@@ -2214,9 +2393,17 @@ private fun FerricMainShell(
                     context,
                     audioPermission,
                 ) == PackageManager.PERMISSION_GRANTED
-                if (hasPerm) store.scanDeviceMediaStore() else audioPermissionLauncher.launch(audioPermission)
+                if (hasPerm) {
+                    store.scanDeviceMediaStore()
+                } else {
+                    (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
+                    audioPermissionLauncher.launch(audioPermission)
+                }
             },
-            onPickSafFolder = { safFolderLauncher.launch(null) },
+            onPickSafFolder = {
+                (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
+                safFolderLauncher.launch(null)
+            },
             onClearAudioCache = { store.clearAudioCache() },
             onClearArtworkCache = { store.clearArtworkCache() },
             onDeleteAllOffline = { store.deleteAllOfflineDownloads() },
@@ -2248,14 +2435,18 @@ private fun FerricMainShell(
             onExportHistoryBackup = {
                 store.exportPlayHistoryBackupJson { json ->
                     store.setPendingExportText(json)
+                    (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
                     runCatching { exportDocLauncher.launch("ferric-listening.ferric-history.json") }
                         .onFailure { store.postToast("Could not open file saver") }
                 }
             },
             onImportHistoryBackup = {
+                (context.applicationContext as? FerricApp)?.suppressNextResumeSplash()
                 runCatching { importHistoryLauncher.launch(arrayOf("application/json", "*/*")) }
                     .onFailure { store.postToast("Could not open file picker") }
             },
+            onCelebrateUnlockedStreak = { days -> store.celebrateUnlockedStreak(days) },
+            onLockedStreakMilestone = {},
             onDismiss = { showStatsSheet = false },
         )
     }
@@ -2331,6 +2522,14 @@ private fun FerricMainShell(
             },
         )
     }
+
+    StreakCelebrationOverlay(
+        visible = state.streakCelebrationDays > 0,
+        streakDays = state.streakCelebrationDays,
+        previousStreak = state.streakCelebrationPrevDays,
+        isPreview = state.streakCelebrationIsPreview,
+        onDismiss = { store.dismissStreakCelebration() },
+    )
     }
 }
 

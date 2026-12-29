@@ -444,7 +444,14 @@ impl Cx {
     
     pub fn draw_pass_to_texture(&mut self, pass_id: PassId,  d3d11_cx: &D3d11Cx,texture_id: Option<TextureId>) {
         // let time1 = Cx::profile_time_ns();
-        let draw_list_id = self.passes[pass_id].main_draw_list_id.unwrap();
+        let Some(draw_list_id) = self.passes[pass_id].main_draw_list_id else {
+            self.passes[pass_id].paint_dirty = false;
+            return;
+        };
+        if texture_id.is_none() && self.passes[pass_id].color_textures.is_empty() {
+            self.passes[pass_id].paint_dirty = false;
+            return;
+        }
         
         if let Some(texture_id) = texture_id{
             let render_target_view = self.textures[texture_id].os.render_target_view.clone();

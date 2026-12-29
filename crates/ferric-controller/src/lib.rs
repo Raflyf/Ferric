@@ -194,7 +194,17 @@ pub struct FerricController {
     social_presence_state: Mutex<(bool, Option<SocialPresencePending>)>,
 }
 
-type SocialPresencePending = (Track, bool, u64);
+pub(crate) enum SocialPresencePending {
+    Track {
+        track: Box<Track>,
+        is_playing: bool,
+        position_ms: u64,
+    },
+    Idle {
+        online: bool,
+        explicit_pause: bool,
+    },
+}
 
 struct MonitorTrackChange {
     next_track: Option<Track>,

@@ -177,6 +177,7 @@ pub struct AccountStatusSnapshot {
     pub spotify_user_id: String,
     pub spotify_playlist_count: usize,
     pub spotify_liked_count: usize,
+    pub spotify_web_expires_at_ms: i64,
     pub youtube_connected: bool,
     pub youtube_channel_name: String,
     pub youtube_account_id: String,

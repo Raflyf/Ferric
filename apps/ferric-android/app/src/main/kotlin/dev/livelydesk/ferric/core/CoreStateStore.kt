@@ -23,6 +23,7 @@ import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,11 +32,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.ferric_mobile_ffi.FerricMobileCore
 import uniffi.ferric_mobile_ffi.FfiAccountStatus
@@ -182,6 +185,7 @@ data class SocialUiState(
     val activeGroupId: String? = null,
     val activeThread: FfiSocialThreadBundle? = null,
     val searchResults: List<FfiSocialProfileSummary> = emptyList(),
+    val searchQuery: String = "",
     val searchLabel: String = "People on Ferric",
     val spotifySearchResults: List<FfiSpotifyFollowUser> = emptyList(),
     val spotifySearchActive: Boolean = false,
@@ -252,6 +256,7 @@ data class PlaybackUiState(
         spotifyUserId = "",
         spotifyPlaylistCount = 0u,
         spotifyLikedCount = 0u,
+        spotifyWebExpiresAtMs = 0L,
         youtubeConnected = false,
         youtubeChannelName = "",
         youtubeAccountId = "",
@@ -289,6 +294,9 @@ data class PlaybackUiState(
     ),
     val currentTrack: FfiTrack? = null,
     val queueHistory: List<FfiTrack> = emptyList(),
+    val streakCelebrationDays: Int = 0,
+    val streakCelebrationPrevDays: Int = 0,
+    val streakCelebrationIsPreview: Boolean = false,
     val upNext: List<FfiTrack> = emptyList(),
     val isExtendingQueue: Boolean = false,
     val queueExtendExhausted: Boolean = false,
@@ -718,15 +726,26 @@ class CoreStateStore(private val appContext: Context) {
 
     @Volatile
     private var cachedSpotifySpDc: String? = null
+    private val spotifyLoginGen = AtomicLong(0L)
+    private val manualSpotifyLoginGen = AtomicLong(0L)
+    private val spotifyLoginMutex = kotlinx.coroutines.sync.Mutex()
+
+    private val presenceHeartbeatJob = AtomicReference<Job?>(null)
+    private val connectVolumeJob = AtomicReference<Job?>(null)
+    private val connectVolumeRunning = AtomicBoolean(false)
+    @Volatile
+    private var pendingConnectVol: Pair<String, Float>? = null
+    private val inFlightPlaylistSaves = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private val silentSpotifyRefresher = SilentSpotifyRefresher(
         appContext = appContext,
-        onRefreshed = { token, cookie ->
+        onRefreshed = { token, cookie, expiresAtMs ->
             completeSpotifyLogin(
                 accessToken = token,
                 cookie = cookie,
                 triggerSync = true,
                 fromSilentRefresh = true,
+                expiresAtMs = expiresAtMs,
             )
         },
         onFailed = {
@@ -734,7 +753,13 @@ class CoreStateStore(private val appContext: Context) {
                 it.copy(statusMessage = "Spotify session expired. Open You > Accounts to sign in again.")
             }
         },
-        fallbackSpDcProvider = { cachedSpotifySpDc },
+        fallbackSpDcProvider = {
+            if (!_uiState.value.accountStatus.spotifyConnected) {
+                null
+            } else {
+                cachedSpotifySpDc ?: runCatching { core?.getSpotifyWebCookieForRefresh() }.getOrNull()
+            }
+        },
     )
 
     private val nsdHelper = ConnectNsdHelper(appContext) { devId, devName, kind, ip, port, tags ->
@@ -964,6 +989,34 @@ class CoreStateStore(private val appContext: Context) {
             }
             if (prevPlaying != telemetry.isPlaying) {
                 FerricWidgetUpdater.updateAll(appContext, _uiState.value)
+                if (!prevPlaying && telemetry.isPlaying && presenceHeartbeatJob.get()?.isActive != true) {
+                    startPresenceHeartbeat()
+                }
+                scope.launch(Dispatchers.IO) {
+                    val snap = _uiState.value
+                    val activeTrack = snap.activeDisplayTrack()
+                    if (snap.activeDisplayIsPlaying() && activeTrack != null) {
+                        runCatching {
+                            core?.socialUpdatePresence(
+                                activeTrack,
+                                true,
+                                _playbackProgress.value.positionMs.coerceAtLeast(0L).toULong(),
+                            )
+                        }
+                    } else if (!snap.activeDisplayIsPlaying()) {
+                        runCatching {
+                            if (activeTrack != null) {
+                                core?.socialUpdatePresence(
+                                    activeTrack,
+                                    false,
+                                    _playbackProgress.value.positionMs.coerceAtLeast(0L).toULong(),
+                                )
+                            } else {
+                                core?.socialUpdateIdlePresenceEx(true, explicitPause = true)
+                            }
+                        }
+                    }
+                }
             } else if (telemetry.isPlaying) {
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (now - lastWidgetProgressPushMonoMs >= 1_000L && FerricWidgetUpdater.hasAnyWidgets(appContext)) {
@@ -999,11 +1052,17 @@ class CoreStateStore(private val appContext: Context) {
                 }
             }
             FerricWidgetUpdater.updateAll(appContext, _uiState.value)
-            if (track != null && track.id != prevId) {
-                extractCoverShadeAsync(track.thumbnailUrl)
-                scope.launch(Dispatchers.IO) {
-                    runCatching { core?.socialUpdatePresence(track, true, 0uL) }
+            if (track != null) {
+                if (track.id != prevId) {
+                    extractCoverShadeAsync(track.thumbnailUrl)
                 }
+                if (_uiState.value.activeDisplayIsPlaying()) {
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { core?.socialUpdatePresence(track, true, 0uL) }
+                    }
+                }
+            }
+            if (track != null && track.id != prevId) {
                 _uiState.update {
                     it.copy(
                         lyricsState = FfiLyricsState(
@@ -1057,7 +1116,10 @@ class CoreStateStore(private val appContext: Context) {
         }
 
         override fun onLibraryChanged() {
-            scope.launch { refreshLibraryInternal() }
+            scope.launch {
+                refreshLibraryInternal()
+                refreshStorageAndStats(allowCelebration = true)
+            }
         }
 
         override fun onHomeUpdated(home: FfiHomeState) {
@@ -1230,6 +1292,7 @@ class CoreStateStore(private val appContext: Context) {
         }
 
         override fun onSpotifyAuthExpired() {
+            if (!_uiState.value.accountStatus.spotifyConnected) return
             silentSpotifyRefresher.triggerRefresh()
         }
 
@@ -1293,6 +1356,10 @@ class CoreStateStore(private val appContext: Context) {
                 if (myGen != lifecycleGen.get()) return@launch
                 refreshLibraryInternal()
                 val accounts = handle.getAccountStatus()
+                val persistedSpDc = runCatching { handle.getSpotifyWebCookieForRefresh() }.getOrNull()
+                if (!persistedSpDc.isNullOrBlank()) {
+                    cachedSpotifySpDc = persistedSpDc
+                }
                 val recentSearches = handle.recentSearches()
                 var theme = handle.getTheme()
                 // On fresh Android install (or first launch of the Liquid Glass overhaul), default
@@ -1351,6 +1418,8 @@ class CoreStateStore(private val appContext: Context) {
                 }
                 handle.loadHome(forceRefresh = false, moodIdx = null)
                 triggerStartupUpdateCheckIfEnabled(handle)
+                maybeRefreshSpotifyProactively()
+                startPresenceHeartbeat()
             } catch (err: Throwable) {
                 if (err is kotlinx.coroutines.CancellationException) throw err
                 bootstrapped.set(false)
@@ -2536,6 +2605,68 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
+    fun findMatchingSavedPlaylist(detail: FfiCollectionDetail): FfiPlaylist? {
+        val playlists = _uiState.value.playlists
+        if (detail.id.startsWith("sp:playlist:")) {
+            val pid = detail.id.removePrefix("sp:playlist:")
+            val canonical = "spotify:playlist:$pid"
+            playlists.firstOrNull { it.id == canonical }?.let { return it }
+        }
+        return null
+    }
+
+    fun saveCollectionAsPlaylist(detail: FfiCollectionDetail) {
+        if (detail.tracks.isEmpty()) {
+            _uiState.update { it.copy(statusMessage = "No tracks ready to save yet") }
+            return
+        }
+        val existing = findMatchingSavedPlaylist(detail)
+        if (existing != null) {
+            openPlaylistDetail(existing.id, _uiState.value.detailSort)
+            _uiState.update {
+                it.copy(statusMessage = "Already saved in Playlists — opened \"${existing.name}\"")
+            }
+            return
+        }
+        val saveKey = detail.id.ifBlank { detail.title.trim().lowercase() }
+        if (!inFlightPlaylistSaves.add(saveKey)) return
+        scope.launch {
+            try {
+                val handle = getOrCreateCore() ?: return@launch
+                val desc = detail.description.trim().ifBlank { detail.subtitle.trim() }
+                val existingIds = _uiState.value.playlists.mapTo(HashSet()) { it.id }
+                runCatching {
+                    handle.saveTracksAsPlaylist(
+                        name = detail.title.trim().ifBlank { "Saved Playlist" },
+                        description = desc,
+                        thumbnailUrl = detail.thumbnailUrl,
+                        tracks = detail.tracks,
+                    )
+                }
+                    .onSuccess { pl ->
+                        val alreadyExisted = pl.id in existingIds
+                        if (alreadyExisted) {
+                            openPlaylistDetail(pl.id, _uiState.value.detailSort)
+                            _uiState.update {
+                                it.copy(statusMessage = "Already saved in Playlists — opened \"${pl.name}\"")
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(statusMessage = "Saved \"${pl.name}\" to Playlists (${pl.trackCount} songs)")
+                            }
+                            val acc = _uiState.value.accountStatus
+                            if (pl.id.startsWith("local:pl:") && (acc.spotifyConnected || acc.youtubeConnected)) {
+                                pushLocalPlaylistToCloud(pl.id)
+                            }
+                        }
+                    }
+                    .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+            } finally {
+                inFlightPlaylistSaves.remove(saveKey)
+            }
+        }
+    }
+
     fun renamePlaylist(playlistId: String, newName: String) {
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
@@ -2747,33 +2878,107 @@ class CoreStateStore(private val appContext: Context) {
         cookie: String,
         triggerSync: Boolean,
         fromSilentRefresh: Boolean = false,
+        expiresAtMs: Long = 0L,
     ) {
-        if (cookie.isNotBlank()) {
-            cachedSpotifySpDc = cookie
-        }
         if (!fromSilentRefresh) {
+            manualSpotifyLoginGen.incrementAndGet()
+            silentSpotifyRefresher.cancel()
             silentSpotifyRefresher.resetBackoff()
         }
+        val myGen = spotifyLoginGen.incrementAndGet()
+        val myManualGen = manualSpotifyLoginGen.get()
+        val effectiveExpiresAtMs = if (expiresAtMs > System.currentTimeMillis()) {
+            expiresAtMs
+        } else {
+            System.currentTimeMillis() + 55L * 60L * 1000L
+        }
         scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
-            runCatching {
-                handle.setSpotifySession(
-                    accessToken = accessToken,
-                    cookie = cookie,
-                    userName = "",
-                    userId = "",
-                    triggerSync = triggerSync,
-                )
-            }.onSuccess {
-                socialPollBackoffUntilMs = 0L
-                val snap = _socialState.value
-                if (snap.authError != null || snap.myProfile != null) {
-                    refreshSocialAll()
+            spotifyLoginMutex.withLock {
+                if (myGen != spotifyLoginGen.get()) return@withLock
+                if (fromSilentRefresh && myManualGen != manualSpotifyLoginGen.get()) return@withLock
+                if (cookie.isNotBlank()) {
+                    cachedSpotifySpDc = cookie
                 }
-            }.onFailure { err ->
-                _uiState.update { it.copy(statusMessage = err.message) }
+                val handle = getOrCreateCore() ?: return@withLock
+                runCatching {
+                    handle.setSpotifySession(
+                        accessToken = accessToken,
+                        cookie = cookie,
+                        userName = "",
+                        userId = "",
+                        triggerSync = triggerSync,
+                    )
+                    runCatching { handle.setSpotifyWebExpiryMs(effectiveExpiresAtMs) }
+                }.onSuccess {
+                    socialPollBackoffUntilMs = 0L
+                    runCatching { handle.socialUpdateIdlePresence(true) }
+                    refreshSocialAll()
+                }.onFailure { err ->
+                    _uiState.update { it.copy(statusMessage = err.message) }
+                }
             }
         }
+    }
+
+    fun maybeRefreshSpotifyProactively() {
+        val acct = _uiState.value.accountStatus
+        if (!acct.spotifyConnected) return
+        val expMs = acct.spotifyWebExpiresAtMs
+        if (expMs <= 0L) return
+        val nowMs = System.currentTimeMillis()
+        // Refresh silently 8 minutes before the 1-hour Spotify token expires.
+        if (nowMs + 8 * 60 * 1000L >= expMs) {
+            silentSpotifyRefresher.triggerRefresh()
+        }
+    }
+
+    fun onAppForegrounded() {
+        setAppForeground(true)
+        maybeRefreshSpotifyProactively()
+        startPresenceHeartbeat()
+    }
+
+    fun onAppBackgrounded() {
+        setAppForeground(false)
+        // Keep presence heartbeat alive while music continues playing in the background so
+        // locking the screen never drops "Listening to" status after 2.5 minutes.
+        if (!_uiState.value.activeDisplayIsPlaying()) {
+            replaceJob(presenceHeartbeatJob, null)
+        }
+    }
+
+    private fun startPresenceHeartbeat() {
+        replaceJob(
+            presenceHeartbeatJob,
+            scope.launch {
+                while (isActive) {
+                    val handle = core
+                    val st = _uiState.value
+                    val activeTrack = st.activeDisplayTrack()
+                    val activePlaying = st.activeDisplayIsPlaying()
+                    if (!appForeground.get() && !activePlaying) {
+                        break
+                    }
+                    if (handle != null) {
+                        if (activeTrack != null && activePlaying) {
+                            runCatching {
+                                handle.socialUpdatePresence(
+                                    activeTrack,
+                                    true,
+                                    playbackProgress.value.positionMs.coerceAtLeast(0L).toULong(),
+                                )
+                            }
+                        } else if (appForeground.get()) {
+                            runCatching { handle.socialUpdateIdlePresence(true) }
+                        }
+                        if (appForeground.get()) {
+                            maybeRefreshSpotifyProactively()
+                        }
+                    }
+                    delay(if (activePlaying) 35_000L else 55_000L)
+                }
+            },
+        )
     }
 
     fun syncSpotify() {
@@ -2781,12 +2986,19 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun logoutSpotify() {
+        manualSpotifyLoginGen.incrementAndGet()
+        spotifyLoginGen.incrementAndGet()
         cachedSpotifySpDc = null
         silentSpotifyRefresher.cancel()
         silentSpotifyRefresher.resetBackoff()
+        _uiState.update { prev ->
+            prev.copy(accountStatus = prev.accountStatus.copy(spotifyConnected = false))
+        }
         scope.launch {
-            WebCookieCleaner.clearSpotifyCookies()
-            runCatching { getOrCreateCore()?.logoutSpotify() }
+            spotifyLoginMutex.withLock {
+                WebCookieCleaner.clearSpotifyCookies()
+                runCatching { getOrCreateCore()?.logoutSpotify() }
+            }
         }
     }
 
@@ -2801,6 +3013,10 @@ class CoreStateStore(private val appContext: Context) {
                     channelName = "",
                     accountId = "",
                 )
+            }.onSuccess {
+                socialPollBackoffUntilMs = 0L
+                runCatching { handle.socialUpdateIdlePresence(true) }
+                refreshSocialAll()
             }.onFailure { err ->
                 _uiState.update { it.copy(statusMessage = err.message) }
             }
@@ -2879,17 +3095,56 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
-    fun setConnectVolume(targetDeviceId: String, volumeNorm: Float) {
+    fun setConnectVolume(targetDeviceId: String, volumeNorm: Float, persist: Boolean = true) {
         val clamped = volumeNorm.coerceIn(0f, 1.5f)
-        if (targetDeviceId == _uiState.value.connectState.localDeviceId || targetDeviceId.isEmpty()) {
+        val isLocalTarget = targetDeviceId == _uiState.value.connectState.localDeviceId || targetDeviceId.isEmpty()
+        if (isLocalTarget) {
             _uiState.update { it.copy(localVolume = clamped) }
-            appContext.getSharedPreferences("ferric_device", Context.MODE_PRIVATE)
-                .edit()
-                .putFloat("user_local_volume", clamped)
-                .apply()
+            if (persist) {
+                appContext.getSharedPreferences("ferric_device", Context.MODE_PRIVATE)
+                    .edit()
+                    .putFloat("user_local_volume", clamped)
+                    .apply()
+            }
+        } else {
+            // Optimistically mirror remote peer volume in UI state so sliders never bounce back
+            // to the stale pre-ACK value while the LAN/cloud volume packet is in flight.
+            _uiState.update { st ->
+                st.copy(
+                    connectState = st.connectState.copy(
+                        peers = st.connectState.peers.map { peer ->
+                            if (peer.deviceId == targetDeviceId) peer.copy(volumeNorm = clamped) else peer
+                        },
+                    ),
+                )
+            }
         }
-        scope.launch {
-            getOrCreateCore()?.connectSetRemoteVolume(targetDeviceId, clamped)
+        pendingConnectVol = targetDeviceId to clamped
+        if (connectVolumeRunning.compareAndSet(false, true)) {
+            connectVolumeJob.set(
+                scope.launch(playbackControlDispatcher) {
+                    try {
+                        val handle = getOrCreateCore() ?: return@launch
+                        while (true) {
+                            val next = pendingConnectVol
+                            if (next == null) {
+                                connectVolumeRunning.set(false)
+                                if (pendingConnectVol == null || !connectVolumeRunning.compareAndSet(false, true)) {
+                                    break
+                                }
+                                continue
+                            }
+                            pendingConnectVol = null
+                            runCatching { handle.connectSetRemoteVolume(next.first, next.second) }
+                            if (pendingConnectVol != null) {
+                                delay(16L)
+                            }
+                        }
+                    } finally {
+                        connectVolumeRunning.set(false)
+                    }
+                },
+            )
         }
     }
 
@@ -2999,14 +3254,89 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
-    private fun syncStreakAndWidgets(streakDays: Int) {
+    fun dismissStreakCelebration() {
+        _uiState.update {
+            it.copy(
+                streakCelebrationDays = 0,
+                streakCelebrationPrevDays = 0,
+                streakCelebrationIsPreview = false,
+            )
+        }
+    }
+
+    fun celebrateUnlockedStreak(days: Int) {
+        val st = _uiState.value.listeningStats
+        val maxEarned = maxOf(st?.currentStreakDays?.toInt() ?: 0, st?.longestStreakDays?.toInt() ?: 0)
+        if (days <= 0 || days > maxEarned) {
+            notifyLockedStreakMilestone(days.coerceAtLeast(1))
+            return
+        }
+        _uiState.update {
+            it.copy(
+                streakCelebrationDays = days,
+                streakCelebrationPrevDays = (days - 1).coerceAtLeast(0),
+                streakCelebrationIsPreview = false,
+            )
+        }
+    }
+
+    fun notifyLockedStreakMilestone(days: Int) {
+        postToast("Locked · Listen to music for $days consecutive days to reveal this mystery flame!")
+    }
+
+    private fun syncStreakAndWidgets(streakDays: Int, allowCelebration: Boolean = false) {
+        val streakPrefs = appContext.getSharedPreferences("ferric_streak", Context.MODE_PRIVATE)
         if (streakDays > 0) {
             dev.livelydesk.ferric.widget.FerricWidgetPrefs.saveLastKnownStreak(appContext, streakDays)
+            val prevKnown = streakPrefs.getInt("last_known_streak", -1)
+            var lastCelebratedDay = streakPrefs.getInt("last_celebrated_streak", 0)
+            val tzOffMs = TimeZone.getDefault().getOffset(System.currentTimeMillis()).toLong()
+            val todayBucket = (System.currentTimeMillis() + tzOffMs) / 86_400_000L
+            if (streakDays < lastCelebratedDay) {
+                lastCelebratedDay = if (allowCelebration && streakDays == 1) 0 else streakDays
+                streakPrefs.edit().putInt("last_celebrated_streak", lastCelebratedDay).apply()
+            }
+            // Auto-celebrate strictly on milestone days (1, 10, 50, 100, 500, 1000) rather than
+            // popping up every single day; users can still tap the flame badge anytime to view.
+            val isMilestone = streakDays in setOf(1, 10, 50, 100, 500, 1000)
+            if (allowCelebration && isMilestone && streakDays > lastCelebratedDay) {
+                streakPrefs.edit()
+                    .putInt("last_known_streak", streakDays)
+                    .putInt("last_celebrated_streak", streakDays)
+                    .putLong("last_celebrated_bucket", todayBucket)
+                    .apply()
+                _uiState.update {
+                    it.copy(
+                        streakCelebrationDays = streakDays,
+                        streakCelebrationPrevDays = prevKnown.coerceIn(0, (streakDays - 1).coerceAtLeast(0)),
+                        streakCelebrationIsPreview = false,
+                    )
+                }
+            } else {
+                val needKnown = prevKnown < 0 || streakDays != prevKnown
+                val needSilentMark = (streakDays > lastCelebratedDay && !isMilestone) ||
+                    (lastCelebratedDay == 0 && !allowCelebration)
+                if (needKnown || needSilentMark) {
+                    streakPrefs.edit().apply {
+                        if (needKnown) putInt("last_known_streak", streakDays)
+                        if (needSilentMark) putInt("last_celebrated_streak", streakDays)
+                    }.apply()
+                }
+            }
+        } else {
+            val needResetKnown = streakPrefs.getInt("last_known_streak", -1) != 0
+            val needResetCel = streakPrefs.getInt("last_celebrated_streak", 0) != 0
+            if (needResetKnown || needResetCel) {
+                streakPrefs.edit()
+                    .putInt("last_known_streak", 0)
+                    .putInt("last_celebrated_streak", 0)
+                    .apply()
+            }
         }
         FerricWidgetUpdater.updateAll(appContext, _uiState.value)
     }
 
-    fun refreshStorageAndStats() {
+    fun refreshStorageAndStats(allowCelebration: Boolean = false) {
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             val storage = runCatching { handle.getStorageStats() }.getOrNull()
@@ -3018,8 +3348,8 @@ class CoreStateStore(private val appContext: Context) {
                     listeningStats = stats ?: it.listeningStats,
                 )
             }
-            if (stats != null && stats.currentStreakDays.toInt() > 0) {
-                syncStreakAndWidgets(stats.currentStreakDays.toInt())
+            if (stats != null) {
+                syncStreakAndWidgets(stats.currentStreakDays.toInt(), allowCelebration = allowCelebration)
             }
         }
     }
@@ -3290,11 +3620,7 @@ class CoreStateStore(private val appContext: Context) {
                 val followersDef = async { runCatching { handle.socialListFollows(null, true) }.getOrNull() }
                 val followingDef = async { runCatching { handle.socialListFollows(null, false) }.getOrNull() }
                 val peopleDef = async {
-                    if (prevState.searchResults.isEmpty()) {
-                        runCatching { handle.socialSearchProfiles("") }.getOrNull()
-                    } else {
-                        null
-                    }
+                    runCatching { handle.socialSearchProfiles(prevState.searchQuery.trim()) }.getOrNull()
                 }
                 val threadDef = async {
                     when {
@@ -3929,6 +4255,7 @@ class CoreStateStore(private val appContext: Context) {
                         it.copy(
                             isLoading = false,
                             searchResults = list,
+                            searchQuery = trimmed,
                             searchLabel = if (trimmed.isEmpty()) "People on Ferric" else "Results for \"$trimmed\"",
                             spotifySearchActive = false,
                             spotifySearchNote = null,
@@ -4178,22 +4505,34 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun saveSocialSharedPlaylist(playlistId: String) {
+        val saveKey = "social:$playlistId"
+        if (!inFlightPlaylistSaves.add(saveKey)) return
         scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
-            runCatching { handle.socialSaveSharedPlaylist(playlistId) }
-                .onFailure { err ->
-                    postToast(humanizeUiError(err.message, context = "save shared playlist"))
-                }
+            try {
+                val handle = getOrCreateCore() ?: return@launch
+                runCatching { handle.socialSaveSharedPlaylist(playlistId) }
+                    .onFailure { err ->
+                        postToast(humanizeUiError(err.message, context = "save shared playlist"))
+                    }
+            } finally {
+                inFlightPlaylistSaves.remove(saveKey)
+            }
         }
     }
 
     fun followAndImportSpotifyPlaylist(playlistId: String) {
+        val saveKey = "sp:$playlistId"
+        if (!inFlightPlaylistSaves.add(saveKey)) return
         scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
-            runCatching { handle.spotifyFollowAndImportPlaylist(playlistId) }
-                .onFailure { err ->
-                    postToast(humanizeUiError(err.message, context = "save Spotify playlist"))
-                }
+            try {
+                val handle = getOrCreateCore() ?: return@launch
+                runCatching { handle.spotifyFollowAndImportPlaylist(playlistId) }
+                    .onFailure { err ->
+                        postToast(humanizeUiError(err.message, context = "save Spotify playlist"))
+                    }
+            } finally {
+                inFlightPlaylistSaves.remove(saveKey)
+            }
         }
     }
 
@@ -4410,9 +4749,14 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun shutdown(blocking: Boolean = false) {
+        runCatching { core?.socialUpdateIdlePresence(false) }
         silentSpotifyRefresher.cancel()
         bootstrapped.set(false)
         lifecycleGen.incrementAndGet()
+        replaceJob(presenceHeartbeatJob, null)
+        replaceJob(connectVolumeJob, null)
+        connectVolumeRunning.set(false)
+        pendingConnectVol = null
         replaceJob(localSearchJob, null)
         replaceJob(onlineSearchJob, null)
         replaceJob(autoEqSearchJob, null)

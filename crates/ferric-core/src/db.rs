@@ -9,7 +9,7 @@ use crate::recap::{AnnualRecap, RecapInputRow, build_annual_recap};
 use crate::theme::ThemeConfig;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -1165,6 +1165,128 @@ impl LibraryDb {
         }
         out.shrink_to_fit();
         Ok(out)
+    }
+
+    /// Detect whether a collection (Artist, Album, Radio Station, or Public Playlist) has already
+    /// been saved as a user playlist so re-opening the same entity cannot create duplicate copies.
+    pub fn find_matching_saved_playlist(
+        &self,
+        name: &str,
+        tracks: &[Track],
+    ) -> CoreResult<Option<Playlist>> {
+        let norm_name = name.trim().to_ascii_lowercase();
+        let playlists = self.list_playlists()?;
+        if playlists.is_empty() {
+            return Ok(None);
+        }
+
+        let count_overlap = |existing_tracks: &[Track]| -> usize {
+            let mut existing_ids: HashSet<String> =
+                HashSet::with_capacity(existing_tracks.len() * 2);
+            let mut existing_ta: HashSet<String> = HashSet::with_capacity(existing_tracks.len());
+            for et in existing_tracks {
+                let eid = et.id.trim();
+                if !eid.is_empty() {
+                    existing_ids.insert(eid.to_string());
+                }
+                if let Some(sp) = et
+                    .spotify_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    existing_ids.insert(format!("sp:{sp}"));
+                }
+                if let Some(yt) = et
+                    .youtube_video_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    existing_ids.insert(format!("yt:{yt}"));
+                }
+                let title_k = et.title.trim().to_ascii_lowercase();
+                let artist_k = et.artist.trim().to_ascii_lowercase();
+                if !title_k.is_empty() {
+                    existing_ta.insert(format!("{title_k}|{artist_k}"));
+                }
+            }
+            // Count distinct incoming tracks present in existing_tracks so repeated rows in
+            // playlist_tracks can never inflate overlap above the distinct track count.
+            tracks
+                .iter()
+                .filter(|t| {
+                    existing_ids.contains(t.id.trim())
+                        || t.spotify_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| existing_ids.contains(&format!("sp:{s}")))
+                        || t.youtube_video_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| existing_ids.contains(&format!("yt:{s}")))
+                        || (!t.title.trim().is_empty()
+                            && existing_ta.contains(&format!(
+                                "{}|{}",
+                                t.title.trim().to_ascii_lowercase(),
+                                t.artist.trim().to_ascii_lowercase()
+                            )))
+                })
+                .count()
+        };
+
+        if tracks.is_empty() {
+            return Ok(None);
+        }
+
+        // Pass 1: Same normalized name + meaningful track overlap & compatible collection size
+        // (avoids false collisions between a self-titled album and the artist's full catalog).
+        if !norm_name.is_empty() {
+            for pl in &playlists {
+                if pl.id == "liked" || pl.id == "local" {
+                    continue;
+                }
+                if pl.name.trim().to_ascii_lowercase() != norm_name {
+                    continue;
+                }
+                let existing_tracks = self.list_playlist_tracks(&pl.id)?;
+                let max_len = existing_tracks.len().max(tracks.len());
+                let min_len = existing_tracks.len().min(tracks.len());
+                if max_len == 0 || min_len * 2 < max_len {
+                    continue;
+                }
+                let overlap = count_overlap(&existing_tracks);
+                let enough = if tracks.len() <= 2 {
+                    overlap == tracks.len()
+                } else {
+                    overlap * 2 >= tracks.len()
+                };
+                if enough {
+                    return Ok(Some(pl.clone()));
+                }
+            }
+        }
+
+        // Pass 2: High track-set overlap (>= 75% and similar size) catches renamed copies too.
+        if tracks.len() >= 3 {
+            for pl in &playlists {
+                if pl.id == "liked" || pl.id == "local" {
+                    continue;
+                }
+                let max_len = pl.track_count.max(tracks.len());
+                let min_len = pl.track_count.min(tracks.len());
+                if max_len == 0 || min_len * 4 < max_len * 3 {
+                    continue;
+                }
+                let existing_tracks = self.list_playlist_tracks(&pl.id)?;
+                let overlap = count_overlap(&existing_tracks);
+                if overlap * 4 >= tracks.len() * 3 {
+                    return Ok(Some(pl.clone()));
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     pub fn list_playlist_tracks(&self, playlist_id: &str) -> CoreResult<Vec<Track>> {
@@ -2963,9 +3085,8 @@ impl LibraryDb {
         Ok(())
     }
 
-    /// Return or generate a 256-bit CSPRNG secret for anonymous Guest Cloud Recap Sync,
-    /// encrypted at rest via OS DPAPI / Android Keystore.
-    pub fn get_or_create_guest_sync_secret(&self) -> CoreResult<String> {
+    /// Return any existing 256-bit guest sync secret without generating a new one.
+    pub fn get_existing_guest_sync_secret(&self) -> CoreResult<Option<String>> {
         if let Some(stored) = self.get_setting::<String>("guest_sync_secret")? {
             let outcome = crate::secrets::unprotect_secret_checked(&stored);
             if outcome.failed {
@@ -2984,8 +3105,17 @@ impl LibraryDb {
                 {
                     let _ = self.set_setting("guest_sync_secret", &enc);
                 }
-                return Ok(clean);
+                return Ok(Some(clean));
             }
+        }
+        Ok(None)
+    }
+
+    /// Return or generate a 256-bit CSPRNG secret for anonymous Guest Cloud Recap Sync,
+    /// encrypted at rest via OS DPAPI / Android Keystore.
+    pub fn get_or_create_guest_sync_secret(&self) -> CoreResult<String> {
+        if let Some(existing) = self.get_existing_guest_sync_secret()? {
+            return Ok(existing);
         }
         let generated = crate::secrets::csprng_hex(32);
         let protected = crate::secrets::protect_secret(&generated)?;
@@ -3556,6 +3686,17 @@ impl LibraryDb {
             top_artists,
             top_track_ids,
         })
+    }
+
+    pub fn load_streak_celebrated_days(&self) -> u32 {
+        self.get_setting::<u32>("streak_celebrated_days")
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    pub fn save_streak_celebrated_days(&self, days: u32) -> CoreResult<()> {
+        self.set_setting("streak_celebrated_days", &days)
     }
 
     fn set_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> CoreResult<()> {
@@ -5020,5 +5161,108 @@ mod tests {
             "real LOCAL music file_path must never be modified"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_matching_saved_playlist_prevents_duplicates() {
+        let mut db = LibraryDb::open_in_memory().expect("open in-memory db");
+        let tracks: Vec<Track> = (1..=4)
+            .map(|i| Track {
+                id: format!("ytm:vid{i}"),
+                title: format!("Song {i}"),
+                artist: "Billie Eilish".to_string(),
+                album: "HIT ME HARD AND SOFT".to_string(),
+                duration_ms: 210_000,
+                path: None,
+                source: TrackSource::YouTubeMusic,
+                codec: "OPUS".to_string(),
+                sample_rate: 48_000,
+                bit_depth: 16,
+                bitrate_kbps: 160,
+                spotify_id: None,
+                youtube_video_id: Some(format!("vid{i}")),
+                isrc: None,
+                thumbnail_url: None,
+                replay_gain_db: 0,
+                liked: false,
+            })
+            .collect();
+        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        let pl = Playlist {
+            id: "local:pl:billie1".to_string(),
+            name: "Billie Eilish".to_string(),
+            source: TrackSource::Local,
+            etag: None,
+            track_count: tracks.len(),
+            description: "Artist".to_string(),
+            thumbnail_url: None,
+        };
+        db.upsert_tracks(&tracks).expect("seed tracks");
+        db.upsert_playlist(&pl, &ids).expect("seed playlist");
+
+        let by_name = db
+            .find_matching_saved_playlist("billie eilish", &tracks)
+            .expect("query")
+            .expect("must detect duplicate by name + tracks");
+        assert_eq!(by_name.id, "local:pl:billie1");
+
+        let by_overlap = db
+            .find_matching_saved_playlist("Renamed Copy", &tracks)
+            .expect("query")
+            .expect("must detect duplicate by >=75% track overlap");
+        assert_eq!(by_overlap.id, "local:pl:billie1");
+
+        let unrelated = db
+            .find_matching_saved_playlist("Totally Different Album", &[])
+            .expect("query");
+        assert!(unrelated.is_none());
+
+        // Same name + same track count but ZERO overlapping tracks must NOT collide.
+        let different_same_name: Vec<Track> = (1..=4)
+            .map(|i| Track {
+                id: format!("ytm:other{i}"),
+                title: format!("Unrelated Track {i}"),
+                artist: "Other Artist".to_string(),
+                album: "Other Album".to_string(),
+                duration_ms: 190_000,
+                path: None,
+                source: TrackSource::YouTubeMusic,
+                codec: "OPUS".to_string(),
+                sample_rate: 48_000,
+                bit_depth: 16,
+                bitrate_kbps: 160,
+                spotify_id: None,
+                youtube_video_id: Some(format!("other{i}")),
+                isrc: None,
+                thumbnail_url: None,
+                replay_gain_db: 0,
+                liked: false,
+            })
+            .collect();
+        let no_collision = db
+            .find_matching_saved_playlist("Billie Eilish", &different_same_name)
+            .expect("query");
+        assert!(
+            no_collision.is_none(),
+            "zero-overlap playlist with same name and length must not false-collide"
+        );
+
+        // Empty track list must never match by name alone.
+        assert!(
+            db.find_matching_saved_playlist("Billie Eilish", &[])
+                .expect("query")
+                .is_none(),
+            "empty incoming track list must not match purely by name"
+        );
+
+        // Same name sharing only 1 out of 4 tracks (e.g. self-titled album vs artist top songs) must NOT collide.
+        let mut single_shared = different_same_name;
+        single_shared[0] = tracks[0].clone();
+        assert!(
+            db.find_matching_saved_playlist("Billie Eilish", &single_shared)
+                .expect("query")
+                .is_none(),
+            "same-name collection with only 1/4 overlapping tracks must not false-collide"
+        );
     }
 }

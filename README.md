@@ -34,7 +34,7 @@ Ferric pairs a native DirectX 11 desktop client (`makepad-widgets`) and a Jetpac
 ## Desktop Workspace (`v0.1.5`)
 
 <p align="center">
-  <img src="assets/screenshots/ferric-home-v0.1.1.png" width="1100" alt="Ferric Windows desktop workspace showing synced playlists, Quick Picks, Up Next queue, and adaptive theme chrome">
+  <img src="assets/screenshots/ferric-home-v0.1.5.jpg" width="1100" alt="Ferric Windows desktop workspace showing custom photo backdrop, achromatic Liquid Glass pills and cards, Snowfall ambient FX with player-bar accumulation, synced playlists, Quick Picks, Recommended Stations, and Up Next queue">
 </p>
 
 ## Android Showcase
@@ -42,20 +42,20 @@ Ferric pairs a native DirectX 11 desktop client (`makepad-widgets`) and a Jetpac
 <table>
   <tr>
     <td align="center" width="25%">
-      <img src="assets/screenshots/android-home-v0.1.1.jpg" width="220" alt="Ferric Android Home with Quick Picks, mood filters, Radio cards, Mini-Player, and convex Liquid Glass bottom pill">
-      <br><sub><strong>Home &amp; Liquid Glass Pill</strong><br>Mood filters, Quick Picks, Radio mixes, overhanging convex navigation pill</sub>
+      <img src="assets/screenshots/android-home-v0.1.5.jpg" width="220" alt="Ferric Android Home with custom photo backdrop, Snowfall FX, Social and Connect pills, mood filters, Quick Picks, mini-player, and Liquid Glass bottom dock">
+      <br><sub><strong>Home &amp; Liquid Glass Dock</strong><br>Custom backdrop, Snowfall FX, Social &amp; Connect pills, Quick Picks</sub>
     </td>
     <td align="center" width="25%">
-      <img src="assets/screenshots/android-player-v0.1.1.jpg" width="220" alt="Ferric Android Full Player with Audio and Video switcher, codec telemetry, volume slider, and speaker output route">
-      <br><sub><strong>Now Playing &amp; Video Switch</strong><br>Cover-matched Aurora backdrop, Audio/Video toggle, output route indicator</sub>
+      <img src="assets/screenshots/android-player-v0.1.5.jpg" width="220" alt="Ferric Android Full Player with Audio and Video switcher, cover-matched backdrop, Snowfall accumulation, playback speed control, and Wi-Fi Connect route">
+      <br><sub><strong>Now Playing &amp; Video Switch</strong><br>Cover-matched backdrop, Audio/Video toggle, speed &amp; Connect route</sub>
     </td>
     <td align="center" width="25%">
-      <img src="assets/screenshots/android-share-studio-v0.1.1.jpg" width="220" alt="Ferric Android Share Studio in Video mode with live translucent Lyric Video preview card and timeline controls">
-      <br><sub><strong>Share Studio (Photo · Video · Poster)</strong><br>Live audio MP4 clip export, synced cue scrubber &amp; 3D multi-card Posters</sub>
+      <img src="assets/screenshots/android-share-studio-v0.1.5.jpg" width="220" alt="Ferric Android Lyric Video Studio in Video mode showing Liquid Glass refraction preview card, style presets, Frame Overlay pills, Card Size slider, Custom BG, and MP4 export buttons">
+      <br><sub><strong>Share Studio (Photo · Video · Poster)</strong><br>Liquid Glass lyric video card, frame overlays, Card Size &amp; MP4 export</sub>
     </td>
     <td align="center" width="25%">
-      <img src="assets/screenshots/android-you-v0.1.1.jpg" width="220" alt="Ferric Android You Hub displaying connected accounts, OpenSubsonic, Ferric Connect, Equalizer, Theme Studio, and Recap stats">
-      <br><sub><strong>You Hub · Accounts &amp; Studio</strong><br>Streaming sync cards, Equalizer &amp; DSP, Theme Studio, listening streak</sub>
+      <img src="assets/screenshots/android-you-v0.1.5.jpg" width="220" alt="Ferric Android You Hub displaying YouTube Music, Spotify, OpenSubsonic, Ferric Social, Ferric Connect, Equalizer and Audio DSP, Theme Studio, History, Recap, and v0.1.5 info">
+      <br><sub><strong>You Hub · Accounts &amp; Studio</strong><br>Streaming sync, Social &amp; Connect, DSP, Theme Studio &amp; Recap stats</sub>
     </td>
   </tr>
 </table>

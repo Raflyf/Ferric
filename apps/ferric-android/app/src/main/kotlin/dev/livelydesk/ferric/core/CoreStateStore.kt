@@ -22,6 +22,7 @@ import java.io.File
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
@@ -196,6 +197,7 @@ data class SocialUiState(
     val activeJam: FfiSocialJamRoom? = null,
     val followListTitle: String? = null,
     val followListKind: String? = null,
+    val followListTargetHandle: String? = null,
     val followListProfiles: List<FfiSocialProfileSummary> = emptyList(),
     val followListFromDiscover: Boolean = false,
     val spotifyFollowList: List<FfiSpotifyFollowUser> = emptyList(),
@@ -226,6 +228,10 @@ data class PlaybackUiState(
     val listeningStats: FfiListeningStats? = null,
     val annualRecap: FfiAnnualRecap? = null,
     val playlists: List<FfiPlaylist> = emptyList(),
+    val allPlaylists: List<FfiPlaylist> = emptyList(),
+    val libraryRevision: Long = 0L,
+    val lastMigratedPlaylist: Pair<String, String>? = null,
+    val detailLoadFailureCount: Long = 0L,
     val albums: List<FfiAlbumSummary> = emptyList(),
     val artists: List<FfiArtistSummary> = emptyList(),
     val playlistSourceFilter: FfiPlaylistSourceFilter = FfiPlaylistSourceFilter.ALL,
@@ -720,6 +726,9 @@ class CoreStateStore(private val appContext: Context) {
     private val _socialState = MutableStateFlow(SocialUiState())
     val socialState: StateFlow<SocialUiState> = _socialState.asStateFlow()
 
+    private val _trimMemoryTick = MutableStateFlow(0)
+    val trimMemoryTick: StateFlow<Int> = _trimMemoryTick.asStateFlow()
+
     init {
         PlaybackFocusCoordinator.ensureInitialized(appContext, this)
     }
@@ -932,9 +941,14 @@ class CoreStateStore(private val appContext: Context) {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 if (netCallbackFirstPass.compareAndSet(true, false)) return
-                if (_uiState.value.connectState.enabled && appForeground.get()) {
-                    scope.launch { core?.setConnectForeground(true) }
-                    nsdHelper.restartDiscoveryOnNetworkChange()
+                if (appForeground.get()) {
+                    if (_uiState.value.connectState.enabled) {
+                        scope.launch { core?.setConnectForeground(true) }
+                        nsdHelper.restartDiscoveryOnNetworkChange()
+                    }
+                    scope.launch(Dispatchers.IO) {
+                        core?.let { sendCurrentPresenceNow(it) }
+                    }
                 }
             }
         }
@@ -995,7 +1009,8 @@ class CoreStateStore(private val appContext: Context) {
                 scope.launch(Dispatchers.IO) {
                     val snap = _uiState.value
                     val activeTrack = snap.activeDisplayTrack()
-                    if (snap.activeDisplayIsPlaying() && activeTrack != null) {
+                    val shareActivity = _socialState.value.myProfile?.profile?.shareActivity != false
+                    if (snap.activeDisplayIsPlaying() && activeTrack != null && shareActivity) {
                         runCatching {
                             core?.socialUpdatePresence(
                                 activeTrack,
@@ -1003,18 +1018,21 @@ class CoreStateStore(private val appContext: Context) {
                                 _playbackProgress.value.positionMs.coerceAtLeast(0L).toULong(),
                             )
                         }
-                    } else if (!snap.activeDisplayIsPlaying()) {
+                    } else if (!snap.activeDisplayIsPlaying() && snap.connectState.isLocalActiveSpeaker) {
+                        val stayOnline = appForeground.get()
                         runCatching {
-                            if (activeTrack != null) {
+                            if (activeTrack != null && shareActivity && stayOnline) {
                                 core?.socialUpdatePresence(
                                     activeTrack,
                                     false,
                                     _playbackProgress.value.positionMs.coerceAtLeast(0L).toULong(),
                                 )
                             } else {
-                                core?.socialUpdateIdlePresenceEx(true, explicitPause = true)
+                                core?.socialUpdateIdlePresenceEx(stayOnline, explicitPause = true)
                             }
                         }
+                    } else if (!shareActivity && (appForeground.get() || snap.activeDisplayIsPlaying())) {
+                        runCatching { core?.socialUpdateIdlePresence(true) }
                     }
                 }
             } else if (telemetry.isPlaying) {
@@ -1058,7 +1076,12 @@ class CoreStateStore(private val appContext: Context) {
                 }
                 if (_uiState.value.activeDisplayIsPlaying()) {
                     scope.launch(Dispatchers.IO) {
-                        runCatching { core?.socialUpdatePresence(track, true, 0uL) }
+                        val shareActivity = _socialState.value.myProfile?.profile?.shareActivity != false
+                        if (shareActivity) {
+                            runCatching { core?.socialUpdatePresence(track, true, 0uL) }
+                        } else {
+                            runCatching { core?.socialUpdateIdlePresence(true) }
+                        }
                     }
                 }
             }
@@ -1122,6 +1145,15 @@ class CoreStateStore(private val appContext: Context) {
             }
         }
 
+        override fun onPlaylistMigrated(oldId: String, newId: String) {
+            scope.launch {
+                _uiState.update { it.copy(lastMigratedPlaylist = oldId to newId) }
+                if (_uiState.value.activeDetail?.id == oldId) {
+                    openPlaylistDetail(newId, _uiState.value.detailSort)
+                }
+            }
+        }
+
         override fun onHomeUpdated(home: FfiHomeState) {
             _uiState.update { it.copy(homeState = home) }
         }
@@ -1136,6 +1168,9 @@ class CoreStateStore(private val appContext: Context) {
         }
 
         override fun onDetailLoaded(detail: FfiCollectionDetail) {
+            if (detailOpenSeq.get() != expectedAsyncDetailSeq.get()) return
+            val expectedId = expectedAsyncDetailId.get()
+            if (expectedId != null && detail.id.trim() != expectedId) return
             _uiState.update {
                 it.copy(
                     activeDetail = detail,
@@ -1310,16 +1345,38 @@ class CoreStateStore(private val appContext: Context) {
                 lower.contains("this audio file isn't supported") ||
                 lower.contains("audio chunk returned http") ||
                 lower.contains("stream unavailable")
+            val isDetailLoadFailureToast = expectedAsyncDetailSeq.get() != 0L &&
+                expectedAsyncDetailSeq.get() == detailOpenSeq.get() &&
+                _uiState.value.activeDetail == null &&
+                (
+                    lower.contains("preview shared playlist") ||
+                        lower.contains("load spotify playlist") ||
+                        lower.contains("load playlist") ||
+                        lower.contains("load collection") ||
+                        lower.contains("could not load")
+                    )
+            if (isDetailLoadFailureToast) {
+                expectedAsyncDetailSeq.set(0L)
+            }
             var clearedStarting = false
             _uiState.update { prev ->
+                val nextFailCount = if (isDetailLoadFailureToast) {
+                    prev.detailLoadFailureCount + 1L
+                } else {
+                    prev.detailLoadFailureCount
+                }
                 if (isPlaybackFailureToast && prev.isStartingLocalPlayback && !prev.isPlaying) {
                     clearedStarting = true
                     prev.copy(
                         statusMessage = message,
                         isStartingLocalPlayback = false,
+                        detailLoadFailureCount = nextFailCount,
                     )
                 } else {
-                    prev.copy(statusMessage = message)
+                    prev.copy(
+                        statusMessage = message,
+                        detailLoadFailureCount = nextFailCount,
+                    )
                 }
             }
             if (clearedStarting) {
@@ -1596,6 +1653,7 @@ class CoreStateStore(private val appContext: Context) {
         PlaybackFocusCoordinator.onExplicitPause()
         PlaybackFocusCoordinator.abandonFocus()
         val prevState = _uiState.value
+        val wasLocalPlaying = prevState.connectState.isLocalActiveSpeaker && prevState.isPlaying
         val prevProgress = _playbackProgress.value
         prevState.activeDisplayTrack()?.let { prev ->
             dev.livelydesk.ferric.widget.FerricWidgetPrefs.saveLastTrack(
@@ -1628,7 +1686,16 @@ class CoreStateStore(private val appContext: Context) {
         _playbackProgress.update { PlaybackProgress() }
         FerricWidgetUpdater.updateAll(appContext, _uiState.value)
         scope.launch(playbackControlDispatcher) {
-            runCatching { getOrCreateCore()?.stopPlayback() }
+            val handle = getOrCreateCore()
+            runCatching { handle?.stopPlayback() }
+            if (wasLocalPlaying) {
+                runCatching {
+                    handle?.socialUpdateIdlePresenceEx(
+                        online = appForeground.get(),
+                        explicitPause = true,
+                    )
+                }
+            }
         }
     }
 
@@ -2345,21 +2412,55 @@ class CoreStateStore(private val appContext: Context) {
         scope.launch { getOrCreateCore()?.loadHomeMore() }
     }
 
+    private val detailOpenSeq = AtomicLong(0L)
+    private val expectedAsyncDetailSeq = AtomicLong(0L)
+    private val expectedAsyncDetailId = AtomicReference<String?>(null)
+
     fun openStation(stationId: String) {
+        val seq = detailOpenSeq.incrementAndGet()
+        expectedAsyncDetailSeq.set(seq)
+        expectedAsyncDetailId.set(stationId.trim())
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
+            if (detailOpenSeq.get() != seq) return@launch
             _uiState.update { it.copy(statusMessage = "Loading station...") }
             runCatching { handle.openStation(stationId) }
-                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+                .onFailure { err ->
+                    if (detailOpenSeq.get() == seq) {
+                        expectedAsyncDetailSeq.set(0L)
+                        expectedAsyncDetailId.set(null)
+                        _uiState.update {
+                            it.copy(
+                                statusMessage = err.message,
+                                detailLoadFailureCount = it.detailLoadFailureCount + 1L,
+                            )
+                        }
+                    }
+                }
         }
     }
 
     fun openBrowseDetail(browseId: String, kind: FfiCardKind) {
+        val seq = detailOpenSeq.incrementAndGet()
+        expectedAsyncDetailSeq.set(seq)
+        expectedAsyncDetailId.set(browseId.trim())
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
+            if (detailOpenSeq.get() != seq) return@launch
             _uiState.update { it.copy(statusMessage = "Loading collection...") }
             runCatching { handle.openBrowseDetail(browseId, kind) }
-                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+                .onFailure { err ->
+                    if (detailOpenSeq.get() == seq) {
+                        expectedAsyncDetailSeq.set(0L)
+                        expectedAsyncDetailId.set(null)
+                        _uiState.update {
+                            it.copy(
+                                statusMessage = err.message,
+                                detailLoadFailureCount = it.detailLoadFailureCount + 1L,
+                            )
+                        }
+                    }
+                }
         }
     }
 
@@ -2460,10 +2561,12 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun openPlaylistDetail(playlistId: String, sort: FfiDetailSort = FfiDetailSort.ORIGINAL) {
+        val seq = detailOpenSeq.incrementAndGet()
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             runCatching { handle.getPlaylistDetail(playlistId, sort) }
                 .onSuccess { detail ->
+                    if (detailOpenSeq.get() != seq) return@onSuccess
                     _uiState.update {
                         it.copy(
                             activeDetail = detail,
@@ -2472,15 +2575,26 @@ class CoreStateStore(private val appContext: Context) {
                         )
                     }
                 }
-                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+                .onFailure { err ->
+                    if (detailOpenSeq.get() == seq) {
+                        _uiState.update {
+                            it.copy(
+                                statusMessage = err.message,
+                                detailLoadFailureCount = it.detailLoadFailureCount + 1L,
+                            )
+                        }
+                    }
+                }
         }
     }
 
     fun openAlbumDetail(albumName: String, artistName: String, sort: FfiDetailSort = FfiDetailSort.ORIGINAL) {
+        val seq = detailOpenSeq.incrementAndGet()
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             runCatching { handle.getAlbumDetail(albumName, artistName, sort) }
                 .onSuccess { detail ->
+                    if (detailOpenSeq.get() != seq) return@onSuccess
                     _uiState.update {
                         it.copy(
                             activeDetail = detail,
@@ -2489,15 +2603,21 @@ class CoreStateStore(private val appContext: Context) {
                         )
                     }
                 }
-                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+                .onFailure { err ->
+                    if (detailOpenSeq.get() == seq) {
+                        _uiState.update { it.copy(statusMessage = err.message) }
+                    }
+                }
         }
     }
 
     fun openArtistDetail(artistName: String, sort: FfiDetailSort = FfiDetailSort.ORIGINAL) {
+        val seq = detailOpenSeq.incrementAndGet()
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             runCatching { handle.getArtistDetail(artistName, sort) }
                 .onSuccess { detail ->
+                    if (detailOpenSeq.get() != seq) return@onSuccess
                     _uiState.update {
                         it.copy(
                             activeDetail = detail,
@@ -2506,15 +2626,21 @@ class CoreStateStore(private val appContext: Context) {
                         )
                     }
                 }
-                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+                .onFailure { err ->
+                    if (detailOpenSeq.get() == seq) {
+                        _uiState.update { it.copy(statusMessage = err.message) }
+                    }
+                }
         }
     }
 
     fun openLikedDetail(sort: FfiDetailSort = FfiDetailSort.ORIGINAL) {
+        val seq = detailOpenSeq.incrementAndGet()
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             runCatching { handle.getLikedDetail(sort) }
                 .onSuccess { detail ->
+                    if (detailOpenSeq.get() != seq) return@onSuccess
                     _uiState.update {
                         it.copy(
                             activeDetail = detail,
@@ -2523,11 +2649,17 @@ class CoreStateStore(private val appContext: Context) {
                         )
                     }
                 }
-                .onFailure { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+                .onFailure { err ->
+                    if (detailOpenSeq.get() == seq) {
+                        _uiState.update { it.copy(statusMessage = err.message) }
+                    }
+                }
         }
     }
 
     fun openLocalCollectionDetail(title: String, subtitle: String, tracks: List<FfiTrack>) {
+        detailOpenSeq.incrementAndGet()
+        expectedAsyncDetailId.set(null)
         val detail = FfiCollectionDetail(
             id = "collection:${title.lowercase()}",
             title = title,
@@ -2551,6 +2683,8 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun closeDetail() {
+        detailOpenSeq.incrementAndGet()
+        expectedAsyncDetailId.set(null)
         _uiState.update { it.copy(activeDetail = null, originalDetailTracks = emptyList()) }
     }
 
@@ -2606,13 +2740,39 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun findMatchingSavedPlaylist(detail: FfiCollectionDetail): FfiPlaylist? {
-        val playlists = _uiState.value.playlists
+        val playlists = _uiState.value.allPlaylists.ifEmpty { _uiState.value.playlists }
         if (detail.id.startsWith("sp:playlist:")) {
             val pid = detail.id.removePrefix("sp:playlist:")
             val canonical = "spotify:playlist:$pid"
             playlists.firstOrNull { it.id == canonical }?.let { return it }
         }
+        if (detail.id.startsWith("social:playlist:")) {
+            val pid = detail.id.removePrefix("social:playlist:")
+            val canonical = "social:pl:$pid"
+            playlists.firstOrNull { it.id == canonical }?.let { return it }
+        }
         return null
+    }
+
+    suspend fun findMatchingSavedPlaylistSuspend(detail: FfiCollectionDetail): FfiPlaylist? {
+        findMatchingSavedPlaylist(detail)?.let { return it }
+        if (detail.isEditablePlaylist || detail.id == "liked" || detail.tracks.isEmpty()) {
+            return null
+        }
+        val handle = core ?: return null
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                if (detail.id.startsWith("sp:playlist:")) {
+                    val canonical = "spotify:playlist:${detail.id.removePrefix("sp:playlist:")}"
+                    handle.listPlaylists().firstOrNull { it.id == canonical }?.let { return@runCatching it }
+                }
+                if (detail.id.startsWith("social:playlist:")) {
+                    val canonical = "social:pl:${detail.id.removePrefix("social:playlist:")}"
+                    handle.listPlaylists().firstOrNull { it.id == canonical }?.let { return@runCatching it }
+                }
+                handle.findMatchingSavedPlaylist(detail.title.trim(), detail.tracks)
+            }.getOrNull()
+        }
     }
 
     fun saveCollectionAsPlaylist(detail: FfiCollectionDetail) {
@@ -2633,8 +2793,21 @@ class CoreStateStore(private val appContext: Context) {
         scope.launch {
             try {
                 val handle = getOrCreateCore() ?: return@launch
-                val desc = detail.description.trim().ifBlank { detail.subtitle.trim() }
-                val existingIds = _uiState.value.playlists.mapTo(HashSet()) { it.id }
+                val existingDbMatch = runCatching {
+                    handle.findMatchingSavedPlaylist(detail.title.trim(), detail.tracks)
+                }.getOrNull()
+                if (existingDbMatch != null) {
+                    openPlaylistDetail(existingDbMatch.id, _uiState.value.detailSort)
+                    _uiState.update {
+                        it.copy(statusMessage = "Already saved in Playlists — opened \"${existingDbMatch.name}\"")
+                    }
+                    return@launch
+                }
+                val rawDesc = detail.description.trim().ifBlank { detail.subtitle.trim() }
+                val desc = if (rawDesc.startsWith("Imported ")) "" else rawDesc
+                val existingIds = runCatching { handle.listPlaylists() }
+                    .getOrDefault(_uiState.value.playlists)
+                    .mapTo(HashSet()) { it.id }
                 runCatching {
                     handle.saveTracksAsPlaylist(
                         name = detail.title.trim().ifBlank { "Saved Playlist" },
@@ -2911,7 +3084,7 @@ class CoreStateStore(private val appContext: Context) {
                     runCatching { handle.setSpotifyWebExpiryMs(effectiveExpiresAtMs) }
                 }.onSuccess {
                     socialPollBackoffUntilMs = 0L
-                    runCatching { handle.socialUpdateIdlePresence(true) }
+                    sendCurrentPresenceNow(handle)
                     refreshSocialAll()
                 }.onFailure { err ->
                     _uiState.update { it.copy(statusMessage = err.message) }
@@ -2947,6 +3120,84 @@ class CoreStateStore(private val appContext: Context) {
         }
     }
 
+    private fun sendCurrentPresenceNow(handle: FerricMobileCore) {
+        val st = _uiState.value
+        val activeTrack = st.activeDisplayTrack()
+        val activePlaying = st.activeDisplayIsPlaying()
+        val isOnlineNow = appForeground.get() || activePlaying
+        val shareActivityPref = _socialState.value.myProfile?.profile?.shareActivity != false
+        if (shareActivityPref && activeTrack != null && activePlaying) {
+            runCatching {
+                handle.socialUpdatePresence(
+                    activeTrack,
+                    true,
+                    playbackProgress.value.positionMs.coerceAtLeast(0L).toULong(),
+                )
+            }
+        } else if (isOnlineNow) {
+            runCatching { handle.socialUpdateIdlePresence(true) }
+        }
+        if (isOnlineNow) {
+            val nowSecs = System.currentTimeMillis() / 1000L
+            _socialState.update { prev ->
+                val me = prev.myProfile ?: return@update prev
+                val prof = me.profile
+                val showOnline = prof.isPublic && !prof.privateSessionActive
+                if (!showOnline) return@update prev
+                val shareListening = prof.shareActivity
+                val patchedMe = if (shareListening && activeTrack != null && activePlaying) {
+                    prof.copy(
+                        isOnline = true,
+                        presenceUpdatedAt = nowSecs,
+                        nowPlayingActive = true,
+                        nowPlayingTrackId = activeTrack.id,
+                        nowPlayingTitle = activeTrack.title,
+                        nowPlayingArtist = activeTrack.artist,
+                        nowPlayingThumbnailUrl = activeTrack.thumbnailUrl,
+                    )
+                } else if (!shareListening) {
+                    prof.copy(
+                        isOnline = true,
+                        presenceUpdatedAt = nowSecs,
+                        nowPlayingActive = false,
+                        nowPlayingTrackId = null,
+                        nowPlayingTitle = null,
+                        nowPlayingArtist = null,
+                        nowPlayingThumbnailUrl = null,
+                    )
+                } else {
+                    prof.copy(
+                        isOnline = true,
+                        presenceUpdatedAt = nowSecs,
+                    )
+                }
+                fun List<FfiSocialProfileSummary>.patchSelf(): List<FfiSocialProfileSummary> =
+                    if (isEmpty()) this else map { p -> if (p.isSelf) patchedMe else p }
+                val patchedSel = prev.selectedProfile?.let { det ->
+                    if (det.profile.isSelf) det.copy(profile = patchedMe) else det
+                }
+                prev.copy(
+                    myProfile = me.copy(profile = patchedMe),
+                    searchResults = prev.searchResults.patchSelf(),
+                    selectedProfile = patchedSel,
+                )
+            }
+        }
+    }
+
+    @Volatile
+    private var lastSocialPresencePokeMs: Long = 0L
+
+    fun pokeSocialPresenceForOpen() {
+        val now = System.currentTimeMillis()
+        if (now - lastSocialPresencePokeMs < 5_000L) return
+        lastSocialPresencePokeMs = now
+        scope.launch(Dispatchers.IO) {
+            val handle = getOrCreateCore() ?: return@launch
+            sendCurrentPresenceNow(handle)
+        }
+    }
+
     private fun startPresenceHeartbeat() {
         replaceJob(
             presenceHeartbeatJob,
@@ -2954,23 +3205,12 @@ class CoreStateStore(private val appContext: Context) {
                 while (isActive) {
                     val handle = core
                     val st = _uiState.value
-                    val activeTrack = st.activeDisplayTrack()
                     val activePlaying = st.activeDisplayIsPlaying()
                     if (!appForeground.get() && !activePlaying) {
                         break
                     }
                     if (handle != null) {
-                        if (activeTrack != null && activePlaying) {
-                            runCatching {
-                                handle.socialUpdatePresence(
-                                    activeTrack,
-                                    true,
-                                    playbackProgress.value.positionMs.coerceAtLeast(0L).toULong(),
-                                )
-                            }
-                        } else if (appForeground.get()) {
-                            runCatching { handle.socialUpdateIdlePresence(true) }
-                        }
+                        sendCurrentPresenceNow(handle)
                         if (appForeground.get()) {
                             maybeRefreshSpotifyProactively()
                         }
@@ -3417,7 +3657,8 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun onTrimMemory() {
-        scope.launch { core?.trimMemory() }
+        _trimMemoryTick.update { it + 1 }
+        scope.launch(Dispatchers.IO) { core?.trimMemory() }
     }
 
     private fun triggerStartupUpdateCheckIfEnabled(handle: FerricMobileCore) {
@@ -3577,16 +3818,70 @@ class CoreStateStore(private val appContext: Context) {
 
     // --- Ferric Social Native (Supabase) & Spotify-Native Social ---
 
-    private val socialSilentPollInFlight = AtomicBoolean(false)
+    private val socialPresencePollInFlight = AtomicBoolean(false)
+    private val socialMessagesPollInFlight = AtomicBoolean(false)
     private val socialRefreshGen = AtomicLong(0L)
+    private val socialProfileUpdateGen = AtomicLong(0L)
+    private val socialProfileUpdateInFlight = AtomicInteger(0)
+    private val socialNonQuickProfileLoads = AtomicInteger(0)
+    private val socialProfileMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile
+    private var lastConfirmedSocialProfile: FfiSocialProfileSummary? = null
     private val socialThreadSeq = AtomicLong(0L)
     private val socialThreadLoadSeq = AtomicLong(0L)
     private val socialInboxSeq = AtomicLong(0L)
     @Volatile
     private var socialPollBackoffUntilMs: Long = 0L
+    @Volatile
+    private var lastSocialFullRefreshAtMs: Long = 0L
+
+    private fun applyOptimisticSelfPresence(profile: FfiSocialProfileSummary): FfiSocialProfileSummary {
+        val showOnline = profile.isPublic && !profile.privateSessionActive
+        if (!showOnline) return profile
+        val st = _uiState.value
+        val activeTrack = st.activeDisplayTrack()
+        val activePlaying = st.activeDisplayIsPlaying()
+        val isOnlineNow = appForeground.get() || activePlaying
+        if (!isOnlineNow) return profile
+        val nowSecs = System.currentTimeMillis() / 1000L
+        return if (profile.shareActivity && activeTrack != null && activePlaying) {
+            profile.copy(
+                isOnline = true,
+                presenceUpdatedAt = maxOf(profile.presenceUpdatedAt, nowSecs),
+                nowPlayingActive = true,
+                nowPlayingTrackId = activeTrack.id,
+                nowPlayingTitle = activeTrack.title,
+                nowPlayingArtist = activeTrack.artist,
+                nowPlayingThumbnailUrl = activeTrack.thumbnailUrl,
+            )
+        } else if (!profile.shareActivity) {
+            if (!profile.isOnline || profile.nowPlayingActive) {
+                profile.copy(
+                    isOnline = true,
+                    presenceUpdatedAt = maxOf(profile.presenceUpdatedAt, nowSecs),
+                    nowPlayingActive = false,
+                    nowPlayingTrackId = null,
+                    nowPlayingTitle = null,
+                    nowPlayingArtist = null,
+                    nowPlayingThumbnailUrl = null,
+                )
+            } else {
+                profile
+            }
+        } else if (!profile.isOnline) {
+            profile.copy(
+                isOnline = true,
+                presenceUpdatedAt = maxOf(profile.presenceUpdatedAt, nowSecs),
+            )
+        } else {
+            profile
+        }
+    }
 
     fun refreshSocialAll() {
         val gen = socialRefreshGen.incrementAndGet()
+        val profileGenAtStart = socialProfileUpdateGen.get()
+        lastSocialFullRefreshAtMs = System.currentTimeMillis()
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             _socialState.update { it.copy(isLoading = true) }
@@ -3601,7 +3896,7 @@ class CoreStateStore(private val appContext: Context) {
                     }
                     _socialState.update { prev ->
                         prev.copy(
-                            isLoading = false,
+                            isLoading = socialNonQuickProfileLoads.get() > 0,
                             authError = authErr ?: prev.authError,
                         )
                     }
@@ -3613,7 +3908,7 @@ class CoreStateStore(private val appContext: Context) {
             val prevState = _socialState.value
             val threadSeq = socialThreadSeq.incrementAndGet()
             val inboxSeq = socialInboxSeq.incrementAndGet()
-            val (feed, inbox, friends, followers, following, people, refreshedThread, refreshedJam) = coroutineScope {
+            val (feed, inbox, friends, followers, following, people, refreshedThread, refreshedJam, refreshedProfile) = coroutineScope {
                 val feedDef = async { runCatching { handle.socialFeed() }.getOrNull() }
                 val inboxDef = async { runCatching { handle.socialInbox() }.getOrNull() }
                 val friendsDef = async { runCatching { handle.socialListFriends(null) }.getOrNull() }
@@ -3639,6 +3934,14 @@ class CoreStateStore(private val appContext: Context) {
                         null
                     }
                 }
+                val selectedHandle = prevState.selectedProfile?.profile?.handle
+                val profileDef = async {
+                    if (!selectedHandle.isNullOrBlank()) {
+                        runCatching { handle.socialGetProfile(selectedHandle) }.getOrNull()
+                    } else {
+                        null
+                    }
+                }
                 SocialRefreshTuple(
                     feed = feedDef.await(),
                     inbox = inboxDef.await(),
@@ -3648,26 +3951,56 @@ class CoreStateStore(private val appContext: Context) {
                     people = peopleDef.await(),
                     thread = threadDef.await(),
                     jam = jamDef.await(),
+                    selectedProfile = profileDef.await(),
                 )
             }
             if (socialRefreshGen.get() != gen) return@launch
             _socialState.update { prev ->
+                val keepLocalPrivacy = socialProfileUpdateInFlight.get() > 0 ||
+                    socialProfileUpdateGen.get() != profileGenAtStart
+                if (!keepLocalPrivacy) {
+                    lastConfirmedSocialProfile = me.profile
+                }
+                val mergedMe = if (keepLocalPrivacy && prev.myProfile != null) {
+                    val lp = prev.myProfile.profile
+                    me.copy(
+                        profile = lp.copy(
+                            followersCount = me.profile.followersCount,
+                            followingCount = me.profile.followingCount,
+                        ),
+                    )
+                } else {
+                    me.copy(profile = applyOptimisticSelfPresence(me.profile))
+                }
+                val selfProfile = mergedMe.profile
+                fun List<FfiSocialProfileSummary>.patchSelfSummary(): List<FfiSocialProfileSummary> =
+                    if (isEmpty()) this else map { p -> if (p.isSelf) selfProfile else p }
                 val sameThread = prev.activeGroupId == prevState.activeGroupId &&
                     prev.activePeerHandle == prevState.activePeerHandle
+                val sameSelected = refreshedProfile != null &&
+                    prev.selectedProfile?.profile?.handle.equals(
+                        refreshedProfile.profile.handle,
+                        ignoreCase = true,
+                    )
+                val nextSelectedRaw = if (sameSelected) refreshedProfile else prev.selectedProfile
+                val nextSelected = nextSelectedRaw?.let { det ->
+                    if (det.profile.isSelf) det.copy(profile = selfProfile) else det
+                }
                 prev.copy(
-                    isLoading = false,
-                    myProfile = me,
+                    isLoading = socialNonQuickProfileLoads.get() > 0,
+                    myProfile = mergedMe,
                     feed = feed ?: prev.feed,
                     inbox = if (socialInboxSeq.get() == inboxSeq) (inbox ?: prev.inbox) else prev.inbox,
-                    friends = friends ?: prev.friends,
-                    myFollowers = followers ?: prev.myFollowers,
-                    myFollowing = following ?: prev.myFollowing,
+                    friends = (friends ?: prev.friends).patchSelfSummary(),
+                    myFollowers = (followers ?: prev.myFollowers).patchSelfSummary(),
+                    myFollowing = (following ?: prev.myFollowing).patchSelfSummary(),
                     activeThread = if (sameThread && socialThreadSeq.get() == threadSeq) {
                         refreshedThread ?: prev.activeThread
                     } else {
                         prev.activeThread
                     },
-                    searchResults = people ?: prev.searchResults,
+                    searchResults = (people ?: prev.searchResults).patchSelfSummary(),
+                    selectedProfile = nextSelected,
                     activeJam = refreshedJam ?: prev.activeJam,
                     authError = null,
                 )
@@ -3707,12 +4040,191 @@ class CoreStateStore(private val appContext: Context) {
         val people: List<FfiSocialProfileSummary>?,
         val thread: FfiSocialThreadBundle?,
         val jam: FfiSocialJamRoom?,
+        val selectedProfile: FfiSocialProfileDetail?,
     )
+
+    private data class PresencePollOutcome(
+        val feed: Result<List<FfiSocialFeedItem>>? = null,
+        val friends: Result<List<FfiSocialProfileSummary>>? = null,
+        val followers: Result<List<FfiSocialProfileSummary>>? = null,
+        val following: Result<List<FfiSocialProfileSummary>>? = null,
+        val followList: Result<List<FfiSocialProfileSummary>>? = null,
+        val people: Result<List<FfiSocialProfileSummary>>? = null,
+        val detail: Result<FfiSocialProfileDetail>? = null,
+    )
+
+    fun refreshSocialLivePresenceSilent(tabKey: String, isInitialEntry: Boolean = false) {
+        if (!appForeground.get()) return
+        if (_socialState.value.authError != null) return
+        val now = System.currentTimeMillis()
+        if (now < socialPollBackoffUntilMs) return
+        if (isInitialEntry && now - lastSocialFullRefreshAtMs < 5_000L) return
+        if (!socialPresencePollInFlight.compareAndSet(false, true)) return
+        scope.launch {
+            val profileGenAtStart = socialProfileUpdateGen.get()
+            try {
+                val handle = getOrCreateCore() ?: return@launch
+                val snap = _socialState.value
+                val outcome = coroutineScope {
+                    when (tabKey) {
+                        "activity" -> PresencePollOutcome(
+                            feed = runCatching { handle.socialFeed() },
+                        )
+                        "friends" -> {
+                            val activeKind = if (snap.followListFromDiscover) null else snap.followListKind
+                            when (activeKind) {
+                                "sp_followers", "sp_following" -> PresencePollOutcome()
+                                "followers" -> PresencePollOutcome(
+                                    followers = runCatching { handle.socialListFollows(null, true) },
+                                )
+                                "following" -> PresencePollOutcome(
+                                    following = runCatching { handle.socialListFollows(null, false) },
+                                )
+                                else -> PresencePollOutcome(
+                                    friends = runCatching { handle.socialListFriends(null) },
+                                )
+                            }
+                        }
+                        "discover" -> {
+                            if (snap.spotifyProfile != null || snap.spotifySearchActive) {
+                                PresencePollOutcome()
+                            } else if (snap.followListFromDiscover &&
+                                snap.followListTitle != null &&
+                                snap.followListKind != null &&
+                                snap.followListKind != "sp_followers" &&
+                                snap.followListKind != "sp_following"
+                            ) {
+                                val targetH = snap.followListTargetHandle
+                                val flRes = when (snap.followListKind) {
+                                    "friends" -> runCatching { handle.socialListFriends(targetH) }
+                                    "followers" -> runCatching { handle.socialListFollows(targetH, true) }
+                                    "following" -> runCatching { handle.socialListFollows(targetH, false) }
+                                    else -> null
+                                }
+                                PresencePollOutcome(followList = flRes)
+                            } else {
+                                val peopleDef = async {
+                                    runCatching { handle.socialSearchProfiles(snap.searchQuery.trim()) }
+                                }
+                                val selHandle = snap.selectedProfile?.profile?.handle
+                                val detailDef = async {
+                                    if (!selHandle.isNullOrBlank()) {
+                                        runCatching { handle.socialGetProfile(selHandle) }
+                                    } else {
+                                        null
+                                    }
+                                }
+                                PresencePollOutcome(
+                                    people = peopleDef.await(),
+                                    detail = detailDef.await(),
+                                )
+                            }
+                        }
+                        else -> PresencePollOutcome()
+                    }
+                }
+                val attempted = listOfNotNull(
+                    outcome.feed,
+                    outcome.friends,
+                    outcome.followers,
+                    outcome.following,
+                    outcome.followList,
+                    outcome.people,
+                    outcome.detail,
+                )
+                if (attempted.isEmpty()) return@launch
+                val hitAuthOrRate = attempted.any { r ->
+                    val msg = r.exceptionOrNull()?.message.orEmpty()
+                    msg.contains("401") || msg.contains("429")
+                }
+                if (hitAuthOrRate) {
+                    socialPollBackoffUntilMs = System.currentTimeMillis() + 60_000L
+                } else if (attempted.all { it.isFailure }) {
+                    socialPollBackoffUntilMs = System.currentTimeMillis() + 30_000L
+                }
+
+                val freshFeed = outcome.feed?.getOrNull()
+                val freshFriends = outcome.friends?.getOrNull()
+                val freshFollowers = outcome.followers?.getOrNull()
+                val freshFollowing = outcome.following?.getOrNull()
+                val freshFollowList = outcome.followList?.getOrNull()
+                val freshPeople = outcome.people?.getOrNull()
+                val freshDetail = outcome.detail?.getOrNull()
+
+                _socialState.update { prev ->
+                    val sameQuery = prev.searchQuery.trim() == snap.searchQuery.trim()
+                    val sameSelected = freshDetail != null &&
+                        prev.selectedProfile?.profile?.handle.equals(
+                            freshDetail.profile.handle,
+                            ignoreCase = true,
+                        )
+                    val sameFollowList = freshFollowList != null &&
+                        prev.followListFromDiscover == snap.followListFromDiscover &&
+                        prev.followListKind == snap.followListKind &&
+                        prev.followListTargetHandle == snap.followListTargetHandle
+                    val freshByHandle = buildMap {
+                        freshFriends?.forEach { put(it.handle.lowercase(), it) }
+                        freshFollowers?.forEach { put(it.handle.lowercase(), it) }
+                        freshFollowing?.forEach { put(it.handle.lowercase(), it) }
+                        freshFollowList?.forEach { put(it.handle.lowercase(), it) }
+                        freshPeople?.forEach { put(it.handle.lowercase(), it) }
+                        freshDetail?.profile?.let { put(it.handle.lowercase(), it) }
+                    }
+                    fun List<FfiSocialProfileSummary>.patchPresence(): List<FfiSocialProfileSummary> =
+                        if (freshByHandle.isEmpty() || isEmpty()) this
+                        else map { p -> freshByHandle[p.handle.lowercase()] ?: p }
+                    val keepLocalPrivacy = socialProfileUpdateInFlight.get() > 0 ||
+                        socialProfileUpdateGen.get() != profileGenAtStart
+                    val patchedMyProfile = prev.myProfile?.let { me ->
+                        val freshSelf = freshByHandle[me.profile.handle.lowercase()]
+                        if (keepLocalPrivacy) {
+                            if (freshSelf != null) {
+                                me.copy(
+                                    profile = me.profile.copy(
+                                        followersCount = freshSelf.followersCount,
+                                        followingCount = freshSelf.followingCount,
+                                    ),
+                                )
+                            } else {
+                                me
+                            }
+                        } else if (freshSelf != null) {
+                            me.copy(profile = applyOptimisticSelfPresence(freshSelf))
+                        } else {
+                            me
+                        }
+                    }
+                    val selfOverride = patchedMyProfile?.profile
+                    fun List<FfiSocialProfileSummary>.patchSelfOverride(): List<FfiSocialProfileSummary> =
+                        if (selfOverride == null || isEmpty()) this
+                        else map { p -> if (p.isSelf) selfOverride else p }
+                    val nextSelectedRaw = if (sameSelected) freshDetail else prev.selectedProfile
+                    val nextSelected = nextSelectedRaw?.let { det ->
+                        if (selfOverride != null && det.profile.isSelf) det.copy(profile = selfOverride) else det
+                    }
+                    prev.copy(
+                        myProfile = patchedMyProfile,
+                        feed = freshFeed ?: prev.feed,
+                        friends = (freshFriends ?: prev.friends.patchPresence()).patchSelfOverride(),
+                        myFollowers = (freshFollowers ?: prev.myFollowers.patchPresence()).patchSelfOverride(),
+                        myFollowing = (freshFollowing ?: prev.myFollowing.patchPresence()).patchSelfOverride(),
+                        followListProfiles = (if (sameFollowList) freshFollowList else prev.followListProfiles.patchPresence()).patchSelfOverride(),
+                        searchResults = (if (sameQuery && freshPeople != null) freshPeople else prev.searchResults.patchPresence()).patchSelfOverride(),
+                        selectedProfile = nextSelected,
+                    )
+                }
+            } finally {
+                socialPresencePollInFlight.set(false)
+            }
+        }
+    }
 
     fun refreshSocialInboxAndThreadSilent(force: Boolean = false) {
         if (!force && !appForeground.get()) return
-        if (!force && System.currentTimeMillis() < socialPollBackoffUntilMs) return
-        val acquiredGate = !force && socialSilentPollInFlight.compareAndSet(false, true)
+        if (!force && _socialState.value.authError != null) return
+        val now = System.currentTimeMillis()
+        if (!force && now < socialPollBackoffUntilMs) return
+        val acquiredGate = !force && socialMessagesPollInFlight.compareAndSet(false, true)
         if (!force && !acquiredGate) return
         scope.launch {
             try {
@@ -3763,7 +4275,7 @@ class CoreStateStore(private val appContext: Context) {
                 }
             } finally {
                 if (acquiredGate) {
-                    socialSilentPollInFlight.set(false)
+                    socialMessagesPollInFlight.set(false)
                 }
             }
         }
@@ -4158,6 +4670,7 @@ class CoreStateStore(private val appContext: Context) {
                             friends = if (targetHandle.isNullOrBlank()) list else it.friends,
                             followListTitle = title,
                             followListKind = "friends",
+                            followListTargetHandle = targetHandle,
                             followListProfiles = list,
                             followListFromDiscover = fromDiscover,
                         )
@@ -4167,14 +4680,6 @@ class CoreStateStore(private val appContext: Context) {
                     _socialState.update { it.copy(isLoading = false) }
                     postToast(humanizeUiError(err.message, context = "load friends"))
                 }
-        }
-    }
-
-    fun refreshSocialFriendsOnly() {
-        scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
-            runCatching { handle.socialListFriends(null) }
-                .onSuccess { list -> _socialState.update { it.copy(friends = list) } }
         }
     }
 
@@ -4188,6 +4693,7 @@ class CoreStateStore(private val appContext: Context) {
                     isLoading = true,
                     followListKind = kind,
                     followListTitle = hdr,
+                    followListTargetHandle = null,
                     followListFromDiscover = false,
                     spotifyFollowList = emptyList(),
                     spotifyFollowListNote = null,
@@ -4217,24 +4723,118 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun updateSocialProfile(req: FfiSocialUpdateProfileRequest) {
-        scope.launch {
-            val handle = getOrCreateCore() ?: return@launch
+        val gen = socialProfileUpdateGen.incrementAndGet()
+        val myLifecycleGen = lifecycleGen.get()
+        val isQuickPrivacy = req.handle == null &&
+            req.displayName == null &&
+            req.bio == null &&
+            req.avatarUrl == null &&
+            req.spotifyUserId == null &&
+            (req.isPublic != null || req.shareActivity != null || req.privateSession != null)
+        val prevSnapshot = _socialState.value.myProfile?.profile
+        if (prevSnapshot != null && (req.isPublic != null || req.shareActivity != null || req.privateSession != null)) {
+            val nextPub = req.isPublic ?: prevSnapshot.isPublic
+            val nextAct = req.shareActivity ?: prevSnapshot.shareActivity
+            val nextPriv = req.privateSession ?: prevSnapshot.privateSessionActive
+            val hidingOnline = !nextPub || nextPriv
+            val hidingListening = hidingOnline || !nextAct
+            val optimistic = prevSnapshot.copy(
+                isPublic = nextPub,
+                shareActivity = nextAct,
+                privateSessionActive = nextPriv,
+                isOnline = if (hidingOnline) false else prevSnapshot.isOnline,
+                nowPlayingActive = if (hidingListening) false else prevSnapshot.nowPlayingActive,
+                nowPlayingTitle = if (hidingListening) null else prevSnapshot.nowPlayingTitle,
+                nowPlayingArtist = if (hidingListening) null else prevSnapshot.nowPlayingArtist,
+                nowPlayingTrackId = if (hidingListening) null else prevSnapshot.nowPlayingTrackId,
+                nowPlayingThumbnailUrl = if (hidingListening) null else prevSnapshot.nowPlayingThumbnailUrl,
+            )
+            _socialState.update { prev ->
+                val me = prev.myProfile ?: return@update prev
+                val patchedSearch = prev.searchResults.map { p -> if (p.isSelf) optimistic else p }
+                val patchedSel = prev.selectedProfile?.let { d -> if (d.profile.isSelf) d.copy(profile = optimistic) else d }
+                prev.copy(
+                    myProfile = me.copy(profile = optimistic),
+                    searchResults = patchedSearch,
+                    selectedProfile = patchedSel,
+                )
+            }
+        }
+        // Increment in-flight counters before dispatching to Dispatchers.IO so concurrent polls see them
+        // immediately while guaranteeing ZERO blocking FFI/HTTP work ever executes on the Main Thread.
+        socialProfileUpdateInFlight.incrementAndGet()
+        if (!isQuickPrivacy) {
+            socialNonQuickProfileLoads.incrementAndGet()
             _socialState.update { it.copy(isLoading = true) }
-            runCatching { handle.socialUpdateProfile(req) }
-                .onSuccess { updated ->
-                    _socialState.update { prev ->
-                        prev.copy(
-                            isLoading = false,
-                            myProfile = prev.myProfile?.copy(profile = updated)
-                                ?: FfiSocialMeBundle(profile = updated, publishedPlaylists = emptyList()),
-                        )
+        }
+        scope.launch(Dispatchers.IO) {
+            try {
+                socialProfileMutex.withLock {
+                    val handle = getOrCreateCore() ?: return@withLock
+                    runCatching { handle.socialUpdateProfile(req) }
+                        .onSuccess { updated ->
+                            lastConfirmedSocialProfile = updated
+                            if (socialProfileUpdateGen.get() == gen) {
+                                val effective = applyOptimisticSelfPresence(updated)
+                                _socialState.update { prev ->
+                                    val patchedSearch = prev.searchResults.map { p -> if (p.isSelf) effective else p }
+                                    val patchedSel = prev.selectedProfile?.let { d ->
+                                        if (d.profile.isSelf) d.copy(profile = effective) else d
+                                    }
+                                    prev.copy(
+                                        myProfile = prev.myProfile?.copy(profile = effective)
+                                            ?: FfiSocialMeBundle(profile = effective, publishedPlaylists = emptyList()),
+                                        searchResults = patchedSearch,
+                                        selectedProfile = patchedSel,
+                                    )
+                                }
+                                postToast(if (isQuickPrivacy) "Saved privacy setting" else "Saved profile & privacy settings")
+                                if (updated.isPublic && !updated.privateSessionActive) {
+                                    sendCurrentPresenceNow(handle)
+                                }
+                            }
+                        }
+                        .onFailure { err ->
+                            if (socialProfileUpdateGen.get() == gen) {
+                                val rollback = (lastConfirmedSocialProfile ?: prevSnapshot)
+                                    ?.let { applyOptimisticSelfPresence(it) }
+                                _socialState.update { prev ->
+                                    val revertedMe = if (rollback != null && prev.myProfile != null) {
+                                        prev.myProfile.copy(profile = rollback)
+                                    } else {
+                                        prev.myProfile
+                                    }
+                                    val revertedSearch = if (rollback != null) {
+                                        prev.searchResults.map { p -> if (p.isSelf) rollback else p }
+                                    } else {
+                                        prev.searchResults
+                                    }
+                                    val revertedSel = if (rollback != null) {
+                                        prev.selectedProfile?.let { d -> if (d.profile.isSelf) d.copy(profile = rollback) else d }
+                                    } else {
+                                        prev.selectedProfile
+                                    }
+                                    prev.copy(
+                                        myProfile = revertedMe,
+                                        searchResults = revertedSearch,
+                                        selectedProfile = revertedSel,
+                                    )
+                                }
+                                postToast(humanizeUiError(err.message, context = "save profile"))
+                            }
+                        }
+                }
+            } finally {
+                if (lifecycleGen.get() == myLifecycleGen) {
+                    socialProfileUpdateInFlight.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
+                    if (!isQuickPrivacy) {
+                        val remaining = socialNonQuickProfileLoads.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
+                        if (remaining == 0) {
+                            _socialState.update { it.copy(isLoading = false) }
+                        }
                     }
-                    postToast("Saved profile & privacy settings")
                 }
-                .onFailure { err ->
-                    _socialState.update { it.copy(isLoading = false) }
-                    postToast(humanizeUiError(err.message, context = "save profile"))
-                }
+            }
         }
     }
 
@@ -4294,6 +4894,7 @@ class CoreStateStore(private val appContext: Context) {
                             activeBlend = null,
                             followListTitle = null,
                             followListKind = null,
+                            followListTargetHandle = null,
                             followListProfiles = emptyList(),
                             followListFromDiscover = false,
                             spotifySearchActive = true,
@@ -4329,6 +4930,7 @@ class CoreStateStore(private val appContext: Context) {
                             activeBlend = null,
                             followListTitle = null,
                             followListKind = null,
+                            followListTargetHandle = null,
                             followListProfiles = emptyList(),
                             followListFromDiscover = false,
                             spotifyProfile = prof,
@@ -4352,14 +4954,24 @@ class CoreStateStore(private val appContext: Context) {
                         val keepBlend = prev.activeBlend?.takeIf {
                             it.friendHandle.equals(detail.profile.handle, ignoreCase = true)
                         }
+                        val fresh = detail.profile
+                        fun syncSummary(list: List<FfiSocialProfileSummary>): List<FfiSocialProfileSummary> =
+                            list.map { item ->
+                                if (item.handle.equals(fresh.handle, ignoreCase = true)) fresh else item
+                            }
                         prev.copy(
                             isLoading = false,
                             spotifyProfile = null,
                             activeBlend = keepBlend,
                             followListTitle = null,
                             followListKind = null,
+                            followListTargetHandle = null,
                             followListProfiles = emptyList(),
                             followListFromDiscover = false,
+                            searchResults = syncSummary(prev.searchResults),
+                            friends = syncSummary(prev.friends),
+                            myFollowers = syncSummary(prev.myFollowers),
+                            myFollowing = syncSummary(prev.myFollowing),
                             selectedProfile = detail,
                         )
                     }
@@ -4464,6 +5076,7 @@ class CoreStateStore(private val appContext: Context) {
                             isLoading = false,
                             followListTitle = title,
                             followListKind = if (followers) "followers" else "following",
+                            followListTargetHandle = targetHandle,
                             followListProfiles = list,
                             followListFromDiscover = fromDiscover,
                         )
@@ -4481,6 +5094,7 @@ class CoreStateStore(private val appContext: Context) {
             it.copy(
                 followListTitle = null,
                 followListKind = null,
+                followListTargetHandle = null,
                 followListProfiles = emptyList(),
                 followListFromDiscover = false,
             )
@@ -4664,11 +5278,20 @@ class CoreStateStore(private val appContext: Context) {
     }
 
     fun refreshSocialJam() {
+        if (!appForeground.get()) return
+        if (_socialState.value.authError != null) return
+        if (System.currentTimeMillis() < socialPollBackoffUntilMs) return
         val code = _socialState.value.activeJam?.roomCode ?: return
         scope.launch {
             val handle = getOrCreateCore() ?: return@launch
             runCatching { handle.socialJamState(code) }
                 .onSuccess { room -> _socialState.update { it.copy(activeJam = room) } }
+                .onFailure { err ->
+                    val msg = err.message.orEmpty()
+                    if (msg.contains("401") || msg.contains("429")) {
+                        socialPollBackoffUntilMs = System.currentTimeMillis() + 60_000L
+                    }
+                }
         }
     }
 
@@ -4807,6 +5430,17 @@ class CoreStateStore(private val appContext: Context) {
             )
         }
         _socialState.value = SocialUiState()
+        detailOpenSeq.incrementAndGet()
+        expectedAsyncDetailSeq.set(0L)
+        expectedAsyncDetailId.set(null)
+        socialProfileUpdateGen.incrementAndGet()
+        socialProfileUpdateInFlight.set(0)
+        socialNonQuickProfileLoads.set(0)
+        socialPresencePollInFlight.set(false)
+        socialMessagesPollInFlight.set(false)
+        lastConfirmedSocialProfile = null
+        lastSocialFullRefreshAtMs = 0L
+        socialPollBackoffUntilMs = 0L
         val oldCore = synchronized(coreLock) {
             val c = core
             core = null
@@ -4857,6 +5491,7 @@ class CoreStateStore(private val appContext: Context) {
         val offline = runCatching { handle.listOfflineTracks() }.getOrDefault(emptyList())
         val offlineIds = runCatching { handle.listOfflineTrackIds().toSet() }.getOrDefault(emptySet())
         val playlists = runCatching { handle.listPlaylistsFiltered(filter, sort) }.getOrDefault(emptyList())
+        val allPlaylists = runCatching { handle.listPlaylists() }.getOrDefault(playlists)
         val albums = runCatching { handle.listAlbums() }.getOrDefault(emptyList())
         val artists = runCatching { handle.listArtists() }.getOrDefault(emptyList())
         val currentRes = runCatching { handle.getCurrentTrack() }
@@ -4879,6 +5514,8 @@ class CoreStateStore(private val appContext: Context) {
                     offlineTracks = offline,
                     offlineTrackIds = offlineIds,
                     playlists = playlists,
+                    allPlaylists = allPlaylists,
+                    libraryRevision = it.libraryRevision + 1L,
                     albums = albums,
                     artists = artists,
                     listeningStats = statsRes ?: it.listeningStats,

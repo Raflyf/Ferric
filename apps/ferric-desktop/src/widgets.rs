@@ -2135,8 +2135,9 @@ live_design! {
                     }
                 }
 
+                let is_large = smoothstep(64.0, 96.0, min_dim);
                 if (self.playing > 0.5) {
-                    rgb = mix(rgb, vec3(0.04, 0.04, 0.06), 0.44);
+                    rgb = mix(rgb, vec3(0.035, 0.040, 0.060), mix(0.42, 0.0, is_large));
                 }
 
                 sdf.fill_keep(vec4(clamp(rgb, 0.0, 1.0), 1.0));
@@ -2146,32 +2147,96 @@ live_design! {
                 }
                 sdf.stroke(rim_col, 1.0);
 
-                if (self.playing > 0.5) {
-                    let bw = max(min_dim * 0.095, 2.6);
-                    let gap = max(min_dim * 0.058, 2.0);
-                    let base_y = self.rect_size.y * 0.77;
-                    let t = self.eq_time;
-                    let energy = clamp(0.48 + 0.52 * self.level, 0.35, 1.0);
-                    let w1 = 0.5 + 0.5 * (0.62 * sin(t * 5.8 + 0.25) + 0.38 * sin(t * 9.3 + 1.9));
-                    let w2 = 0.5 + 0.5 * (0.58 * sin(t * 7.1 + 2.15) + 0.42 * sin(t * 11.2 + 0.45));
-                    let w3 = 0.5 + 0.5 * (0.60 * sin(t * 6.3 + 4.05) + 0.40 * sin(t * 10.1 + 2.8));
-                    let h1 = min_dim * (0.14 + (0.14 + 0.30 * w1) * energy);
-                    let h2 = min_dim * (0.18 + (0.16 + 0.34 * w2) * energy);
-                    let h3 = min_dim * (0.14 + (0.14 + 0.30 * w3) * energy);
+                let mut out_col = sdf.result;
+                if (self.playing > 0.5 && out_col.w > 0.004) {
+                    let mut eq_rgb = out_col.xyz / max(out_col.w, 0.001);
+                    let pad = clamp(min_dim * 0.075, 7.0, 12.0);
+                    let pill_w = clamp(min_dim * 0.28, 28.0, 38.0);
+                    let pill_h = clamp(min_dim * 0.20, 20.0, 26.0);
+                    let pill_r = pill_h * 0.5;
+                    let eq_c = mix(
+                        c,
+                        vec2(
+                            self.rect_size.x - pad - pill_w * 0.5,
+                            self.rect_size.y - pad - pill_h * 0.5
+                        ),
+                        is_large
+                    );
+                    if (is_large > 0.01) {
+                        let q = vec2(
+                            abs(p.x - eq_c.x) - (pill_w * 0.5 - pill_r),
+                            abs(p.y - eq_c.y) - (pill_h * 0.5 - pill_r)
+                        );
+                        let q_pos = vec2(max(q.x, 0.0), max(q.y, 0.0));
+                        let d_pill = length(q_pos) + min(max(q.x, q.y), 0.0) - pill_r;
+                        // Subtle drop shadow + compact frosted pill tucked in bottom-right corner
+                        let sh = exp(-max(d_pill, 0.0) * 0.22) * 0.28 * is_large;
+                        eq_rgb = mix(eq_rgb, vec3(0.02, 0.025, 0.04), sh);
 
-                    let br1 = min(bw * 0.48, h1 * 0.45);
-                    let br2 = min(bw * 0.48, h2 * 0.45);
-                    let br3 = min(bw * 0.48, h3 * 0.45);
-                    sdf.box(c.x - bw * 1.5 - gap, base_y - h1, bw, h1, br1);
-                    sdf.fill(self.accent);
-                    sdf.box(c.x - bw * 0.5, base_y - h2, bw, h2, br2);
-                    sdf.fill(#FFFFFF);
-                    sdf.box(c.x + bw * 0.5 + gap, base_y - h3, bw, h3, br3);
-                    sdf.fill(self.accent);
+                        let pill_mask = (1.0 - smoothstep(-0.75, 0.85, d_pill)) * is_large;
+                        if (pill_mask > 0.002) {
+                            let glass_base = mix(eq_rgb * 0.42, vec3(0.055, 0.064, 0.092), 0.72);
+                            let top_t = clamp(1.0 - (p.y - (eq_c.y - pill_r)) / max(pill_h, 1.0), 0.0, 1.0);
+                            let sheen = top_t * top_t * 0.14;
+                            eq_rgb = mix(eq_rgb, clamp(glass_base + vec3(sheen, sheen, sheen), 0.0, 1.0), pill_mask * 0.82);
+                        }
+                        let pill_rim = (1.0 - smoothstep(0.15, 1.15, abs(d_pill))) * is_large;
+                        if (pill_rim > 0.002) {
+                            eq_rgb = mix(eq_rgb, vec3(1.0, 1.0, 1.0), pill_rim * 0.22);
+                        }
+                    }
+
+                    // 4 slim analytical-capsule studio equalizer bars (exact semicircle caps, zero pointy tips)
+                    let eq_span = mix(min_dim * 0.56, pill_h * 0.72, is_large);
+                    let bw = clamp(eq_span * 0.14, 1.9, 3.2);
+                    let gap = clamp(eq_span * 0.13, 1.6, 2.8);
+                    let cap_r = bw * 0.5;
+                    let step = bw + gap;
+                    let max_h = mix(eq_span * 0.92, pill_h * 0.62, is_large);
+                    let min_h = max(bw * 1.10, max_h * 0.22);
+                    let base_y = eq_c.y + max_h * 0.50;
+                    let t = self.eq_time;
+                    let energy = clamp(0.45 + 0.55 * self.level, 0.34, 1.0);
+
+                    let w0 = pow(clamp(0.5 + 0.5 * (0.64 * sin(t * 5.6 + 0.3) + 0.36 * sin(t * 9.1 + 1.7)), 0.0, 1.0), 1.12);
+                    let w1 = pow(clamp(0.5 + 0.5 * (0.58 * sin(t * 7.2 + 2.1) + 0.42 * sin(t * 11.4 + 0.5)), 0.0, 1.0), 1.10);
+                    let w2 = pow(clamp(0.5 + 0.5 * (0.60 * sin(t * 6.4 + 4.1) + 0.40 * sin(t * 10.3 + 2.9)), 0.0, 1.0), 1.10);
+                    let w3 = pow(clamp(0.5 + 0.5 * (0.62 * sin(t * 5.9 + 5.4) + 0.38 * sin(t * 9.8 + 1.1)), 0.0, 1.0), 1.14);
+
+                    let h0 = max(min_h, max_h * (0.24 + 0.62 * w0 * energy));
+                    let h1 = max(min_h, max_h * (0.34 + 0.66 * w1 * energy));
+                    let h2 = max(min_h, max_h * (0.30 + 0.66 * w2 * energy));
+                    let h3 = max(min_h, max_h * (0.22 + 0.58 * w3 * energy));
+
+                    let x0 = eq_c.x - 1.5 * step;
+                    let x1 = eq_c.x - 0.5 * step;
+                    let x2 = eq_c.x + 0.5 * step;
+                    let x3 = eq_c.x + 1.5 * step;
+
+                    let y_bot = base_y - cap_r;
+                    let d0 = length(vec2(p.x - x0, p.y - clamp(p.y, base_y - h0 + cap_r, y_bot))) - cap_r;
+                    let d1 = length(vec2(p.x - x1, p.y - clamp(p.y, base_y - h1 + cap_r, y_bot))) - cap_r;
+                    let d2 = length(vec2(p.x - x2, p.y - clamp(p.y, base_y - h2 + cap_r, y_bot))) - cap_r;
+                    let d3 = length(vec2(p.x - x3, p.y - clamp(p.y, base_y - h3 + cap_r, y_bot))) - cap_r;
+                    let d_min = min(min(d0, d1), min(d2, d3));
+
+                    let glow = exp(-max(d_min, 0.0) * 0.52) * mix(0.16, 0.10, is_large);
+                    let glow_col = mix(vec3(1.0, 1.0, 1.0), self.accent.xyz, 0.45);
+                    eq_rgb = clamp(eq_rgb + glow_col * glow, 0.0, 1.0);
+
+                    let bar_mask = 1.0 - smoothstep(-0.55, 0.65, d_min);
+                    if (bar_mask > 0.002) {
+                        let grad_t = clamp((base_y - p.y) / max(max_h, 1.0), 0.0, 1.0);
+                        let base_tint = mix(vec3(0.92, 0.95, 1.0), self.accent.xyz, 0.30);
+                        let bar_col = mix(base_tint, vec3(1.0, 1.0, 1.0), smoothstep(0.0, 0.70, grad_t));
+                        eq_rgb = mix(eq_rgb, bar_col, bar_mask);
+                    }
+
+                    out_col = vec4(eq_rgb * out_col.w, out_col.w);
                 }
 
                 let a = clamp(self.opacity, 0.0, 1.0);
-                return sdf.result * a;
+                return out_col * a;
             }
         }
     }
@@ -4672,7 +4737,11 @@ impl FerricCoverArtRef {
         {
             inner.visible = visible;
             inner.sync_anim_frame(cx);
-            inner.draw_bg.redraw(cx);
+            if inner.draw_bg.area().is_empty() {
+                cx.redraw_all();
+            } else {
+                inner.draw_bg.redraw(cx);
+            }
         }
     }
 
@@ -4792,6 +4861,16 @@ pub struct FerricAmbientStage {
     #[live]
     draw_bg: DrawAmbientStage,
     #[rust]
+    glass_pass: Option<Pass>,
+    #[rust]
+    glass_draw_list: Option<DrawList2d>,
+    #[rust]
+    glass_texture: Option<Texture>,
+    #[rust]
+    glass_dirty_frames: u8,
+    #[rust]
+    last_glass_size: DVec2,
+    #[rust]
     target_mx: f32,
     #[rust]
     target_my: f32,
@@ -4844,6 +4923,7 @@ impl Widget for FerricAmbientStage {
                 return;
             }
             self.draw_bg.phase = (self.draw_bg.phase + 0.055 * 0.65) % 628.3;
+            self.glass_dirty_frames = self.glass_dirty_frames.max(1);
             self.draw_bg.redraw(cx);
             return;
         }
@@ -4871,12 +4951,83 @@ impl Widget for FerricAmbientStage {
                 self.draw_bg.mouse_y = self.target_my;
                 self.draw_bg.hover_amt = self.target_hover;
             }
+            self.glass_dirty_frames = self.glass_dirty_frames.max(1);
             self.draw_bg.redraw(cx);
         }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
-        let _ = self.draw_bg.draw_walk(cx, walk);
+        let rect = cx.walk_turtle(walk);
+        // In Liquid Glass mode, capture Full Player's own cover-matched aurora into a lightweight
+        // quarter-res backdrop texture and publish it to GLOBAL_GLASS_BACKDROP so Full Player
+        // pills, transport controls, and toasts refract the Full Player aurora — never Home behind it.
+        if self.draw_bg.acrylic_on > 1.4
+            && self.draw_bg.opacity > 0.35
+            && rect.size.x >= 2.0
+            && rect.size.y >= 2.0
+        {
+            let had_tex = self.glass_texture.is_some();
+            let glass_pass = self.glass_pass.get_or_insert_with(|| Pass::new(cx));
+            let glass_dl = self
+                .glass_draw_list
+                .get_or_insert_with(|| DrawList2d::new(cx));
+            let glass_tex = self.glass_texture.get_or_insert_with(|| {
+                let tex = Texture::new_with_format(
+                    cx,
+                    TextureFormat::RenderBGRAu8 {
+                        size: TextureSize::Auto,
+                        initial: true,
+                    },
+                );
+                glass_pass.set_color_texture(
+                    cx,
+                    &tex,
+                    PassClearColor::ClearWith(vec4(0.0, 0.0, 0.0, 1.0)),
+                );
+                tex
+            });
+            let size_changed = (rect.size.x - self.last_glass_size.x).abs() > 0.5
+                || (rect.size.y - self.last_glass_size.y).abs() > 0.5;
+            if !had_tex || size_changed || self.glass_dirty_frames > 0 {
+                self.last_glass_size = rect.size;
+                if self.glass_dirty_frames > 0 {
+                    self.glass_dirty_frames -= 1;
+                }
+                let glass_dpi = (cx.current_dpi_factor().max(1.0) * 0.25).clamp(0.25, 0.45);
+                let saved_opacity = self.draw_bg.opacity;
+                self.draw_bg.opacity = 1.0;
+                cx.make_child_pass(glass_pass);
+                cx.begin_pass(glass_pass, Some(glass_dpi));
+                glass_dl.begin_always(cx);
+                self.draw_bg.draw_abs(
+                    cx,
+                    Rect {
+                        pos: dvec2(0.0, 0.0),
+                        size: rect.size,
+                    },
+                );
+                glass_dl.end(cx);
+                cx.end_pass(glass_pass);
+                self.draw_bg.opacity = saved_opacity;
+            }
+            self.draw_bg.draw_abs(cx, rect);
+            cx.set_pass_area(glass_pass, self.draw_bg.area());
+            let glass_clone = glass_tex.clone();
+            let rect_sz = vec2(rect.size.x as f32, rect.size.y as f32);
+            LIQUID_GLASS_BACKDROP.with(|cell| {
+                *cell.borrow_mut() = Some((glass_clone.clone(), rect));
+            });
+            LIQUID_GLASS_BG_BLUR.with(|cell| {
+                *cell.borrow_mut() = Some((glass_clone.clone(), rect_sz));
+            });
+            makepad_draw::shader::draw_color::set_global_glass_backdrop(Some((
+                glass_clone,
+                vec2(rect.pos.x as f32, rect.pos.y as f32),
+                rect_sz,
+            )));
+        } else if rect.size.x >= 2.0 && rect.size.y >= 2.0 {
+            self.draw_bg.draw_abs(cx, rect);
+        }
         DrawStep::done()
     }
 }
@@ -4903,12 +5054,14 @@ impl FerricAmbientStageRef {
                     inner.draw_bg.zone2 = z2;
                     inner.draw_bg.zone3 = z3;
                     inner.draw_bg.has_zones = 1.0;
+                    inner.glass_dirty_frames = inner.glass_dirty_frames.max(2);
                     if inner.active {
                         inner.draw_bg.redraw(cx);
                     }
                 }
             } else if inner.draw_bg.has_zones > 0.5 {
                 inner.draw_bg.has_zones = 0.0;
+                inner.glass_dirty_frames = inner.glass_dirty_frames.max(2);
                 if inner.active {
                     inner.draw_bg.redraw(cx);
                 }
@@ -4933,6 +5086,7 @@ impl FerricAmbientStageRef {
                 inner.anim_frame = NextFrame::default();
             }
             if changed {
+                inner.glass_dirty_frames = inner.glass_dirty_frames.max(2);
                 inner.draw_bg.redraw(cx);
             }
         }
@@ -4945,6 +5099,9 @@ impl FerricAmbientStageRef {
                 return;
             }
             inner.draw_bg.opacity = next;
+            if next > 0.35 {
+                inner.glass_dirty_frames = inner.glass_dirty_frames.max(1);
+            }
             inner.draw_bg.redraw(cx);
         }
     }
@@ -5013,7 +5170,7 @@ impl FerricSeasonalOverlay {
             && self.draw_bg.intensity > 0.01;
         if want && self.anim_timer.is_empty() {
             self.last_anim_t = 0.0;
-            self.anim_timer = cx.start_interval(0.033);
+            self.anim_timer = cx.start_interval(0.016);
         } else if !want && !self.anim_timer.is_empty() {
             cx.stop_timer(self.anim_timer);
             self.anim_timer = Timer::empty();
@@ -5263,13 +5420,13 @@ impl FerricStreakFlame {
                 self.anim_frame = cx.new_next_frame();
             }
         } else {
-            // Steady-state compact top-bar icon: 30 FPS Timer avoids forcing 60 Hz full-window
-            // Liquid Glass 3-pass blur repaints while keeping silky living flame motion.
+            // Steady-state compact top-bar icon: 60 FPS Timer (FerricGlassStage dirty gate skips
+            // full-window Liquid Glass 3-pass blur repaints so living flame motion stays silky).
             self.frame_scheduled = false;
             self.anim_frame = NextFrame::default();
             if !self.timer_running {
                 self.last_t = 0.0;
-                self.drift_timer = cx.start_interval(0.033);
+                self.drift_timer = cx.start_interval(0.016);
                 self.timer_running = true;
             }
         }
@@ -5326,7 +5483,7 @@ impl Widget for FerricStreakFlame {
                 self.stop_all_clocks(cx);
                 return;
             }
-            self.step_flame(cx, 0.033);
+            self.step_flame(cx, 0.016);
         }
     }
 
@@ -5801,6 +5958,10 @@ impl Widget for FerricRecapStage {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        // Prevent overlays above Recap (e.g. Toasts / FerricGlassPanel) from refracting hidden Home/Beranda behind it.
+        LIQUID_GLASS_BACKDROP.with(|cell| *cell.borrow_mut() = None);
+        LIQUID_GLASS_BG_BLUR.with(|cell| *cell.borrow_mut() = None);
+        makepad_draw::shader::draw_color::set_global_glass_backdrop(None);
         if let Some(tex) = &self.cover_texture {
             self.draw_bg.draw_vars.set_texture(0, tex);
             self.draw_bg.has_cover = 1.0;
@@ -7511,8 +7672,8 @@ impl Widget for FerricCustomBackdrop {
 
         // Dirty-flagged pre-blur: ONLY executes GPU passes when backdrop photo/aurora/size changed
         // (0.00 ms GPU blur cost during steady scrolling, hovering, typing, or music playback!)
-        makepad_draw::shader::draw_color::set_global_glass_backdrop(None);
         if self.dirty_frames > 0 {
+            makepad_draw::shader::draw_color::set_global_glass_backdrop(None);
             self.dirty_frames -= 1;
             self.draw_bg.stage_flags.z = 0.0;
             self.draw_bg.bg_params1.w = 0.0;
@@ -7780,6 +7941,10 @@ pub struct FerricGlassStage {
     lerp_frame: NextFrame,
     #[rust]
     last_time: f64,
+    #[rust]
+    stage_dirty_frames: u8,
+    #[rust]
+    last_parent_rect: Rect,
 }
 
 impl Widget for FerricGlassStage {
@@ -7834,6 +7999,7 @@ impl Widget for FerricGlassStage {
             );
             self.draw_aurora.stage_flags.x = self.cur_has_zones;
             if self.capture_enabled {
+                self.stage_dirty_frames = self.stage_dirty_frames.max(2);
                 self.draw_aurora.redraw(cx);
                 self.draw_blur_h.redraw(cx);
                 self.draw_blur_v.redraw(cx);
@@ -7861,6 +8027,8 @@ impl Widget for FerricGlassStage {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        // Always clear glass occluders once per frame BEFORE any overlay FerricGlassPanel draws,
+        // even when FerricGlassStage reuses its cached scene texture (prevents unbounded 60 Hz leak).
         LIQUID_GLASS_OCCLUDERS.with(|cell| cell.borrow_mut().clear());
         if !self.capture_enabled {
             LIQUID_GLASS_BACKDROP.with(|cell| *cell.borrow_mut() = None);
@@ -7871,8 +8039,12 @@ impl Widget for FerricGlassStage {
         // Half-resolution separable Gaussian blur: 50%+ lower GPU fill rate & VRAM, smoother blur
         let blur_dpi = (native_dpi * 0.50).clamp(0.45, 0.75);
 
+        let had_all_textures = self.color_texture.is_some()
+            && self.blur_h_texture.is_some()
+            && self.blur_v_texture.is_some();
+
         // Allocate passes in exact parent->child ID order so Makepad executes:
-        // stage_pass (sharp native DPI) -> blur_h_pass (17-tap H) -> blur_v_pass (17-tap V) -> window pass.
+        // stage_pass (sharp native DPI) -> blur_h_pass (11-tap H) -> blur_v_pass (11-tap V) -> window pass.
         let blur_v_pass = self.blur_v_pass.get_or_insert_with(|| Pass::new(cx));
         let blur_v_draw_list = self
             .blur_v_draw_list
@@ -7931,50 +8103,79 @@ impl Widget for FerricGlassStage {
             tex
         });
 
-        cx.make_child_pass(blur_v_pass);
-        cx.begin_pass(blur_v_pass, Some(blur_dpi));
+        // Skip redundant 3-pass full-window scene + Gaussian blur re-renders when only widgets
+        // outside `FerricGlassStage` (e.g., 60 Hz `top_streak_flame` or `seasonal_overlay`) redrew.
+        // Always evaluate `cx.will_redraw` unconditionally so `dirty_check_rect` stays synced.
+        let walked_rect = cx.peek_walk_turtle(walk);
+        let will_redraw = cx.will_redraw(draw_list, walk);
+        let rect_changed = (walked_rect.pos.x - self.last_parent_rect.pos.x).abs() > 0.5
+            || (walked_rect.pos.y - self.last_parent_rect.pos.y).abs() > 0.5
+            || (walked_rect.size.x - self.last_parent_rect.size.x).abs() > 0.5
+            || (walked_rect.size.y - self.last_parent_rect.size.y).abs() > 0.5;
+        let need_stage_redraw = !had_all_textures
+            || self.stage_dirty_frames > 0
+            || self.last_parent_rect.size.x < 2.0
+            || self.last_parent_rect.size.y < 2.0
+            || rect_changed
+            || will_redraw;
 
-        cx.make_child_pass(blur_h_pass);
-        cx.begin_pass(blur_h_pass, Some(blur_dpi));
+        let parent_rect = if need_stage_redraw {
+            if self.stage_dirty_frames > 0 {
+                self.stage_dirty_frames -= 1;
+            }
 
-        cx.make_child_pass(pass);
-        cx.begin_pass(pass, Some(native_dpi));
-        draw_list.begin_always(cx);
-        cx.begin_turtle(walk, Layout::default());
-        let stage_rect = cx.turtle().rect();
-        if stage_rect.size.x >= 2.0 && stage_rect.size.y >= 2.0 {
-            let full_h = (stage_rect.pos.y + stage_rect.size.y).max(1.0);
-            self.draw_aurora.stage_flags.z = (stage_rect.pos.y / full_h).clamp(0.0, 0.25) as f32;
-            self.draw_aurora.bg_params1.w = 0.0;
-            self.draw_aurora.draw_abs(cx, stage_rect);
-        }
-        // `stage_rect` inherits window-space turtle origin `(0, 36)` directly, so `GLOBAL_GLASS_BACKDROP`
-        // at `(0, 0, win_w, win_h)` aligns 1:1 with every card/pill inside `pass` without any shift.
-        while self.view.draw_walk(cx, scope, Walk::fill()).is_step() {}
-        cx.end_turtle_with_area(&mut self.area);
-        let parent_rect = self.area.rect(cx);
-        draw_list.end(cx);
-        cx.end_pass(pass);
+            cx.make_child_pass(blur_v_pass);
+            cx.begin_pass(blur_v_pass, Some(blur_dpi));
 
-        // Pass H: separable horizontal Gaussian blur at half DPI
-        blur_h_draw_list.begin_always(cx);
-        if parent_rect.size.x >= 2.0 && parent_rect.size.y >= 2.0 {
-            self.draw_blur_h.draw_vars.set_texture(0, color_tex);
-            self.draw_blur_h.tex_step = vec2(1.10 / parent_rect.size.x as f32, 0.0);
-            self.draw_blur_h.draw_abs(cx, parent_rect);
-        }
-        blur_h_draw_list.end(cx);
-        cx.end_pass(blur_h_pass);
+            cx.make_child_pass(blur_h_pass);
+            cx.begin_pass(blur_h_pass, Some(blur_dpi));
 
-        // Pass V: separable vertical Gaussian blur -> buttery smooth 2D Gaussian texture
-        blur_v_draw_list.begin_always(cx);
-        if parent_rect.size.x >= 2.0 && parent_rect.size.y >= 2.0 {
-            self.draw_blur_v.draw_vars.set_texture(0, blur_h_tex);
-            self.draw_blur_v.tex_step = vec2(0.0, 1.10 / parent_rect.size.y as f32);
-            self.draw_blur_v.draw_abs(cx, parent_rect);
-        }
-        blur_v_draw_list.end(cx);
-        cx.end_pass(blur_v_pass);
+            cx.make_child_pass(pass);
+            cx.begin_pass(pass, Some(native_dpi));
+            draw_list.begin_always(cx);
+            cx.begin_turtle(walk, Layout::default());
+            let stage_rect = cx.turtle().rect();
+            if stage_rect.size.x >= 2.0 && stage_rect.size.y >= 2.0 {
+                let full_h = (stage_rect.pos.y + stage_rect.size.y).max(1.0);
+                self.draw_aurora.stage_flags.z =
+                    (stage_rect.pos.y / full_h).clamp(0.0, 0.25) as f32;
+                self.draw_aurora.bg_params1.w = 0.0;
+                self.draw_aurora.draw_abs(cx, stage_rect);
+            }
+            // `stage_rect` inherits window-space turtle origin `(0, 36)` directly, so `GLOBAL_GLASS_BACKDROP`
+            // at `(0, 0, win_w, win_h)` aligns 1:1 with every card/pill inside `pass` without any shift.
+            while self.view.draw_walk(cx, scope, Walk::fill()).is_step() {}
+            cx.end_turtle_with_area(&mut self.area);
+            let pr = self.area.rect(cx);
+            draw_list.end(cx);
+            cx.end_pass(pass);
+
+            // Pass H: separable horizontal Gaussian blur at half DPI
+            blur_h_draw_list.begin_always(cx);
+            if pr.size.x >= 2.0 && pr.size.y >= 2.0 {
+                self.draw_blur_h.draw_vars.set_texture(0, color_tex);
+                self.draw_blur_h.tex_step = vec2(1.10 / pr.size.x as f32, 0.0);
+                self.draw_blur_h.draw_abs(cx, pr);
+            }
+            blur_h_draw_list.end(cx);
+            cx.end_pass(blur_h_pass);
+
+            // Pass V: separable vertical Gaussian blur -> buttery smooth 2D Gaussian texture
+            blur_v_draw_list.begin_always(cx);
+            if pr.size.x >= 2.0 && pr.size.y >= 2.0 {
+                self.draw_blur_v.draw_vars.set_texture(0, blur_h_tex);
+                self.draw_blur_v.tex_step = vec2(0.0, 1.10 / pr.size.y as f32);
+                self.draw_blur_v.draw_abs(cx, pr);
+            }
+            blur_v_draw_list.end(cx);
+            cx.end_pass(blur_v_pass);
+
+            self.last_parent_rect = pr;
+            pr
+        } else {
+            let _ = cx.walk_turtle(walk);
+            self.last_parent_rect
+        };
 
         if parent_rect.size.x >= 2.0 && parent_rect.size.y >= 2.0 {
             self.draw_blit.draw_vars.set_texture(0, color_tex);
@@ -8046,6 +8247,7 @@ impl FerricGlassStageRef {
                 makepad_draw::shader::draw_color::set_global_glass_backdrop(None);
                 cx.textures.free_unused_textures();
             }
+            inner.stage_dirty_frames = inner.stage_dirty_frames.max(2);
             inner.draw_aurora.redraw(cx);
             inner.draw_blur_h.redraw(cx);
             inner.draw_blur_v.redraw(cx);
@@ -8082,6 +8284,7 @@ impl FerricGlassStageRef {
                 0.0,
             );
             if inner.capture_enabled {
+                inner.stage_dirty_frames = inner.stage_dirty_frames.max(2);
                 inner.draw_aurora.redraw(cx);
                 inner.draw_blur_h.redraw(cx);
                 inner.draw_blur_v.redraw(cx);
@@ -8108,6 +8311,7 @@ impl FerricGlassStageRef {
                 inner.draw_aurora.zone3 = vec4(next_z[3][0], next_z[3][1], next_z[3][2], 1.0);
                 inner.draw_aurora.stage_flags.x = next_has;
                 if inner.capture_enabled {
+                    inner.stage_dirty_frames = inner.stage_dirty_frames.max(2);
                     inner.draw_aurora.redraw(cx);
                     inner.draw_blur_h.redraw(cx);
                     inner.draw_blur_v.redraw(cx);

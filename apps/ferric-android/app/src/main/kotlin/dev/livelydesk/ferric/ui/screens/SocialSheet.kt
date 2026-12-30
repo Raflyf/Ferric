@@ -6,6 +6,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -108,6 +109,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
@@ -124,8 +126,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -139,6 +143,7 @@ import dev.livelydesk.ferric.ui.components.FerricCustomPhotoBackdrop
 import dev.livelydesk.ferric.ui.theme.FERRIC_MOTION_MS
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
 import dev.livelydesk.ferric.ui.theme.FerricPageEasing
+import dev.livelydesk.ferric.ui.theme.FerricBackdropState
 import dev.livelydesk.ferric.ui.theme.GlassTier
 import dev.livelydesk.ferric.ui.theme.LegacyStaticBackdropBlurEffect
 import dev.livelydesk.ferric.ui.theme.StaticLiquidGlassShaderEffect
@@ -151,6 +156,8 @@ import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
 import dev.livelydesk.ferric.ui.theme.ferricPressableScale
 import dev.livelydesk.ferric.ui.theme.rememberFerricBackdropState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.drop
 import uniffi.ferric_mobile_ffi.FfiPlaylist
 import uniffi.ferric_mobile_ffi.FfiSocialBlendBundle
 import uniffi.ferric_mobile_ffi.FfiSocialDmThreadSummary
@@ -263,6 +270,7 @@ fun SocialSheet(
     social: SocialUiState,
     currentTrack: FfiTrack?,
     myPlaylists: List<FfiPlaylist>,
+    trimMemoryTick: StateFlow<Int>? = null,
     customBgImagePath: String? = null,
     customBgDim: Float = 0.42f,
     customBgBlur: Float = 0.0f,
@@ -287,6 +295,7 @@ fun SocialSheet(
     onLoadFollowList: (String?, Boolean, String, Boolean) -> Unit,
     onCloseFollowList: () -> Unit,
     onPublishPlaylist: (String) -> Unit,
+    onPreviewLocalPlaylist: (String) -> Unit = {},
     onPreviewSharedPlaylist: (String) -> Unit = {},
     onSaveSharedPlaylist: (String) -> Unit,
     onPreviewSpotifyPlaylist: (String) -> Unit = {},
@@ -315,7 +324,7 @@ fun SocialSheet(
     onRemoveFromJamQueue: (Int) -> Unit,
     onLoadFriendsList: (String?, String, Boolean) -> Unit,
     onLoadSpotifyFollowList: (Boolean, String?, String?) -> Unit,
-    onRefreshFriendsOnly: () -> Unit,
+    onRefreshLivePresenceSilent: (String, Boolean) -> Unit = { _, _ -> },
     onCreateJam: (String, Boolean) -> Unit,
     onJoinJam: (String) -> Unit,
     onRefreshJam: () -> Unit,
@@ -360,7 +369,7 @@ fun SocialSheet(
         }
     }
 
-    // Live auto-refresh polling for Messages v2 (10s) and Jam Room (10s), paused in background
+    // Live auto-refresh polling for Messages/Jam (10s) and Activity/Discover/Friends (20s), paused in background
     LaunchedEffect(isResumed, activeTab, social.activePeerHandle, social.activeGroupId, social.activeJam?.roomCode) {
         if (!isResumed) return@LaunchedEffect
         when (activeTab) {
@@ -374,8 +383,26 @@ fun SocialSheet(
                     onRefreshInboxAndThread()
                 }
             }
+            SocialTab.ACTIVITY -> {
+                onRefreshLivePresenceSilent("activity", true)
+                while (true) {
+                    delay(20_000L)
+                    onRefreshLivePresenceSilent("activity", false)
+                }
+            }
+            SocialTab.DISCOVER -> {
+                onRefreshLivePresenceSilent("discover", true)
+                while (true) {
+                    delay(20_000L)
+                    onRefreshLivePresenceSilent("discover", false)
+                }
+            }
             SocialTab.FRIENDS -> {
-                onRefreshFriendsOnly()
+                onRefreshLivePresenceSilent("friends", true)
+                while (true) {
+                    delay(20_000L)
+                    onRefreshLivePresenceSilent("friends", false)
+                }
             }
             SocialTab.JAM -> {
                 if (social.activeJam != null) {
@@ -390,6 +417,26 @@ fun SocialSheet(
     }
 
     val socialBackdrop = rememberFerricBackdropState(preBlur = true)
+    var needsSocialBackdropRehydrate by remember { mutableStateOf(false) }
+    val latestSocialLg by rememberUpdatedState(palette.isLiquidGlass)
+    LaunchedEffect(trimMemoryTick) {
+        trimMemoryTick?.drop(1)?.collect {
+            socialBackdrop.releaseCaches()
+            needsSocialBackdropRehydrate = true
+        }
+    }
+    DisposableEffect(lifecycleOwner, socialBackdrop) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START && needsSocialBackdropRehydrate) {
+                needsSocialBackdropRehydrate = false
+                if (latestSocialLg) {
+                    socialBackdrop.requestRefresh()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
     val surfaceBg = palette.canvas
     val cardBg = if (palette.isLight) {
         palette.surface.copy(alpha = 0.96f)
@@ -426,10 +473,12 @@ fun SocialSheet(
     StaticLiquidGlassShaderEffect(
         backdrop = socialBackdrop,
         enabled = palette.isLiquidGlass,
+        paused = !isResumed,
     )
     LegacyStaticBackdropBlurEffect(
         backdrop = socialBackdrop,
         enabled = palette.isLiquidGlass,
+        paused = !isResumed,
         throttleMs = 120L,
         blurRadius = 9,
         saturation = 1.44f,
@@ -442,68 +491,24 @@ fun SocialSheet(
             .blockUnderlyingTouches()
             .background(surfaceBg),
     ) {
-        // Isolated luminous ambient or custom photo backdrop captured solely for SocialSheet's Liquid Glass cards & pills
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .ferricBackdropSource(socialBackdrop, enabled = palette.isLiquidGlass),
-        ) {
-            if (!customBgImagePath.isNullOrBlank()) {
-                FerricCustomPhotoBackdrop(
-                    imagePath = customBgImagePath,
-                    dim = customBgDim,
-                    blur = customBgBlur,
-                    scale = customBgScale,
-                    offsetX = customBgOffsetX,
-                    offsetY = customBgOffsetY,
-                    isLight = palette.isLight,
-                    onLoaded = { socialBackdrop.requestRefresh() },
-                )
-            } else if (palette.isLiquidGlass) {
-                val accentOrb = palette.accent
-                val isLightMode = palette.isLight
-                Spacer(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .drawWithCache {
-                            val orbAlpha = if (isLightMode) 0.24f else 0.30f
-                            val c1 = androidx.compose.ui.geometry.Offset(size.width * 0.16f, size.height * 0.10f)
-                            val r1 = (size.width * 0.78f).coerceAtLeast(1f)
-                            val b1 = Brush.radialGradient(
-                                colors = listOf(accentOrb.copy(alpha = orbAlpha), Color.Transparent),
-                                center = c1,
-                                radius = r1,
-                            )
-                            val c2 = androidx.compose.ui.geometry.Offset(size.width * 0.88f, size.height * 0.36f)
-                            val r2 = (size.width * 0.72f).coerceAtLeast(1f)
-                            val b2 = Brush.radialGradient(
-                                colors = listOf(BLEND_NEON_B.copy(alpha = orbAlpha * 0.72f), Color.Transparent),
-                                center = c2,
-                                radius = r2,
-                            )
-                            val c3 = androidx.compose.ui.geometry.Offset(size.width * 0.24f, size.height * 0.82f)
-                            val r3 = (size.width * 0.76f).coerceAtLeast(1f)
-                            val b3 = Brush.radialGradient(
-                                colors = listOf(BLEND_NEON_C.copy(alpha = orbAlpha * 0.52f), Color.Transparent),
-                                center = c3,
-                                radius = r3,
-                            )
-                            onDrawBehind {
-                                drawRect(color = surfaceBg)
-                                drawCircle(brush = b1, center = c1, radius = r1)
-                                drawCircle(brush = b2, center = c2, radius = r2)
-                                drawCircle(brush = b3, center = c3, radius = r3)
-                            }
-                        },
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(headerGlowBrush),
-                )
-            }
-        }
+        // Isolated skippable backdrop so Social polling/tab/chat recompositions never spuriously
+        // re-record socialBackdrop or re-trigger StaticLiquidGlassShaderEffect toImageBitmap().
+        val onSocialBgLoaded = remember(socialBackdrop) { { socialBackdrop.requestRefresh() } }
+        SocialStaticBackdropLayer(
+            socialBackdrop = socialBackdrop,
+            isLiquidGlass = palette.isLiquidGlass,
+            isLight = palette.isLight,
+            accent = palette.accent,
+            surfaceBg = surfaceBg,
+            headerGlowBrush = headerGlowBrush,
+            customBgImagePath = customBgImagePath,
+            customBgDim = customBgDim,
+            customBgBlur = customBgBlur,
+            customBgScale = customBgScale,
+            customBgOffsetX = customBgOffsetX,
+            customBgOffsetY = customBgOffsetY,
+            onLoaded = onSocialBgLoaded,
+        )
 
         CompositionLocalProvider(
             LocalBackdropState provides if (palette.isLiquidGlass) socialBackdrop else null,
@@ -548,8 +553,10 @@ fun SocialSheet(
                         )
                         if (me?.privateSessionActive == true) {
                             StatusBadge("Private 6h", socialViolet(palette.isLight))
-                        } else if (me?.shareActivity == true) {
+                        } else if (me?.isPublic == true && me.shareActivity) {
                             StatusBadge("Live", socialGreen(palette.isLight))
+                        } else if (me?.isPublic == true) {
+                            StatusBadge("Online", socialGreen(palette.isLight))
                         }
                     }
                     Text(
@@ -564,26 +571,11 @@ fun SocialSheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .ferricPressableScale(0.90f)
-                        .ferricGlassSurface(
-                            palette = palette,
-                            cornerRadius = 999.dp,
-                            tier = GlassTier.HERO_LENS,
-                            fallbackColor = cardBg,
-                        )
-                        .clickable(onClick = onRefreshAll),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "Refresh Social",
-                        tint = palette.textPrimary,
-                        modifier = Modifier.size(19.dp),
-                    )
-                }
+                SocialHeaderRefreshButton(
+                    isLoading = social.isLoading,
+                    cardBg = cardBg,
+                    onRefreshAll = onRefreshAll,
+                )
                 Box(
                     modifier = Modifier
                         .size(38.dp)
@@ -760,6 +752,7 @@ fun SocialSheet(
                         onLeaveGroup = onLeaveGroup,
                         onDeleteGroup = onDeleteGroup,
                         onPlaySharedTracks = onPlaySharedTracks,
+                        onPreviewSharedPlaylist = onPreviewSharedPlaylist,
                         onSaveSharedPlaylist = onSaveSharedPlaylist,
                         onOpenBlend = { handle ->
                             onSelectTab(SocialTab.DISCOVER.ordinal)
@@ -910,6 +903,7 @@ fun SocialSheet(
                         cardBorder = cardBorder,
                         onUpdateProfile = onUpdateProfile,
                         onPublishPlaylist = onPublishPlaylist,
+                        onPreviewLocalPlaylist = onPreviewLocalPlaylist,
                         onUnpublishPlaylist = onUnpublishPlaylist,
                         onOpenMessages = {
                             onSelectTab(SocialTab.MESSAGES.ordinal)
@@ -945,6 +939,30 @@ private fun ActivityFeedTab(
     val palette = LocalFerricPalette.current
     val unread = social.inbox?.totalUnread?.toInt() ?: 0
     val pendingReqs = social.inbox?.pendingRequestsCount?.toInt() ?: 0
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, _ ->
+            isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+    val hasLiveCard = isResumed && social.feed.any { it.source != "spotify" && it.isPlaying }
+    val sharedLivePulseAlpha: () -> Float = if (hasLiveCard) {
+        val pulseTransition = rememberInfiniteTransition(label = "live_pulse_shared")
+        val pulseState = pulseTransition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+            label = "live_pulse_shared_alpha",
+        )
+        remember(pulseState) { { pulseState.value } }
+    } else {
+        { 1.0f }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1063,11 +1081,13 @@ private fun ActivityFeedTab(
             itemsIndexed(
                 items = social.feed,
                 key = { idx, item -> "${idx}_${item.source}:${item.ownerAccount}:${item.trackId}:${item.updatedAt}" },
+                contentType = { _, _ -> "activity_card" },
             ) { _, item ->
                 FriendActivityCard(
                     item = item,
                     cardBg = cardBg,
                     cardBorder = cardBorder,
+                    livePulseAlphaProvider = sharedLivePulseAlpha,
                     onPlay = {
                         onPlaySharedTracks(
                             listOf(
@@ -1105,16 +1125,26 @@ private fun ActivityFeedTab(
 }
 
 @Composable
-private fun LivePulseBadge() {
-    val pulseTransition = rememberInfiniteTransition(label = "live_pulse")
-    val pulseAlphaState = pulseTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "live_pulse_alpha",
-    )
+private fun rememberSocialImageRequest(url: String?, sizeDp: androidx.compose.ui.unit.Dp): coil3.request.ImageRequest? {
+    if (url.isNullOrBlank()) return null
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val targetPx = remember(sizeDp, density.density) {
+        with(density) { sizeDp.roundToPx().coerceIn(48, 320) }
+    }
+    return remember(context, url, targetPx) {
+        coil3.request.ImageRequest.Builder(context)
+            .data(dev.livelydesk.ferric.util.ArtworkUrls.forTarget(url, targetPx))
+            .size(targetPx, targetPx)
+            .precision(coil3.size.Precision.INEXACT)
+            .build()
+    }
+}
+
+@Composable
+private fun LivePulseBadge(alphaProvider: () -> Float) {
     Box(
-        modifier = Modifier.graphicsLayer { alpha = pulseAlphaState.value },
+        modifier = Modifier.graphicsLayer { alpha = alphaProvider() },
     ) {
         StatusBadge("LIVE", Color(0xFF22C55E))
     }
@@ -1125,12 +1155,14 @@ private fun FriendActivityCard(
     item: FfiSocialFeedItem,
     cardBg: Color,
     cardBorder: Color,
+    livePulseAlphaProvider: () -> Float,
     onPlay: () -> Unit,
     onChat: () -> Unit,
     onOpenProfile: () -> Unit,
 ) {
     val palette = LocalFerricPalette.current
     val isSpotify = item.source == "spotify"
+    val thumbReq = rememberSocialImageRequest(item.thumbnailUrl, 46.dp)
     SocialCard(cardBg, cardBorder) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1145,9 +1177,9 @@ private fun FriendActivityCard(
                     .clickable(onClick = onPlay),
                 contentAlignment = Alignment.Center,
             ) {
-                if (!item.thumbnailUrl.isNullOrBlank()) {
+                if (thumbReq != null) {
                     AsyncImage(
-                        model = item.thumbnailUrl,
+                        model = thumbReq,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
@@ -1176,7 +1208,7 @@ private fun FriendActivityCard(
                     if (isSpotify) {
                         StatusBadge("Spotify", SPOTIFY_GREEN)
                     } else if (item.isPlaying) {
-                        LivePulseBadge()
+                        LivePulseBadge(livePulseAlphaProvider)
                     }
                 }
                 Text(
@@ -1265,6 +1297,7 @@ private fun MessagesV2Tab(
     onLeaveGroup: (String) -> Unit,
     onDeleteGroup: (String) -> Unit,
     onPlaySharedTracks: (List<FfiSocialSharedTrack>, Int, String, Long?) -> Unit,
+    onPreviewSharedPlaylist: (String) -> Unit,
     onSaveSharedPlaylist: (String) -> Unit,
     onOpenBlend: (String) -> Unit,
     onJoinJamCode: (String) -> Unit,
@@ -1320,6 +1353,7 @@ private fun MessagesV2Tab(
                 onLeaveGroup = onLeaveGroup,
                 onDeleteGroup = onDeleteGroup,
                 onPlaySharedTracks = onPlaySharedTracks,
+                onPreviewSharedPlaylist = onPreviewSharedPlaylist,
                 onSaveSharedPlaylist = onSaveSharedPlaylist,
                 onOpenBlend = onOpenBlend,
                 onJoinJamCode = onJoinJamCode,
@@ -1828,6 +1862,7 @@ private fun ChatThreadView(
     onLeaveGroup: (String) -> Unit,
     onDeleteGroup: (String) -> Unit,
     onPlaySharedTracks: (List<FfiSocialSharedTrack>, Int, String, Long?) -> Unit,
+    onPreviewSharedPlaylist: (String) -> Unit,
     onSaveSharedPlaylist: (String) -> Unit,
     onOpenBlend: (String) -> Unit,
     onJoinJamCode: (String) -> Unit,
@@ -2289,6 +2324,7 @@ private fun ChatThreadView(
                                 null,
                             )
                         },
+                        onPreviewPlaylist = { pid -> onPreviewSharedPlaylist(pid) },
                         onSavePlaylist = { pid -> onSaveSharedPlaylist(pid) },
                         onOpenBlend = { fh -> onOpenBlend(fh) },
                         onJoinJam = onJoinJamCode,
@@ -2548,6 +2584,7 @@ private fun ChatBubbleRow(
     onStartEdit: () -> Unit,
     onDelete: () -> Unit,
     onPlayDrop: () -> Unit,
+    onPreviewPlaylist: (String) -> Unit,
     onSavePlaylist: (String) -> Unit,
     onOpenBlend: (String) -> Unit,
     onJoinJam: (String) -> Unit,
@@ -2639,26 +2676,30 @@ private fun ChatBubbleRow(
                     }
                 }
 
-                // Shared Playlist Card
+                // Shared Playlist Card (tap card to browse songs first, or tap + Save directly)
                 val plId = msg.playlistId
                 val plTitle = msg.playlistTitle
                 if (!plId.isNullOrBlank() && !plTitle.isNullOrBlank()) {
                     Surface(
+                        onClick = { onPreviewPlaylist(plId) },
                         shape = RoundedCornerShape(12.dp),
                         color = indigoColor.copy(alpha = 0.16f),
                         border = BorderStroke(1.dp, indigoColor.copy(alpha = 0.45f)),
-                        modifier = Modifier.fillMaxWidth().clickable { onSavePlaylist(plId) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .ferricPressableScale(0.97f),
                     ) {
                         Row(
                             modifier = Modifier.padding(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = indigoColor)
+                            Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = null, tint = indigoColor)
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(plTitle, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("Tap to save playlist to Library", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                                Text("Tap to view songs", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                             }
+                            StatusBadge("+ Save", indigoColor) { onSavePlaylist(plId) }
                         }
                     }
                 }
@@ -3804,10 +3845,12 @@ private fun FerricProfileDetailView(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .ferricPressableScale(0.975f)
                             .clickable { onPreviewSharedPlaylist(pl.playlistId) },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
+                        val pubPlReq = rememberSocialImageRequest(pl.coverUrl, 52.dp)
                         Box(
                             modifier = Modifier
                                 .size(52.dp)
@@ -3815,9 +3858,9 @@ private fun FerricProfileDetailView(
                                 .background(palette.accent.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (!pl.coverUrl.isNullOrBlank()) {
+                            if (pubPlReq != null) {
                                 AsyncImage(
-                                    model = pl.coverUrl,
+                                    model = pubPlReq,
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize(),
@@ -4203,6 +4246,7 @@ private fun SpotifyProfileDetailView(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    val spPlReq = rememberSocialImageRequest(pl.coverUrl, 54.dp)
                     Box(
                         modifier = Modifier
                             .size(54.dp)
@@ -4210,9 +4254,9 @@ private fun SpotifyProfileDetailView(
                             .background(socialGreen(palette.isLight).copy(alpha = 0.14f)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (!pl.coverUrl.isNullOrBlank()) {
+                        if (spPlReq != null) {
                             AsyncImage(
-                                model = pl.coverUrl,
+                                model = spPlReq,
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
@@ -4679,27 +4723,27 @@ private fun MyProfileAndPrivacyTab(
     cardBorder: Color,
     onUpdateProfile: (FfiSocialUpdateProfileRequest) -> Unit,
     onPublishPlaylist: (String) -> Unit,
+    onPreviewLocalPlaylist: (String) -> Unit,
     onUnpublishPlaylist: (String) -> Unit,
     onOpenMessages: () -> Unit,
     onOpenFriends: () -> Unit,
     onOpenFollowList: (Boolean, String) -> Unit,
 ) {
     val palette = LocalFerricPalette.current
+    val haptic = LocalHapticFeedback.current
     val prof = social.myProfile?.profile
     var handle by remember(prof?.handle) { mutableStateOf(prof?.handle.orEmpty()) }
     var displayName by remember(prof?.displayName) { mutableStateOf(prof?.displayName.orEmpty()) }
     var bio by remember(prof?.bio) { mutableStateOf(prof?.bio.orEmpty()) }
     var spotifyUserId by remember(prof?.spotifyUserId) { mutableStateOf(prof?.spotifyUserId.orEmpty()) }
-    var isPublic by remember(prof?.isPublic) { mutableStateOf(prof?.isPublic ?: true) }
-    var shareActivity by remember(prof?.shareActivity) { mutableStateOf(prof?.shareActivity ?: true) }
-    var privateSession by remember(prof?.privateSessionActive) {
-        mutableStateOf(prof?.privateSessionActive ?: false)
-    }
+    val isPublic = prof?.isPublic ?: true
+    val shareActivity = prof?.shareActivity ?: true
+    val privateSession = prof?.privateSessionActive ?: false
     val myOwnerAccount = social.myProfile?.profile?.ownerAccount.orEmpty()
     val publishedList = social.myProfile?.publishedPlaylists.orEmpty()
     val publishedById = remember(publishedList) { publishedList.associateBy { it.playlistId } }
     val publishedByTitle = remember(publishedList) { publishedList.associateBy { it.title.trim().lowercase() } }
-    val publishable = remember(myPlaylists) { myPlaylists.filter { it.trackCount > 0u }.take(15) }
+    val publishable = remember(myPlaylists) { myPlaylists.filter { it.trackCount > 0u } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -4787,7 +4831,7 @@ private fun MyProfileAndPrivacyTab(
                 )
                 val cleanSpName = mySpotifyUserName.trim()
                 val cleanYtmName = myYtmUserName.trim()
-                val canSaveSync = handle.trim().length >= 3
+                val canSaveSync = prof != null && handle.trim().length >= 3
                 val isSpotifyPrimary = social.myProfile?.profile?.authProvider == "spotify"
                 if (cleanSpName.isNotEmpty() || cleanYtmName.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
@@ -4815,9 +4859,9 @@ private fun MyProfileAndPrivacyTab(
                                             bio = bio.trim(),
                                             avatarUrl = null,
                                             spotifyUserId = resolvedSpUid,
-                                            isPublic = isPublic,
-                                            shareActivity = shareActivity,
-                                            privateSession = privateSession,
+                                            isPublic = null,
+                                            shareActivity = null,
+                                            privateSession = null,
                                         ),
                                     )
                                 },
@@ -4849,9 +4893,9 @@ private fun MyProfileAndPrivacyTab(
                                             bio = bio.trim(),
                                             avatarUrl = null,
                                             spotifyUserId = spotifyUserId.trim(),
-                                            isPublic = isPublic,
-                                            shareActivity = shareActivity,
-                                            privateSession = privateSession,
+                                            isPublic = null,
+                                            shareActivity = null,
+                                            privateSession = null,
                                         ),
                                     )
                                 },
@@ -4893,24 +4937,70 @@ private fun MyProfileAndPrivacyTab(
                 Spacer(Modifier.height(12.dp))
                 PrivacyToggleRow(
                     title = "Public Profile",
-                    subtitle = "Allow friends to search and follow your @handle",
+                    subtitle = "Allow friends to search, follow, and see your Online status",
                     checked = isPublic,
-                    onCheckedChange = { isPublic = it },
+                    enabled = prof != null,
+                    onCheckedChange = { next ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onUpdateProfile(
+                            FfiSocialUpdateProfileRequest(
+                                handle = null,
+                                displayName = null,
+                                bio = null,
+                                avatarUrl = null,
+                                spotifyUserId = null,
+                                isPublic = next,
+                                shareActivity = null,
+                                privateSession = null,
+                            ),
+                        )
+                    },
                 )
                 PrivacyToggleRow(
                     title = "Share Listening Activity",
-                    subtitle = "Show live playing track in followers' Friend Activity",
+                    subtitle = "Show what you're listening to in Friend Activity — Online status stays visible",
                     checked = shareActivity,
-                    onCheckedChange = { shareActivity = it },
+                    enabled = prof != null,
+                    onCheckedChange = { next ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onUpdateProfile(
+                            FfiSocialUpdateProfileRequest(
+                                handle = null,
+                                displayName = null,
+                                bio = null,
+                                avatarUrl = null,
+                                spotifyUserId = null,
+                                isPublic = null,
+                                shareActivity = next,
+                                privateSession = null,
+                            ),
+                        )
+                    },
                 )
                 PrivacyToggleRow(
                     title = "Private Session (6 hours)",
-                    subtitle = "Hide listening activity temporarily — auto-expires after 6h",
+                    subtitle = "Hide Online status and listening activity temporarily — auto-expires after 6h",
                     checked = privateSession,
-                    onCheckedChange = { privateSession = it },
+                    enabled = prof != null,
+                    onCheckedChange = { next ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onUpdateProfile(
+                            FfiSocialUpdateProfileRequest(
+                                handle = null,
+                                displayName = null,
+                                bio = null,
+                                avatarUrl = null,
+                                spotifyUserId = null,
+                                isPublic = null,
+                                shareActivity = null,
+                                privateSession = next,
+                            ),
+                        )
+                    },
                 )
                 Spacer(Modifier.height(10.dp))
                 Button(
+                    enabled = canSaveSync,
                     onClick = {
                         onUpdateProfile(
                             FfiSocialUpdateProfileRequest(
@@ -4919,9 +5009,9 @@ private fun MyProfileAndPrivacyTab(
                                 bio = bio.trim(),
                                 avatarUrl = null,
                                 spotifyUserId = spotifyUserId.trim(),
-                                isPublic = isPublic,
-                                shareActivity = shareActivity,
-                                privateSession = privateSession,
+                                isPublic = null,
+                                shareActivity = null,
+                                privateSession = null,
                             ),
                         )
                     },
@@ -4967,52 +5057,96 @@ private fun MyProfileAndPrivacyTab(
                     ?: expectedHashId?.let { publishedById[it] }
                     ?: publishedByTitle[pl.name.trim().lowercase()]
                 SocialCard(cardBg, cardBorder) {
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = pl.name,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = palette.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = if (pub != null) {
-                                    "${pl.trackCount} songs · Published (${pub.savesCount} saves)"
-                                } else {
-                                    "${pl.trackCount} songs · Private"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (pub != null) palette.accent else palette.textSecondary,
-                            )
-                        }
-                        if (pub != null) {
-                            OutlinedButton(
-                                onClick = onOpenMessages,
-                                border = BorderStroke(1.dp, socialMint(palette.isLight).copy(alpha = 0.7f)),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text("Share", color = socialMint(palette.isLight), style = MaterialTheme.typography.labelSmall)
-                            }
-                            OutlinedButton(
-                                onClick = { onUnpublishPlaylist(pub.playlistId) },
-                                border = BorderStroke(1.dp, socialDanger(palette.isLight).copy(alpha = 0.6f)),
-                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
-                            ) {
-                                Text("Unpublish", color = socialDanger(palette.isLight), style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = { onPublishPlaylist(pl.id) },
-                            border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.7f)),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .ferricPressableScale(0.975f)
+                                .clickable { onPreviewLocalPlaylist(pl.id) },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Text(if (pub != null) "Update" else "Publish", color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                            val myPlReq = rememberSocialImageRequest(pl.thumbnailUrl, 46.dp)
+                            Box(
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.accent.copy(alpha = 0.16f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (myPlReq != null) {
+                                    AsyncImage(
+                                        model = myPlReq,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = palette.accent)
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = pl.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (pub != null) {
+                                        "${pl.trackCount} songs · Published (${pub.savesCount} saves) · Tap to view"
+                                    } else {
+                                        "${pl.trackCount} songs · Private · Tap to view"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (pub != null) palette.accent else palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = "View songs",
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (pub != null) {
+                                OutlinedButton(
+                                    onClick = onOpenMessages,
+                                    border = BorderStroke(1.dp, socialMint(palette.isLight).copy(alpha = 0.7f)),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.ferricPressableScale(0.94f),
+                                ) {
+                                    Text("Share", color = socialMint(palette.isLight), style = MaterialTheme.typography.labelSmall)
+                                }
+                                OutlinedButton(
+                                    onClick = { onUnpublishPlaylist(pub.playlistId) },
+                                    border = BorderStroke(1.dp, socialDanger(palette.isLight).copy(alpha = 0.6f)),
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
+                                    modifier = Modifier.ferricPressableScale(0.94f),
+                                ) {
+                                    Text("Unpublish", color = socialDanger(palette.isLight), style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { onPublishPlaylist(pl.id) },
+                                border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.7f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.ferricPressableScale(0.94f),
+                            ) {
+                                Text(if (pub != null) "Update" else "Publish", color = palette.accent, style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
                 }
@@ -5126,10 +5260,61 @@ private fun ComposerChip(
 }
 
 @Composable
+private fun SocialHeaderRefreshButton(
+    isLoading: Boolean,
+    cardBg: Color,
+    onRefreshAll: () -> Unit,
+) {
+    val palette = LocalFerricPalette.current
+    val headerHaptic = LocalHapticFeedback.current
+    val refreshSpinState = if (isLoading) {
+        val inf = rememberInfiniteTransition(label = "social_refresh_spin")
+        inf.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 850, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "social_refresh_angle",
+        )
+    } else {
+        null
+    }
+    Box(
+        modifier = Modifier
+            .size(38.dp)
+            .ferricPressableScale(0.88f)
+            .ferricGlassSurface(
+                palette = palette,
+                cornerRadius = 999.dp,
+                tier = GlassTier.HERO_LENS,
+                accentGlow = if (isLoading) palette.accent else Color.Unspecified,
+                fallbackColor = cardBg,
+            )
+            .clickable {
+                headerHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onRefreshAll()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Refresh,
+            contentDescription = "Refresh Social",
+            tint = if (isLoading) palette.accent else palette.textPrimary,
+            modifier = Modifier
+                .size(19.dp)
+                .graphicsLayer { rotationZ = refreshSpinState?.value ?: 0f },
+        )
+    }
+}
+
+@Composable
 private fun PrivacyToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val palette = LocalFerricPalette.current
@@ -5153,7 +5338,7 @@ private fun PrivacyToggleRow(
                 color = palette.textSecondary,
             )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
     }
 }
 
@@ -5164,6 +5349,8 @@ private fun ProfileAvatarCircle(
     sizeDp: androidx.compose.ui.unit.Dp,
 ) {
     val palette = LocalFerricPalette.current
+    var imageLoaded by remember(avatarUrl) { mutableStateOf(false) }
+    val initial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "F"
     Box(
         modifier = Modifier
             .size(sizeDp)
@@ -5176,20 +5363,24 @@ private fun ProfileAvatarCircle(
             .border(1.dp, Color.White.copy(alpha = 0.2f), CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        if (!avatarUrl.isNullOrBlank()) {
-            AsyncImage(
-                model = avatarUrl,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            val initial = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "F"
+        if (!imageLoaded) {
             Text(
                 text = initial,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Black,
                 color = Color.White,
+            )
+        }
+        val avatarReq = rememberSocialImageRequest(avatarUrl, sizeDp)
+        if (avatarReq != null) {
+            AsyncImage(
+                model = avatarReq,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                onLoading = { imageLoaded = false },
+                onError = { imageLoaded = false },
+                onSuccess = { imageLoaded = true },
+                modifier = Modifier.fillMaxSize(),
             )
         }
     }
@@ -5204,19 +5395,33 @@ private fun StatusBadge(text: String, color: Color, onClick: (() -> Unit)? = nul
     } else {
         Color(0xA60E111A)
     }
-    val mod = if (onClick != null) Modifier.ferricPressableScale(0.94f).clickable(onClick = onClick) else Modifier
+    val mod = Modifier
+        .then(if (onClick != null) Modifier.ferricPressableScale(0.94f) else Modifier)
+        .clip(CircleShape)
+        .background(badgeBg)
+        .border(1.dp, safeColor.copy(alpha = if (palette.isLight) 0.55f else 0.62f), CircleShape)
+        .then(
+            if (onClick != null) {
+                Modifier
+                    .heightIn(min = 32.dp)
+                    .clickable(onClick = onClick)
+            } else {
+                Modifier
+            },
+        )
     Box(
-        modifier = mod
-            .clip(CircleShape)
-            .background(badgeBg)
-            .border(1.dp, safeColor.copy(alpha = if (palette.isLight) 0.55f else 0.62f), CircleShape),
+        modifier = mod,
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
             color = safeColor,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            modifier = Modifier.padding(
+                horizontal = if (onClick != null) 11.dp else 8.dp,
+                vertical = if (onClick != null) 6.dp else 3.dp,
+            ),
         )
     }
 }
@@ -5287,3 +5492,80 @@ private fun socialFieldColors(
     },
     cursorColor = accentColor,
 )
+
+@Composable
+private fun SocialStaticBackdropLayer(
+    socialBackdrop: FerricBackdropState,
+    isLiquidGlass: Boolean,
+    isLight: Boolean,
+    accent: Color,
+    surfaceBg: Color,
+    headerGlowBrush: Brush,
+    customBgImagePath: String?,
+    customBgDim: Float,
+    customBgBlur: Float,
+    customBgScale: Float,
+    customBgOffsetX: Float,
+    customBgOffsetY: Float,
+    onLoaded: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .ferricBackdropSource(socialBackdrop, enabled = isLiquidGlass),
+    ) {
+        if (!customBgImagePath.isNullOrBlank()) {
+            FerricCustomPhotoBackdrop(
+                imagePath = customBgImagePath,
+                dim = customBgDim,
+                blur = customBgBlur,
+                scale = customBgScale,
+                offsetX = customBgOffsetX,
+                offsetY = customBgOffsetY,
+                isLight = isLight,
+                onLoaded = onLoaded,
+            )
+        } else if (isLiquidGlass) {
+            Spacer(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .drawWithCache {
+                        val orbAlpha = if (isLight) 0.24f else 0.30f
+                        val c1 = androidx.compose.ui.geometry.Offset(size.width * 0.16f, size.height * 0.10f)
+                        val r1 = (size.width * 0.78f).coerceAtLeast(1f)
+                        val b1 = Brush.radialGradient(
+                            colors = listOf(accent.copy(alpha = orbAlpha), Color.Transparent),
+                            center = c1,
+                            radius = r1,
+                        )
+                        val c2 = androidx.compose.ui.geometry.Offset(size.width * 0.88f, size.height * 0.36f)
+                        val r2 = (size.width * 0.72f).coerceAtLeast(1f)
+                        val b2 = Brush.radialGradient(
+                            colors = listOf(BLEND_NEON_B.copy(alpha = orbAlpha * 0.72f), Color.Transparent),
+                            center = c2,
+                            radius = r2,
+                        )
+                        val c3 = androidx.compose.ui.geometry.Offset(size.width * 0.24f, size.height * 0.82f)
+                        val r3 = (size.width * 0.76f).coerceAtLeast(1f)
+                        val b3 = Brush.radialGradient(
+                            colors = listOf(BLEND_NEON_C.copy(alpha = orbAlpha * 0.52f), Color.Transparent),
+                            center = c3,
+                            radius = r3,
+                        )
+                        onDrawBehind {
+                            drawRect(color = surfaceBg)
+                            drawCircle(brush = b1, center = c1, radius = r1)
+                            drawCircle(brush = b2, center = c2, radius = r2)
+                            drawCircle(brush = b3, center = c3, radius = r3)
+                        }
+                    },
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(headerGlowBrush),
+            )
+        }
+    }
+}

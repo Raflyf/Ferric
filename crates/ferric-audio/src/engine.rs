@@ -101,6 +101,10 @@ pub struct AudioTelemetry {
     pub seek_error_seq: AtomicU64,
     /// Human-readable error message from the most recent decode/seek failure (never locked in RT callback).
     last_error: Mutex<Option<String>>,
+    /// Dedicated load-error message so a subsequent seek never clobbers a decode failure.
+    last_load_error: Mutex<Option<String>>,
+    /// Dedicated seek-error message.
+    last_seek_error: Mutex<Option<String>>,
     /// Immediate wake signal for the background audio recovery supervisor thread.
     pub(crate) supervisor_wake: (Mutex<bool>, Condvar),
 }
@@ -147,12 +151,34 @@ impl AudioTelemetry {
             .clone()
     }
 
+    pub fn last_load_error(&self) -> Option<String> {
+        self.last_load_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn last_seek_error(&self) -> Option<String> {
+        self.last_seek_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     pub(crate) fn record_load_error(&self, msg: String) {
+        *self
+            .last_load_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
         *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
         self.load_error_seq.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn record_seek_error(&self, msg: String) {
+        *self
+            .last_seek_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
         *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
         self.seek_error_seq.fetch_add(1, Ordering::AcqRel);
     }
@@ -215,6 +241,7 @@ pub enum EngineCommand {
         path: PathBuf,
         replay_gain_db: i32,
         fallback_duration_ms: u64,
+        seek_ms: u64,
     },
     LoadPausedTrack {
         path: PathBuf,
@@ -1121,6 +1148,16 @@ impl AudioEngine {
     #[inline]
     pub fn last_error(&self) -> Option<String> {
         self.telemetry.last_error()
+    }
+
+    #[inline]
+    pub fn last_load_error(&self) -> Option<String> {
+        self.telemetry.last_load_error()
+    }
+
+    #[inline]
+    pub fn last_seek_error(&self) -> Option<String> {
+        self.telemetry.last_seek_error()
     }
 
     #[inline]
@@ -2240,67 +2277,206 @@ pub fn export_audio_clip_wav(
     }
 
     let target_frames = ((clamped_dur_ms.saturating_mul(u64::from(out_rate))) / 1_000) as usize;
-    let mut pcm_stereo: Vec<f32> =
-        Vec::with_capacity(target_frames.min(out_rate as usize * 65) * 2);
-    for _ in 0..target_frames {
-        let Some((l, r)) =
-            decoder.next_stereo_frame(&mut raw_buf, out_rate, 1.0, apply_replay_gain)
-        else {
-            break;
-        };
-        pcm_stereo.push(crate::dsp::soft_limit(l));
-        pcm_stereo.push(crate::dsp::soft_limit(r));
-    }
-
-    let total_frames = pcm_stereo.len() / 2;
-    if total_frames == 0 {
+    if target_frames == 0 {
         return Err(AudioError::Decode(
             "decoded clip produced zero audio frames".to_string(),
         ));
     }
 
-    let fade_in_frames = ((out_rate as usize * 180) / 1_000).min(total_frames / 4);
-    let fade_out_frames = ((out_rate as usize * 420) / 1_000).min(total_frames / 3);
-    for idx in 0..fade_in_frames {
-        let t = (idx as f32) / (fade_in_frames.max(1) as f32);
-        let env = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
-        pcm_stereo[idx * 2] *= env;
-        pcm_stereo[idx * 2 + 1] *= env;
+    let max_fade_in = (out_rate as usize * 180) / 1_000;
+    let max_fade_out = (out_rate as usize * 420) / 1_000;
+    // Pre-buffer up to ~1.26 s (~484 KB @ 48 kHz) before creating `out_wav` so:
+    // 1) zero-frame decode failures never leave behind a corrupt 44-byte WAV file, and
+    // 2) short clips / early EOFs get exact non-overlapping fade-in (`<= total/4`) and
+    //    fade-out (`<= total/3`) envelopes while long clips stream with bounded ~160 KB tail RAM.
+    let prebuf_cap = (max_fade_out * 3)
+        .max(max_fade_in * 4)
+        .max(1)
+        .min(target_frames);
+    let mut prebuf: Vec<(f32, f32)> = Vec::with_capacity(prebuf_cap);
+    for _ in 0..prebuf_cap {
+        let Some((l, r)) =
+            decoder.next_stereo_frame(&mut raw_buf, out_rate, 1.0, apply_replay_gain)
+        else {
+            break;
+        };
+        prebuf.push((crate::dsp::soft_limit(l), crate::dsp::soft_limit(r)));
     }
-    let fade_out_start = total_frames.saturating_sub(fade_out_frames);
-    for (offset, frame_idx) in (fade_out_start..total_frames).enumerate() {
-        let t = (offset as f32) / (fade_out_frames.max(1) as f32);
-        let env = 0.5 + 0.5 * (t * std::f32::consts::PI).cos();
-        pcm_stereo[frame_idx * 2] *= env;
-        pcm_stereo[frame_idx * 2 + 1] *= env;
+    if prebuf.is_empty() {
+        return Err(AudioError::Decode(
+            "decoded clip produced zero audio frames".to_string(),
+        ));
+    }
+
+    struct RemoveOnDrop<'a> {
+        path: &'a Path,
+        active: bool,
+    }
+    impl Drop for RemoveOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
     }
 
     if let Some(parent) = out_wav.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let data_bytes = (pcm_stereo.len() * 2) as u32;
-    let riff_size = 36u32.saturating_add(data_bytes);
+    // Declared BEFORE `writer` so on any write/seek error `writer` closes the Windows handle
+    // first, allowing `RemoveOnDrop` to delete the incomplete output file cleanly.
+    let mut file_guard = RemoveOnDrop {
+        path: out_wav,
+        active: true,
+    };
     let byte_rate = out_rate.saturating_mul(4);
     let mut writer = BufWriter::new(std::fs::File::create(out_wav)?);
-    writer.write_all(b"RIFF")?;
-    writer.write_all(&riff_size.to_le_bytes())?;
-    writer.write_all(b"WAVE")?;
-    writer.write_all(b"fmt ")?;
-    writer.write_all(&16u32.to_le_bytes())?;
-    writer.write_all(&1u16.to_le_bytes())?; // PCM
-    writer.write_all(&2u16.to_le_bytes())?; // Stereo
-    writer.write_all(&out_rate.to_le_bytes())?;
-    writer.write_all(&byte_rate.to_le_bytes())?;
-    writer.write_all(&4u16.to_le_bytes())?; // Block align
-    writer.write_all(&16u16.to_le_bytes())?; // Bits per sample
-    writer.write_all(b"data")?;
-    writer.write_all(&data_bytes.to_le_bytes())?;
-    for sample in pcm_stereo {
-        let q = (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
-        writer.write_all(&q.to_le_bytes())?;
-    }
-    writer.flush()?;
 
+    let mut pcm_bytes = [0u8; 4096 * 4];
+    let mut pcm_bytes_len = 0usize;
+    let flush_bytes = |w: &mut BufWriter<std::fs::File>, buf: &mut [u8], len: &mut usize| {
+        if *len > 0 {
+            w.write_all(&buf[..*len])?;
+            *len = 0;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let push_frame = |w: &mut BufWriter<std::fs::File>,
+                      buf: &mut [u8],
+                      len: &mut usize,
+                      l: f32,
+                      r: f32|
+     -> std::io::Result<()> {
+        let ql = (l.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        let qr = (r.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        buf[*len..*len + 2].copy_from_slice(&ql.to_le_bytes());
+        buf[*len + 2..*len + 4].copy_from_slice(&qr.to_le_bytes());
+        *len += 4;
+        if *len == buf.len() {
+            flush_bytes(w, buf, len)?;
+        }
+        Ok(())
+    };
+    let write_wav_header = |w: &mut BufWriter<std::fs::File>,
+                            riff_size: u32,
+                            data_bytes: u32|
+     -> std::io::Result<()> {
+        w.write_all(b"RIFF")?;
+        w.write_all(&riff_size.to_le_bytes())?;
+        w.write_all(b"WAVE")?;
+        w.write_all(b"fmt ")?;
+        w.write_all(&16u32.to_le_bytes())?;
+        w.write_all(&1u16.to_le_bytes())?; // PCM
+        w.write_all(&2u16.to_le_bytes())?; // Stereo
+        w.write_all(&out_rate.to_le_bytes())?;
+        w.write_all(&byte_rate.to_le_bytes())?;
+        w.write_all(&4u16.to_le_bytes())?; // Block align
+        w.write_all(&16u16.to_le_bytes())?; // Bits per sample
+        w.write_all(b"data")?;
+        w.write_all(&data_bytes.to_le_bytes())?;
+        Ok(())
+    };
+
+    let total_frames: usize;
+    if prebuf.len() < prebuf_cap || prebuf.len() >= target_frames {
+        // Short clip or early EOF inside pre-buffer: final frame count is already exact.
+        total_frames = prebuf.len();
+        let fade_in_frames = max_fade_in.min(total_frames / 4);
+        let fade_out_frames = max_fade_out.min(total_frames / 3);
+        let fade_out_start = total_frames.saturating_sub(fade_out_frames);
+        let data_bytes = (total_frames as u64).saturating_mul(4).min(u32::MAX as u64) as u32;
+        let riff_size = 36u32.saturating_add(data_bytes);
+        write_wav_header(&mut writer, riff_size, data_bytes)?;
+        for (idx, (mut sl, mut sr)) in prebuf.into_iter().enumerate() {
+            if idx < fade_in_frames {
+                let t = (idx as f32) / (fade_in_frames.max(1) as f32);
+                let env = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+                sl *= env;
+                sr *= env;
+            }
+            if idx >= fade_out_start && fade_out_frames > 0 {
+                let offset = idx - fade_out_start;
+                let t = (offset as f32) / (fade_out_frames.max(1) as f32);
+                let env = 0.5 + 0.5 * (t * std::f32::consts::PI).cos();
+                sl *= env;
+                sr *= env;
+            }
+            push_frame(&mut writer, &mut pcm_bytes, &mut pcm_bytes_len, sl, sr)?;
+        }
+        flush_bytes(&mut writer, &mut pcm_bytes, &mut pcm_bytes_len)?;
+        writer.flush()?;
+    } else {
+        // Long clip (>= 1.26 s): `fade_in_frames == max_fade_in` and `fade_out_target == max_fade_out`
+        // are guaranteed non-overlapping regardless of where subsequent EOF lands.
+        use std::io::{Seek, SeekFrom};
+        write_wav_header(&mut writer, 0, 0)?;
+        let fade_in_frames = max_fade_in;
+        let fade_out_target = max_fade_out;
+        let mut tail_buf: std::collections::VecDeque<(f32, f32)> =
+            std::collections::VecDeque::with_capacity(fade_out_target.max(1));
+        let prebuf_len = prebuf.len();
+        let tail_split = prebuf_len.saturating_sub(fade_out_target);
+        for (idx, (mut sl, mut sr)) in prebuf.into_iter().enumerate() {
+            if idx < fade_in_frames {
+                let t = (idx as f32) / (fade_in_frames.max(1) as f32);
+                let env = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+                sl *= env;
+                sr *= env;
+            }
+            if idx < tail_split {
+                push_frame(&mut writer, &mut pcm_bytes, &mut pcm_bytes_len, sl, sr)?;
+            } else {
+                tail_buf.push_back((sl, sr));
+            }
+        }
+        let mut streamed_frames = prebuf_len;
+        for _ in prebuf_len..target_frames {
+            let Some((l, r)) =
+                decoder.next_stereo_frame(&mut raw_buf, out_rate, 1.0, apply_replay_gain)
+            else {
+                break;
+            };
+            let sl = crate::dsp::soft_limit(l);
+            let sr = crate::dsp::soft_limit(r);
+            streamed_frames += 1;
+            if fade_out_target > 0 {
+                if tail_buf.len() == fade_out_target
+                    && let Some((ol, or)) = tail_buf.pop_front()
+                {
+                    push_frame(&mut writer, &mut pcm_bytes, &mut pcm_bytes_len, ol, or)?;
+                }
+                tail_buf.push_back((sl, sr));
+            } else {
+                push_frame(&mut writer, &mut pcm_bytes, &mut pcm_bytes_len, sl, sr)?;
+            }
+        }
+        total_frames = streamed_frames;
+        let tail_len = tail_buf.len();
+        for (offset, (tl, tr)) in tail_buf.into_iter().enumerate() {
+            let t = (offset as f32) / (tail_len.max(1) as f32);
+            let env = 0.5 + 0.5 * (t * std::f32::consts::PI).cos();
+            push_frame(
+                &mut writer,
+                &mut pcm_bytes,
+                &mut pcm_bytes_len,
+                tl * env,
+                tr * env,
+            )?;
+        }
+        flush_bytes(&mut writer, &mut pcm_bytes, &mut pcm_bytes_len)?;
+
+        let data_bytes = (total_frames as u64).saturating_mul(4).min(u32::MAX as u64) as u32;
+        let riff_size = 36u32.saturating_add(data_bytes);
+        writer.flush()?;
+        writer.seek(SeekFrom::Start(4))?;
+        writer.write_all(&riff_size.to_le_bytes())?;
+        writer.seek(SeekFrom::Start(40))?;
+        writer.write_all(&data_bytes.to_le_bytes())?;
+        writer.flush()?;
+    }
+
+    drop(writer);
+    file_guard.active = false;
     let exported_ms = ((total_frames as u64).saturating_mul(1_000)) / u64::from(out_rate);
     Ok(exported_ms)
 }
@@ -2615,7 +2791,7 @@ impl DecodeRuntime {
             &self.codecs,
         ) {
             Ok(mut deck) => {
-                if self.dsp.trim_silence {
+                if self.dsp.trim_silence && seek_ms == 0 {
                     deck.prime_first_chunk(
                         &mut self.raw_scratch,
                         true,
@@ -2897,16 +3073,19 @@ fn decode_loop(
                     path,
                     replay_gain_db,
                     fallback_duration_ms,
+                    seek_ms,
                 } => {
                     if telemetry.device_lost.load(Ordering::Acquire) {
                         telemetry.resume_on_recovery.store(true, Ordering::Release);
                     }
-                    rt.load_primary(
+                    rt.load_primary_with_state(
                         &path,
                         replay_gain_db,
                         fallback_duration_ms,
                         out_rate,
                         &telemetry,
+                        true,
+                        seek_ms,
                     );
                 }
                 EngineCommand::LoadPausedTrack {
@@ -3554,6 +3733,7 @@ mod tests {
             path: p0.clone(),
             replay_gain_db: 0,
             fallback_duration_ms: dur0,
+            seek_ms: 0,
         });
         let started_deadline = std::time::Instant::now() + Duration::from_secs(6);
         let mut started = false;
@@ -3853,6 +4033,42 @@ mod tests {
             seek_errored,
             "seek with no active deck must increment seek_error_seq"
         );
+        assert!(
+            engine
+                .last_load_error()
+                .is_some_and(|m| !m.contains("no active audio deck")),
+            "load error must not be clobbered by subsequent seek error"
+        );
+
+        // Atomic LoadAndPlayTrack with seek_ms > 0 on a corrupt file must report load_error only
+        // and never fire a spurious seek_error_seq.
+        let bad_file2 = dir.join("corrupt2.m4a");
+        std::fs::write(&bad_file2, b"not-an-mp4-stream").expect("write bad file 2");
+        let load_before = engine.telemetry().load_error_seq;
+        let seek_before = engine.telemetry().seek_error_seq;
+        engine.send(EngineCommand::LoadAndPlayTrack {
+            path: bad_file2,
+            replay_gain_db: 0,
+            fallback_duration_ms: 120_000,
+            seek_ms: 45_000,
+        });
+        let mut second_load_err = false;
+        for _ in 0..100 {
+            if engine.telemetry().load_error_seq > load_before {
+                second_load_err = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            second_load_err,
+            "corrupt LoadAndPlayTrack with seek_ms must increment load_error_seq"
+        );
+        assert_eq!(
+            engine.telemetry().seek_error_seq,
+            seek_before,
+            "failed LoadAndPlayTrack with seek_ms must NOT emit a spurious seek_error_seq"
+        );
 
         engine.send(EngineCommand::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4107,6 +4323,108 @@ mod tests {
                 "silent dropout detected at window {w_idx} (rms={rms:.4})"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_audio_clip_wav_zero_frames_leaves_no_corrupt_file() {
+        let dir =
+            std::env::temp_dir().join(format!("ferric_clip_zero_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("src_half_sec.wav");
+        let out = dir.join("out_zero.wav");
+        write_test_wav(&src, 48_000, 0.5);
+
+        let res = export_audio_clip_wav(&src, 5_000, 5_000, 48_000, 500, 0, false, &out);
+        assert!(res.is_err(), "seeking past EOF must return error");
+        assert!(
+            !out.exists(),
+            "zero-frame clip export must not leave behind a 44-byte corrupt WAV file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_audio_clip_wav_short_and_long_envelopes_are_valid() {
+        let dir = std::env::temp_dir().join(format!("ferric_clip_env_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src_short = dir.join("src_short.wav");
+        let src_long = dir.join("src_long.wav");
+        write_test_wav(&src_short, 48_000, 0.5); // 500 ms (< 1.26 s prebuffer)
+
+        // Write a 2.0 s 48 kHz WAV (> 1.26 s prebuffer) to exercise streaming path
+        {
+            let frames = 96_000usize;
+            let data_bytes = (frames * 4) as u32;
+            let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16_u32.to_le_bytes());
+            buf.extend_from_slice(&1_u16.to_le_bytes());
+            buf.extend_from_slice(&2_u16.to_le_bytes());
+            buf.extend_from_slice(&48_000_u32.to_le_bytes());
+            buf.extend_from_slice(&(48_000_u32 * 4).to_le_bytes());
+            buf.extend_from_slice(&4_u16.to_le_bytes());
+            buf.extend_from_slice(&16_u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&data_bytes.to_le_bytes());
+            for i in 0..frames {
+                let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0;
+                let s = (phase.sin() * 0.5 * 32_767.0).round() as i16;
+                buf.extend_from_slice(&s.to_le_bytes());
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            std::fs::write(&src_long, buf).expect("write 2s test wav");
+        }
+
+        let out_short = dir.join("out_short.wav");
+        let ms_short =
+            export_audio_clip_wav(&src_short, 0, 15_000, 48_000, 500, 0, false, &out_short)
+                .expect("export short clip");
+        assert!(
+            (480..=520).contains(&ms_short),
+            "unexpected short ms={ms_short}"
+        );
+        let raw_short = std::fs::read(&out_short).expect("read short wav");
+        assert_eq!(&raw_short[0..4], b"RIFF");
+        assert_eq!(&raw_short[8..12], b"WAVE");
+        let data_sz_short = u32::from_le_bytes(raw_short[40..44].try_into().unwrap()) as usize;
+        assert_eq!(data_sz_short + 44, raw_short.len());
+        // Midpoint of 500 ms clip must be unfaded (~0.5 amp -> RMS > 0.25)
+        let mid_start = 44 + (data_sz_short / 2).saturating_sub(256 * 4);
+        let mid_slice = &raw_short[mid_start..mid_start + 512 * 4];
+        let mut sq = 0.0_f64;
+        for ch in mid_slice.as_chunks::<4>().0 {
+            let l = i16::from_le_bytes([ch[0], ch[1]]) as f64 / 32_767.0;
+            sq += l * l;
+        }
+        let mid_rms = (sq / 512.0).sqrt();
+        assert!(
+            mid_rms > 0.25,
+            "short clip mid RMS degraded by double-fade: {mid_rms:.4}"
+        );
+
+        let out_long = dir.join("out_long.wav");
+        let ms_long =
+            export_audio_clip_wav(&src_long, 0, 5_000, 48_000, 2_000, 0, false, &out_long)
+                .expect("export long streaming clip");
+        assert_eq!(ms_long, 2_000);
+        let raw_long = std::fs::read(&out_long).expect("read long wav");
+        let riff_sz_long = u32::from_le_bytes(raw_long[4..8].try_into().unwrap()) as usize;
+        let data_sz_long = u32::from_le_bytes(raw_long[40..44].try_into().unwrap()) as usize;
+        assert_eq!(riff_sz_long + 8, raw_long.len());
+        assert_eq!(data_sz_long + 44, raw_long.len());
+        // First sample must be faded to 0 and last sample near 0
+        let first_l = i16::from_le_bytes([raw_long[44], raw_long[45]]);
+        let last_l =
+            i16::from_le_bytes([raw_long[raw_long.len() - 4], raw_long[raw_long.len() - 3]]);
+        assert_eq!(first_l, 0);
+        assert!(
+            last_l.abs() < 400,
+            "expected smooth fade-out tail, got {last_l}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

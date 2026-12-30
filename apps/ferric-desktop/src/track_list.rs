@@ -52,12 +52,12 @@ live_design! {
                         mix(0.34 + 0.08 * self.hover, 0.40 + 0.08 * self.hover, self.light_mode),
                         self.active
                     );
-                    let glass = self.ferric_lg_refract(
+                    return self.ferric_lg_refract_interactive(
                         12.0, 14.0, 5.2, 26.0, 4.2,
                         tint, ta, self.hover * 0.8 + self.active * 0.6,
-                        self.accent_col.xyz, self.active * 0.55, self.light_mode
+                        self.accent_col.xyz, self.active * 0.55, self.light_mode,
+                        self.hover, self.down
                     );
-                    return mix(glass, vec4(glass.xyz * 0.85, glass.w), self.down * 0.25);
                 }
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 let is_lg = smoothstep(1.4, 1.6, self.acrylic_on);

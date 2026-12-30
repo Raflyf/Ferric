@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,12 +20,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -238,21 +238,24 @@ fun ThemeStudioSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 8.dp),
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Text("Theme & Visual Studio", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
-            Text(
-                "100% compatible with Ferric Desktop v${BuildConfig.VERSION_NAME} .ferric-theme.json files.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = palette.textSecondary,
-            )
+            item(key = "ts_header") {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text("Theme & Visual Studio", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
+                    Text(
+                        "100% compatible with Ferric Desktop v${BuildConfig.VERSION_NAME} .ferric-theme.json files.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
+                    )
+                }
+            }
 
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            item(key = "ts_presets") {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(THEME_PRESETS, key = { it.name }) { preset ->
                     val selected = themeConfig?.name.equals(preset.name, ignoreCase = true)
                     Box(
@@ -290,9 +293,11 @@ fun ThemeStudioSheet(
                         }
                     }
                 }
+                }
             }
 
             // Custom Photo Background (live backdrop refracted through Liquid Glass across all tabs)
+            item(key = "ts_custom_bg") {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -348,6 +353,7 @@ fun ThemeStudioSheet(
                                 offsetY = draftBgOffsetY,
                                 isLight = palette.isLight,
                                 maxBlurDp = 18f,
+                                thumbnailMode = true,
                             )
                             Text(
                                 String.format(Locale.US, "%.2fx", draftBgScale),
@@ -522,9 +528,12 @@ fun ThemeStudioSheet(
                     )
                 }
             }
+            }
 
             if (themeConfig != null) {
                 // Seasonal Ambient Effects placed right below Theme Presets for immediate visibility & live preview
+                item(key = "ts_seasonal") {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 val seasonKey = remember { resolveSeasonalAmbientEffect(currentCalendarMonth1To12()) }
                 val activeAmbLabel = if (themeConfig.ambientEffect == "auto") {
                     "Auto · ${ambientEffectLabel(seasonKey)}"
@@ -648,7 +657,11 @@ fun ThemeStudioSheet(
                     },
                     valueRange = 0.4f..1.8f,
                 )
+                }
+                }
 
+                item(key = "ts_layout_font") {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text("Full Player Layout", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(PLAYER_LAYOUTS, key = { it.first }) { (key, label) ->
@@ -683,7 +696,11 @@ fun ThemeStudioSheet(
                 ThemeToggleRow("CoverShade Dynamic Glass Tint", themeConfig.adaptiveAcrylicTint) {
                     onUpdateTheme(themeConfig.copy(adaptiveAcrylicTint = it))
                 }
+                }
+                }
 
+                item(key = "ts_sliders_preview") {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -794,9 +811,13 @@ fun ThemeStudioSheet(
                         Text("Export JSON", color = palette.textPrimary)
                     }
                 }
+                }
+                }
             }
 
-            Spacer(Modifier.height(18.dp))
+            item(key = "ts_bottom_spacer") {
+                Spacer(Modifier.height(18.dp))
+            }
         }
     }
 }

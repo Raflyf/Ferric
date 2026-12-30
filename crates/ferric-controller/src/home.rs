@@ -990,8 +990,7 @@ impl FerricController {
             st.detail_gen = st.detail_gen.wrapping_add(1);
             let sp_tok = active_spotify_token(&st.accounts);
             let needs_fetch = found.cached_tracks.is_empty();
-            let is_spotify_fetch =
-                needs_fetch && found.spotify_playlist_id.is_some() && sp_tok.is_some();
+            let is_spotify_fetch = needs_fetch && found.spotify_playlist_id.is_some();
             let liked: HashSet<String> = if is_spotify_fetch {
                 st.db
                     .list_liked_tracks()
@@ -1028,22 +1027,37 @@ impl FerricController {
                 let mut share_url = None;
 
                 if tracks.is_empty() {
-                    if let (Some(pid), Some(tok)) = (
-                        station.spotify_playlist_id.as_deref(),
-                        spotify_token.as_deref(),
-                    ) {
+                    if let Some(pid) = station.spotify_playlist_id.as_deref() {
                         share_url = Some(format!("https://open.spotify.com/playlist/{pid}"));
-                        match fetch_spotify_playlist_by_id(tok, pid, &liked_ids) {
-                            Ok(bundle) if !bundle.tracks.is_empty() => {
-                                tracks = bundle.tracks;
+                        if let Some(tok) = spotify_token.as_deref() {
+                            match fetch_spotify_playlist_by_id(tok, pid, &liked_ids) {
+                                Ok(bundle) if !bundle.tracks.is_empty() => {
+                                    tracks = bundle.tracks;
+                                }
+                                Err(SpotifyWebSyncError::AuthExpired) => {
+                                    this.sink.on_spotify_auth_expired();
+                                }
+                                _ => {}
                             }
-                            Err(SpotifyWebSyncError::AuthExpired) => {
-                                this.sink.on_spotify_auth_expired();
-                                // Fall through to local/YTM radio expansion so tapping a station still opens cleanly.
-                            }
-                            _ => {
-                                // Algorithmic Spotify Radio playlists sometimes return empty via Pathfinder/REST;
-                                // seamlessly expand via seed/YTM radio below instead of erroring out.
+                        }
+                        if tracks.is_empty() {
+                            let pub_url = format!("https://open.spotify.com/playlist/{pid}");
+                            if let Ok((pl, mut pub_tracks)) = import_spotify_public_url(&pub_url)
+                                && !pub_tracks.is_empty()
+                            {
+                                for t in &mut pub_tracks {
+                                    if let Some(sid) = t.spotify_id.as_deref() {
+                                        t.id = format!("spotify:{sid}");
+                                        t.liked = liked_ids.contains(sid);
+                                    }
+                                }
+                                tracks = pub_tracks;
+                                if subtitle.trim().is_empty()
+                                    && !pl.description.trim().is_empty()
+                                    && !pl.description.starts_with("Imported ")
+                                {
+                                    subtitle = pl.description;
+                                }
                             }
                         }
                     }
@@ -1353,10 +1367,19 @@ impl FerricController {
                     let share_url = Some(format!("https://open.spotify.com/album/{aid}"));
                     let public_album = || {
                         import_spotify_public_url(&format!("https://open.spotify.com/album/{aid}"))
-                            .map(|(playlist, tracks)| {
+                            .map(|(mut playlist, tracks)| {
+                                let norm = normalize_public_tracks(tracks);
+                                let album_artists = norm
+                                    .first()
+                                    .map(|t| t.artist.trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                                playlist.description = match album_artists {
+                                    Some(a) => format!("Album · {a}"),
+                                    None => format!("Album · {} songs", norm.len()),
+                                };
                                 ferric_providers::oauth::SyncedPlaylistBundle {
                                     playlist,
-                                    tracks: normalize_public_tracks(tracks),
+                                    tracks: norm,
                                 }
                             })
                             .map_err(|e| e.to_string())

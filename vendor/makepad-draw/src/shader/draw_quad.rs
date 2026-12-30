@@ -11,11 +11,23 @@ use {
 
 thread_local! {
     static GLOBAL_GLASS_BACKDROP: RefCell<Option<(Texture, Vec2, Vec2)>> = const { RefCell::new(None) };
+    static GLOBAL_GLASS_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
 pub fn set_global_glass_backdrop(state: Option<(Texture, Vec2, Vec2)>) {
     GLOBAL_GLASS_BACKDROP.with(|cell| {
-        *cell.borrow_mut() = state;
+        let mut guard = cell.borrow_mut();
+        let changed = match (&*guard, &state) {
+            (None, None) => false,
+            (Some((a, ap, asz)), Some((b, bp, bsz))) => {
+                a.texture_id() != b.texture_id() || *ap != *bp || *asz != *bsz
+            }
+            _ => true,
+        };
+        if changed {
+            *guard = state;
+            GLOBAL_GLASS_GEN.with(|g| g.set(g.get().wrapping_add(1).max(1)));
+        }
     });
 }
 
@@ -80,6 +92,7 @@ live_design!{
 pub struct DrawQuad {
     #[rust] pub many_instances: Option<ManyInstances>,
     #[rust] pub lg_bound_tex_id: Option<TextureId>,
+    #[rust] pub lg_bound_gen: u64,
     #[live] pub geometry: GeometryQuad2D,
     #[deref] pub draw_vars: DrawVars,
     #[calc] pub rect_pos: Vec2,
@@ -102,6 +115,10 @@ impl LiveHook for DrawQuad{
 impl DrawQuad {
     #[inline]
     fn sync_global_glass_backdrop(&mut self) {
+        let cur_gen = GLOBAL_GLASS_GEN.with(|g| g.get());
+        if self.lg_bound_gen == cur_gen {
+            return;
+        }
         let is_slot0_ours = self.lg_bound_tex_id.is_some()
             && self
                 .draw_vars
@@ -121,8 +138,10 @@ impl DrawQuad {
                     self.lg_stage_rect = Vec4::default();
                 }
             });
+            self.lg_bound_gen = cur_gen;
         } else {
             self.lg_bound_tex_id = None;
+            self.lg_bound_gen = cur_gen;
         }
     }
 

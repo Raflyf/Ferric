@@ -4,6 +4,23 @@ All notable changes to Ferric are documented in this file.
 
 ---
 
+## v0.1.7 (2026-12-30)
+
+Unified Windows Desktop, Android, and Supabase reliability release fixing `Low` quality playback and live Android quality switching, hardening Android 9/10 `DT_ANDROID_RELR` loading and 60 FPS backdrop rendering, upgrading Social presence and Spotify/YTM playlist sync, and refining Liquid Glass and equalizer visuals.
+
+### Highlights
+
+- **Audio Quality & Reliable Playback (Desktop & Android):** Filtered unsupported HE-AAC streams (`itag 139`, `mp4a.40.5`) so `Low` selects playable Opus (`250`/`249`) with `AAC-LC` fallback and `esds` cache self-healing, merged `seek_ms` atomically into `LoadAndPlayTrack` with split load/seek errors (no spurious `Seek failed` toasts), and added immediate live reload + bitrate badge + tap-to-EQ on Android quality changes.
+- **Social Presence, Playlist Sync & Supabase Hardening:** Added silent live Social presence updates and Facebook-hosted Spotify avatar allowlisting, tightened Spotify/YTM playlist order alignment, duplicate-save detection, and track matching, and deployed additive Supabase migrations (`idx_ferric_presence_updated_at` and atomic `ferric_retire_guest_social_account` RPC).
+- **Liquid Glass, Equalizer & Android Motion:** Isolated Full Player and Recap glass backdrops on Desktop so popups never bleed through to Home, fixed cover equalizer freezing on pause across mini-player/queue/Home/TrackList, removed the center equalizer overlay from Recap hero & Top Artist covers, and added directional transitions to Android Library tabs and Search `Online / Device` switching.
+
+### Key Fixes & Performance
+
+- **Android 9/10 Compatibility & High-Res Wallpapers:** Switched release `.so` relocations to `DT_ANDROID_RELR` (`-Wl,--use-android-relr-tags`) with an automatic `llvm-readelf` gate, and isolated Coil `memoryCacheKey` tiers so custom wallpapers always decode at full resolution.
+- **GPU/Memory Efficiency:** Eliminated Android's ~9×/sec `ImageReader-1220x2712` backdrop readback loop and Desktop's `LIQUID_GLASS_OCCLUDERS` leak, keeping playback smooth at steady 60+ FPS with minimal jank and lower memory usage.
+
+---
+
 ## v0.1.6 (2026-12-30)
 
 Unified Windows Desktop and Android polish, social, streak, and stability release making Crystal Liquid Glass the default first-run experience, introducing 6-tier interactive Streak Flames, upgrading Ferric Social presence and Spotify friend discovery, hardening cloud playlist sync, and tightening CPU, RAM, and GPU efficiency across both platforms.

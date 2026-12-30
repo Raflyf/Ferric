@@ -511,7 +511,7 @@ fun HomeScreen(
                             )
                             IconButton(
                                 onClick = onRefresh,
-                                modifier = Modifier.size(32.dp),
+                                modifier = Modifier.size(32.dp).ferricPressableScale(0.90f),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Refresh,
@@ -523,6 +523,7 @@ fun HomeScreen(
                         }
                         Box(
                             modifier = Modifier
+                                .ferricPressableScale(0.94f)
                                 .ferricGlassSurface(
                                     palette = palette,
                                     cornerRadius = 999.dp,

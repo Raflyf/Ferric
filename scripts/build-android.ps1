@@ -100,7 +100,16 @@ try {
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
     $rustFlags = @(
         '-C', 'link-arg=-Wl,-z,max-page-size=16384',
-        '-C', 'link-arg=-Wl,--icf=safe',
+        '-C', 'link-arg=-Wl,--icf=safe'
+    )
+    if (-not $FastDev) {
+        $rustFlags += @(
+            '-C', 'force-unwind-tables=no',
+            '-C', 'link-arg=-Wl,--pack-dyn-relocs=android+relr',
+            '-C', 'link-arg=-Wl,--use-android-relr-tags'
+        )
+    }
+    $rustFlags += @(
         "--remap-path-prefix=${freeDrive}\=/s",
         "--remap-path-prefix=${freeDrive}/=/s",
         "--remap-path-prefix=$ws=/s",
@@ -161,8 +170,18 @@ try {
                 throw "Could not parse alignment from LOAD line in $soFile`: $line"
             }
         }
+        $dynOut = & $llvmReadelf -d $soFile
+        if ($LASTEXITCODE -ne 0) {
+            throw "llvm-readelf -d failed on $soFile (exit $LASTEXITCODE)."
+        }
+        $stdRelrLines = @($dynOut | Where-Object { $_ -match '\(\s*RELR(?:SZ|ENT)?\s*\)' })
+        if ($stdRelrLines.Count -gt 0) {
+            throw "ELF dynamic table in $soFile uses standard DT_RELR tags which crash Android 9/10 (API 28-29); ensure -Wl,--use-android-relr-tags is passed: $($stdRelrLines[0])"
+        }
+        $hasAndroidRelr = @($dynOut | Where-Object { $_ -match '\(ANDROID_RELR\)' }).Count -gt 0
+        $relrNote = if ($hasAndroidRelr) { ', ANDROID_RELR ok' } else { '' }
         $sizeMb = [Math]::Round((Get-Item -LiteralPath $soFile).Length / 1MB, 2)
-        Write-Host "  OK $abi64/libferric_mobile_ffi.so ($sizeMb MB, $($loadLines.Count) LOAD segments >= 16 KB aligned)"
+        Write-Host "  OK $abi64/libferric_mobile_ffi.so ($sizeMb MB, $($loadLines.Count) LOAD segments >= 16 KB aligned$relrNote)"
     }
 
     Write-Host '[3/5] Generating UniFFI Kotlin bindings from host ferric-mobile-ffi'

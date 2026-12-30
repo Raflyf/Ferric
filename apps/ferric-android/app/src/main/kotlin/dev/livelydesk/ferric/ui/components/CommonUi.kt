@@ -192,12 +192,14 @@ fun ArtworkThumb(
     cornerRadius: Dp = 10.dp,
     isActive: Boolean = false,
     modifier: Modifier = Modifier,
+    decodeMaxPx: Int? = null,
 ) {
     val palette = LocalFerricPalette.current
     val context = LocalContext.current
     val density = LocalDensity.current
-    val targetPx = remember(size, density.density) {
-        with(density) { size.roundToPx().coerceIn(48, 860) }
+    val targetPx = remember(size, density.density, decodeMaxPx) {
+        val raw = with(density) { size.roundToPx().coerceIn(48, 860) }
+        if (decodeMaxPx != null) raw.coerceAtMost(decodeMaxPx.coerceIn(48, 860)) else raw
     }
     Box(
         modifier = modifier

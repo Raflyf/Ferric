@@ -1,6 +1,7 @@
 package dev.livelydesk.ferric.ui.screens
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -46,8 +47,11 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -55,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,6 +70,7 @@ import dev.livelydesk.ferric.ui.components.TrackRow
 import dev.livelydesk.ferric.ui.components.sourceBadgeLabel
 import dev.livelydesk.ferric.ui.theme.FerricEaseOut
 import dev.livelydesk.ferric.ui.theme.FerricModalBottomSheet
+import dev.livelydesk.ferric.ui.theme.FerricPageEasing
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
 import dev.livelydesk.ferric.ui.theme.ferricPressableScale
@@ -109,6 +115,30 @@ fun LibraryScreen(
     var activeTab by rememberSaveable { mutableStateOf(LibraryTab.ALL) }
     var gridView by rememberSaveable { mutableStateOf(false) }
     var showCreateMenu by rememberSaveable { mutableStateOf(false) }
+    var tabTransitionDir by remember { mutableFloatStateOf(1f) }
+    var lastAnimatedTab by remember { mutableStateOf(activeTab) }
+    val tabContentAnim = remember { Animatable(1f) }
+
+    LaunchedEffect(activeTab) {
+        if (activeTab != lastAnimatedTab) {
+            lastAnimatedTab = activeTab
+            if (listState.firstVisibleItemIndex > 1) {
+                listState.scrollToItem(0)
+            }
+            tabContentAnim.snapTo(0f)
+            tabContentAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 280, easing = FerricPageEasing),
+            )
+        }
+    }
+
+    val tabContentAnimMod = Modifier.graphicsLayer {
+        val p = tabContentAnim.value
+        alpha = (p * 1.18f).coerceIn(0f, 1f)
+        translationX = (1f - p) * tabTransitionDir * 28.dp.toPx()
+        translationY = (1f - p) * 5.dp.toPx()
+    }
 
     val sortLabel = when (state.playlistSort) {
         FfiPlaylistSort.NEWEST -> "Newest"
@@ -195,7 +225,12 @@ fun LibraryScreen(
                     Column(
                         modifier = Modifier
                             .ferricPressableScale(0.94f)
-                            .clickable { activeTab = tab }
+                            .clickable {
+                                if (tab != activeTab) {
+                                    tabTransitionDir = if (tab.ordinal > activeTab.ordinal) 1f else -1f
+                                    activeTab = tab
+                                }
+                            }
                             .padding(vertical = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
@@ -226,9 +261,11 @@ fun LibraryScreen(
                         text = "Collections",
                         style = MaterialTheme.typography.labelLarge,
                         color = palette.textSecondary,
+                        modifier = tabContentAnimMod,
                     )
                 }
                 item(key = "col_liked") {
+                    Box(modifier = tabContentAnimMod) {
                     CollectionRowItem(
                         title = "Liked Songs",
                         subtitle = "${state.likedTracks.size} songs across all accounts",
@@ -236,8 +273,10 @@ fun LibraryScreen(
                         gradient = listOf(Color(0xFF8C3B5C), Color(0xFF42224A)),
                         onClick = onOpenLikedDetail,
                     )
+                    }
                 }
                 item(key = "col_offline") {
+                    Box(modifier = tabContentAnimMod) {
                     CollectionRowItem(
                         title = "Downloaded",
                         subtitle = "${state.offlineTracks.size} tracks ready offline",
@@ -251,8 +290,10 @@ fun LibraryScreen(
                             )
                         },
                     )
+                    }
                 }
                 item(key = "col_device") {
+                    Box(modifier = tabContentAnimMod) {
                     CollectionRowItem(
                         title = "On This Device",
                         subtitle = if (state.localTracks.isNotEmpty()) {
@@ -274,8 +315,10 @@ fun LibraryScreen(
                             }
                         },
                     )
+                    }
                 }
                 item(key = "col_recents") {
+                    Box(modifier = tabContentAnimMod) {
                     CollectionRowItem(
                         title = "Recently Played",
                         subtitle = "${state.recentTracks.size} songs in your recent history",
@@ -289,6 +332,7 @@ fun LibraryScreen(
                             )
                         },
                     )
+                    }
                 }
 
                 // Playlists section right below Collections
@@ -296,6 +340,7 @@ fun LibraryScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(tabContentAnimMod)
                             .padding(top = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -307,6 +352,7 @@ fun LibraryScreen(
                         )
                         Box(
                             modifier = Modifier
+                                .ferricPressableScale(0.94f)
                                 .ferricGlassSurface(palette = palette, cornerRadius = 999.dp, fallbackColor = pillBg)
                                 .clickable(onClick = onCyclePlaylistSort),
                         ) {
@@ -337,13 +383,13 @@ fun LibraryScreen(
                             text = "No playlists yet. Tap + to create or import one, or connect Spotify / YouTube Music in You.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.textSecondary,
-                            modifier = Modifier.padding(vertical = 8.dp),
+                            modifier = tabContentAnimMod.padding(vertical = 8.dp),
                         )
                     }
                 } else if (gridView) {
                     itemsIndexed(state.playlists.chunked(2), key = { idx, pair -> "all_plg_${idx}_${pair.first().id}" }) { _, pair ->
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().then(tabContentAnimMod),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             pair.forEach { pl ->
@@ -360,12 +406,14 @@ fun LibraryScreen(
                     }
                 } else {
                     itemsIndexed(state.playlists, key = { idx, pl -> "all_pl_${idx}_${pl.id}" }) { _, pl ->
+                        Box(modifier = tabContentAnimMod) {
                         BorderlessPlaylistRow(
                             name = pl.name,
                             subtitle = "${sourceBadgeLabel(pl.source)} · ${pl.trackCount} songs",
                             thumbnailUrl = pl.thumbnailUrl,
                             onClick = { onOpenPlaylist(pl.id) },
                         )
+                        }
                     }
                 }
             }
@@ -373,7 +421,7 @@ fun LibraryScreen(
             LibraryTab.PLAYLISTS -> {
                 item(key = "pl_filters") {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().then(tabContentAnimMod),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -393,7 +441,7 @@ fun LibraryScreen(
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
                                         color = if (palette.isLight) palette.textPrimary else Color.White,
-                                        modifier = Modifier.clickable { onSetPlaylistFilter(src) },
+                                        modifier = Modifier.ferricPressableScale(0.94f).clickable { onSetPlaylistFilter(src) },
                                     ) {
                                         Text(
                                             text = label,
@@ -405,6 +453,7 @@ fun LibraryScreen(
                                 } else {
                                     Box(
                                         modifier = Modifier
+                                            .ferricPressableScale(0.94f)
                                             .ferricGlassSurface(palette = palette, cornerRadius = 999.dp, fallbackColor = pillBg)
                                             .clickable { onSetPlaylistFilter(src) },
                                     ) {
@@ -421,6 +470,7 @@ fun LibraryScreen(
                         Spacer(Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
+                                .ferricPressableScale(0.94f)
                                 .ferricGlassSurface(palette = palette, cornerRadius = 999.dp, fallbackColor = pillBg)
                                 .clickable(onClick = onCyclePlaylistSort),
                         ) {
@@ -439,13 +489,13 @@ fun LibraryScreen(
                         Text(
                             text = "No playlists match this filter.",
                             color = palette.textSecondary,
-                            modifier = Modifier.padding(vertical = 12.dp),
+                            modifier = tabContentAnimMod.padding(vertical = 12.dp),
                         )
                     }
                 } else if (gridView) {
                     itemsIndexed(state.playlists.chunked(2), key = { idx, pair -> "plg_${idx}_${pair.first().id}" }) { _, pair ->
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().then(tabContentAnimMod),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             pair.forEach { pl ->
@@ -462,12 +512,14 @@ fun LibraryScreen(
                     }
                 } else {
                     itemsIndexed(state.playlists, key = { idx, pl -> "pl_${idx}_${pl.id}" }) { _, pl ->
+                        Box(modifier = tabContentAnimMod) {
                         BorderlessPlaylistRow(
                             name = pl.name,
                             subtitle = "${sourceBadgeLabel(pl.source)} · ${pl.trackCount} songs",
                             thumbnailUrl = pl.thumbnailUrl,
                             onClick = { onOpenPlaylist(pl.id) },
                         )
+                        }
                     }
                 }
             }
@@ -475,10 +527,11 @@ fun LibraryScreen(
             LibraryTab.SONGS -> {
                 if (state.tracks.isEmpty()) {
                     item(key = "songs_empty") {
-                        Text("No songs in your library yet.", color = palette.textSecondary)
+                        Text("No songs in your library yet.", color = palette.textSecondary, modifier = tabContentAnimMod)
                     }
                 } else {
                     itemsIndexed(state.tracks, key = { idx, t -> "song_${idx}_${t.id}" }) { idx, track ->
+                        Box(modifier = tabContentAnimMod) {
                         TrackRow(
                             track = track,
                             isActive = state.currentTrack?.id == track.id,
@@ -494,6 +547,7 @@ fun LibraryScreen(
                             onDownloadOffline = { onDownloadOffline(track) },
                             onDeleteOffline = { onDeleteOffline(track.id) },
                         )
+                        }
                     }
                 }
             }
@@ -501,7 +555,7 @@ fun LibraryScreen(
             LibraryTab.ALBUMS -> {
                 if (state.albums.isEmpty()) {
                     item(key = "albums_empty") {
-                        Text("No albums indexed yet.", color = palette.textSecondary)
+                        Text("No albums indexed yet.", color = palette.textSecondary, modifier = tabContentAnimMod)
                     }
                 } else if (gridView) {
                     itemsIndexed(
@@ -509,7 +563,7 @@ fun LibraryScreen(
                         key = { idx, pair -> "albg_${idx}_${pair.first().name}_${pair.first().artist}" },
                     ) { _, pair ->
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().then(tabContentAnimMod),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             pair.forEach { alb ->
@@ -526,12 +580,14 @@ fun LibraryScreen(
                     }
                 } else {
                     itemsIndexed(state.albums, key = { idx, a -> "alb_${idx}_${a.name}_${a.artist}" }) { _, alb ->
+                        Box(modifier = tabContentAnimMod) {
                         BorderlessPlaylistRow(
                             name = alb.name,
                             subtitle = "${alb.artist} · ${alb.trackCount} tracks",
                             thumbnailUrl = alb.thumbnailUrl,
                             onClick = { onOpenAlbum(alb.name, alb.artist) },
                         )
+                        }
                     }
                 }
             }
@@ -539,13 +595,14 @@ fun LibraryScreen(
             LibraryTab.ARTISTS -> {
                 if (state.artists.isEmpty()) {
                     item(key = "artists_empty") {
-                        Text("No artists indexed yet.", color = palette.textSecondary)
+                        Text("No artists indexed yet.", color = palette.textSecondary, modifier = tabContentAnimMod)
                     }
                 } else {
                     itemsIndexed(state.artists, key = { idx, a -> "art_${idx}_${a.name}" }) { _, art ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .then(tabContentAnimMod)
                                 .ferricGlassSurface(palette = palette, cornerRadius = 18.dp, fallbackColor = palette.surface)
                                 .ferricPressableScale(0.97f)
                                 .clickable { onOpenArtist(art.name) }

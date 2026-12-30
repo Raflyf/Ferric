@@ -819,6 +819,7 @@ pub trait FfiEventSink: Send + Sync {
     fn on_now_playing_changed(&self, track: Option<FfiTrack>);
     fn on_queue_changed(&self, up_next: Vec<FfiTrack>);
     fn on_library_changed(&self);
+    fn on_playlist_migrated(&self, old_id: String, new_id: String);
     fn on_home_updated(&self, home: FfiHomeState);
     fn on_search_results(&self, results: FfiSearchResults);
     fn on_detail_loaded(&self, detail: FfiCollectionDetail);
@@ -907,6 +908,10 @@ impl ControllerEventSink for EventSinkBridge {
 
     fn on_library_changed(&self) {
         self.0.on_library_changed();
+    }
+
+    fn on_playlist_migrated(&self, old_id: String, new_id: String) {
+        self.0.on_playlist_migrated(old_id, new_id);
     }
 
     fn on_home_updated(&self, home: HomeSnapshot) {
@@ -1460,6 +1465,18 @@ impl FerricMobileCore {
             .controller
             .save_tracks_as_playlist(name, description, thumbnail_url, converted)?
             .into())
+    }
+
+    pub fn find_matching_saved_playlist(
+        &self,
+        name: String,
+        tracks: Vec<FfiTrack>,
+    ) -> Result<Option<FfiPlaylist>, FfiError> {
+        let converted: Vec<Track> = tracks.into_iter().map(Into::into).collect();
+        Ok(self
+            .controller
+            .find_matching_saved_playlist(&name, &converted)?
+            .map(Into::into))
     }
 
     pub fn rename_playlist(&self, playlist_id: String, new_name: String) -> Result<(), FfiError> {

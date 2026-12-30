@@ -203,6 +203,8 @@ pub struct CloudSyncReport {
     #[serde(default)]
     pub rate_limited_skipped: usize,
     #[serde(default)]
+    pub playlists_list_complete: bool,
+    #[serde(default)]
     pub active_playlist_ids: Vec<String>,
 }
 
@@ -1363,6 +1365,7 @@ pub fn sync_spotify_catalog_with_snapshots(
         playlists,
         etag_skipped,
         rate_limited_skipped,
+        playlists_list_complete: rate_limited_skipped == 0,
         active_playlist_ids,
     })
 }
@@ -1891,6 +1894,7 @@ pub fn sync_youtube_catalog(
         playlists,
         etag_skipped,
         rate_limited_skipped: 0,
+        playlists_list_complete: true,
         active_playlist_ids,
     })
 }

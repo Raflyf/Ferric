@@ -822,13 +822,23 @@ fun FullPlayerScreen(
                         } else {
                             buildString {
                                 val c = track?.codec.orEmpty()
-                                if (c.isNotBlank()) append(c)
+                                if (c.isNotBlank()) {
+                                    append(c)
+                                    val bd = track?.bitDepth?.toInt() ?: 0
+                                    val br = track?.bitrateKbps?.toInt() ?: 0
+                                    if (bd >= 24) {
+                                        append(" ${bd}b")
+                                    } else if (br > 0) {
+                                        append(" ${br}k")
+                                    }
+                                }
                                 if (state.outputRate > 0) {
                                     if (isNotEmpty()) append(" · ")
                                     append(String.format(Locale.US, "%.1f kHz", state.outputRate / 1000.0))
                                 }
                             }
                         },
+                        onCodecClick = if (activeRemote != null) onOpenConnect else onOpenEqualizer,
                         accent = palette.accent,
                         onCanvasPrimary = if (isStandardLayout) palette.accent else onCanvasPrimary,
                         onCanvasSecondary = onCanvasSecondary,
@@ -1126,6 +1136,7 @@ private fun PlayerSeekSection(
     remoteDurationMs: Long?,
     fallbackDurationMs: Long,
     codecLabel: String,
+    onCodecClick: () -> Unit,
     accent: Color,
     onCanvasPrimary: Color,
     onCanvasSecondary: Color,
@@ -1195,6 +1206,9 @@ private fun PlayerSeekSection(
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = accent.copy(alpha = 0.16f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onCodecClick),
                 ) {
                     Text(
                         text = codecLabel,

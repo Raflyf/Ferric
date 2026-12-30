@@ -333,6 +333,7 @@ fun LegacyStaticBackdropBlurEffect(
                     backdrop.legacyBlurredBitmap = blurred
                     backdrop.legacyBlurredVersion = targetVersion
                     backdrop.staticShaderRevision++
+                    backdrop.staticShaderReadyTick.value = backdrop.staticShaderRevision
                     backdrop.notifyObservers(scheduleDeferred = true)
                 }
             } catch (e: CancellationException) {
@@ -357,7 +358,7 @@ fun StaticLiquidGlassShaderEffect(
     backdrop: FerricBackdropState?,
     enabled: Boolean = true,
     paused: Boolean = false,
-    debounceMs: Long = 55L,
+    debounceMs: Long = 120L,
     blurRadius: Int = 2,
     saturation: Float = 1.56f,
     maxDim: Int = 1080,
@@ -436,6 +437,12 @@ fun StaticLiquidGlassShaderEffect(
             val targetSize = backdrop.contentSize
             try {
                 val preLayer = backdrop.preBlurredLayer
+                if (preLayer != null && !backdrop.isPreBlurred) {
+                    // `releaseCaches()` cleared the hardware pre-blur layer while backgrounded;
+                    // trigger a fresh 1:1 GPU pre-blur capture instead of falling back to CPU blur.
+                    backdrop.requestRefresh()
+                    continue
+                }
                 val hwPreBlurred = backdrop.isPreBlurred && preLayer != null
                 val sourceLayer = if (hwPreBlurred) preLayer else backdrop.graphicsLayer
                 val captured = sourceLayer.toImageBitmap()
@@ -477,6 +484,7 @@ fun StaticLiquidGlassShaderEffect(
                     backdrop.staticBlurredShader = shader
                     backdrop.staticShaderVersion = targetVersion
                     backdrop.staticShaderRevision++
+                    backdrop.staticShaderReadyTick.value = backdrop.staticShaderRevision
                     backdrop.notifyObservers(scheduleDeferred = true)
                 }
             } catch (e: CancellationException) {

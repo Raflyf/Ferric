@@ -17,8 +17,8 @@ use ferric_audio::engine::{AudioEngine, EngineCommand, TelemetrySnapshot};
 use ferric_core::db::LibraryDb;
 use ferric_core::eq::EqConfig;
 use ferric_core::models::{
-    AccountSettings, ListeningStatsSummary, PlaybackDspSettings, Playlist, RepeatMode,
-    SessionResumeState, Track, TrackSource, qualifies_as_play,
+    AccountSettings, AudioQuality, ListeningStatsSummary, PlaybackDspSettings, Playlist,
+    RepeatMode, SessionResumeState, Track, TrackSource, qualifies_as_play,
 };
 use ferric_core::queue::PlayQueue;
 use ferric_core::recap::AnnualRecap;
@@ -151,6 +151,12 @@ struct ControllerState {
     last_tick_at: Option<Instant>,
     connect_sync_ticks: u8,
     active_offline_downloads: HashSet<String>,
+    pending_spotify_push_ids: Vec<String>,
+    pending_spotify_unfollow_ids: Vec<String>,
+    pending_spotify_retry_counts: HashMap<String, u8>,
+    in_flight_playlist_pushes: HashSet<String>,
+    recently_deleted_spotify_pl_ids: HashMap<String, Instant>,
+    recently_created_spotify_pl_ids: HashMap<String, Instant>,
     device_tag: String,
     last_history_sync_at: HashMap<String, Instant>,
     history_sync_pages: HashMap<String, u32>,
@@ -275,7 +281,7 @@ fn is_playable_local_path(path: &std::path::Path) -> bool {
     path.is_file()
 }
 
-fn is_playable_track_path(track: &Track, path: &std::path::Path) -> bool {
+fn is_playable_track_path(track: &Track, path: &std::path::Path, quality: AudioQuality) -> bool {
     if !is_playable_local_path(path) {
         return false;
     }
@@ -291,9 +297,10 @@ fn is_playable_track_path(track: &Track, path: &std::path::Path) -> bool {
     else {
         return false;
     };
+    let expected_stem = format!("{vid}_{}", quality.cache_suffix());
     path.file_stem()
         .and_then(|s| s.to_str())
-        .is_some_and(|stem| stem.starts_with(&format!("{vid}_")))
+        .is_some_and(|stem| stem == expected_stem)
 }
 
 fn same_album_consecutive(current: &Track, next: &Track) -> bool {
@@ -403,6 +410,12 @@ impl FerricController {
                 last_tick_at: None,
                 connect_sync_ticks: 0,
                 active_offline_downloads: HashSet::new(),
+                pending_spotify_push_ids: Vec::new(),
+                pending_spotify_unfollow_ids: Vec::new(),
+                pending_spotify_retry_counts: HashMap::new(),
+                in_flight_playlist_pushes: HashSet::new(),
+                recently_deleted_spotify_pl_ids: HashMap::new(),
+                recently_created_spotify_pl_ids: HashMap::new(),
                 device_tag,
                 last_history_sync_at: HashMap::new(),
                 history_sync_pages: HashMap::new(),
@@ -554,7 +567,7 @@ impl FerricController {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .and_then(AudioEngine::last_error)
+            .and_then(|a| a.last_load_error().or_else(|| a.last_error()))
     }
 
     /// Enable or disable real-time 8-band spectrum computation in the audio engine.
@@ -690,11 +703,15 @@ impl FerricController {
         "guest".to_string()
     }
 
-    pub(crate) fn is_track_locally_available(db: &LibraryDb, track: &Track) -> bool {
+    pub(crate) fn is_track_locally_available(
+        db: &LibraryDb,
+        track: &Track,
+        quality: AudioQuality,
+    ) -> bool {
         track
             .path
             .as_ref()
-            .is_some_and(|p| is_playable_track_path(track, p))
+            .is_some_and(|p| is_playable_track_path(track, p, quality))
             || db
                 .get_offline_download(&track.id)
                 .ok()
@@ -909,12 +926,8 @@ impl FerricController {
                     path,
                     replay_gain_db: track.replay_gain_db,
                     fallback_duration_ms: track.duration_ms,
+                    seek_ms: immediate_seek.unwrap_or(0),
                 });
-                if let Some(ms) = immediate_seek
-                    && ms > 0
-                {
-                    self.send_audio(EngineCommand::SeekMs(ms));
-                }
             }
             self.queue_upcoming_deck_b();
             self.prefetch_upcoming_online_track();
@@ -952,7 +965,7 @@ impl FerricController {
     }
 
     fn resolve_immediate_path(&self, track: &Track) -> Option<PathBuf> {
-        {
+        let quality = {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Ok(Some(dl)) = st.db.get_offline_download(&track.id) {
                 let p = PathBuf::from(dl.local_path);
@@ -960,11 +973,12 @@ impl FerricController {
                     return Some(p);
                 }
             }
-        }
+            st.dsp.audio_quality
+        };
         track
             .path
             .as_ref()
-            .filter(|p| is_playable_track_path(track, p))
+            .filter(|p| is_playable_track_path(track, p, quality))
             .cloned()
     }
 
@@ -1189,7 +1203,10 @@ impl FerricController {
                         None
                     };
                     let paused = st.paused_while_resolving;
-                    let cur_updated = if current && duration_ms > 0 && track.duration_ms == 0 {
+                    let meta_changed = track.codec != codec
+                        || (bitrate_kbps > 0 && track.bitrate_kbps != bitrate_kbps)
+                        || (duration_ms > 0 && track.duration_ms == 0);
+                    let cur_updated = if current && meta_changed {
                         st.queue.current().cloned()
                     } else {
                         None
@@ -1217,12 +1234,8 @@ impl FerricController {
                             path,
                             replay_gain_db: effective_rg,
                             fallback_duration_ms: fallback_dur,
+                            seek_ms: pending_seek.unwrap_or(0),
                         });
-                        if let Some(ms) = pending_seek
-                            && ms > 0
-                        {
-                            self.send_audio(EngineCommand::SeekMs(ms));
-                        }
                     }
                     self.queue_upcoming_deck_b();
                     self.prefetch_upcoming_online_track();
@@ -1292,7 +1305,7 @@ impl FerricController {
                 let has_local = next
                     .path
                     .as_ref()
-                    .is_some_and(|p| is_playable_track_path(next, p));
+                    .is_some_and(|p| is_playable_track_path(next, p, st.dsp.audio_quality));
                 !has_offline && !has_local
             });
             let Some(track) = needs_fetch else {
@@ -1361,7 +1374,7 @@ impl FerricController {
                         .or_else(|| {
                             next.path
                                 .clone()
-                                .filter(|p| is_playable_track_path(&next, p))
+                                .filter(|p| is_playable_track_path(&next, p, st.dsp.audio_quality))
                         })?;
                     let same_album = cur.is_some_and(|c| same_album_consecutive(c, &next));
                     Some((path, same_album, next.replay_gain_db, next.duration_ms))
@@ -2063,7 +2076,8 @@ impl FerricController {
             let cur = st.queue.current().cloned();
             if let Some(t) = cur {
                 let pending_online = st.resolving_online_gen == Some(st.resolve_gen)
-                    || (st.awaiting_local_load && !Self::is_track_locally_available(&st.db, &t));
+                    || (st.awaiting_local_load
+                        && !Self::is_track_locally_available(&st.db, &t, st.dsp.audio_quality));
                 st.pending_handoff_seek_ms = if pending_online { Some(pos_ms) } else { None };
                 (true, pending_online)
             } else {
@@ -2286,26 +2300,74 @@ impl FerricController {
 
     pub fn set_dsp(self: &Arc<Self>, dsp: PlaybackDspSettings) -> ControllerResult<()> {
         let sanitized = dsp.sanitized();
-        let quality_changed = {
+        let new_quality = sanitized.audio_quality;
+        let controlling_remote = self.is_controlling_remote();
+        let audio_started = self.is_audio_started();
+        let tel_snap = self.telemetry();
+        let (quality_changed, reload_target) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let changed = st.dsp.audio_quality != sanitized.audio_quality;
+            let changed = st.dsp.audio_quality != new_quality;
             st.db.save_playback_dsp(&sanitized)?;
             st.dsp = sanitized.clone();
+            let mut reload: Option<(Track, u64)> = None;
             if changed {
                 st.prefetch_gen = st.prefetch_gen.wrapping_add(1);
                 let cache_root = self.cfg.cache_dir.join("stream_cache");
                 st.queue
                     .clear_cached_stream_paths(|p| p.starts_with(&cache_root));
+                if !controlling_remote
+                    && (audio_started || st.resolving_online_gen == Some(st.resolve_gen))
+                    && let Some(mut cur) = st.queue.current().cloned()
+                    && matches!(cur.source, TrackSource::YouTubeMusic | TrackSource::Spotify)
+                {
+                    let has_offline = st
+                        .db
+                        .get_offline_download(&cur.id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|dl| is_playable_local_path(&PathBuf::from(dl.local_path)));
+                    let is_stream_sourced = cur
+                        .path
+                        .as_deref()
+                        .is_none_or(is_ephemeral_stream_cache_path);
+                    if !has_offline && is_stream_sourced {
+                        cur.path = None;
+                        let was_resolving = st.resolving_online_gen == Some(st.resolve_gen);
+                        let was_playing = if was_resolving {
+                            !st.paused_while_resolving
+                        } else {
+                            tel_snap.is_playing
+                        };
+                        let pos_ms = if was_resolving {
+                            st.pending_handoff_seek_ms.unwrap_or(tel_snap.position_ms)
+                        } else {
+                            tel_snap.position_ms
+                        };
+                        st.resolve_gen = st.resolve_gen.wrapping_add(1);
+                        st.awaiting_local_load = true;
+                        st.paused_while_resolving = !was_playing;
+                        st.pending_handoff_seek_ms = if pos_ms > 0 { Some(pos_ms) } else { None };
+                        st.last_finished_seq = tel_snap.track_finished_seq;
+                        st.last_load_ok_seq = tel_snap.load_ok_seq;
+                        st.last_load_error_seq = tel_snap.load_error_seq;
+                        reload = Some((cur, st.resolve_gen));
+                    }
+                }
             }
-            changed
+            (changed, reload)
         };
         self.send_audio(EngineCommand::SetDspSettings(sanitized));
         if quality_changed {
             self.send_audio(EngineCommand::QueueNext(None));
-            if !self.is_controlling_remote() && self.is_audio_started() {
+            if let Some((track, gen_id)) = reload_target {
+                let _ = self.dispatch_track_playback(&track, gen_id);
+                self.wake_monitor();
+            } else if !controlling_remote && audio_started {
                 self.queue_upcoming_deck_b();
                 self.prefetch_upcoming_online_track();
             }
+            self.sink
+                .on_toast(format!("Audio quality: {}", new_quality.label()));
         }
         Ok(())
     }
@@ -4067,5 +4129,69 @@ mod tests {
         );
         controller2.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_playable_track_path_enforces_selected_audio_quality_suffix() {
+        let dir = std::env::temp_dir().join(format!("ferric_q_path_{}", std::process::id()));
+        let cache = dir.join("stream_cache");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&cache).expect("mkdir stream_cache");
+
+        let high_path = cache.join("BI9HQCzpDgQ_high.webm");
+        let low_path = cache.join("BI9HQCzpDgQ_low.webm");
+        let local_path = dir.join("offline_song.flac");
+        std::fs::write(&high_path, b"dummy").expect("write high");
+        std::fs::write(&low_path, b"dummy").expect("write low");
+        std::fs::write(&local_path, b"dummy").expect("write local");
+
+        let track = Track {
+            id: "yt:video:BI9HQCzpDgQ".to_string(),
+            title: "Sunflower".to_string(),
+            artist: "Post Malone".to_string(),
+            album: "Spider-Verse".to_string(),
+            duration_ms: 158_000,
+            path: Some(high_path.clone()),
+            source: TrackSource::YouTubeMusic,
+            codec: "OPUS".to_string(),
+            sample_rate: 48_000,
+            bit_depth: 16,
+            bitrate_kbps: 160,
+            isrc: None,
+            spotify_id: None,
+            youtube_video_id: Some("BI9HQCzpDgQ".to_string()),
+            thumbnail_url: None,
+            replay_gain_db: 0,
+            liked: false,
+        };
+
+        assert!(is_playable_track_path(
+            &track,
+            &high_path,
+            AudioQuality::High
+        ));
+        assert!(!is_playable_track_path(
+            &track,
+            &high_path,
+            AudioQuality::Low
+        ));
+        assert!(!is_playable_track_path(
+            &track,
+            &high_path,
+            AudioQuality::Normal
+        ));
+        assert!(!is_playable_track_path(
+            &track,
+            &high_path,
+            AudioQuality::Best
+        ));
+        assert!(is_playable_track_path(&track, &low_path, AudioQuality::Low));
+        assert!(is_playable_track_path(
+            &track,
+            &local_path,
+            AudioQuality::Low
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

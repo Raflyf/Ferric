@@ -1048,29 +1048,47 @@ impl FerricController {
             .ok_or_else(|| ControllerError::State("Invalid Spotify playlist ID".to_string()))?
             .to_string();
 
+        let mut followed = false;
         if let Some(ref token) = tok {
-            if let Err(SpotifyWebSyncError::AuthExpired) =
-                follow_spotify_playlist(token, &clean_pid, true)
-            {
-                self.sink.on_spotify_auth_expired();
-            }
+            followed = match follow_spotify_playlist(token, &clean_pid, true) {
+                Ok(()) => true,
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    self.sink.on_spotify_auth_expired();
+                    false
+                }
+                Err(_) => false,
+            };
             match fetch_spotify_playlist_by_id(token, &clean_pid, &liked_ids) {
                 Ok(mut bundle) if !bundle.tracks.is_empty() => {
                     let ids: Vec<String> = bundle.tracks.iter().map(|t| t.id.clone()).collect();
                     bundle.playlist.id = format!("spotify:playlist:{clean_pid}");
-                    bundle.playlist.description = if bundle.playlist.description.trim().is_empty() {
-                        "Imported Spotify playlist".to_string()
+                    if followed {
+                        if bundle.playlist.description.trim().is_empty() {
+                            bundle.playlist.description = "Spotify playlist".to_string();
+                        }
                     } else {
-                        format!(
-                            "Imported Spotify playlist · {}",
-                            bundle.playlist.description.trim()
-                        )
-                    };
+                        // Follow did not land on Spotify (e.g. 429 cooldown); keep as protected
+                        // local-only import with `etag = None` so the next Spotify sync won't prune it.
+                        bundle.playlist.etag = None;
+                        bundle.playlist.description =
+                            if bundle.playlist.description.trim().is_empty() {
+                                "Imported Spotify playlist".to_string()
+                            } else {
+                                format!(
+                                    "Imported Spotify playlist · {}",
+                                    bundle.playlist.description.trim()
+                                )
+                            };
+                    }
                     bundle.playlist.track_count = ids.len();
                     {
                         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
                         st.db.upsert_tracks(&bundle.tracks)?;
                         st.db.upsert_playlist(&bundle.playlist, &ids)?;
+                        if followed {
+                            st.recently_created_spotify_pl_ids
+                                .insert(bundle.playlist.id.clone(), std::time::Instant::now());
+                        }
                     }
                     self.sink.on_library_changed();
                     self.sink.on_toast(format!(
@@ -1088,16 +1106,39 @@ impl FerricController {
 
         // Public link fallback (also works if Pathfinder temporarily misses or user is Guest/YTM)
         let url = format!("https://open.spotify.com/playlist/{clean_pid}");
-        let (mut playlist, tracks) =
+        let (mut playlist, mut tracks) =
             ferric_providers::public_sync::import_spotify_public_url(&url)?;
+        playlist.id = format!("spotify:playlist:{clean_pid}");
+        for t in &mut tracks {
+            if let Some(sid) = t.spotify_id.as_deref() {
+                t.id = format!("spotify:{sid}");
+                t.liked = liked_ids.contains(sid);
+            }
+        }
         let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
-        if !playlist.description.starts_with("Imported ") {
-            playlist.description = format!("Imported {}", playlist.description);
+        playlist.track_count = ids.len();
+        if followed {
+            if playlist.description.trim().is_empty() {
+                playlist.description = "Spotify playlist".to_string();
+            }
+        } else {
+            playlist.etag = None;
+            if !playlist.description.starts_with("Imported ") {
+                playlist.description = if playlist.description.trim().is_empty() {
+                    "Imported Spotify playlist".to_string()
+                } else {
+                    format!("Imported {}", playlist.description.trim())
+                };
+            }
         }
         {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.db.upsert_tracks(&tracks)?;
             st.db.upsert_playlist(&playlist, &ids)?;
+            if followed {
+                st.recently_created_spotify_pl_ids
+                    .insert(playlist.id.clone(), std::time::Instant::now());
+            }
         }
         self.sink.on_library_changed();
         self.sink.on_toast(format!(

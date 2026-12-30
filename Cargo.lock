@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-audio"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "biquad",
  "cpal",
@@ -860,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-controller"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fastrand",
  "ferric-audio",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "directories",
  "fastrand",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-desktop"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fastrand",
  "ferric-audio",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-mobile-ffi"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fastrand",
  "ferric-audio",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-providers"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "aho-corasick",
  "fastrand",
@@ -938,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "ferric-sync"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "chacha20poly1305",
  "fastrand",
@@ -2990,7 +2990,6 @@ dependencies = [
  "symphonia-codec-pcm",
  "symphonia-codec-vorbis",
  "symphonia-core",
- "symphonia-format-caf",
  "symphonia-format-isomp4",
  "symphonia-format-mkv",
  "symphonia-format-ogg",
@@ -3099,17 +3098,6 @@ dependencies = [
  "num-complex",
  "rustfft",
  "smallvec",
-]
-
-[[package]]
-name = "symphonia-format-caf"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab64327ee1920531c5bf86cf7e9cd1a599d57013ddc30691da62683cefc65191"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
 ]
 
 [[package]]

@@ -104,6 +104,9 @@ pub fn is_allowed_artwork_url(raw: &str) -> bool {
         || host.ends_with(".spotifycdn.com")
         || host == "spotifycdn.net"
         || host.ends_with(".spotifycdn.net")
+        || host == "platform-lookaside.fbsbx.com"
+        || host == "lookaside.fbsbx.com"
+        || host.ends_with(".fbcdn.net")
 }
 
 /// Strictly allowlist HTTPS media CDN hosts (`*.googlevideo.com`) for audio & video streams.
@@ -225,26 +228,137 @@ fn touch_cache_mtime(path: &Path) {
     }
 }
 
+fn parse_mp4_descriptor_len(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let mut len: usize = 0;
+    let mut i = pos;
+    for _ in 0..4 {
+        let b = *buf.get(i)?;
+        i += 1;
+        len = (len << 7) | usize::from(b & 0x7F);
+        if (b & 0x80) == 0 {
+            return Some((len, i));
+        }
+    }
+    None
+}
+
+/// Inspect the ISO BMFF `esds` box (if present in the header) and return `true` when it declares
+/// an MPEG-4 Audio (`objectTypeIndication == 0x40`) stream whose AudioObjectType is NOT AAC-LC
+/// (`AOT != 2`, e.g. HE-AAC v1 `AOT=5` / YouTube itag 139 or HE-AAC v2 `AOT=29`), which Symphonia's
+/// AAC decoder cannot decode.
+fn mp4_esds_has_unsupported_aac_aot(buf: &[u8]) -> bool {
+    let mut search_from = 0usize;
+    while let Some(rel) = buf[search_from..].windows(4).position(|w| w == b"esds") {
+        let esds_pos = search_from + rel;
+        search_from = esds_pos + 4;
+        // FullBox version(1) + flags(3) must be zero, followed by ES_Descriptor tag (0x03).
+        let Some(vf) = buf.get(esds_pos + 4..esds_pos + 8) else {
+            break;
+        };
+        if vf != [0, 0, 0, 0] {
+            continue;
+        }
+        let mut p = esds_pos + 8;
+        if buf.get(p) != Some(&0x03) {
+            continue;
+        }
+        let Some((es_len, next_p)) = parse_mp4_descriptor_len(buf, p + 1) else {
+            continue;
+        };
+        let es_end = next_p.saturating_add(es_len).min(buf.len());
+        p = next_p;
+        // ES_ID (2 bytes) + flags (1 byte)
+        let Some(&flags) = buf.get(p + 2) else {
+            continue;
+        };
+        p += 3;
+        if (flags & 0x80) != 0 {
+            p = p.saturating_add(2);
+        }
+        if (flags & 0x40) != 0 {
+            let Some(&url_len) = buf.get(p) else {
+                continue;
+            };
+            p = p.saturating_add(1 + usize::from(url_len));
+        }
+        if (flags & 0x20) != 0 {
+            p = p.saturating_add(2);
+        }
+        // DecoderConfigDescriptor tag (0x04)
+        if p >= es_end || buf.get(p) != Some(&0x04) {
+            continue;
+        }
+        let Some((dc_len, dc_start)) = parse_mp4_descriptor_len(buf, p + 1) else {
+            continue;
+        };
+        let dc_end = dc_start.saturating_add(dc_len).min(es_end);
+        // Fixed 13-byte DecoderConfigDescriptor body:
+        // objectTypeIndication(1) + streamType(1) + bufferSizeDB(3) + maxBitrate(4) + avgBitrate(4)
+        if dc_start.saturating_add(13) > dc_end {
+            continue;
+        }
+        let obj_type_indication = buf[dc_start];
+        if obj_type_indication != 0x40 {
+            continue;
+        }
+        let dsi_tag_pos = dc_start + 13;
+        if dsi_tag_pos >= dc_end || buf.get(dsi_tag_pos) != Some(&0x05) {
+            continue;
+        }
+        let Some((dsi_len, dsi_start)) = parse_mp4_descriptor_len(buf, dsi_tag_pos + 1) else {
+            continue;
+        };
+        if dsi_len == 0 || dsi_start >= dc_end {
+            continue;
+        }
+        let b0 = buf[dsi_start];
+        let aot = (b0 >> 3) & 0x1F;
+        // Symphonia `symphonia-codec-aac` strictly supports AudioObjectType::Lc (2).
+        if aot != 2 {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_valid_audio_container_header(path: &Path, ext: &str) -> bool {
     use std::io::Read;
     let Ok(mut file) = File::open(path) else {
         return false;
     };
-    let mut hdr = [0u8; 16];
-    let Ok(n) = file.read(&mut hdr) else {
-        return false;
-    };
-    if n < 12 {
-        return false;
-    }
     if ext.eq_ignore_ascii_case("webm") {
+        let mut hdr = [0u8; 16];
+        let Ok(n) = file.read(&mut hdr) else {
+            return false;
+        };
         // EBML / Matroska / WebM header signature.
-        hdr[0..4] == [0x1A, 0x45, 0xDF, 0xA3]
+        n >= 12 && hdr[0..4] == [0x1A, 0x45, 0xDF, 0xA3]
     } else if ext.eq_ignore_ascii_case("m4a") {
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return false,
+            }
+        }
+        if filled < 12 {
+            return false;
+        }
         // ISO BMFF / MP4 top-level box type (`ftyp`, `moov`, `mdat`, `free`, `wide`).
-        matches!(&hdr[4..8], b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide")
+        if !matches!(&buf[4..8], b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide") {
+            return false;
+        }
+        // Self-heal stale `_low.m4a` cache files containing HE-AAC (`mp4a.40.5`, itag 139)
+        // which Symphonia's AAC-LC decoder rejects.
+        !mp4_esds_has_unsupported_aac_aot(&buf[..filled])
     } else {
-        true
+        let mut hdr = [0u8; 16];
+        let Ok(n) = file.read(&mut hdr) else {
+            return false;
+        };
+        n >= 12
     }
 }
 
@@ -531,6 +645,33 @@ fn extract_best_thumbnail(val: &Value, fallback_video_id: Option<&str>) -> Optio
         .map(|vid| format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"))
 }
 
+static FAILED_ARTWORK_URLS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+const ARTWORK_NEGATIVE_TTL: Duration = Duration::from_secs(300);
+
+fn is_artwork_negatively_cached(key: &str) -> bool {
+    let cache = FAILED_ARTWORK_URLS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(&ts) = map.get(key) {
+        if ts.elapsed() < ARTWORK_NEGATIVE_TTL {
+            return true;
+        }
+        map.remove(key);
+    }
+    false
+}
+
+fn record_artwork_negative_cache(key: String) {
+    let cache = FAILED_ARTWORK_URLS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if map.len() >= 256 {
+        map.retain(|_, ts| ts.elapsed() < ARTWORK_NEGATIVE_TTL);
+        if map.len() >= 256 {
+            map.clear();
+        }
+    }
+    map.insert(key, Instant::now());
+}
+
 fn is_supported_image_bytes(bytes: &[u8]) -> bool {
     (bytes.len() > 256 && bytes[0] == 0xFF && bytes[1] == 0xD8)
         || (bytes.len() > 256
@@ -538,6 +679,15 @@ fn is_supported_image_bytes(bytes: &[u8]) -> bool {
             && bytes[1] == 0x50
             && bytes[2] == 0x4E
             && bytes[3] == 0x47)
+}
+
+fn resolve_allowed_artwork_redirect(location: &str) -> Option<String> {
+    let next = location.trim();
+    if next.starts_with("https://") && is_allowed_artwork_url(next) {
+        Some(next.to_string())
+    } else {
+        None
+    }
 }
 
 /// Return the local disk-cache path for an artwork URL if already downloaded and valid.
@@ -552,7 +702,7 @@ pub fn cached_artwork_file(url: &str, cache_dir: &Path) -> Option<std::path::Pat
 }
 
 /// Download and disk-cache album/playlist/artist artwork bytes (JPEG or PNG) with 0 ms cache hits,
-/// strict HTTPS host allowlist, zero redirects, and a 128 MiB LRU disk cap.
+/// strict HTTPS host allowlist, allowlist-validated redirects (max 3 hops), and a 128 MiB LRU disk cap.
 pub fn download_artwork_bytes(url: &str, cache_dir: &Path) -> ProviderResult<Vec<u8>> {
     let normalized = normalize_ytm_thumbnail_url(url);
     if normalized.is_empty() {
@@ -574,13 +724,18 @@ pub fn download_artwork_bytes(url: &str, cache_dir: &Path) -> ProviderResult<Vec
         // Purge corrupt/truncated cached artwork so a rename failure later cannot leave it stuck.
         let _ = fs::remove_file(&dest);
     }
+    if is_artwork_negatively_cached(&key) {
+        return Err(ProviderError::Metadata(
+            "Artwork temporarily skipped after permanent failure".to_string(),
+        ));
+    }
 
     let agent = crate::shared_http_agent();
     if let Some(maxres_url) = ytimg_maxres_candidate(&normalized)
         && let Ok(resp) = agent
             .get(&maxres_url)
             .header("User-Agent", WEB_REMIX_UA)
-            .header("Accept", "image/jpeg, image/png, */*;q=0.5")
+            .header("Accept", "image/jpeg, image/png")
             .call()
         && (200..300).contains(&resp.status().as_u16())
         && let Ok(bytes) = resp
@@ -603,14 +758,41 @@ pub fn download_artwork_bytes(url: &str, cache_dir: &Path) -> ProviderResult<Vec
         return Ok(bytes);
     }
 
-    let resp = agent
-        .get(&normalized)
-        .header("User-Agent", WEB_REMIX_UA)
-        .header("Accept", "image/jpeg, image/png, */*;q=0.5")
-        .call()
-        .map_err(|e| ProviderError::Http(format!("Artwork fetch failed: {e}")))?;
-    let status = resp.status().as_u16();
+    let mut current_url = normalized;
+    let mut final_resp = None;
+    for _hop in 0..=3 {
+        let resp = agent
+            .get(&current_url)
+            .header("User-Agent", WEB_REMIX_UA)
+            .header("Accept", "image/jpeg, image/png")
+            .call()
+            .map_err(|e| ProviderError::Http(format!("Artwork fetch failed: {e}")))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .and_then(resolve_allowed_artwork_redirect)
+            else {
+                record_artwork_negative_cache(key);
+                return Err(ProviderError::Metadata(
+                    "Refused untrusted artwork redirect target".to_string(),
+                ));
+            };
+            current_url = loc;
+            continue;
+        }
+        final_resp = Some((status, resp));
+        break;
+    }
+    let Some((status, resp)) = final_resp else {
+        return Err(ProviderError::Http("Artwork redirect loop".to_string()));
+    };
     if !(200..300).contains(&status) {
+        if matches!(status, 403 | 404 | 410) {
+            record_artwork_negative_cache(key);
+        }
         return Err(ProviderError::Http(format!("Artwork HTTP {status}")));
     }
     let bytes = resp
@@ -621,6 +803,7 @@ pub fn download_artwork_bytes(url: &str, cache_dir: &Path) -> ProviderResult<Vec
         .map_err(|e| ProviderError::Http(format!("Artwork read failed: {e}")))?;
 
     if !is_supported_image_bytes(&bytes) {
+        record_artwork_negative_cache(key);
         return Err(ProviderError::Metadata(
             "Unsupported artwork image format".to_string(),
         ));
@@ -6495,6 +6678,7 @@ pub fn resolve_and_cache_audio_stream_with_quality(
                 });
             }
             let _ = fs::remove_file(&candidate);
+            let _ = fs::remove_file(rg_sidecar_path(&candidate));
         }
     }
 
@@ -7154,6 +7338,22 @@ fn extract_player_replay_gain_db(root: &Value) -> i32 {
     0
 }
 
+fn is_playable_mp4_audio_codec(codecs: &str) -> bool {
+    // Symphonia's `symphonia-codec-aac` strictly supports AAC-LC (`mp4a.40.2`, AudioObjectType::Lc)
+    // and rejects HE-AAC v1 (`mp4a.40.5`, YouTube itag 139/599), HE-AAC v2 (`mp4a.40.29`),
+    // xHE-AAC (`mp4a.40.42`), Dolby/E-AC-3 (`ec-3`/`ac-3`), and FLAC-in-MP4.
+    codecs.split(',').any(|raw| {
+        let token = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+        if token == "mp4a" || token == "mp4a.40" {
+            return true;
+        }
+        if let Some(aot_str) = token.strip_prefix("mp4a.40.") {
+            return aot_str.parse::<u32>().ok() == Some(2);
+        }
+        false
+    })
+}
+
 fn mime_has_playable_codec(mime: &str) -> Option<(&'static str, &'static str)> {
     let lower = mime.to_ascii_lowercase();
     let codecs = lower
@@ -7161,9 +7361,8 @@ fn mime_has_playable_codec(mime: &str) -> Option<(&'static str, &'static str)> {
         .nth(1)
         .map(|s| s.trim_matches(|c| c == '"' || c == '\'' || c == ' '));
     if lower.starts_with("audio/mp4") {
-        // Reject multichannel Dolby Digital / E-AC-3 / FLAC-in-MP4 that Symphonia AAC decoder cannot decode.
         if let Some(c) = codecs
-            && !c.contains("mp4a")
+            && !is_playable_mp4_audio_codec(c)
         {
             return None;
         }
@@ -7247,13 +7446,15 @@ fn select_audio_format_for_quality(
 
         let tier_score: u32 = match quality {
             AudioQuality::Low => {
-                // Prefer compact 48-72 kbps AAC/Opus streams for low bandwidth
-                if itag == 139 {
+                // Prefer compact playable 50-72 kbps Opus (itag 250 ~70k, itag 249 ~50k).
+                // YouTube itag 139 (`mp4a.40.5`, HE-AAC v1/SBR) is filtered out by
+                // `mime_has_playable_codec` because Symphonia only decodes AAC-LC (`mp4a.40.2`).
+                if itag == 250 {
                     950_000
-                } else if itag == 250 || itag == 249 {
+                } else if itag == 249 {
                     920_000
                 } else if kbps <= 80 {
-                    850_000 - kbps
+                    850_000u32.saturating_sub(kbps.abs_diff(64))
                 } else {
                     400_000u32.saturating_sub(kbps)
                 }
@@ -9815,6 +10016,126 @@ mod tests {
     }
 
     #[test]
+    fn low_quality_rejects_he_aac_itag_139_and_prefers_opus_250() {
+        assert_eq!(
+            mime_has_playable_codec("audio/mp4; codecs=\"mp4a.40.2\""),
+            Some(("m4a", "AAC"))
+        );
+        assert_eq!(
+            mime_has_playable_codec("audio/mp4; codecs=\"mp4a.40.02\""),
+            Some(("m4a", "AAC"))
+        );
+        assert_eq!(
+            mime_has_playable_codec("audio/mp4; codecs=\"mp4a.40.5\""),
+            None
+        );
+        assert_eq!(
+            mime_has_playable_codec("audio/mp4; codecs=\"mp4a.40.29\""),
+            None
+        );
+        assert_eq!(
+            mime_has_playable_codec("audio/mp4; codecs=\"mp4a.40.42\""),
+            None
+        );
+        assert_eq!(
+            mime_has_playable_codec("audio/webm; codecs=\"opus\""),
+            Some(("webm", "OPUS"))
+        );
+
+        let root = json!({
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 139,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=heaac48",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                        "bitrate": 48800,
+                        "audioChannels": 2
+                    },
+                    {
+                        "itag": 249,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=opus50",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 50000,
+                        "audioChannels": 2
+                    },
+                    {
+                        "itag": 250,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=opus70",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 70000,
+                        "audioChannels": 2
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=aac128",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000,
+                        "audioChannels": 2
+                    }
+                ]
+            }
+        });
+        let low = select_audio_format_for_quality(&root, AudioQuality::Low)
+            .expect("Low must select playable Opus 250 over HE-AAC 139");
+        assert!(low.url.contains("id=opus70"), "got {}", low.url);
+        assert_eq!(low.ext, "webm");
+        assert_eq!(low.codec, "OPUS");
+        assert_eq!(low.bitrate_kbps, 70);
+
+        // When only HE-AAC (139) and AAC-LC (140) exist, Low must fall back to playable AAC-LC 140.
+        let no_low_opus = json!({
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 139,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=heaac48",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                        "bitrate": 48800,
+                        "audioChannels": 2
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://rr1---sn.googlevideo.com/videoplayback?id=aac128",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000,
+                        "audioChannels": 2
+                    }
+                ]
+            }
+        });
+        let low_fb = select_audio_format_for_quality(&no_low_opus, AudioQuality::Low)
+            .expect("Low fallback must pick playable AAC-LC");
+        assert!(low_fb.url.contains("id=aac128"), "got {}", low_fb.url);
+    }
+
+    #[test]
+    fn mp4_esds_aot_validator_rejects_he_aac_and_accepts_aac_lc() {
+        // Real YouTube itag 139 esds (AOT=5 SBR/HE-AAC: first DSI byte 0x2B = 00101_011)
+        let he_aac: &[u8] = &[
+            b'e', b's', b'd', b's', 0, 0, 0, 0, 0x03, 0x1D, 0x00, 0x01, 0x00, 0x04, 0x15, 0x40,
+            0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x04,
+            0x2B, 0x92, 0x08, 0x00,
+        ];
+        assert!(mp4_esds_has_unsupported_aac_aot(he_aac));
+
+        // Real YouTube itag 140 esds (AOT=2 AAC-LC: first DSI byte 0x12 = 00010_010)
+        let aac_lc: &[u8] = &[
+            b'e', b's', b'd', b's', 0, 0, 0, 0, 0x03, 0x19, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40,
+            0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x02,
+            0x12, 0x10,
+        ];
+        assert!(!mp4_esds_has_unsupported_aac_aot(aac_lc));
+
+        // Missing esds (e.g. moov at end of file) must not falsely reject.
+        assert!(!mp4_esds_has_unsupported_aac_aot(
+            b"\0\0\0\x18ftypM4A \0\0\0\0"
+        ));
+    }
+
+    #[test]
     fn po_token_gate_detection_identifies_spc_plus_fexp_52227522() {
         let tainted_raw = "https://rr2---sn.googlevideo.com/videoplayback?c=VISIONOS&spc=abc123&fexp=51565115,52227522&itag=251";
         let tainted_encoded = "https://rr2---sn.googlevideo.com/videoplayback?c=VISIONOS&spc=abc123&fexp=51565116%2C52227522&itag=251";
@@ -10154,6 +10475,31 @@ mod tests {
         assert_eq!(
             extract_playlist_continuation_token(cont_items).as_deref(),
             Some("PLAYLIST_PAGE_3_TOKEN")
+        );
+    }
+
+    #[test]
+    fn artwork_url_allowlist_accepts_facebook_spotify_avatars_and_rejects_untrusted() {
+        assert!(is_allowed_artwork_url(
+            "https://platform-lookaside.fbsbx.com/platform/profilepic/?asid=123&height=300&width=300"
+        ));
+        assert!(is_allowed_artwork_url(
+            "https://scontent-cgk1-1.xx.fbcdn.net/v/t1.0-1/avatar.jpg"
+        ));
+        assert!(!is_allowed_artwork_url(
+            "http://platform-lookaside.fbsbx.com/platform/profilepic/?asid=123"
+        ));
+        assert!(!is_allowed_artwork_url("https://evil.example.com/a.jpg"));
+        assert_eq!(
+            resolve_allowed_artwork_redirect(
+                "https://scontent-cgk1-1.xx.fbcdn.net/v/t1.0-1/avatar.jpg"
+            )
+            .as_deref(),
+            Some("https://scontent-cgk1-1.xx.fbcdn.net/v/t1.0-1/avatar.jpg")
+        );
+        assert!(
+            resolve_allowed_artwork_redirect("https://www.facebook.com/login/").is_none(),
+            "redirects outside strict artwork allowlist must be blocked"
         );
     }
 

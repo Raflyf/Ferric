@@ -201,6 +201,7 @@ fun FerricCustomPhotoBackdrop(
     isLight: Boolean,
     modifier: Modifier = Modifier,
     maxBlurDp: Float = 22f,
+    thumbnailMode: Boolean = false,
     onLoaded: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -211,10 +212,28 @@ fun FerricCustomPhotoBackdrop(
     } else {
         0
     }
-    val request = remember(context, imagePath, legacyBlurStep) {
+    val zoom = scale.coerceIn(0.5f, 3.0f)
+    val offX = offsetX.coerceIn(-1.0f, 1.0f)
+    val offY = offsetY.coerceIn(-1.0f, 1.0f)
+    val density = LocalDensity.current
+
+    // Distinct memoryCacheKey per tier guarantees Theme Studio thumbnails and 240px zoomed-out
+    // ambient fills can NEVER overwrite or downgrade the full-resolution wallpaper in Coil's cache.
+    val request = remember(context, imagePath, legacyBlurStep, thumbnailMode) {
+        val decodeSize = if (thumbnailMode) {
+            coil3.size.Size(420, 760)
+        } else {
+            coil3.size.Size(2560, 2560)
+        }
+        val cacheKey = if (thumbnailMode) {
+            "custom_bg_thumb:$imagePath:$legacyBlurStep"
+        } else {
+            "custom_bg_full:$imagePath:$legacyBlurStep"
+        }
         ImageRequest.Builder(context)
             .data(File(imagePath))
-            .size(coil3.size.Size(1440, 2560))
+            .memoryCacheKey(cacheKey)
+            .size(decodeSize)
             .precision(Precision.INEXACT)
             .apply {
                 if (legacyBlurStep > 0) {
@@ -222,17 +241,13 @@ fun FerricCustomPhotoBackdrop(
                         dev.livelydesk.ferric.ui.theme.LegacyBlurTransformation(
                             radius = (legacyBlurStep * 3).coerceIn(3, 18),
                             saturation = 1.0f,
-                            maxDim = 540,
+                            maxDim = if (thumbnailMode) 320 else 540,
                         ),
                     )
                 }
             }
             .build()
     }
-    val zoom = scale.coerceIn(0.5f, 3.0f)
-    val offX = offsetX.coerceIn(-1.0f, 1.0f)
-    val offY = offsetY.coerceIn(-1.0f, 1.0f)
-    val density = LocalDensity.current
 
     Box(
         modifier = modifier
@@ -243,9 +258,29 @@ fun FerricCustomPhotoBackdrop(
     ) {
         val hasGeometry = boxSize.width > 0 && boxSize.height > 0 && imgAspect > 0.05f
         if (hasGeometry && zoom < 0.995f) {
-            // Soft blurred ambient fill behind zoomed-out (<1.0x) photo so full photo stays visible with zero harsh black bars
+            // Soft blurred ambient fill uses a tiny 240px decode under its own isolated cache key.
+            val isPreApi31 = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S
+            val ambientFillReq = remember(context, imagePath, isPreApi31) {
+                ImageRequest.Builder(context)
+                    .data(File(imagePath))
+                    .memoryCacheKey("custom_bg_ambient:$imagePath:$isPreApi31")
+                    .size(coil3.size.Size(240, 240))
+                    .precision(Precision.INEXACT)
+                    .apply {
+                        if (isPreApi31) {
+                            transformations(
+                                dev.livelydesk.ferric.ui.theme.LegacyBlurTransformation(
+                                    radius = 8,
+                                    saturation = 1.0f,
+                                    maxDim = 180,
+                                ),
+                            )
+                        }
+                    }
+                    .build()
+            }
             AsyncImage(
-                model = request,
+                model = ambientFillReq,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier

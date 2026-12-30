@@ -37,6 +37,7 @@ impl FfiEventSink for TestSink {
     }
     fn on_queue_changed(&self, _up_next: Vec<FfiTrack>) {}
     fn on_library_changed(&self) {}
+    fn on_playlist_migrated(&self, _old_id: String, _new_id: String) {}
     fn on_home_updated(&self, _home: FfiHomeState) {}
     fn on_search_results(&self, _results: FfiSearchResults) {}
     fn on_detail_loaded(&self, _detail: FfiCollectionDetail) {}

@@ -845,6 +845,15 @@ impl LibraryDb {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
+        self.upsert_playlist_with_created_at(playlist, track_ids, now_ms)
+    }
+
+    pub fn upsert_playlist_with_created_at(
+        &mut self,
+        playlist: &Playlist,
+        track_ids: &[String],
+        created_at_ms: i64,
+    ) -> CoreResult<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
             r#"
@@ -866,7 +875,7 @@ impl LibraryDb {
                 playlist.etag,
                 playlist.description,
                 playlist.thumbnail_url,
-                now_ms,
+                created_at_ms,
             ],
         )?;
         tx.execute(
@@ -879,6 +888,122 @@ impl LibraryDb {
             )?;
             for (pos, track_id) in track_ids.iter().enumerate() {
                 stmt.execute(params![playlist.id, pos as i64, track_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Re-align `created_at` values of synced cloud playlists to match the provider's authoritative
+    /// newest-first ordering (`newest_first_ids[0]` = newest). Leading newly inserted rows keep
+    /// their fresh timestamps above existing playlists; pre-existing rows permute only their own
+    /// timestamp pool and non-head newly inserted rows slot cleanly between their neighbors so
+    /// interleaved local playlists are never displaced.
+    pub fn align_synced_playlist_order(
+        &mut self,
+        newest_first_ids: &[String],
+        newly_inserted_ids: &HashSet<String>,
+    ) -> CoreResult<()> {
+        if newest_first_ids.len() < 2 {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        let mut seen: HashSet<&str> = HashSet::with_capacity(newest_first_ids.len());
+        let mut present: Vec<(String, i64, bool)> = Vec::with_capacity(newest_first_ids.len());
+        {
+            let mut stmt = tx.prepare("SELECT created_at FROM playlists WHERE id = ?1")?;
+            for id in newest_first_ids {
+                if !seen.insert(id.as_str()) {
+                    continue;
+                }
+                if let Some(ca) = stmt.query_row([id], |r| r.get::<_, i64>(0)).optional()? {
+                    present.push((id.clone(), ca, newly_inserted_ids.contains(id)));
+                }
+            }
+        }
+        if present.len() < 2 {
+            return Ok(());
+        }
+        let already_strictly_desc = present.windows(2).all(|w| w[0].1 > w[1].1);
+        if already_strictly_desc {
+            return Ok(());
+        }
+
+        let mut existing_ts: Vec<i64> = present
+            .iter()
+            .filter(|(_, _, is_new)| !*is_new)
+            .map(|(_, ca, _)| *ca)
+            .collect();
+        existing_ts.sort_unstable_by(|a, b| b.cmp(a));
+
+        let mut target_ts: Vec<i64> = Vec::with_capacity(present.len());
+        if existing_ts.is_empty() {
+            let mut all_ts: Vec<i64> = present.iter().map(|(_, ca, _)| *ca).collect();
+            all_ts.sort_unstable_by(|a, b| b.cmp(a));
+            for ts in all_ts {
+                let next = match target_ts.last().copied() {
+                    Some(prev) if ts >= prev => prev.saturating_sub(1),
+                    _ => ts,
+                };
+                target_ts.push(next);
+            }
+        } else {
+            let head_new_count = present.iter().take_while(|(_, _, is_new)| *is_new).count();
+            let existing_max = existing_ts[0];
+            if head_new_count > 0 {
+                let mut head_ts: Vec<i64> = present[..head_new_count]
+                    .iter()
+                    .map(|(_, ca, _)| *ca)
+                    .collect();
+                head_ts.sort_unstable_by(|a, b| b.cmp(a));
+                let floor = existing_max.saturating_add(head_new_count as i64);
+                let first = head_ts[0].max(floor);
+                target_ts.push(first);
+                for (idx, ts) in head_ts.into_iter().skip(1).enumerate() {
+                    let prev = *target_ts.last().unwrap();
+                    let remaining_after = head_new_count.saturating_sub(2 + idx);
+                    let min_allowed = existing_max.saturating_add(remaining_after as i64 + 1);
+                    let next = ts.min(prev.saturating_sub(1)).max(min_allowed);
+                    target_ts.push(if next >= prev {
+                        prev.saturating_sub(1)
+                    } else {
+                        next
+                    });
+                }
+            }
+            let mut existing_idx = 0usize;
+            for &(_, _, is_new) in &present[head_new_count..] {
+                let prev_opt = target_ts.last().copied();
+                let next = if !is_new {
+                    let base = existing_ts
+                        .get(existing_idx)
+                        .copied()
+                        .unwrap_or_else(|| prev_opt.unwrap_or(0).saturating_sub(1));
+                    existing_idx += 1;
+                    match prev_opt {
+                        Some(prev) if base >= prev => prev.saturating_sub(1),
+                        _ => base,
+                    }
+                } else {
+                    let prev = prev_opt.unwrap_or(existing_max);
+                    if let Some(&next_existing) = existing_ts.get(existing_idx)
+                        && prev > next_existing.saturating_add(1)
+                    {
+                        next_existing + (prev - next_existing) / 2
+                    } else {
+                        prev.saturating_sub(1)
+                    }
+                };
+                target_ts.push(next);
+            }
+        }
+
+        {
+            let mut upd = tx.prepare("UPDATE playlists SET created_at = ?1 WHERE id = ?2")?;
+            for ((id, old_ca, _), new_ca) in present.into_iter().zip(target_ts) {
+                if old_ca != new_ca {
+                    upd.execute(params![new_ca, id])?;
+                }
             }
         }
         tx.commit()?;
@@ -956,6 +1081,14 @@ impl LibraryDb {
         else {
             return Ok(false);
         };
+        let sanitized_description =
+            if matches!(new_source, TrackSource::Spotify | TrackSource::YouTubeMusic)
+                && description.trim().starts_with("Imported ")
+            {
+                String::new()
+            } else {
+                description
+            };
         tx.execute(
             r#"
             INSERT INTO playlists (id, name, source, etag, description, thumbnail_url, updated_at, created_at)
@@ -972,7 +1105,7 @@ impl LibraryDb {
                 name,
                 new_source.as_badge(),
                 etag,
-                description,
+                sanitized_description,
                 thumbnail_url,
                 created_at,
             ],
@@ -1079,14 +1212,14 @@ impl LibraryDb {
             "DELETE FROM playlist_tracks WHERE playlist_id IN (\
                 SELECT id FROM playlists \
                 WHERE (id LIKE 'spotify:playlist:%' OR id LIKE 'spotify:premium:playlist:%') \
-                  AND COALESCE(description, '') NOT LIKE 'Imported %'\
+                  AND NOT (COALESCE(description, '') LIKE 'Imported %' AND COALESCE(TRIM(etag), '') = '')\
              )",
             [],
         )?;
         let removed = tx.execute(
             "DELETE FROM playlists \
              WHERE (id LIKE 'spotify:playlist:%' OR id LIKE 'spotify:premium:playlist:%') \
-               AND COALESCE(description, '') NOT LIKE 'Imported %'",
+               AND NOT (COALESCE(description, '') LIKE 'Imported %' AND COALESCE(TRIM(etag), '') = '')",
             [],
         )?;
         tx.commit()?;
@@ -1099,14 +1232,14 @@ impl LibraryDb {
             "DELETE FROM playlist_tracks WHERE playlist_id IN (\
                 SELECT id FROM playlists \
                 WHERE id LIKE 'spotify:playlist:%' \
-                  AND COALESCE(description, '') NOT LIKE 'Imported %'\
+                  AND NOT (COALESCE(description, '') LIKE 'Imported %' AND COALESCE(TRIM(etag), '') = '')\
              )",
             [],
         )?;
         let removed = tx.execute(
             "DELETE FROM playlists \
              WHERE id LIKE 'spotify:playlist:%' \
-               AND COALESCE(description, '') NOT LIKE 'Imported %'",
+               AND NOT (COALESCE(description, '') LIKE 'Imported %' AND COALESCE(TRIM(etag), '') = '')",
             [],
         )?;
         tx.commit()?;
@@ -1119,14 +1252,14 @@ impl LibraryDb {
             "DELETE FROM playlist_tracks WHERE playlist_id IN (\
                 SELECT id FROM playlists \
                 WHERE id LIKE 'spotify:premium:playlist:%' \
-                  AND COALESCE(description, '') NOT LIKE 'Imported %'\
+                  AND NOT (COALESCE(description, '') LIKE 'Imported %' AND COALESCE(TRIM(etag), '') = '')\
              )",
             [],
         )?;
         let removed = tx.execute(
             "DELETE FROM playlists \
              WHERE id LIKE 'spotify:premium:playlist:%' \
-               AND COALESCE(description, '') NOT LIKE 'Imported %'",
+               AND NOT (COALESCE(description, '') LIKE 'Imported %' AND COALESCE(TRIM(etag), '') = '')",
             [],
         )?;
         tx.commit()?;
@@ -1183,7 +1316,16 @@ impl LibraryDb {
         let count_overlap = |existing_tracks: &[Track]| -> usize {
             let mut existing_ids: HashSet<String> =
                 HashSet::with_capacity(existing_tracks.len() * 2);
-            let mut existing_ta: HashSet<String> = HashSet::with_capacity(existing_tracks.len());
+            let mut existing_ta: HashSet<String> =
+                HashSet::with_capacity(existing_tracks.len() * 2);
+            let norm_ta = |title: &str, artist: &str| -> Option<String> {
+                let tk = crate::text::canonical_title_key(title);
+                if tk.is_empty() {
+                    return None;
+                }
+                let ak = crate::text::primary_artist_display(artist).to_lowercase();
+                Some(format!("{tk}|{ak}"))
+            };
             for et in existing_tracks {
                 let eid = et.id.trim();
                 if !eid.is_empty() {
@@ -1210,6 +1352,9 @@ impl LibraryDb {
                 if !title_k.is_empty() {
                     existing_ta.insert(format!("{title_k}|{artist_k}"));
                 }
+                if let Some(canon) = norm_ta(&et.title, &et.artist) {
+                    existing_ta.insert(canon);
+                }
             }
             // Count distinct incoming tracks present in existing_tracks so repeated rows in
             // playlist_tracks can never inflate overlap above the distinct track count.
@@ -1231,6 +1376,8 @@ impl LibraryDb {
                                 t.title.trim().to_ascii_lowercase(),
                                 t.artist.trim().to_ascii_lowercase()
                             )))
+                        || norm_ta(&t.title, &t.artist)
+                            .is_some_and(|canon| existing_ta.contains(&canon))
                 })
                 .count()
         };
@@ -5263,6 +5410,240 @@ mod tests {
                 .expect("query")
                 .is_none(),
             "same-name collection with only 1/4 overlapping tracks must not false-collide"
+        );
+
+        // Migrating a local playlist with "Imported " description to Spotify must sanitize description.
+        let imp = Playlist {
+            id: "local:pl:imp1".to_string(),
+            name: "Sunflower Radio".to_string(),
+            source: TrackSource::Local,
+            etag: None,
+            track_count: 1,
+            description: "Imported via Spotify Public Link".to_string(),
+            thumbnail_url: None,
+        };
+        db.upsert_playlist(&imp, &[tracks[0].id.clone()])
+            .expect("seed imp");
+        assert!(
+            db.migrate_playlist_id(
+                "local:pl:imp1",
+                "spotify:playlist:sun123",
+                TrackSource::Spotify
+            )
+            .expect("migrate")
+        );
+        let migrated = db
+            .list_playlists()
+            .expect("list")
+            .into_iter()
+            .find(|p| p.id == "spotify:playlist:sun123")
+            .expect("migrated row");
+        assert!(
+            !migrated.description.starts_with("Imported "),
+            "cloud migration must clear 'Imported ' prefix"
+        );
+
+        // Re-opening a YouTube-noisy Recommended Station must match its clean Spotify saved copy.
+        let noisy_station: Vec<Track> = (1..=4)
+            .map(|i| Track {
+                id: format!("yt:video:noisy{i}"),
+                title: format!("Song {i} (Official Video)"),
+                artist: "Billie Eilish - Topic".to_string(),
+                album: "Album".to_string(),
+                duration_ms: 200_000,
+                path: None,
+                source: TrackSource::YouTubeMusic,
+                codec: "OPUS".to_string(),
+                sample_rate: 48_000,
+                bit_depth: 16,
+                bitrate_kbps: 160,
+                spotify_id: None,
+                youtube_video_id: Some(format!("noisy{i}")),
+                isrc: None,
+                thumbnail_url: None,
+                replay_gain_db: 0,
+                liked: false,
+            })
+            .collect();
+        let noisy_match = db
+            .find_matching_saved_playlist("Billie Eilish", &noisy_station)
+            .expect("query")
+            .expect("YouTube-noisy station tracks must match clean migrated playlist");
+        assert_eq!(noisy_match.id, "local:pl:billie1");
+    }
+
+    #[test]
+    fn align_synced_playlist_order_heals_reversed_cloud_order_without_displacing_local() {
+        let mut db = LibraryDb::open_in_memory().expect("open");
+        let mk = |id: &str, name: &str, src: TrackSource| Playlist {
+            id: id.to_string(),
+            name: name.to_string(),
+            source: src,
+            etag: Some("e1".to_string()),
+            track_count: 0,
+            description: String::new(),
+            thumbnail_url: None,
+        };
+        // Simulate old bug where newest Spotify playlist got lower created_at than oldest.
+        db.upsert_playlist_with_created_at(
+            &mk("spotify:playlist:newest", "Newest", TrackSource::Spotify),
+            &[],
+            1000,
+        )
+        .unwrap();
+        db.upsert_playlist_with_created_at(
+            &mk("spotify:playlist:oldest", "Oldest", TrackSource::Spotify),
+            &[],
+            1010,
+        )
+        .unwrap();
+        // Local playlist created between the old batch and a brand-new Spotify playlist.
+        db.upsert_playlist_with_created_at(
+            &mk("local:pl:mid", "Local Mid", TrackSource::Local),
+            &[],
+            2000,
+        )
+        .unwrap();
+        db.upsert_playlist_with_created_at(
+            &mk(
+                "spotify:playlist:brandnew",
+                "Brand New",
+                TrackSource::Spotify,
+            ),
+            &[],
+            3000,
+        )
+        .unwrap();
+
+        let new_set: HashSet<String> = ["spotify:playlist:brandnew".to_string()]
+            .into_iter()
+            .collect();
+        db.align_synced_playlist_order(
+            &[
+                "spotify:playlist:brandnew".to_string(),
+                "spotify:playlist:newest".to_string(),
+                "spotify:playlist:oldest".to_string(),
+                "spotify:playlist:newest".to_string(),
+            ],
+            &new_set,
+        )
+        .unwrap();
+
+        let ids: Vec<String> = db
+            .list_playlists()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "spotify:playlist:brandnew",
+                "local:pl:mid",
+                "spotify:playlist:newest",
+                "spotify:playlist:oldest",
+            ]
+        );
+
+        // Non-head newly inserted cloud playlist (e.g. behind a pinned playlist) must slot between
+        // its cloud neighbors without pulling older cloud rows above an interleaved local playlist.
+        db.upsert_playlist_with_created_at(
+            &mk(
+                "spotify:playlist:pinned_sub",
+                "Pinned Sub",
+                TrackSource::Spotify,
+            ),
+            &[],
+            5000,
+        )
+        .unwrap();
+        let non_head_new: HashSet<String> = ["spotify:playlist:pinned_sub".to_string()]
+            .into_iter()
+            .collect();
+        db.align_synced_playlist_order(
+            &[
+                "spotify:playlist:newest".to_string(),
+                "spotify:playlist:pinned_sub".to_string(),
+                "spotify:playlist:oldest".to_string(),
+            ],
+            &non_head_new,
+        )
+        .unwrap();
+        let ids2: Vec<String> = db
+            .list_playlists()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(
+            ids2,
+            vec![
+                "spotify:playlist:brandnew",
+                "local:pl:mid",
+                "spotify:playlist:newest",
+                "spotify:playlist:pinned_sub",
+                "spotify:playlist:oldest",
+            ]
+        );
+
+        // Multiple (>=3) brand-new head playlists with tightly spaced timestamps above existing_max
+        // must stay strictly ordered above existing_max without shifting existing/local rows.
+        db.upsert_playlist_with_created_at(
+            &mk("spotify:playlist:h1", "Head 1", TrackSource::Spotify),
+            &[],
+            5010,
+        )
+        .unwrap();
+        db.upsert_playlist_with_created_at(
+            &mk("spotify:playlist:h2", "Head 2", TrackSource::Spotify),
+            &[],
+            5001,
+        )
+        .unwrap();
+        db.upsert_playlist_with_created_at(
+            &mk("spotify:playlist:h3", "Head 3", TrackSource::Spotify),
+            &[],
+            5001,
+        )
+        .unwrap();
+        let multi_head_new: HashSet<String> = [
+            "spotify:playlist:h1".to_string(),
+            "spotify:playlist:h2".to_string(),
+            "spotify:playlist:h3".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        db.align_synced_playlist_order(
+            &[
+                "spotify:playlist:h1".to_string(),
+                "spotify:playlist:h2".to_string(),
+                "spotify:playlist:h3".to_string(),
+                "spotify:playlist:brandnew".to_string(),
+                "spotify:playlist:newest".to_string(),
+                "spotify:playlist:pinned_sub".to_string(),
+                "spotify:playlist:oldest".to_string(),
+            ],
+            &multi_head_new,
+        )
+        .unwrap();
+        let ids3: Vec<String> = db
+            .list_playlists()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(
+            ids3,
+            vec![
+                "spotify:playlist:h1",
+                "spotify:playlist:h2",
+                "spotify:playlist:h3",
+                "spotify:playlist:brandnew",
+                "local:pl:mid",
+                "spotify:playlist:newest",
+                "spotify:playlist:pinned_sub",
+                "spotify:playlist:oldest",
+            ]
         );
     }
 }

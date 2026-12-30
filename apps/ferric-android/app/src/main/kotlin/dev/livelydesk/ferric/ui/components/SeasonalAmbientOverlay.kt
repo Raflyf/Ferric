@@ -289,6 +289,19 @@ class SeasonalLedgeRegistry(
         }
     }
 
+    /** Releases offscreen snow accumulation bitmaps safely under memory pressure (re-baked lazily). */
+    fun releaseCaches() {
+        for (l in ledges) {
+            l.snowCacheBmps[0] = null
+            l.snowCacheBmps[1] = null
+            l.snowCacheCanvases[0] = null
+            l.snowCacheCanvases[1] = null
+            l.snowCacheW = 0
+            l.snowCacheH = 0
+            l.snowBinsDirty = true
+        }
+    }
+
     internal fun addDeposit(ledge: LedgeState, normU: Float, amount: Float) {
         val center = (normU.coerceIn(0f, 1f) * (LEDGE_BINS - 1)).roundToInt()
         for (d in -2..2) {

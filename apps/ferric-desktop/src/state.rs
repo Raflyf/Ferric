@@ -403,6 +403,28 @@ pub enum BgMessage {
         name: String,
         pushed_tracks: usize,
         skipped_tracks: usize,
+        has_local_files: bool,
+    },
+    CloudPlaylistAuthExpired {
+        local_id: String,
+        name: String,
+        description: String,
+        tracks: Vec<Track>,
+    },
+    CloudPlaylistDeleteAuthExpired(String),
+    CloudPlaylistDrainAuthExpired {
+        auth_gen: u64,
+        failed_pid: String,
+        remaining_unfollows: Vec<String>,
+        retry_sync: bool,
+    },
+    CloudPlaylistPushFailed {
+        local_id: String,
+        notice: String,
+    },
+    PendingSpotifyMutationsDone {
+        auth_gen: u64,
+        retry_sync: bool,
     },
     CloudPlaylistMutationNotice(String),
     CloudHistorySynced {
@@ -415,24 +437,27 @@ pub enum BgMessage {
             String,
         >,
     },
-    SocialMeLoaded(
-        Result<
+    SocialMeLoaded {
+        seq: u64,
+        result: Result<
             Box<(
                 ferric_providers::cloud_sync::CloudSyncSession,
                 ferric_providers::social::SocialMeBundle,
             )>,
             String,
         >,
-    ),
-    SocialProfileUpdated(
-        Result<
+    },
+    SocialProfileUpdated {
+        update_seq: u64,
+        quick_privacy: bool,
+        result: Result<
             Box<(
                 ferric_providers::cloud_sync::CloudSyncSession,
                 ferric_providers::social::SocialProfileSummary,
             )>,
             String,
         >,
-    ),
+    },
     SocialSearchLoaded {
         label: String,
         result: Result<
@@ -565,7 +590,20 @@ pub enum BgMessage {
         refresh_code: Option<String>,
         result: Result<ferric_providers::cloud_sync::CloudSyncSession, String>,
     },
-    SocialPresenceUpdated(ferric_providers::cloud_sync::CloudSyncSession),
+    SocialPresenceUpdated {
+        auth_gen: u64,
+        session: ferric_providers::cloud_sync::CloudSyncSession,
+        is_playing: bool,
+        explicit_pause: bool,
+        track_id: Option<String>,
+        title: Option<String>,
+        artist: Option<String>,
+        thumbnail_url: Option<String>,
+    },
+    SocialPresenceFailed {
+        auth_gen: u64,
+        error: String,
+    },
     SpotifyProfileLoaded(Result<Box<ferric_providers::spotify_web::SpotifyPublicProfile>, String>),
     SpotifyFollowsLoaded {
         label: String,
@@ -576,7 +614,7 @@ pub enum BgMessage {
         follow: bool,
         result: Result<(), String>,
     },
-    SpotifyPlaylistImported(Result<Box<(Playlist, Vec<Track>)>, String>),
+    SpotifyPlaylistImported(Result<Box<(Playlist, Vec<Track>, bool)>, String>),
     SocialPlaylistPreviewLoaded {
         playlist_id: String,
         result: Result<

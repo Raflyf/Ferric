@@ -47,12 +47,12 @@ live_design! {
                             mix(0.46 + 0.08 * self.hover, 0.44 + 0.08 * self.hover, self.light_mode),
                             self.is_mine
                         );
-                        let glass = self.ferric_lg_refract(
+                        return self.ferric_lg_refract_interactive(
                             14.0, 14.0, 5.2, 26.0, 4.2,
                             tint, ta, self.hover * 0.6 + self.selected * 1.0,
-                            self.accent_col.xyz, max(self.is_mine * 0.50, self.selected * 0.65), self.light_mode
+                            self.accent_col.xyz, max(self.is_mine * 0.50, self.selected * 0.65), self.light_mode,
+                            self.hover, self.down
                         );
-                        return mix(glass, vec4(glass.xyz * 0.86, glass.w), self.down * 0.22);
                     }
                     let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                     let bw = self.rect_size.x - 1.0;

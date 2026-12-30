@@ -13,8 +13,8 @@ android {
         applicationId = "dev.livelydesk.ferric"
         minSdk = 28
         targetSdk = 35
-        versionCode = 25
-        versionName = "0.1.6"
+        versionCode = 26
+        versionName = "0.1.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -90,7 +90,7 @@ android {
                 "/META-INF/{AL2.0,LGPL2.1}",
                 "/META-INF/CHANGES",
                 "/META-INF/README.md",
-                "/META-INF/*.txt",
+                "/META-INF/**/*.txt",
                 "/META-INF/*.version",
                 "DebugProbesKt.bin",
                 "kotlin-tooling-metadata.json",

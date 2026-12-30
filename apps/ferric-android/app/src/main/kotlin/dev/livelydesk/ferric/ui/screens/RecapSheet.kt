@@ -433,6 +433,7 @@ fun RecapSheet(
             ArtworkThumb(
                 url = ambientArtUrl,
                 size = 520.dp,
+                decodeMaxPx = 192,
                 cornerRadius = 0.dp,
                 modifier = Modifier
                     .fillMaxSize()

@@ -1157,6 +1157,7 @@ pub fn sync_spotify_web_catalog_with_prefix(
     }
 
     let mut stubs: Vec<PathfinderPlaylistStub> = Vec::new();
+    let mut playlists_list_complete = true;
     let mut seen_pl_ids: HashSet<String> = HashSet::new();
     let mut folder_queue: VecDeque<Option<String>> = VecDeque::new();
     folder_queue.push_back(None);
@@ -1191,8 +1192,9 @@ pub fn sync_spotify_web_catalog_with_prefix(
                 }
                 Err(err) if is_root && page == 0 => return Err(err),
                 Err(_) => {
-                    // Mark sync incomplete so callers do not delete playlists beyond this page.
+                    // Mark playlist listing incomplete so callers do not delete playlists beyond this page.
                     rate_limited_skipped += 1;
+                    playlists_list_complete = false;
                     break;
                 }
             };
@@ -1210,12 +1212,18 @@ pub fn sync_spotify_web_catalog_with_prefix(
                 }
             }
             for f_uri in parse_library_folder_uris(&library_val) {
-                if seen_folders.len() < 30 && seen_folders.insert(f_uri.clone()) {
-                    folder_queue.push_back(Some(f_uri));
+                if !seen_folders.contains(&f_uri) {
+                    if seen_folders.len() < 30 {
+                        seen_folders.insert(f_uri.clone());
+                        folder_queue.push_back(Some(f_uri));
+                    } else {
+                        playlists_list_complete = false;
+                    }
                 }
             }
             if page == 19 && raw_len == 50 && total_lib.is_none_or(|tot| offset + raw_len < tot) {
                 rate_limited_skipped += 1;
+                playlists_list_complete = false;
             }
             if raw_len < 50 || total_lib.is_some_and(|tot| offset + raw_len >= tot) {
                 break;
@@ -1224,7 +1232,12 @@ pub fn sync_spotify_web_catalog_with_prefix(
     }
 
     let mut playlists = Vec::with_capacity(stubs.len());
-    let mut active_playlist_ids = Vec::with_capacity(stubs.len());
+    // Pre-populate ALL discovered stubs before the per-playlist fetch loop so an early HTTP 429
+    // break never omits unfetched stubs and causes callers to destructively prune them.
+    let active_playlist_ids: Vec<String> = stubs
+        .iter()
+        .map(|s| format!("{playlist_id_prefix}{}", s.id))
+        .collect();
     let mut etag_skipped = 0usize;
     let total_stubs = stubs.len();
     let mut fetch_429_retries = 0usize;
@@ -1232,7 +1245,6 @@ pub fn sync_spotify_web_catalog_with_prefix(
 
     for (idx, stub) in stubs.into_iter().enumerate() {
         let local_key = format!("{playlist_id_prefix}{}", stub.id);
-        active_playlist_ids.push(local_key.clone());
         if let Some(rev) = stub.revision_id.as_deref()
             && existing_snapshots
                 .get(&local_key)
@@ -1328,16 +1340,23 @@ pub fn sync_spotify_web_catalog_with_prefix(
                 if public_fallback_attempts < 5 {
                     public_fallback_attempts += 1;
                     let pub_url = format!("https://open.spotify.com/playlist/{}", stub.id);
-                    if let Ok((mut pub_pl, pub_tracks)) =
+                    if let Ok((mut pub_pl, mut pub_tracks)) =
                         crate::public_sync::import_spotify_public_url(&pub_url)
                         && !pub_tracks.is_empty()
                     {
                         pub_pl.id = local_key;
+                        pub_pl.description = stub.description;
                         if pub_pl.name.trim().is_empty() || pub_pl.name == "Spotify Playlist" {
                             pub_pl.name = stub.name;
                         }
                         if pub_pl.thumbnail_url.is_none() {
                             pub_pl.thumbnail_url = stub.thumbnail_url;
+                        }
+                        for t in &mut pub_tracks {
+                            if let Some(sid) = t.spotify_id.as_deref() {
+                                t.id = format!("spotify:{sid}");
+                                t.liked = liked_ids.contains(sid);
+                            }
                         }
                         pub_pl.etag = None;
                         pub_pl.track_count = pub_tracks.len();
@@ -1417,6 +1436,7 @@ pub fn sync_spotify_web_catalog_with_prefix(
         playlists,
         etag_skipped,
         rate_limited_skipped,
+        playlists_list_complete,
         active_playlist_ids,
     })
 }
@@ -2059,7 +2079,13 @@ pub fn fetch_spotify_album_by_id(
             t.liked = liked_ids.contains(sid);
         }
     }
+    let album_artists = tracks
+        .first()
+        .map(|t| t.artist.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Spotify");
     pl.id = format!("sp:album:{aid}");
+    pl.description = format!("Album · {album_artists}");
     pl.track_count = tracks.len();
     Ok(SyncedPlaylistBundle {
         playlist: pl,
@@ -3259,22 +3285,329 @@ fn fetch_spotify_username_pathfinder(
     Ok(None)
 }
 
-fn extract_track_uri_from_pathfinder_node(node: &Value) -> Option<String> {
-    for ptr in [
-        "/item/data/uri",
-        "/item/data/trackUnion/uri",
-        "/data/uri",
-        "/uri",
-    ] {
-        if let Some(uri) = node
-            .pointer(ptr)
+struct PathfinderTrackCandidate {
+    uri: String,
+    title: String,
+    artists: String,
+}
+
+fn extract_track_candidate_from_pathfinder_node(node: &Value) -> Option<PathfinderTrackCandidate> {
+    for data_ptr in ["/item/data/trackUnion", "/item/data", "/data", ""] {
+        let data = if data_ptr.is_empty() {
+            node
+        } else {
+            let Some(v) = node.pointer(data_ptr) else {
+                continue;
+            };
+            v
+        };
+        if let Some(uri) = data
+            .get("uri")
             .and_then(Value::as_str)
             .and_then(clean_spotify_track_uri)
         {
-            return Some(uri);
+            let title = data
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let artists = extract_artists_from_node(data);
+            return Some(PathfinderTrackCandidate {
+                uri,
+                title,
+                artists,
+            });
         }
     }
     None
+}
+
+fn fold_latin_diacritic(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ğ' | 'ģ' => 'g',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ł' => 'l',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ŕ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ť' | 'ţ' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        other => other,
+    }
+}
+
+fn norm_match_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(fold_latin_diacritic(lc));
+            }
+        } else if ch == '\'' && !cur.is_empty() {
+            // Keep contractions/possessives glued (`Don't` -> `dont`).
+        } else if matches!(ch, '!' | '$')
+            && !cur.is_empty()
+            && chars.peek().is_some_and(|n| n.is_alphanumeric())
+        {
+            // Keep mid-word stylized artist tokens glued (`P!nk` -> `pink`, `Ke$ha` -> `kesha`)
+            // without mangling word-final punctuation (`Help!`, `Panic!`).
+            if ch == '!' {
+                cur.push('i');
+            } else {
+                cur.push('s');
+            }
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn has_non_ascii_script(raw: &str) -> bool {
+    raw.chars().any(|c| {
+        c.is_alphabetic()
+            && !c
+                .to_lowercase()
+                .all(|lc| fold_latin_diacritic(lc).is_ascii_alphabetic())
+    })
+}
+
+fn is_match_stop_word(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "an"
+            | "the"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "by"
+            | "for"
+            | "from"
+            | "with"
+            | "and"
+            | "or"
+            | "feat"
+            | "ft"
+            | "my"
+            | "me"
+            | "you"
+            | "music"
+            | "band"
+            | "official"
+            | "video"
+    )
+}
+
+fn significant_artist_tokens(tokens: &[String]) -> Vec<String> {
+    let filtered: Vec<String> = tokens
+        .iter()
+        .filter(|t| !is_match_stop_word(t))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        tokens.to_vec()
+    } else {
+        filtered
+    }
+}
+
+fn score_pathfinder_track_candidate(
+    expected_title: &str,
+    expected_artist: &str,
+    cand: &PathfinderTrackCandidate,
+) -> Option<u32> {
+    let exp_title = ferric_core::text::canonical_title_key(expected_title);
+    let cand_title = ferric_core::text::canonical_title_key(&cand.title);
+    if cand_title.is_empty() || exp_title.is_empty() {
+        return None;
+    }
+    let exp_t_toks = norm_match_tokens(&exp_title);
+    let cand_t_toks = norm_match_tokens(&cand_title);
+    if exp_t_toks.is_empty() || cand_t_toks.is_empty() {
+        if exp_title.trim().eq_ignore_ascii_case(cand_title.trim()) {
+            // Punctuation/symbol-only titles still fall through to artist verification below.
+        } else {
+            return None;
+        }
+    }
+    let exp_t_folded = exp_t_toks.join(" ");
+    let cand_t_folded = cand_t_toks.join(" ");
+    let title_exact = if exp_t_toks.is_empty() {
+        exp_title.trim().eq_ignore_ascii_case(cand_title.trim())
+    } else {
+        exp_t_toks == cand_t_toks
+    };
+    let title_contains = !exp_t_folded.is_empty()
+        && !cand_t_folded.is_empty()
+        && (cand_t_folded.contains(&exp_t_folded) || exp_t_folded.contains(&cand_t_folded));
+    let t_overlap = exp_t_toks
+        .iter()
+        .filter(|t| cand_t_toks.iter().any(|ct| ct == *t))
+        .count();
+    let title_score: u32 = if title_exact {
+        100
+    } else if title_contains && t_overlap >= exp_t_toks.len().min(cand_t_toks.len()) {
+        80
+    } else if !exp_t_toks.is_empty()
+        && t_overlap * 2 >= exp_t_toks.len()
+        && t_overlap * 2 >= cand_t_toks.len().min(exp_t_toks.len() + 2)
+    {
+        55
+    } else {
+        // Handle YouTube uploads where `expected_title` is `"Artist - Song"` and `expected_artist`
+        // is a label/VEVO channel (e.g. `"NOAH - Separuh Aku"` + `"Musica Studios"`).
+        let yt_split = crate::yt_cleaner::clean_youtube_metadata(expected_title, "");
+        if !yt_split.artist.eq_ignore_ascii_case("unknown artist") {
+            let split_t_toks =
+                norm_match_tokens(&ferric_core::text::canonical_title_key(&yt_split.title));
+            let split_a_toks = significant_artist_tokens(&norm_match_tokens(&yt_split.artist));
+            let cand_a_toks = significant_artist_tokens(&norm_match_tokens(&cand.artists));
+            let split_t_ok = !split_t_toks.is_empty()
+                && split_t_toks
+                    .iter()
+                    .filter(|t| cand_t_toks.iter().any(|ct| ct == *t))
+                    .count()
+                    * 2
+                    >= split_t_toks.len();
+            let split_a_ok = !split_a_toks.is_empty()
+                && split_a_toks
+                    .iter()
+                    .any(|t| cand_a_toks.iter().any(|ca| ca == t));
+            if split_t_ok && split_a_ok {
+                return Some(90);
+            }
+        }
+        return None;
+    };
+
+    let exp_artists = ferric_core::text::split_track_artists(expected_artist);
+    if exp_artists.is_empty() {
+        return Some(title_score);
+    }
+    let cand_artists = ferric_core::text::split_track_artists(&cand.artists);
+    if cand_artists.is_empty() {
+        return Some(title_score);
+    }
+    let exp_a_raw: Vec<String> = exp_artists
+        .iter()
+        .flat_map(|a| norm_match_tokens(a))
+        .collect();
+    let cand_a_raw: Vec<String> = cand_artists
+        .iter()
+        .flat_map(|a| norm_match_tokens(a))
+        .collect();
+    if exp_a_raw.is_empty() || cand_a_raw.is_empty() {
+        return Some(title_score);
+    }
+    let exp_a_toks = significant_artist_tokens(&exp_a_raw);
+    let cand_a_toks = significant_artist_tokens(&cand_a_raw);
+    let a_overlap = exp_a_toks
+        .iter()
+        .filter(|t| cand_a_toks.iter().any(|ct| ct == *t))
+        .count();
+    if a_overlap == 0 {
+        // 1. Cross-script artist match (e.g. YouTube `"Fujii Kaze"` vs Spotify `"藤井 風"`):
+        //    when the title strongly matches and the artist scripts differ, accept by title score.
+        let exp_non_ascii = has_non_ascii_script(expected_artist);
+        let cand_non_ascii = has_non_ascii_script(&cand.artists);
+        if title_score >= 80 && exp_non_ascii != cand_non_ascii {
+            return Some(title_score);
+        }
+        // 2. YouTube channel credit mismatch where the full artist name is embedded in an
+        //    explicit `"Artist - Title"` delimiter inside `expected_title` (never match stop words).
+        let has_artist_delim = expected_title.contains(" - ")
+            || expected_title.contains(" – ")
+            || expected_title.contains(" — ");
+        if has_artist_delim {
+            let embedded_a_hit = cand_artists.iter().any(|artist_part| {
+                let sig: Vec<String> = norm_match_tokens(artist_part)
+                    .into_iter()
+                    .filter(|t| t.len() >= 3 && !is_match_stop_word(t))
+                    .collect();
+                !sig.is_empty() && sig.iter().all(|ca| exp_t_toks.iter().any(|et| et == ca))
+            });
+            if embedded_a_hit {
+                return Some(title_score);
+            }
+        }
+        return None;
+    }
+    let artist_bonus = if a_overlap == exp_a_toks.len() {
+        50
+    } else {
+        25
+    };
+    Some(title_score + artist_bonus)
+}
+
+fn clean_spotify_search_query(title: &str, artist: &str) -> (String, String) {
+    let raw_artist = ferric_core::text::clean_artist_display(artist);
+    let clean_artist = if raw_artist.eq_ignore_ascii_case("unknown artist")
+        || raw_artist.eq_ignore_ascii_case("unknown")
+        || raw_artist.eq_ignore_ascii_case("various artists")
+    {
+        String::new()
+    } else {
+        raw_artist
+    };
+    if !clean_artist.is_empty() {
+        let clean_title = ferric_core::text::canonical_title_key(title);
+        let q_clean = if clean_title.is_empty() {
+            format!("{} {clean_artist}", title.trim())
+        } else {
+            format!("{clean_title} {clean_artist}")
+        };
+        let q_raw = format!("{} {clean_artist}", title.trim());
+        return (q_clean, q_raw);
+    }
+    let cleaned = crate::yt_cleaner::clean_youtube_metadata(title, "");
+    let yt_artist = if cleaned.artist.eq_ignore_ascii_case("unknown artist") {
+        String::new()
+    } else {
+        cleaned.artist
+    };
+    let q_clean = if yt_artist.is_empty() {
+        cleaned.title.trim().to_string()
+    } else {
+        format!("{} {}", cleaned.title.trim(), yt_artist.trim())
+    };
+    (q_clean, title.trim().to_string())
+}
+
+fn pick_best_pathfinder_track(
+    items: &[Value],
+    expected_title: &str,
+    expected_artist: &str,
+) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for it in items {
+        let Some(cand) = extract_track_candidate_from_pathfinder_node(it) else {
+            continue;
+        };
+        let Some(score) = score_pathfinder_track_candidate(expected_title, expected_artist, &cand)
+        else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, cand.uri));
+        }
+    }
+    best.map(|(_, uri)| uri)
 }
 
 fn pathfinder_has_errors(val: &Value) -> Option<String> {
@@ -3294,6 +3627,8 @@ fn search_spotify_track_uri_pathfinder(
     access_token: &str,
     client_token: &mut String,
     query: &str,
+    expected_title: &str,
+    expected_artist: &str,
 ) -> Result<Option<String>, SpotifyWebSyncError> {
     let mut had_valid_search_response = false;
     let mut last_err: Option<String> = None;
@@ -3315,22 +3650,18 @@ fn search_spotify_track_uri_pathfinder(
             if let Some(items) = val
                 .pointer("/data/searchV2/tracksV2/items")
                 .and_then(Value::as_array)
+                && let Some(uri) =
+                    pick_best_pathfinder_track(items, expected_title, expected_artist)
             {
-                for it in items {
-                    if let Some(uri) = extract_track_uri_from_pathfinder_node(it) {
-                        return Ok(Some(uri));
-                    }
-                }
+                return Ok(Some(uri));
             }
             if let Some(items) = val
                 .pointer("/data/searchV2/topResultsV2/itemsV2")
                 .and_then(Value::as_array)
+                && let Some(uri) =
+                    pick_best_pathfinder_track(items, expected_title, expected_artist)
             {
-                for it in items {
-                    if let Some(uri) = extract_track_uri_from_pathfinder_node(it) {
-                        return Ok(Some(uri));
-                    }
-                }
+                return Ok(Some(uri));
             }
             if let Some(err) = pathfinder_has_errors(&val) {
                 last_err = Some(format!("assistedCurationSearch: {err}"));
@@ -3369,12 +3700,11 @@ fn search_spotify_track_uri_pathfinder(
                 "/data/searchV2/topResultsV2/itemsV2",
                 "/data/searchV2/suggestions/items",
             ] {
-                if let Some(items) = sugg.pointer(arr_ptr).and_then(Value::as_array) {
-                    for it in items {
-                        if let Some(uri) = extract_track_uri_from_pathfinder_node(it) {
-                            return Ok(Some(uri));
-                        }
-                    }
+                if let Some(items) = sugg.pointer(arr_ptr).and_then(Value::as_array)
+                    && let Some(uri) =
+                        pick_best_pathfinder_track(items, expected_title, expected_artist)
+                {
+                    return Ok(Some(uri));
                 }
             }
             if let Some(err) = pathfinder_has_errors(&sugg) {
@@ -3636,17 +3966,25 @@ pub fn search_spotify_track_uri(
     title: &str,
     artist: &str,
 ) -> Result<Option<String>, SpotifyWebSyncError> {
-    let q_raw = if artist.trim().is_empty() {
-        title.trim().to_string()
+    let (q_clean, q_raw) = clean_spotify_search_query(title, artist);
+    let primary = if !q_clean.is_empty() {
+        q_clean.as_str()
     } else {
-        format!("{} {}", title.trim(), artist.trim())
+        q_raw.as_str()
     };
-    if q_raw.is_empty() {
+    if primary.is_empty() {
         return Ok(None);
     }
     let agent = pathfinder_agent();
     let mut client_token = fetch_client_token(&agent)?;
-    match search_spotify_track_uri_pathfinder(&agent, access_token, &mut client_token, &q_raw) {
+    match search_spotify_track_uri_pathfinder(
+        &agent,
+        access_token,
+        &mut client_token,
+        primary,
+        title,
+        artist,
+    ) {
         Ok(uri) => return Ok(uri),
         Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
         Err(_) => {}
@@ -3658,7 +3996,7 @@ pub fn search_spotify_track_uri(
     }
     let url = format!(
         "https://api.spotify.com/v1/search?q={}&type=track&limit=1",
-        percent_encode_query(&q_raw)
+        percent_encode_query(primary)
     );
     let val = spotify_rest_json(&agent, "GET", &url, access_token, &mut client_token, None)?;
     let uri = val
@@ -3666,6 +4004,98 @@ pub fn search_spotify_track_uri(
         .and_then(Value::as_str)
         .and_then(clean_spotify_track_uri);
     Ok(uri)
+}
+
+/// Resolve a batch of `(title, artist)` pairs to Spotify track URIs reusing a single HTTP agent
+/// and `client-token` strictly via Pathfinder (`assistedCurationSearch` + `searchSuggestions`).
+/// Never hits public REST `/v1/search` so 40–50 track Recommended Stations never trip HTTP 429s.
+pub fn resolve_spotify_track_uris_batch(
+    access_token: &str,
+    items: &[(String, String)],
+) -> Result<Vec<Option<String>>, SpotifyWebSyncError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let agent = pathfinder_agent();
+    let mut client_token = fetch_client_token(&agent)?;
+    let mut out = Vec::with_capacity(items.len());
+    let mut consecutive_errors = 0usize;
+    for (idx, (title, artist)) in items.iter().enumerate() {
+        if idx > 0 && idx % 15 == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let (q_clean, q_raw) = clean_spotify_search_query(title, artist);
+        let primary = if !q_clean.is_empty() {
+            q_clean.as_str()
+        } else {
+            q_raw.as_str()
+        };
+        if primary.is_empty() {
+            out.push(None);
+            continue;
+        }
+        let mut resolved = None;
+        let mut retry_429_done = false;
+        loop {
+            match search_spotify_track_uri_pathfinder(
+                &agent,
+                access_token,
+                &mut client_token,
+                primary,
+                title,
+                artist,
+            ) {
+                Ok(uri) => {
+                    consecutive_errors = 0;
+                    resolved = uri;
+                    break;
+                }
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    return Err(SpotifyWebSyncError::AuthExpired);
+                }
+                Err(SpotifyWebSyncError::FallbackToRest(err)) => {
+                    if err.contains("429") && !retry_429_done {
+                        retry_429_done = true;
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                        continue;
+                    }
+                    if err.contains("429") {
+                        return Err(SpotifyWebSyncError::FallbackToRest(err));
+                    }
+                    consecutive_errors += 1;
+                    if consecutive_errors >= 3 {
+                        return Err(SpotifyWebSyncError::FallbackToRest(err));
+                    }
+                    break;
+                }
+            }
+        }
+        if resolved.is_none()
+            && !q_raw.is_empty()
+            && !q_raw.eq_ignore_ascii_case(primary)
+            && consecutive_errors == 0
+        {
+            match search_spotify_track_uri_pathfinder(
+                &agent,
+                access_token,
+                &mut client_token,
+                &q_raw,
+                title,
+                artist,
+            ) {
+                Ok(uri) => resolved = uri,
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    return Err(SpotifyWebSyncError::AuthExpired);
+                }
+                Err(SpotifyWebSyncError::FallbackToRest(err)) if err.contains("429") => {
+                    return Err(SpotifyWebSyncError::FallbackToRest(err));
+                }
+                Err(_) => {}
+            }
+        }
+        out.push(resolved);
+    }
+    Ok(out)
 }
 
 /// Create a new private playlist on the signed-in Spotify account and populate any track URIs.
@@ -3684,6 +4114,11 @@ pub fn create_spotify_playlist(
             "Playlist name cannot be empty".to_string(),
         ));
     }
+    let clean_desc = if description.trim().starts_with("Imported ") {
+        ""
+    } else {
+        description.trim()
+    };
     let clean_uris: Vec<String> = track_uris
         .iter()
         .filter_map(|u| clean_spotify_track_uri(u))
@@ -3696,7 +4131,7 @@ pub fn create_spotify_playlist(
         access_token,
         &mut client_token,
         clean_name,
-        description,
+        clean_desc,
         &clean_uris,
     ) {
         Ok(uri) => return Ok(uri),
@@ -3707,17 +4142,8 @@ pub fn create_spotify_playlist(
         Err(SpclientCreateError::PostCreate { pid, err }) => {
             // Playlist was already created & filed; never fall through to REST POST (which would
             // spawn a duplicate playlist). Best-effort unfollow to avoid stranding a partial copy.
-            if spotify_rest_429_remaining_secs().is_none() {
-                let unfollow_url = format!("https://api.spotify.com/v1/playlists/{pid}/followers");
-                let _ = spotify_rest_json(
-                    &agent,
-                    "DELETE",
-                    &unfollow_url,
-                    access_token,
-                    &mut client_token,
-                    None,
-                );
-            }
+            let _ =
+                unfollow_spotify_playlist_with_agent(&agent, access_token, &mut client_token, &pid);
             return Err(err);
         }
     };
@@ -3730,7 +4156,7 @@ pub fn create_spotify_playlist(
     }
     let body = json!({
         "name": clean_name,
-        "description": description.trim(),
+        "description": clean_desc,
         "public": false
     });
 
@@ -3799,17 +4225,7 @@ pub fn create_spotify_playlist(
             &clean_uris,
         )
     {
-        if spotify_rest_429_remaining_secs().is_none() {
-            let unfollow_url = format!("https://api.spotify.com/v1/playlists/{pid}/followers");
-            let _ = spotify_rest_json(
-                &agent,
-                "DELETE",
-                &unfollow_url,
-                access_token,
-                &mut client_token,
-                None,
-            );
-        }
+        let _ = unfollow_spotify_playlist_with_agent(&agent, access_token, &mut client_token, &pid);
         return Err(err);
     }
 
@@ -4014,6 +4430,11 @@ pub fn rename_spotify_playlist(
     if clean_name.is_empty() {
         return Ok(());
     }
+    if let Some(wait) = spotify_rest_429_remaining_secs() {
+        return Err(SpotifyWebSyncError::FallbackToRest(format!(
+            "Spotify rate limited (retry in ~{wait}s)"
+        )));
+    }
     let agent = pathfinder_agent();
     let mut client_token = fetch_client_token(&agent)?;
     let url = format!("https://api.spotify.com/v1/playlists/{pid}");
@@ -4028,7 +4449,102 @@ pub fn rename_spotify_playlist(
     Ok(())
 }
 
+fn spclient_rootlist_mutation_applied(val: &Value) -> bool {
+    if val
+        .get("resultingRevisions")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+        })
+    {
+        return true;
+    }
+    if let Some(to_rev) = val
+        .pointer("/syncResult/toRevision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let from_rev = val
+            .pointer("/syncResult/fromRevision")
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if from_rev != Some(to_rev) {
+            return true;
+        }
+    }
+    val.get("revision")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn unfollow_spotify_playlist_with_agent(
+    agent: &ureq::Agent,
+    access_token: &str,
+    client_token: &mut String,
+    pid: &str,
+) -> Result<(), SpotifyWebSyncError> {
+    let canonical_uri = format!("spotify:playlist:{pid}");
+
+    // 1. Prefer `spclient` rootlist REM (exact inverse of `create_spotify_playlist_spclient` ADD,
+    //    works for owned & followed playlists and avoids public REST HTTP 429 limits).
+    //    Require a confirmed resulting revision so silent HTTP 200 no-ops fall through to REST DELETE.
+    let mut spclient_err: Option<String> = None;
+    match fetch_spotify_username_pathfinder(agent, access_token, client_token) {
+        Ok(Some(username)) if !username.trim().is_empty() => {
+            let rem_body = json!({
+                "deltas": [{
+                    "ops": [{
+                        "kind": "REM",
+                        "rem": {
+                            "items": [{ "uri": canonical_uri }],
+                            "itemsAsKey": true
+                        }
+                    }],
+                    "info": { "source": { "client": "WEBPLAYER" } }
+                }],
+                "wantResultingRevisions": true,
+                "wantSyncResult": true
+            });
+            let path = format!("/user/{}/rootlist/changes", percent_encode_query(&username));
+            match spclient_playlist_post_json(agent, access_token, client_token, &path, &rem_body) {
+                Ok(val) if spclient_rootlist_mutation_applied(&val) => {
+                    return Ok(());
+                }
+                Ok(_) => {
+                    spclient_err =
+                        Some("spclient rootlist REM returned no revision update".to_string());
+                }
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    return Err(SpotifyWebSyncError::AuthExpired);
+                }
+                Err(SpotifyWebSyncError::FallbackToRest(err)) => {
+                    spclient_err = Some(err);
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+        Err(SpotifyWebSyncError::FallbackToRest(err)) => {
+            spclient_err = Some(err);
+        }
+    }
+
+    // 2. Public REST fallback (`DELETE /v1/playlists/{pid}/followers`) only when not in 429 cooldown.
+    if let Some(rem) = spotify_rest_429_remaining_secs() {
+        let detail = spclient_err
+            .map(|e| format!("{e}; REST cooldown ~{rem}s"))
+            .unwrap_or_else(|| format!("Spotify rate-limited (HTTP 429, retry in ~{rem}s)"));
+        return Err(SpotifyWebSyncError::FallbackToRest(detail));
+    }
+    let url = format!("https://api.spotify.com/v1/playlists/{pid}/followers");
+    let _ = spotify_rest_json(agent, "DELETE", &url, access_token, client_token, None)?;
+    Ok(())
+}
+
 /// Unfollow / remove a playlist from the signed-in user's Spotify library.
+/// Uses `spclient` rootlist REM + Social Graph v2 first to avoid public REST HTTP 429 failures.
 pub fn unfollow_spotify_playlist(
     access_token: &str,
     playlist_id: &str,
@@ -4038,16 +4554,7 @@ pub fn unfollow_spotify_playlist(
     })?;
     let agent = pathfinder_agent();
     let mut client_token = fetch_client_token(&agent)?;
-    let url = format!("https://api.spotify.com/v1/playlists/{pid}/followers");
-    let _ = spotify_rest_json(
-        &agent,
-        "DELETE",
-        &url,
-        access_token,
-        &mut client_token,
-        None,
-    )?;
-    Ok(())
+    unfollow_spotify_playlist_with_agent(&agent, access_token, &mut client_token, pid)
 }
 
 /// Save or remove a track from the user's Spotify Liked Songs.
@@ -5025,9 +5532,47 @@ pub fn follow_spotify_playlist(
     })?;
     let agent = pathfinder_agent();
     let mut client_token = fetch_client_token(&agent).unwrap_or_default();
-    let target_uris = vec![format!("spotify:playlist:{pid}")];
-    if spclient_follow_target_uris(&agent, access_token, &mut client_token, &target_uris, true)? {
-        return Ok(());
+    let canonical_uri = format!("spotify:playlist:{pid}");
+    match fetch_spotify_username_pathfinder(&agent, access_token, &mut client_token) {
+        Err(SpotifyWebSyncError::AuthExpired) => return Err(SpotifyWebSyncError::AuthExpired),
+        Ok(Some(username)) if !username.trim().is_empty() => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let add_body = json!({
+                "deltas": [{
+                    "ops": [{
+                        "kind": "ADD",
+                        "add": {
+                            "addFirst": true,
+                            "items": [{
+                                "uri": canonical_uri,
+                                "attributes": { "timestamp": now_ms }
+                            }]
+                        }
+                    }],
+                    "info": { "source": { "client": "WEBPLAYER" } }
+                }],
+                "wantResultingRevisions": true,
+                "wantSyncResult": true
+            });
+            let path = format!("/user/{}/rootlist/changes", percent_encode_query(&username));
+            match spclient_playlist_post_json(
+                &agent,
+                access_token,
+                &mut client_token,
+                &path,
+                &add_body,
+            ) {
+                Ok(val) if spclient_rootlist_mutation_applied(&val) => return Ok(()),
+                Err(SpotifyWebSyncError::AuthExpired) => {
+                    return Err(SpotifyWebSyncError::AuthExpired);
+                }
+                _ => {}
+            }
+        }
+        _ => {}
     }
     if is_spotify_rest_in_429_cooldown() {
         return Err(SpotifyWebSyncError::FallbackToRest(
@@ -6438,5 +6983,137 @@ mod tests {
         let (remove_only, readd_once) = plan_dedup_uri_delta(&orig, &kept);
         assert_eq!(remove_only, vec!["spotify:track:remaster_of_b"]);
         assert_eq!(readd_once, vec!["spotify:track:aaa"]);
+    }
+
+    #[test]
+    fn clean_spotify_search_query_preserves_artist_and_scores_pathfinder_candidates() {
+        let (q_clean, _) =
+            clean_spotify_search_query("Bohemian Rhapsody - Remastered 2011", "Queen");
+        assert!(q_clean.contains("queen") || q_clean.contains("Queen"));
+        assert!(q_clean.contains("bohemian rhapsody"));
+
+        let (q_empty_artist, _) = clean_spotify_search_query("Blinding Lights", "");
+        assert!(
+            !q_empty_artist
+                .to_ascii_lowercase()
+                .contains("unknown artist")
+        );
+
+        let good = PathfinderTrackCandidate {
+            uri: "spotify:track:1111111111111111111111".to_string(),
+            title: "Bohemian Rhapsody".to_string(),
+            artists: "Queen".to_string(),
+        };
+        let wrong = PathfinderTrackCandidate {
+            uri: "spotify:track:2222222222222222222222".to_string(),
+            title: "Totally Unrelated Song".to_string(),
+            artists: "Other Band".to_string(),
+        };
+        assert!(
+            score_pathfinder_track_candidate("Bohemian Rhapsody - Remastered 2011", "Queen", &good)
+                .is_some()
+        );
+        assert!(
+            score_pathfinder_track_candidate(
+                "Bohemian Rhapsody - Remastered 2011",
+                "Queen",
+                &wrong
+            )
+            .is_none()
+        );
+        // Diacritics (`Rose` vs `ROSÉ`), cross-script (`Fujii Kaze` vs `藤井 風`), and VEVO/label channels
+        let rose = PathfinderTrackCandidate {
+            uri: "spotify:track:3333333333333333333333".to_string(),
+            title: "APT.".to_string(),
+            artists: "ROSÉ, Bruno Mars".to_string(),
+        };
+        assert!(score_pathfinder_track_candidate("APT.", "Rose", &rose).is_some());
+        let kaze = PathfinderTrackCandidate {
+            uri: "spotify:track:4444444444444444444444".to_string(),
+            title: "Shinunoga E-Wa".to_string(),
+            artists: "藤井 風".to_string(),
+        };
+        assert!(score_pathfinder_track_candidate("Shinunoga E-Wa", "Fujii Kaze", &kaze).is_some());
+        let noah = PathfinderTrackCandidate {
+            uri: "spotify:track:5555555555555555555555".to_string(),
+            title: "Separuh Aku".to_string(),
+            artists: "NOAH".to_string(),
+        };
+        assert!(
+            score_pathfinder_track_candidate(
+                "NOAH - Separuh Aku (Official Video)",
+                "Musica Studios",
+                &noah
+            )
+            .is_some()
+        );
+        assert!(spclient_rootlist_mutation_applied(
+            &json!({ "resultingRevisions": ["rev123"] })
+        ));
+        assert!(spclient_rootlist_mutation_applied(
+            &json!({ "syncResult": { "fromRevision": "rev1", "toRevision": "rev2" } })
+        ));
+        assert!(!spclient_rootlist_mutation_applied(
+            &json!({ "syncResult": { "fromRevision": "rev1", "toRevision": "rev1" } })
+        ));
+        assert!(!spclient_rootlist_mutation_applied(&json!({})));
+
+        // Uppercase Latin diacritics must not be misclassified as non-Latin script
+        assert!(!has_non_ascii_script("ROSÉ"));
+        assert!(!has_non_ascii_script("MÅNESKIN"));
+        assert!(has_non_ascii_script("藤井 風"));
+        let stay_rose = PathfinderTrackCandidate {
+            uri: "spotify:track:6666666666666666666666".to_string(),
+            title: "Stay".to_string(),
+            artists: "ROSÉ".to_string(),
+        };
+        assert!(score_pathfinder_track_candidate("Stay", "The Kid LAROI", &stay_rose).is_none());
+
+        // Word-final `!` must not turn into `i` (`Help!` == `Help`, `Panic!` == `Panic`)
+        assert_eq!(norm_match_tokens("Help!"), vec!["help"]);
+        assert_eq!(norm_match_tokens("P!nk"), vec!["pink"]);
+        let help_cand = PathfinderTrackCandidate {
+            uri: "spotify:track:7777777777777777777777".to_string(),
+            title: "Help".to_string(),
+            artists: "The Beatles".to_string(),
+        };
+        assert!(score_pathfinder_track_candidate("Help!", "The Beatles", &help_cand).is_some());
+
+        // Stop-word overlap in `expected_title` must never accept unrelated covers
+        let piano_cover = PathfinderTrackCandidate {
+            uri: "spotify:track:8888888888888888888888".to_string(),
+            title: "The Night We Met".to_string(),
+            artists: "The Piano Guys".to_string(),
+        };
+        assert!(
+            score_pathfinder_track_candidate("The Night We Met", "Lord Huron", &piano_cover)
+                .is_none()
+        );
+
+        // Empty / punctuation-only candidate title must be rejected
+        let blank_cand = PathfinderTrackCandidate {
+            uri: "spotify:track:9999999999999999999999".to_string(),
+            title: "...".to_string(),
+            artists: "Random Artist".to_string(),
+        };
+        assert!(score_pathfinder_track_candidate("APT.", "ROSÉ", &blank_cand).is_none());
+
+        // Artist stop-words ("The") must not falsely match two unrelated artists
+        let beatles_cover = PathfinderTrackCandidate {
+            uri: "spotify:track:aaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            title: "Yesterday".to_string(),
+            artists: "The Beatles".to_string(),
+        };
+        assert!(
+            score_pathfinder_track_candidate("Yesterday", "The Weeknd", &beatles_cover).is_none()
+        );
+        // All-stop-word artist names ("The The") still match themselves, not other "The ..." bands
+        let the_the = PathfinderTrackCandidate {
+            uri: "spotify:track:bbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            title: "This Is the Day".to_string(),
+            artists: "The The".to_string(),
+        };
+        assert!(score_pathfinder_track_candidate("This Is the Day", "The The", &the_the).is_some());
+        assert!(score_pathfinder_track_candidate("Yesterday", "The The", &beatles_cover).is_none());
     }
 }

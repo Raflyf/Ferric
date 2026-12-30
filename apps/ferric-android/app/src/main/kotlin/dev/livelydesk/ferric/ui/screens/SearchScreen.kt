@@ -1,5 +1,9 @@
 package dev.livelydesk.ferric.ui.screens
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 
 import androidx.compose.foundation.BorderStroke
@@ -7,13 +11,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,6 +52,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -63,9 +71,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.livelydesk.ferric.core.PlaybackUiState
+import dev.livelydesk.ferric.ui.theme.ferricPressableScale
 import dev.livelydesk.ferric.ui.components.ArtworkThumb
 import dev.livelydesk.ferric.ui.components.TrackRow
 import dev.livelydesk.ferric.ui.components.reportSeasonalLedge
+import dev.livelydesk.ferric.ui.theme.FerricPageEasing
 import dev.livelydesk.ferric.ui.theme.GlassTier
 import dev.livelydesk.ferric.ui.theme.LocalFerricPalette
 import dev.livelydesk.ferric.ui.theme.ferricGlassSurface
@@ -196,6 +206,25 @@ fun SearchScreen(
     }
 
     val results = state.searchResults
+    var scopeTransitionDir by remember { mutableFloatStateOf(1f) }
+    var lastAnimatedScope by remember { mutableStateOf(searchScope) }
+    val scopeContentAnim = remember { Animatable(1f) }
+    LaunchedEffect(searchScope) {
+        if (searchScope != lastAnimatedScope) {
+            lastAnimatedScope = searchScope
+            scopeContentAnim.snapTo(0f)
+            scopeContentAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 280, easing = FerricPageEasing),
+            )
+        }
+    }
+    val scopeAnimMod = Modifier.graphicsLayer {
+        val p = scopeContentAnim.value
+        alpha = (p * 1.18f).coerceIn(0f, 1f)
+        translationX = (1f - p) * scopeTransitionDir * 28.dp.toPx()
+        translationY = (1f - p) * 5.dp.toPx()
+    }
     val distinctRecent = remember(state.recentSearches) {
         state.recentSearches.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     }
@@ -331,8 +360,8 @@ fun SearchScreen(
                     }
                 }
 
-                // Segmented Online | Device scope pill
-                Row(
+                // Segmented Online | Device scope pill with smooth sliding accent indicator
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(42.dp)
@@ -342,37 +371,49 @@ fun SearchScreen(
                             fallbackColor = searchPillBg,
                         )
                         .padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    SearchScope.entries.forEach { scopeOpt ->
-                        val selected = searchScope == scopeOpt
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxSize()
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(
-                                    if (selected) {
-                                        palette.accent
-                                    } else {
-                                        Color.Transparent
-                                    },
-                                )
-                                .clickable {
-                                    dismissSearchKeyboard()
-                                    searchScope = scopeOpt
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = scopeOpt.label,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (selected) {
-                                    palette.onAccent
-                                } else {
-                                    palette.textSecondary
-                                },
+                    val halfWidth = maxWidth / 2f
+                    val indicatorOffset by animateDpAsState(
+                        targetValue = if (searchScope == SearchScope.ONLINE) 0.dp else halfWidth,
+                        animationSpec = tween(durationMillis = 280, easing = FerricPageEasing),
+                        label = "search_scope_indicator",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .offset(x = indicatorOffset)
+                            .width(halfWidth)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(palette.accent),
+                    )
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        SearchScope.entries.forEach { scopeOpt ->
+                            val selected = searchScope == scopeOpt
+                            val labelColor by animateColorAsState(
+                                targetValue = if (selected) palette.onAccent else palette.textSecondary,
+                                animationSpec = tween(durationMillis = 240, easing = FerricPageEasing),
+                                label = "search_scope_label",
                             )
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        dismissSearchKeyboard()
+                                        if (scopeOpt != searchScope) {
+                                            scopeTransitionDir = if (scopeOpt.ordinal > searchScope.ordinal) 1f else -1f
+                                            searchScope = scopeOpt
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = scopeOpt.label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = labelColor,
+                                )
+                            }
                         }
                     }
                 }
@@ -466,6 +507,7 @@ fun SearchScreen(
                             val gName = activeGenre.orEmpty()
                             Box(
                                 modifier = Modifier
+                                    .ferricPressableScale(0.94f)
                                     .ferricGlassSurface(palette, cornerRadius = 999.dp, fallbackColor = searchPillBg)
                                     .clickable {
                                         selectedCategory = SearchCategory.ALL
@@ -485,10 +527,13 @@ fun SearchScreen(
                         val selected = selectedCategory == cat
                         val chipModifier = if (selected) {
                             Modifier
+                                .ferricPressableScale(0.94f)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(palette.accent)
                         } else {
-                            Modifier.ferricGlassSurface(palette, cornerRadius = 999.dp, fallbackColor = searchPillBg)
+                            Modifier
+                                .ferricPressableScale(0.94f)
+                                .ferricGlassSurface(palette, cornerRadius = 999.dp, fallbackColor = searchPillBg)
                         }
                         Box(
                             modifier = chipModifier.clickable {
@@ -535,6 +580,7 @@ fun SearchScreen(
                             items(distinctRecent, key = { "rec_$it" }) { term ->
                                 Box(
                                     modifier = Modifier
+                                        .ferricPressableScale(0.94f)
                                         .ferricGlassSurface(palette, cornerRadius = 999.dp, fallbackColor = searchPillBg)
                                         .clickable {
                                             dismissSearchKeyboard()
@@ -563,12 +609,13 @@ fun SearchScreen(
                         text = "Browse all",
                         style = MaterialTheme.typography.titleLarge,
                         color = palette.textPrimary,
+                        modifier = scopeAnimMod,
                     )
                 }
                 items(BROWSE_GENRES.chunked(2), key = { pair -> "genre_${pair.first().title}" }) { pair ->
                     val genreRadius = palette.cornerRadiusDp
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().then(scopeAnimMod),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         pair.forEach { genre ->
@@ -633,9 +680,11 @@ fun SearchScreen(
                         text = "In Your Library (${results.localTracks.size})",
                         style = MaterialTheme.typography.titleMedium,
                         color = palette.textPrimary,
+                        modifier = scopeAnimMod,
                     )
                 }
                 itemsIndexed(results.localTracks, key = { idx, t -> "dev_idle_${idx}_${t.id}" }) { idx, track ->
+                    Box(modifier = scopeAnimMod) {
                     TrackRow(
                         track = track,
                         isActive = state.currentTrack?.id == track.id,
@@ -654,13 +703,14 @@ fun SearchScreen(
                         onDownloadOffline = { onDownloadOffline(track) },
                         onDeleteOffline = { onDeleteOffline(track.id) },
                     )
+                    }
                 }
             }
         } else {
             // Active Search Results
             if (searchScope == SearchScope.ONLINE && filteredCards.isNotEmpty()) {
                 item(key = "online_cards_section") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(modifier = scopeAnimMod, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
                             text = "Albums, Artists & Playlists",
                             style = MaterialTheme.typography.titleMedium,
@@ -718,9 +768,11 @@ fun SearchScreen(
                             text = "Library Matches (${results.localTracks.size})",
                             style = MaterialTheme.typography.titleMedium,
                             color = palette.textPrimary,
+                            modifier = scopeAnimMod,
                         )
                     }
                     itemsIndexed(results.localTracks, key = { idx, t -> "loc_${idx}_${t.id}" }) { idx, track ->
+                        Box(modifier = scopeAnimMod) {
                         TrackRow(
                             track = track,
                             isActive = state.currentTrack?.id == track.id,
@@ -739,6 +791,7 @@ fun SearchScreen(
                             onDownloadOffline = { onDownloadOffline(track) },
                             onDeleteOffline = { onDeleteOffline(track.id) },
                         )
+                        }
                     }
                 }
             }
@@ -751,9 +804,11 @@ fun SearchScreen(
                         text = "Songs (${results.onlineTracks.size})",
                         style = MaterialTheme.typography.titleMedium,
                         color = palette.textPrimary,
+                        modifier = scopeAnimMod,
                     )
                 }
                 itemsIndexed(results.onlineTracks, key = { idx, t -> "onl_${idx}_${t.id}" }) { idx, track ->
+                    Box(modifier = scopeAnimMod) {
                     TrackRow(
                         track = track,
                         isActive = state.currentTrack?.id == track.id,
@@ -772,6 +827,7 @@ fun SearchScreen(
                         onDownloadOffline = { onDownloadOffline(track) },
                         onDeleteOffline = { onDeleteOffline(track.id) },
                     )
+                    }
                 }
             }
         }

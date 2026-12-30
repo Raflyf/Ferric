@@ -133,6 +133,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -187,10 +188,12 @@ class FerricBackdropState(
     internal var preBlurRadiusPx: Float = -1f
     var contentSize: IntSize = IntSize.Zero
     var version: Long = 0L
-    var staticBlurredShader by mutableStateOf<BitmapShader?>(null)
+    @Volatile
+    var staticBlurredShader: BitmapShader? = null
     var staticShaderSize: IntSize = IntSize.Zero
     internal var staticShaderVersion: Long = -1L
     internal var staticShaderRevision: Long = 0L
+    internal val staticShaderReadyTick = MutableStateFlow(0L)
     internal var staticShaderConsumers: Int = 0
     internal var legacyBlurredBitmap by mutableStateOf<ImageBitmap?>(null)
     internal var legacyBlurredVersion: Long = -1L
@@ -208,6 +211,22 @@ class FerricBackdropState(
 
     fun requestRefresh() {
         refreshTick++
+    }
+
+    /**
+     * Drops cached software/shader bitmaps safely without synchronously recycling any Bitmap that
+     * HWUI RenderThread may still reference in the active frame. ART GC reclaims them once released.
+     */
+    fun releaseCaches() {
+        staticBlurredShader = null
+        staticShaderVersion = -1L
+        staticShaderSize = IntSize.Zero
+        legacyBlurredBitmap = null
+        legacyBlurredVersion = -1L
+        preBlurEffect = null
+        preBlurRadiusPx = -1f
+        isPreBlurred = false
+        staticShaderRevision++
     }
 
     internal fun attachObserver(observer: FerricBackdropObserver) {
@@ -385,7 +404,8 @@ fun Modifier.ferricBackdropSource(
                 }
             }
             val recordDepth = activeBackdropRecordDepth.get() ?: 0
-            if (enabled && freezeCapture && backdrop.hasRecorded) {
+            val preBlurReady = backdrop.preBlurredLayer == null || backdrop.isPreBlurred
+            if (enabled && freezeCapture && backdrop.hasRecorded && preBlurReady) {
                 // During rapid 220ms full-screen crossfades, keep painting live UI directly without
                 // re-recording both fading layers into a full-screen FBO + 2x RenderEffect passes.
                 drawContent()
@@ -402,8 +422,8 @@ fun Modifier.ferricBackdropSource(
                     )
                     val preLayer = backdrop.preBlurredLayer
                     if (preLayer != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        // Crystal-clear 1.8dp native-resolution hardware Gaussian optical softening
-                        // + natural 1.16x glass vibrancy (zero cloudy fog, zero neon over-saturation).
+                        // Preserve exact 1:1 native-resolution hardware Gaussian optical softening
+                        // + natural 1.16x glass vibrancy (zero quality loss on Liquid Glass edges).
                         val blurPx = 1.8.dp.toPx().coerceIn(1.5f, 10f)
                         if (backdrop.preBlurEffect == null || abs(backdrop.preBlurRadiusPx - blurPx) > 0.35f) {
                             backdrop.preBlurRadiusPx = blurPx

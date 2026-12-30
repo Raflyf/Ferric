@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub(crate) fn account_status_from_settings(a: &AccountSettings) -> AccountStatusSnapshot {
     let spotify_connected = a.spotify_web_connected || a.spotify_connected;
@@ -109,11 +110,11 @@ impl FerricController {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64 + 55 * 60 * 1000)
             .unwrap_or(0);
-        let status = {
+        let (status, expected_gen, drain_sp_uid, pending_unfollows, pending_pushes) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.spotify_auth_gen = st.spotify_auth_gen.wrapping_add(1);
             st.accounts.spotify_web_connected = true;
-            st.accounts.spotify_web_access_token = clean_token;
+            st.accounts.spotify_web_access_token = clean_token.clone();
             st.accounts.spotify_web_expires_at_ms = default_expiry_ms;
             st.cloud_sync_session = None;
             if !cookie.trim().is_empty() {
@@ -123,18 +124,164 @@ impl FerricController {
                 st.accounts.spotify_web_user_name = user_name.trim().to_string();
             }
             if !user_id.trim().is_empty() {
-                st.accounts.spotify_user_id = user_id.trim().to_string();
+                let next_uid = user_id.trim();
+                let switched = !st.accounts.spotify_user_id.trim().is_empty()
+                    && !st
+                        .accounts
+                        .spotify_user_id
+                        .trim()
+                        .eq_ignore_ascii_case(next_uid);
+                if switched {
+                    st.pending_spotify_unfollow_ids.clear();
+                    st.pending_spotify_push_ids.clear();
+                    st.pending_spotify_retry_counts.clear();
+                    st.recently_deleted_spotify_pl_ids.clear();
+                    st.recently_created_spotify_pl_ids.clear();
+                }
+                st.accounts.spotify_user_id = next_uid.to_string();
                 let _ = st
                     .db
-                    .claim_guest_play_history(&format!("spotify:{}", user_id.trim()));
+                    .claim_guest_play_history(&format!("spotify:{next_uid}"));
             }
             st.db.save_accounts(&st.accounts)?;
-            account_status_from_settings(&st.accounts)
+            let unfollows = std::mem::take(&mut st.pending_spotify_unfollow_ids);
+            let pushes = std::mem::take(&mut st.pending_spotify_push_ids);
+            let now_drain = Instant::now();
+            for pid in &unfollows {
+                st.recently_deleted_spotify_pl_ids
+                    .insert(pid.clone(), now_drain);
+            }
+            if unfollows.is_empty() && pushes.is_empty() {
+                st.pending_spotify_retry_counts.clear();
+            }
+            (
+                account_status_from_settings(&st.accounts),
+                st.spotify_auth_gen,
+                st.accounts.spotify_user_id.trim().to_string(),
+                unfollows,
+                pushes,
+            )
         };
         self.last_social_401_unix.store(0, Ordering::Relaxed);
         self.sink.on_accounts_changed(status);
         self.sync_connect_accounts();
-        if trigger_sync {
+        if !pending_unfollows.is_empty() || !pending_pushes.is_empty() {
+            let tok = clean_token;
+            let this = Arc::clone(self);
+            let _ = thread::Builder::new()
+                .name("ferric-sp-drain".to_string())
+                .spawn(move || {
+                    let is_gen_current = || {
+                        if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        let st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                        st.spotify_auth_gen == expected_gen
+                            && (st.accounts.spotify_web_connected || st.accounts.spotify_connected)
+                    };
+                    let requeue_if_same_account =
+                        |rem_unfollows: &[String], rem_pushes: &[String]| {
+                            if this.monitor_sync.shutdown_flag.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            let cur_uid = st.accounts.spotify_user_id.trim();
+                            let same_acct = (st.accounts.spotify_web_connected
+                                || st.accounts.spotify_connected)
+                                && (drain_sp_uid.is_empty()
+                                    || cur_uid.is_empty()
+                                    || cur_uid.eq_ignore_ascii_case(&drain_sp_uid));
+                            if same_acct {
+                                let now_rq = Instant::now();
+                                for rem in rem_unfollows {
+                                    if !st.pending_spotify_unfollow_ids.contains(rem) {
+                                        st.pending_spotify_unfollow_ids.push(rem.clone());
+                                    }
+                                    st.recently_deleted_spotify_pl_ids
+                                        .insert(rem.clone(), now_rq);
+                                }
+                                for rem_pl in rem_pushes {
+                                    if !st.pending_spotify_push_ids.contains(rem_pl) {
+                                        st.pending_spotify_push_ids.push(rem_pl.clone());
+                                    }
+                                }
+                            }
+                        };
+                    for (idx, pid) in pending_unfollows.iter().enumerate() {
+                        if !is_gen_current() {
+                            requeue_if_same_account(&pending_unfollows[idx..], &pending_pushes);
+                            return;
+                        }
+                        match ferric_providers::spotify_web::unfollow_spotify_playlist(&tok, pid) {
+                            Ok(()) => {
+                                let mut st = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                if st.spotify_auth_gen == expected_gen {
+                                    st.pending_spotify_retry_counts.remove(pid);
+                                    st.recently_deleted_spotify_pl_ids
+                                        .insert(pid.clone(), Instant::now());
+                                }
+                            }
+                            Err(
+                                ferric_providers::spotify_web::SpotifyWebSyncError::AuthExpired,
+                            ) => {
+                                {
+                                    let mut st =
+                                        this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    if st.spotify_auth_gen == expected_gen {
+                                        // Failing item hit retry budget: drop its retry entry so
+                                        // future deletes work; re-queue untouched tail items cleanly.
+                                        st.pending_spotify_retry_counts.remove(pid);
+                                        for rem in &pending_unfollows[idx + 1..] {
+                                            if !st.pending_spotify_unfollow_ids.contains(rem) {
+                                                st.pending_spotify_unfollow_ids.push(rem.clone());
+                                            }
+                                            st.recently_deleted_spotify_pl_ids
+                                                .insert(rem.clone(), Instant::now());
+                                        }
+                                        for pl_id in &pending_pushes {
+                                            if !st.pending_spotify_push_ids.contains(pl_id) {
+                                                st.pending_spotify_push_ids.push(pl_id.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                if is_gen_current() {
+                                    this.sink.on_spotify_auth_expired();
+                                }
+                                return;
+                            }
+                            Err(
+                                ferric_providers::spotify_web::SpotifyWebSyncError::FallbackToRest(
+                                    msg,
+                                ),
+                            ) => {
+                                {
+                                    let mut st =
+                                        this.state.lock().unwrap_or_else(|p| p.into_inner());
+                                    if st.spotify_auth_gen == expected_gen {
+                                        st.pending_spotify_retry_counts.remove(pid);
+                                    }
+                                }
+                                if is_gen_current() {
+                                    this.sink.on_toast(format!(
+                                        "Could not remove deleted playlist from Spotify: {msg}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    for (j, pl_id) in pending_pushes.iter().enumerate() {
+                        if !is_gen_current() {
+                            requeue_if_same_account(&[], &pending_pushes[j..]);
+                            return;
+                        }
+                        this.push_local_playlist_to_cloud_sync(pl_id.clone());
+                    }
+                    if trigger_sync && is_gen_current() {
+                        this.sync_spotify_account();
+                    }
+                });
+        } else if trigger_sync {
             self.sync_spotify_account();
         }
         Ok(())
@@ -238,6 +385,20 @@ impl FerricController {
                                                     .set_tracks_liked_batch(&unliked_ids, false);
                                             }
                                         }
+                                    }
+                                    let now = Instant::now();
+                                    st.recently_created_spotify_pl_ids
+                                        .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(90));
+                                    st.recently_deleted_spotify_pl_ids
+                                        .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(90));
+                                    let existing_pl_ids: std::collections::HashSet<String> = st
+                                        .db
+                                        .list_playlists()
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|p| p.id)
+                                        .collect();
+                                    if report.playlists_list_complete {
                                         let active_pl_ids: std::collections::HashSet<&str> = report
                                             .active_playlist_ids
                                             .iter()
@@ -250,7 +411,8 @@ impl FerricController {
                                                         || pl.id.starts_with(
                                                             "spotify:premium:playlist:",
                                                         ))
-                                                    && !pl.description.starts_with("Imported ")
+                                                    && !crate::library::is_local_only_imported_playlist(&pl)
+                                                    && !st.recently_created_spotify_pl_ids.contains_key(&pl.id)
                                                     && !active_pl_ids.contains(pl.id.as_str())
                                                 {
                                                     let _ = st.db.delete_playlist(&pl.id);
@@ -258,11 +420,44 @@ impl FerricController {
                                             }
                                         }
                                     }
-                                    for bundle in &report.playlists {
+                                    let base_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(0);
+                                    let pl_len = report.playlists.len() as i64;
+                                    let mut newly_inserted_pl_ids: std::collections::HashSet<String> =
+                                        std::collections::HashSet::new();
+                                    // Upsert oldest -> newest so `ORDER BY created_at DESC` matches
+                                    // Spotify's newest-first rootlist order (`addFirst: true` at top).
+                                    for (rev_idx, bundle) in report.playlists.iter().rev().enumerate() {
+                                        if st
+                                            .recently_deleted_spotify_pl_ids
+                                            .contains_key(&bundle.playlist.id)
+                                            || st
+                                                .pending_spotify_unfollow_ids
+                                                .iter()
+                                                .any(|id| id == &bundle.playlist.id)
+                                        {
+                                            continue;
+                                        }
+                                        if !existing_pl_ids.contains(&bundle.playlist.id) {
+                                            newly_inserted_pl_ids.insert(bundle.playlist.id.clone());
+                                        }
                                         let _ = st.db.upsert_tracks(&bundle.tracks);
                                         let ids: Vec<String> =
                                             bundle.tracks.iter().map(|t| t.id.clone()).collect();
-                                        let _ = st.db.upsert_playlist(&bundle.playlist, &ids);
+                                        let ts_ms = base_ms - pl_len + 1 + (rev_idx as i64);
+                                        let _ = st.db.upsert_playlist_with_created_at(
+                                            &bundle.playlist,
+                                            &ids,
+                                            ts_ms,
+                                        );
+                                    }
+                                    if report.playlists_list_complete {
+                                        let _ = st.db.align_synced_playlist_order(
+                                            &report.active_playlist_ids,
+                                            &newly_inserted_pl_ids,
+                                        );
                                     }
                                     let _ = st.db.match_cloud_tracks_to_local();
 
@@ -370,6 +565,12 @@ impl FerricController {
             st.accounts.spotify_playlist_count = 0;
             st.accounts.spotify_liked_count = 0;
             st.cloud_sync_session = None;
+            st.pending_spotify_unfollow_ids.clear();
+            st.pending_spotify_push_ids.clear();
+            st.pending_spotify_retry_counts.clear();
+            st.in_flight_playlist_pushes.clear();
+            st.recently_deleted_spotify_pl_ids.clear();
+            st.recently_created_spotify_pl_ids.clear();
             let _ = st.db.delete_spotify_synced_playlists();
             st.db.save_accounts(&st.accounts)?;
             account_status_from_settings(&st.accounts)
@@ -542,11 +743,37 @@ impl FerricController {
                                             }
                                         }
                                     }
-                                    for (pl, tracks) in &lib.playlists {
+                                    let existing_ytm_ids: std::collections::HashSet<String> = st
+                                        .db
+                                        .list_playlists()
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|p| p.id)
+                                        .collect();
+                                    let base_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(0);
+                                    let ytm_len = lib.playlists.len() as i64;
+                                    let mut newly_inserted_ytm_ids: std::collections::HashSet<String> =
+                                        std::collections::HashSet::new();
+                                    for (rev_idx, (pl, tracks)) in lib.playlists.iter().rev().enumerate() {
+                                        if !existing_ytm_ids.contains(&pl.id) {
+                                            newly_inserted_ytm_ids.insert(pl.id.clone());
+                                        }
                                         let _ = st.db.upsert_tracks(tracks);
                                         let ids: Vec<String> =
                                             tracks.iter().map(|t| t.id.clone()).collect();
-                                        let _ = st.db.upsert_playlist(pl, &ids);
+                                        let ts_ms = base_ms - ytm_len + 1 + (rev_idx as i64);
+                                        let _ = st.db.upsert_playlist_with_created_at(pl, &ids, ts_ms);
+                                    }
+                                    if lib.playlists_complete && !lib.playlists.is_empty() {
+                                        let ordered_ytm_ids: Vec<String> =
+                                            lib.playlists.iter().map(|(pl, _)| pl.id.clone()).collect();
+                                        let _ = st.db.align_synced_playlist_order(
+                                            &ordered_ytm_ids,
+                                            &newly_inserted_ytm_ids,
+                                        );
                                     }
                                     let _ = st.db.match_cloud_tracks_to_local();
 

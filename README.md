@@ -5,12 +5,12 @@
 <h1 align="center">Ferric</h1>
 <p align="center">
   <strong>Local-first music player for Windows and Android forged on a shared Rust audio core.</strong><br>
-  Lossless local playback, two-way Spotify &amp; YouTube Music sync, OpenSubsonic servers, iOS 26-style Liquid Glass UI &amp; custom photo backdrops, Ferric Social &amp; Jam, Year in Sound Recap, 3D Share Studio, and E2EE cross-device Connect.
+  Lossless local playback, two-way Spotify &amp; YouTube Music sync, OpenSubsonic servers, default Crystal Liquid Glass UI &amp; custom photo backdrops, 6-tier Streak Flames, Ferric Social &amp; Jam, Year in Sound Recap, 3D Share Studio, and E2EE cross-device Connect.
 </p>
 
 <p align="center">
-  <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.5"><img src="https://img.shields.io/badge/release-v0.1.5-E86A2C?style=flat-square" alt="Ferric v0.1.5 unified release"></a>
-  <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.5"><img src="https://img.shields.io/badge/desktop%20%2B%20android-v0.1.5-3DDC84?style=flat-square" alt="Desktop and Android v0.1.5"></a>
+  <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.7"><img src="https://img.shields.io/badge/release-v0.1.7-E86A2C?style=flat-square" alt="Ferric v0.1.7 unified release"></a>
+  <a href="https://github.com/Raflyf/Ferric/releases/tag/v0.1.7"><img src="https://img.shields.io/badge/desktop%20%2B%20android-v0.1.7-3DDC84?style=flat-square" alt="Desktop and Android v0.1.7"></a>
   <a href="https://github.com/Raflyf/Ferric/actions/workflows/ci-desktop.yml"><img src="https://img.shields.io/github/actions/workflow/status/Raflyf/Ferric/ci-desktop.yml?branch=main&style=flat-square&label=desktop%20CI" alt="Desktop CI"></a>
   <a href="https://github.com/Raflyf/Ferric/actions/workflows/ci-android.yml"><img src="https://img.shields.io/github/actions/workflow/status/Raflyf/Ferric/ci-android.yml?branch=main&style=flat-square&label=android%20CI" alt="Android CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-586575?style=flat-square" alt="MIT license"></a>
@@ -31,7 +31,7 @@
 
 Ferric pairs a native DirectX 11 desktop client (`makepad-widgets`) and a Jetpack Compose Android client (`Oboe` + AGSL shaders) on top of a single shared Rust engine handling audio decoding, studio DSP, library indexing, streaming sync, and encrypted cross-device playback handoff.
 
-## Desktop Workspace (`v0.1.5`)
+## Desktop Workspace
 
 <p align="center">
   <img src="assets/screenshots/ferric-home-v0.1.5.jpg" width="1100" alt="Ferric Windows desktop workspace showing custom photo backdrop, achromatic Liquid Glass pills and cards, Snowfall ambient FX with player-bar accumulation, synced playlists, Quick Picks, Recommended Stations, and Up Next queue">
@@ -61,7 +61,7 @@ Ferric pairs a native DirectX 11 desktop client (`makepad-widgets`) and a Jetpac
 </table>
 
 <p align="center">
-  <sub><em>Album artwork, photography, and track metadata shown in previews belong to their respective owners and are not bundled with Ferric.</em></sub>
+  <sub><em>Previews captured on v0.1.5. Album artwork, photography, and track metadata shown in previews belong to their respective owners and are not bundled with Ferric.</em></sub>
 </p>
 
 ## Capabilities
@@ -72,7 +72,7 @@ Ferric pairs a native DirectX 11 desktop client (`makepad-widgets`) and a Jetpac
       <h3>Audio Core &amp; Studio DSP</h3>
       <ul>
         <li><strong>Dual-Deck Gapless Engine:</strong> Pre-buffered transitions over <code>WASAPI</code> (Windows, hot-switchable outputs) and <code>Oboe</code> (Android) with <code>Bass-Swap 140Hz</code>, <code>S-Curve Velvet</code>, and <code>Equal-Power</code> crossfades.</li>
-        <li><strong>Format Coverage:</strong> Lossless &amp; compressed decoding for <code>FLAC</code>, <code>MP3</code>, <code>AAC</code>/<code>M4A</code>, <code>ALAC</code>, <code>Opus</code>, <code>Ogg Vorbis</code>, <code>WAV</code>, and <code>AIFF</code>.</li>
+        <li><strong>Format Coverage &amp; Quality Switching:</strong> Lossless &amp; compressed decoding for <code>FLAC</code>, <code>MP3</code>, <code>AAC-LC</code>/<code>M4A</code>, <code>ALAC</code>, <code>Opus</code>, <code>Ogg Vorbis</code>, <code>WAV</code>, and <code>AIFF</code>, with live streaming quality switching (playable Opus <code>Low</code> through <code>Best</code>) and codec/bitrate readout on both platforms.</li>
         <li><strong>10-Band EQ &amp; AutoEq:</strong> Real-time frequency response curve plot, searchable headphone profiles, APO preset import/export, preamp trim, playback speed, and loudness normalization (<code>REPLAYGAIN_TRACK_GAIN</code> + YouTube Music <code>loudnessDb</code>).</li>
       </ul>
       <h3>Optical Liquid Glass, Backdrops &amp; Ambient FX</h3>
@@ -92,8 +92,8 @@ Ferric pairs a native DirectX 11 desktop client (`makepad-widgets`) and a Jetpac
       </ul>
       <h3>Social, Year in Sound, Share Studio &amp; Connect</h3>
       <ul>
-        <li><strong>Ferric Social &amp; Jam:</strong> Public <code>@handle</code> profiles, live Friend Activity (<em>Listening Now</em>) with 1-tap Play Along, DMs &amp; group chats with Song Drops, <strong>Ferric Blend</strong> taste mixes, and synchronized <strong>Ferric Jam</strong> rooms.</li>
-        <li><strong>Year in Sound (Annual Recap):</strong> Cinematic multi-slide listening recap with interactive Top Song Quiz, monthly listening charts, Sound Eras, Wrapped Club, Streaks, portable backup, and <code>1080x1920</code> PNG Recap Poster export.</li>
+        <li><strong>Ferric Social &amp; Jam:</strong> Public <code>@handle</code> profiles, live online/<em>Listening Now</em> Friend Activity with filtering &amp; 1-tap Play Along, Spotify friend chat/invite actions, DMs &amp; group chats with Song Drops, <strong>Ferric Blend</strong> taste mixes, and synchronized <strong>Ferric Jam</strong> rooms.</li>
+        <li><strong>Year in Sound &amp; 6-Tier Streak Flames:</strong> Cinematic multi-slide listening recap with interactive Top Song Quiz, monthly listening charts, Sound Eras, Wrapped Club, animated 6-tier Streak Flames (<code>1d–1000d</code>), portable backup, and <code>1080x1920</code> PNG Recap Poster export.</li>
         <li><strong>3D Share Studio:</strong> Export crystal <code>PNG</code> lyric cards, beat-synced <code>H.264/AAC MP4</code> lyric clips (<code>9:16</code> &amp; <code>1:1</code>), and multi-card 3D Posters with perspective tilt/rotation, 8 responsive templates, 9 editorial overlays, and on-device <em>Behind Subject</em> depth layering.</li>
         <li><strong>Ferric Connect (E2EE):</strong> Bidirectional queue, like, and live speaker handoff between Windows and Android via LAN discovery or ChaCha20-Poly1305 encrypted WebSocket relay with 1-click TOFU Device Approval and QR pairing.</li>
       </ul>
@@ -128,12 +128,12 @@ Ferric isolates platform rendering from core audio, networking, and persistence 
 
 | Platform | Release | Package | Notes |
 | :--- | :--- | :--- | :--- |
-| **Windows Installer** | `v0.1.5` | [ferricsetup-v0.1.5.msi](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/ferricsetup-v0.1.5.msi>) | Per-user MSI installer (no admin required) |
-| **Windows Portable** | `v0.1.5` | [Ferric-v0.1.5-windows-x86_64.zip](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/Ferric-v0.1.5-windows-x86_64.zip>) | Standalone portable archive |
-| **Android (`arm64-v8a`)** | `v0.1.5` | [ferric-v0.1.5-android-arm64-v8a.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/ferric-v0.1.5-android-arm64-v8a.apk>) | Recommended for modern 64-bit ARM devices |
-| **Android (Universal)** | `v0.1.5` | [ferric-v0.1.5-android-universal.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.5/ferric-v0.1.5-android-universal.apk>) | Bundles `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `x86` |
+| **Windows Installer** | `v0.1.7` | [ferricsetup-v0.1.7.msi](<https://github.com/Raflyf/Ferric/releases/download/v0.1.7/ferricsetup-v0.1.7.msi>) | Per-user MSI installer (no admin required) |
+| **Windows Portable** | `v0.1.7` | [Ferric-v0.1.7-windows-x86_64.zip](<https://github.com/Raflyf/Ferric/releases/download/v0.1.7/Ferric-v0.1.7-windows-x86_64.zip>) | Standalone portable archive |
+| **Android (`arm64-v8a`)** | `v0.1.7` | [ferric-v0.1.7-android-arm64-v8a.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.7/ferric-v0.1.7-android-arm64-v8a.apk>) | Recommended for modern 64-bit ARM devices (`DT_ANDROID_RELR`, 16 KB aligned) |
+| **Android (Universal)** | `v0.1.7` | [ferric-v0.1.7-android-universal.apk](<https://github.com/Raflyf/Ferric/releases/download/v0.1.7/ferric-v0.1.7-android-universal.apk>) | Bundles `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `x86` |
 
-Every release includes a unified CI-generated `SHA256SUMS.txt` manifest: [Ferric v0.1.5](<https://github.com/Raflyf/Ferric/releases/tag/v0.1.5>) &middot; [All Releases](<https://github.com/Raflyf/Ferric/releases>) &middot; [Issue Tracker](<https://github.com/Raflyf/Ferric/issues>).
+Every release includes a unified CI-generated `SHA256SUMS.txt` manifest: [Ferric v0.1.7](<https://github.com/Raflyf/Ferric/releases/tag/v0.1.7>) &middot; [All Releases](<https://github.com/Raflyf/Ferric/releases>) &middot; [Issue Tracker](<https://github.com/Raflyf/Ferric/issues>).
 
 ## Minimum Requirements
 
@@ -150,7 +150,7 @@ Every release includes a unified CI-generated `SHA256SUMS.txt` manifest: [Ferric
 ## Privacy &amp; Signing Notes
 
 - **Local-First, Zero Analytics:** Ferric sends no telemetry or usage analytics to developer servers. Library databases, caches, and credentials remain strictly on-device (`DPAPI` on Windows, Android `Keystore` on Android).
-- **Reproducible CI Releases &amp; Signing:** Release binaries for both Windows Desktop and Android are built in parallel under a single unified tag in [release.yml](.github/workflows/release.yml) with merged `SHA256SUMS.txt` manifests. Android release APKs are release-signed; Windows `v0.1.5` binaries are currently unsigned (SmartScreen may show an unknown-publisher notice on first launch).
+- **Reproducible CI Releases &amp; Signing:** Release binaries for both Windows Desktop and Android are built in parallel under a single unified tag in [release.yml](.github/workflows/release.yml) with merged `SHA256SUMS.txt` manifests. Android release APKs are release-signed; Windows `v0.1.7` binaries are currently unsigned (SmartScreen may show an unknown-publisher notice on first launch).
 
 ## Build from Source
 
